@@ -37,6 +37,7 @@ from ..releases import (
     load_tools,
     seal_suite_release,
 )
+from ..scenario import Scenario
 from .errors import AdaptationFailure
 from .profile import (
     AgentProfile,
@@ -60,6 +61,7 @@ STATE = "state.json"
 INPUTS = "inputs.json"
 SIMULATOR_PROMPT = "simulator_prompt.md"
 _ROW_LIMIT = 200
+_DETAIL_PAGE_CHARS = 16_000
 _YES = {"yes", "y", "true", "approve", "approved", "ok"}
 
 # The person's answer to the approval question, given the question and its options.
@@ -398,30 +400,35 @@ class Workbench:
 
     # --- what the session reads -----------------------------------------------------------
 
-    def brief(self) -> str:
-        """Everything the binding needs, derived: tools, policy, tables, agent, scenarios."""
+    def brief(self, *, full_scenarios: bool = True) -> str:
+        """Index for the tool-using builder; deduplicated full context for one-shot auto mode."""
         scenarios = []
+        checks = {}
         for entry in self.base_suite.scenarios:
             scenario = read_folder(self.suite_root, Path(entry.path).name)
-            scenarios.append(
-                {
-                    "scenario_key": entry.key,
-                    "instruction": scenario.instruction,
-                    "persona": scenario.persona.model_dump(mode="json")
-                    if scenario.persona
-                    else {},
-                    "setup_code": scenario.setup_code,
-                    "reference_solution": [
-                        {"tool": step.tool, "arguments": step.arguments}
-                        for step in scenario.solution
-                    ],
-                    "checks": {
-                        name: goal.check
-                        for name in scenario.sub_goals
-                        if (goal := self.catalogue.named(name)) is not None
-                    },
-                }
-            )
+            if full_scenarios:
+                scenarios.append(self._scenario_detail(entry.key, scenario))
+                for name in scenario.sub_goals:
+                    if (
+                        name not in checks
+                        and (goal := self.catalogue.named(name)) is not None
+                    ):
+                        checks[name] = goal.model_dump(mode="json")
+            else:
+                scenarios.append(
+                    {
+                        "scenario_key": entry.key,
+                        "name": scenario.name,
+                        "reference_tools": sorted(
+                            {
+                                step.tool
+                                for steps in [scenario.solution, *scenario.alternatives]
+                                for step in steps
+                            }
+                        ),
+                        "checks": scenario.sub_goals,
+                    }
+                )
         agent = self.profile.target
         lines = [
             f"Mode: {self.mode.value}.",
@@ -439,9 +446,21 @@ class Workbench:
             "\nTHE AGENT (provider profile, redacted):\n" + _agent_summary(agent),
             "\nTHE AGENT'S ADMITTED TOOLS:\n"
             + json.dumps(self.profile.agent_tools, indent=1),
-            "\nSCENARIOS (reference solutions in environment vocabulary):\n"
+            "\nSCENARIOS (references use environment vocabulary; checks are catalogue keys):\n"
             + json.dumps(scenarios, indent=1, ensure_ascii=False),
         ]
+        if full_scenarios:
+            lines.append(
+                "\nSHARED CHECK CATALOGUE:\n"
+                + json.dumps(checks, indent=1, ensure_ascii=False)
+            )
+        else:
+            lines.append(
+                "\nThis is a scenario index. Use read_adaptation_detail(kind='scenario', key=scenario_key) "
+                "for instructions, persona, setup and reference solutions, and kind='check', key=check_name "
+                "for a check's definition. Follow next_offset until null to read a complete detail. "
+                "submit_binding derives trajectories; fetch details when needed to resolve a mapping or proof failure."
+            )
         environment = {tool.name: tool.parameters for tool in self.environment_tools}
         mismatched = {
             str(tool["name"]): problems
@@ -465,6 +484,64 @@ class Workbench:
                 + json.dumps(mismatched, indent=1)
             )
         return "\n".join(lines)
+
+    @staticmethod
+    def _scenario_detail(key: str, scenario: Scenario) -> dict[str, Any]:
+        return {
+            "scenario_key": key,
+            "name": scenario.name,
+            "instruction": scenario.instruction,
+            "persona": scenario.persona.model_dump(mode="json")
+            if scenario.persona
+            else {},
+            "setup_code": scenario.setup_code,
+            "reference_solution": [
+                {"tool": step.tool, "arguments": step.arguments}
+                for step in scenario.solution
+            ],
+            "alternatives": [
+                [{"tool": step.tool, "arguments": step.arguments} for step in steps]
+                for steps in scenario.alternatives
+            ],
+            "checks": scenario.sub_goals,
+        }
+
+    def read_adaptation_detail(self, kind: str, key: str, offset: int = 0) -> str:
+        """Read sealed evaluator context by identifier, in lossless bounded pages."""
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if kind == "scenario":
+            entry = next(
+                (one for one in self.base_suite.scenarios if one.key == key), None
+            )
+            if entry is None:
+                raise ValueError("unknown scenario key; use a key from the brief")
+            scenario = read_folder(self.suite_root, Path(entry.path).name)
+            if scenario is None:
+                raise ValueError("the indexed scenario is missing from the suite")
+            detail = self._scenario_detail(key, scenario)
+        elif kind == "check":
+            goal = self.catalogue.named(key)
+            if goal is None:
+                raise ValueError("unknown check key; use a check name from the brief")
+            detail = goal.model_dump(mode="json")
+        else:
+            raise ValueError("kind must be scenario or check")
+        text = json.dumps(detail, ensure_ascii=False, indent=1)
+        if offset >= len(text):
+            raise ValueError("offset is past the end of this detail")
+        end = offset + _DETAIL_PAGE_CHARS
+        return json.dumps(
+            {
+                "kind": kind,
+                "key": key,
+                "offset": offset,
+                "total_chars": len(text),
+                "next_offset": end if end < len(text) else None,
+                "text": text[offset:end],
+            },
+            ensure_ascii=False,
+        )
 
     def _world_database(self) -> Path:
         return self.target_root / "world" / "world.sqlite"
@@ -1175,6 +1252,33 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
         return _say(workbench.world_rows(str(args.get("table") or "")))
 
     @tool(
+        "read_adaptation_detail",
+        "Read a scenario or shared check from the sealed suite. Returns a JSON text page; "
+        "pass next_offset as offset until next_offset is null to read the complete detail.",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["scenario", "check"]},
+                "key": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "required": ["kind", "key"],
+            "additionalProperties": False,
+        },
+    )
+    async def read_adaptation_detail(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _say(
+                workbench.read_adaptation_detail(
+                    str(args.get("kind") or ""),
+                    str(args.get("key") or ""),
+                    args.get("offset", 0),
+                )
+            )
+        except ValueError as exc:
+            return _say(str(exc), error=True)
+
+    @tool(
         "submit_binding",
         "Submit the complete binding. Trajectories are optional: the harness derives one for "
         "every scenario the binding inverts and says which still need yours. Each argument is "
@@ -1298,6 +1402,7 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
         version="0.1.0",
         tools=[
             world_rows,
+            read_adaptation_detail,
             submit_binding,
             run_proof,
             request_adaptation_help,
