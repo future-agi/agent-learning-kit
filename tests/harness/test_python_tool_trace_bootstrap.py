@@ -55,8 +55,10 @@ def _trace_environment(tmp_path: Path, bindings: list[dict[str, str]]):
     bootstrap = Path(__file__).resolve().parents[2] / "src/fi/alk/harness/livekit_tool_trace_bootstrap.py"
     shutil.copy2(bootstrap, tmp_path / "sitecustomize.py")
     trace = tmp_path / "calls.jsonl"
+    # Each subprocess here is a fresh start, so it must not inherit a start id another test left in this process.
+    inherited = {key: value for key, value in os.environ.items() if key != "ALK_TOOL_TRACE_NOTE_START"}
     return trace, {
-        **os.environ,
+        **inherited,
         "PYTHONPATH": str(tmp_path),
         "HARNESS_TOOL_TRACE": str(trace),
         "ALK_TOOL_TRACE_BINDINGS": json.dumps(bindings),
