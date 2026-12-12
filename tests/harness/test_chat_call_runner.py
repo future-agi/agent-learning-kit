@@ -2614,6 +2614,46 @@ def test_a_stopped_call_s_wind_down_is_cut_short_so_it_seals_inside_the_stop_bou
     assert len(adapter.uploads) == 1
 
 
+def test_failed_history_stops_trial_before_agent(tmp_path, monkeypatch) -> None:
+    """A pre-run history write the world did not commit holds the trial as a setup failure: the agent never starts."""
+    from fi.alk.harness import actor_dispatch
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    driven: list[str] = []
+
+    class _Dispatcher:
+        def __init__(self) -> None:
+            self.briefs: dict[str, str] = {}
+            self.pre_run: list[Any] = ["session"]
+
+        async def replay(self) -> None:
+            raise PreRunWriteFailed(1, "priya", "slack.post", "refused")
+
+        async def run(self) -> None:
+            await asyncio.sleep(60)
+
+        async def settle(self, *_args) -> None:
+            return None
+
+        def record(self) -> list[dict[str, Any]]:
+            return []
+
+    async def drive(*_args, **_kwargs):
+        driven.append("conversation")
+        return _a_full_exchange()
+
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", drive)
+    monkeypatch.setattr(actor_dispatch, "build_dispatcher", lambda *_args, **_kwargs: _Dispatcher())
+    runner = chat.HostedChatCallRunner(_Adapter(), _context(tmp_path))
+
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(runner.run(SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _stop_runtime()))
+    assert caught.value.code == "setup_crashed"
+    assert "priya" in str(caught.value) and "refused" in str(caught.value)
+    assert driven == []
+
+
 def test_a_trial_without_actors_still_seals_world_changes() -> None:
     from fi.alk.harness.actors import ActorList
     from fi.alk.harness.world_door import AGENT, MemoryLog

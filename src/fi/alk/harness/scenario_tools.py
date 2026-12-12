@@ -5645,7 +5645,15 @@ def scenario_tools(
             if unwritable := session_problems(args.get("pre_run"), world_root):
                 return _refuse("Not kept. " + " ".join(unwritable))
             # The actors write their pre-run conversations now, once, so every trial replays the same thread.
-            args = await written(dict(args), world_root)
+            try:
+                args = await written(dict(args), world_root)
+            except Exception as failed:  # noqa: BLE001 - an actor model outage is the writer's to retry, not a fix
+                # Not counted as a refusal: nothing in the scenario is wrong, so the same case is submitted again.
+                return _err(
+                    "Not kept. The conversation before the run could not be written by its actors "
+                    f"({type(failed).__name__}), so the scenario would start without part of its history. "
+                    "Nothing was kept; submit this same scenario again."
+                )
         ahead = None
         if reviewed is None and _proves_on_its_own_copy(world_root):
             # The proof is the slow part, so it runs outside `admitting`: the gates are read first so a case with no

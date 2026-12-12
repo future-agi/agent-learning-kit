@@ -5485,6 +5485,56 @@ def test_a_voice_trial_reads_its_start_before_its_pre_run_sessions_write(tmp_pat
     assert order == ["start", "replay", "rebase", "call"]
 
 
+def test_failed_history_stops_trial_before_agent(tmp_path, monkeypatch) -> None:
+    """A pre-run history write the world did not commit holds the trial as a setup failure: no rebase, no call."""
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=EvidenceSeam.TOOL_TRACE)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg([], ["name"]))
+    order: list[str] = []
+
+    class _PreRunActors:
+        pre_run = ("session",)
+        read_log = None
+        briefs = None
+
+        async def replay(self) -> None:
+            order.append("replay")
+            raise PreRunWriteFailed(1, "priya", "slack.post", "faulted")
+
+        async def run(self) -> None:
+            await asyncio.Event().wait()
+
+        async def settle(self) -> None:
+            return None
+
+        async def send_reported(self) -> None:
+            return None
+
+        def record(self) -> list:
+            return []
+
+    monkeypatch.setattr(cr, "_actor_dispatcher", lambda *args, **kwargs: _PreRunActors())
+    monkeypatch.setattr(cr.TrialRecords, "start", lambda self, key, dsn: order.append("start"))
+    monkeypatch.setattr(cr.TrialRecords, "rebase", lambda self, key, dsn: order.append("rebase"))
+
+    async def place_call(spec):
+        order.append("call")
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(cr.CallAborted) as caught:
+        _run(
+            runner,
+            _FakeScenario("k1"),
+            _runtime(endpoints={"database": _postgres_endpoint()}, metadata={"livekit_agent_name": "agent-w0"}),
+        )
+    assert order == ["start", "replay"]
+    assert caught.value.code == "setup_crashed"
+    assert caught.value.partial is not None
+
+
 def test_a_build_whose_tool_service_is_not_behind_the_door_holds_a_trial_relying_on_worker_limits(tmp_path):
     (tmp_path / "door.json").write_text(json.dumps({"present": False, "reason": "tool_service_not_fronted"}))
     (tmp_path / "contract.json").write_text(json.dumps({"workers": [{"id": "refund", "binding": "separate"}]}))

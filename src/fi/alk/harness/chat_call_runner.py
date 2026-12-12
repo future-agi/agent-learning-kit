@@ -19,6 +19,7 @@ from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
+from .actor_dispatch import PreRunWriteFailed
 from .actors import as_played
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -1810,7 +1811,11 @@ class HostedChatCallRunner:
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if dispatcher is not None:
                 # What the actors wrote before T0 is in the world before the conversation starts.
-                await dispatcher.replay()
+                try:
+                    await dispatcher.replay()
+                except PreRunWriteFailed as exc:
+                    # The world is missing the history the scenario starts from: a setup failure, never the agent's.
+                    raise CallAborted(str(exc), code="setup_crashed") from exc
                 if dispatcher.pre_run:
                     await asyncio.to_thread(
                         self._records.rebase, id(runtime), records_dsn

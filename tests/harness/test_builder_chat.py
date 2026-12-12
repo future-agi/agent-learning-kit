@@ -5548,6 +5548,57 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
 
 
+@pytest.mark.parametrize("model_answers", [False, True], ids=["model_fails", "model_answers"])
+def test_save_does_not_seal_failed_pre_run_history(tmp_path, monkeypatch, model_answers):
+    """A pre-run session its actors' model could not write keeps its last thread: the save is refused, never sealed."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, PreRunSession, save_actors
+    from fi.alk.harness.job import ACTORS_SWITCH_ENV, ActorsSwitch
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+    # This environment's job has actors on, so its cast and their pre-run conversations are saved.
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, ActorsSwitch(enabled=True, share=[0.0, 1.0]).model_dump_json())
+    save_actors(
+        runtime.workspace,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["slack.post"])]),
+    )
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    folder = runtime.workspace / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    stored = json.dumps({"name": "acme", "pre_run": [session.model_dump(mode="json")]})
+    (folder / "scenario.json").write_text(stored)
+    lines = []
+
+    async def write(brief, actor):
+        lines.append(actor.id)
+        if not model_answers:
+            raise ActorModelFailed("model route answered 429")
+        return '{"text": "20% for Acme?"}' if len(lines) == 1 else '{"text": null}'
+
+    monkeypatch.setattr("fi.alk.harness.pre_run._model_writer", lambda model: write)
+    sealed = []
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: sealed.append(root))
+
+    result = asyncio.run(runtime._save_changes())
+
+    if model_answers:
+        assert result["applied"] is True
+        assert sealed == [runtime.workspace]
+        thread = json.loads((folder / "scenario.json").read_text())["pre_run"][0]["thread"]
+        assert [one["arguments"]["text"] for one in thread] == ["20% for Acme?"]
+    else:
+        assert result["applied"] is False and result["code"] == "reseal_failed"
+        assert sealed == []
+        assert client.published == []
+        assert (folder / "scenario.json").read_text() == stored
+
+
 def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 

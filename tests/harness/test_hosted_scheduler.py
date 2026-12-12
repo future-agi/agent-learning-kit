@@ -2880,6 +2880,54 @@ def test_call_aborted_with_partial_evidence_is_reported_not_null() -> None:
     asyncio.run(scenario())
 
 
+def test_failed_history_leaves_checks_unjudged() -> None:
+    # A pre-run history write the world did not commit is a setup failure (TH-12334): the trial is
+    # errored on the first attempt, never retried, and no check is run against the missing history.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+        checked: list[str] = []
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                raise hs.CallAborted(
+                    "pre_run_write_failed: message 1 by priya (slack.post) was refused",
+                    code="setup_crashed",
+                )
+
+        def check(world, call) -> None:
+            checked.append("ran")
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    sub_goals=[FakeSubGoal("g1", check), FakeSubGoal("g2", check)],
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.status == "errored"
+        assert receipt.failure.code == "setup_crashed"
+        assert receipt.scenario_attempt == 1
+        assert checked == []
+        assert receipt.sub_goals and all(goal.held is None for goal in receipt.sub_goals)
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_call_aborted_with_no_partial_evidence_still_retries() -> None:
     # T6/M3: `retry=call is not None` used to suppress the retry whenever `partial` was `None` —
     # world-handle-interface.md v3.3 pins `call_failed` as unconditionally retried once.
