@@ -76,6 +76,26 @@ _SCRIPT_INST_MAX_FILES = 2_000
 _SCRIPT_INST_MAX_FILE_BYTES = 1_048_576
 _SCRIPT_INST_MAX_TOTAL_BYTES = 16 * 1024 * 1024
 _SCRIPT_INST_MAX_LINE_BYTES = 65_536
+_SCRIPT_INST_MAX_WORK = 256_000_000
+
+
+class _ScriptOverBudget(Exception):
+    pass
+
+
+class _ScriptWork:
+    def __init__(self, limit: int) -> None:
+        self._spent = 0
+        self._limit = limit
+
+    @property
+    def spent(self) -> int:
+        return self._spent
+
+    def charge(self, amount: int) -> None:
+        self._spent += amount
+        if self._spent > self._limit:
+            raise _ScriptOverBudget()
 _SCRIPT_SIDE_DIRECTORIES = frozenset(
     {
         "tests",
@@ -311,6 +331,7 @@ def detect_script_instrumentation(
     bytes_read = 0
     otel_packages: set[str] = set()
     stopped = False
+    work = _ScriptWork(_SCRIPT_INST_MAX_WORK)
     for directory, subdirectories, files in os.walk(top, followlinks=False):
         subdirectories[:] = sorted(
             name
@@ -347,7 +368,12 @@ def detect_script_instrumentation(
                 break
             if _script_has_long_line(data):
                 continue
-            for spec in scan_js_instrumentation_imports(data):
+            try:
+                specs = scan_js_instrumentation_imports(data, work=work)
+            except _ScriptOverBudget:
+                stopped = True
+                break
+            for spec in specs:
                 if spec.startswith(_TRACEAI_SCOPE) or spec in _TRACEAI_PACKAGES:
                     return "traceai"
                 if spec.startswith("@opentelemetry/"):

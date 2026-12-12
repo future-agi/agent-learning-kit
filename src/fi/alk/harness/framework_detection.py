@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from .instrumentation_evidence import _SKIPPED_DIRECTORIES
+from .instrumentation_evidence import _SKIPPED_DIRECTORIES, runs_javascript
 from .js_scan import (
     JS_SCRIPT_SUFFIXES,
     is_js_built_or_config_path,
@@ -128,6 +128,10 @@ class FolderFindings:
     findings: tuple[Finding, ...]
     blockers: frozenset[str]
     over_limit: bool
+    js_findings: tuple[Finding, ...] = ()
+    js_blockers: frozenset[str] = frozenset()
+    js_over_limit: bool = False
+    js_seen: bool = False
 
 
 @dataclass(frozen=True)
@@ -431,6 +435,10 @@ class _Work:
         self._spent = 0
         # None follows _MAX_WORK; the agent scan gives each file its own, smaller limit.
         self._limit = limit
+
+    @property
+    def spent(self) -> int:
+        return self._spent
 
     def charge(self, amount: int) -> None:
         self._spent += amount
@@ -912,6 +920,13 @@ class _FolderWalk:
         self.agents_in_counted_path = False
         self.over_limit = False
         self._work = _Work()
+        self.js_found: dict[tuple[str, str, str], int] = {}
+        self.js_blockers: set[str] = set()
+        self.js_seen_files = 0
+        self.js_bytes_read = 0
+        self.js_over_limit = False
+        self.js_seen_any = False
+        self._js_work = _Work()
 
     def take(self, directory: str, relative: tuple[str, ...], name: str) -> None:
         counted = not (
@@ -926,36 +941,39 @@ class _FolderWalk:
                     if is_js_test_path(rel_path):
                         return
                     self.blockers.add(_OTHER_SOURCE)
-                    if is_js_built_or_config_path(rel_path):
+                    self.js_seen_any = True
+                    if self.js_over_limit or is_js_built_or_config_path(rel_path):
                         return
-                    self.python_seen += 1
-                    if self.python_seen > _MAX_FILES:
-                        self.over_limit = True
+                    self.js_seen_files += 1
+                    if self.js_seen_files > _MAX_FILES:
+                        self.js_over_limit = True
                         return
                     try:
                         data = _read_file(
                             os.path.join(directory, name),
-                            _MAX_TOTAL_BYTES - self.bytes_read + 1,
+                            _MAX_TOTAL_BYTES - self.js_bytes_read + 1,
                         )
                     except Exception:
-                        self.blockers.add(_FILE_SKIPPED)
+                        self.js_blockers.add(_FILE_SKIPPED)
                         return
-                    self.bytes_read += len(data)
-                    if self.bytes_read > _MAX_TOTAL_BYTES:
-                        self.over_limit = True
+                    self.js_bytes_read += len(data)
+                    if self.js_bytes_read > _MAX_TOTAL_BYTES:
+                        self.js_over_limit = True
                         return
                     if _has_long_line(data):
-                        self.blockers.add(_FILE_SKIPPED)
+                        self.js_blockers.add(_FILE_SKIPPED)
                         return
                     try:
-                        js_found = scan_js_framework(data, self._work)
+                        js_found = scan_js_framework(data, self._js_work)
                     except _OverBudget:
-                        self.over_limit = True
+                        self.js_over_limit = True
                         return
                     for (framework, strength), line in js_found.items():
-                        self.found[(rel_path, framework, strength)] = line
+                        self.js_found[(rel_path, framework, strength)] = line
                 else:
                     self.blockers.add(_OTHER_SOURCE)
+            return
+        if self.over_limit:
             return
         self.python_seen += 1
         if self.python_seen > _MAX_FILES:
@@ -1067,6 +1085,7 @@ def folder_findings(
 ) -> FolderFindings:
     folder = Path(folder)
     blockers: set[str] = set()
+    dir_blockers: set[str] = set()
     walk = _FolderWalk(
         _own_modules(folder, blockers),
         _outside_names(folder, repo_root, blockers),
@@ -1074,7 +1093,7 @@ def folder_findings(
     )
 
     def on_walk_error(_: OSError) -> None:
-        blockers.add(_FILE_SKIPPED)
+        dir_blockers.add(_FILE_SKIPPED)
 
     top = os.fspath(folder)
     listed = 0
@@ -1091,7 +1110,7 @@ def folder_findings(
                 directories[:] = []
                 continue
             directories[:] = _directories_to_enter(
-                directory, directories, at_top=not relative, blockers=blockers
+                directory, directories, at_top=not relative, blockers=dir_blockers
             )
             here = "/".join(relative)
             listed += sum(
@@ -1100,16 +1119,19 @@ def folder_findings(
             if listed > _MAX_FOLDER_BYTES:
                 # Before this folder's files, so os.walk takes none of its folders on.
                 walk.over_limit = True
+                walk.js_over_limit = True
                 break
             for name in files:
                 walk.take(directory, relative, name)
-                if walk.over_limit:
+                if walk.over_limit and walk.js_over_limit:
                     break
-            if walk.over_limit:
+            if walk.over_limit and walk.js_over_limit:
                 break
     except (OSError, RecursionError):
         # A tree deep enough to fail outside `onerror`.
-        blockers.add(_FILE_SKIPPED)
+        dir_blockers.add(_FILE_SKIPPED)
+    blockers.update(dir_blockers)
+    walk.js_blockers.update(dir_blockers)
     if not walk.has_counted_python:
         blockers.add(_NO_PYTHON)
     _agents_rule(walk, repo_root, package_dir)
@@ -1120,7 +1142,22 @@ def folder_findings(
         ),
         key=lambda f: (f.file, f.line, f.framework, f.strength),
     )
-    return FolderFindings(tuple(findings), frozenset(blockers), walk.over_limit)
+    js_findings = sorted(
+        (
+            Finding(framework, strength, file, line)  # type: ignore[arg-type]
+            for (file, framework, strength), line in walk.js_found.items()
+        ),
+        key=lambda f: (f.file, f.line, f.framework, f.strength),
+    )
+    return FolderFindings(
+        tuple(findings),
+        frozenset(blockers),
+        walk.over_limit,
+        js_findings=tuple(js_findings),
+        js_blockers=frozenset(walk.js_blockers),
+        js_over_limit=walk.js_over_limit,
+        js_seen=walk.js_seen_any,
+    )
 
 
 def _decide(found: FolderFindings) -> tuple[str, str | None]:
@@ -1157,6 +1194,30 @@ def _decide(found: FolderFindings) -> tuple[str, str | None]:
     return "none", None
 
 
+def _decide_js(found: FolderFindings) -> tuple[str, str | None]:
+    if found.js_over_limit:
+        return "unknown", None
+    builds = {
+        f.framework for f in found.js_findings if f.strength in ("builds", "invokes")
+    }
+    named = builds & _NAMED_FRAMEWORKS
+    if len(named & {"livekit", "pipecat"}) == 1:
+        named -= {"langchain", "langgraph", "deepagents"}
+    if "deepagents" in named:
+        named -= {"langgraph", "langchain"}
+    if "langgraph" in named:
+        named -= {"langchain"}
+    if len(named) == 1:
+        name = next(iter(named))
+        return name, name
+    if named:
+        return "unknown", None
+    labels = builds - _NAMED_FRAMEWORKS
+    if len(labels) == 1:
+        return "other", next(iter(labels))
+    return "unknown", None
+
+
 def _version_from_metadata(dist_info: str) -> str | None:
     data = _read_file(os.path.join(dist_info, "METADATA"), _METADATA_BYTES)
     for line in data.split(b"\n"):
@@ -1181,37 +1242,115 @@ def _read_version(row: _Row, package_dir: Path | None) -> str | None:
     return None
 
 
+def _format_framework(
+    name: str,
+    framework: str | None,
+    package_dir: Path | None,
+    *,
+    read_version: bool,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"name": name, "version": None}
+    if framework is not None:
+        if read_version:
+            row = _ROW_BY_FRAMEWORK[framework]
+            result["version"] = _read_version(row, package_dir)
+        if name == "other":
+            result["label"] = framework
+    return result
+
+
+def detect_frameworks(
+    folder: Path | None,
+    *,
+    repo_root: Path | None = None,
+    package_dir: Path | None = None,
+    raise_faults: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Python and JS/TS framework answers from one walk of ``folder``, plus whether counted
+    non-test JS/TS files were seen."""
+    unknown: dict[str, Any] = {"name": "unknown", "version": None}
+    try:
+        if folder is None or not Path(folder).is_dir():
+            logger.info("framework detection: name=%s blockers=%s", "unknown", [])
+            return dict(unknown), dict(unknown), False
+        found = folder_findings(folder, repo_root=repo_root, package_dir=package_dir)
+        py_name, py_fw = _decide(found)
+        js_name, js_fw = _decide_js(found)
+        py_result = _format_framework(py_name, py_fw, package_dir, read_version=True)
+        js_result = _format_framework(js_name, js_fw, None, read_version=False)
+        logger.info(
+            "framework detection: name=%s js_name=%s blockers=%s",
+            py_name,
+            js_name,
+            sorted(found.blockers),
+        )
+        return py_result, js_result, found.js_seen
+    except Exception as exc:
+        if raise_faults:
+            raise
+        logger.warning("framework detection failed: class=%s", type(exc).__name__)
+        return dict(unknown), dict(unknown), False
+
+
 def detect_framework(
     folder: Path | None,
     *,
     repo_root: Path | None = None,
     package_dir: Path | None = None,
     raise_faults: bool = False,
+    language: Literal["auto", "python", "javascript"] = "auto",
 ) -> dict[str, Any]:
     """The folder's framework word. A fault in the check is ``unknown`` for a build; the agent
     scan passes ``raise_faults=True`` to see it, so it can log the trace and mark the row
     unfinished instead of reporting a finished ``unknown``."""
+    py_result, js_result, _ = detect_frameworks(
+        folder,
+        repo_root=repo_root,
+        package_dir=package_dir,
+        raise_faults=raise_faults,
+    )
+    if language == "python":
+        return py_result
+    if language == "javascript":
+        return js_result
+    if py_result["name"] != "unknown":
+        return py_result
+    if js_result["name"] != "unknown":
+        return js_result
+    return py_result
+
+
+def contract_framework_language(
+    contract_text: str | None,
+) -> Literal["auto", "python", "javascript"]:
+    """Derive framework-detection language from a sealed contract's ``runtime`` block."""
+    if not contract_text:
+        return "auto"
     try:
-        if folder is None or not Path(folder).is_dir():
-            logger.info("framework detection: name=%s blockers=%s", "unknown", [])
-            return {"name": "unknown", "version": None}
-        found = folder_findings(folder, repo_root=repo_root, package_dir=package_dir)
-        name, framework = _decide(found)
-        result: dict[str, Any] = {"name": name, "version": None}
-        if framework is not None:
-            row = _ROW_BY_FRAMEWORK[framework]
-            result["version"] = _read_version(row, package_dir)
-            if name == "other":
-                result["label"] = framework
-        logger.info(
-            "framework detection: name=%s blockers=%s", name, sorted(found.blockers)
-        )
-        return result
-    except Exception as exc:
-        if raise_faults:
-            raise
-        logger.warning("framework detection failed: class=%s", type(exc).__name__)
-        return {"name": "unknown", "version": None}
+        document = json.loads(contract_text)
+    except ValueError:
+        return "auto"
+    if not isinstance(document, dict):
+        return "auto"
+    runtime = document.get("runtime")
+    if not isinstance(runtime, dict):
+        return "auto"
+    raw_lang = runtime.get("language")
+    lang = raw_lang if isinstance(raw_lang, str) else ""
+    raw_cmd = runtime.get("command")
+    cmd = (
+        tuple(part for part in raw_cmd if isinstance(part, str))
+        if isinstance(raw_cmd, list)
+        else ()
+    )
+    if runs_javascript(lang, cmd) is True:
+        return "javascript"
+    lowered = lang.strip().lower()
+    if lowered in ("python", "py"):
+        return "python"
+    if not lowered and cmd and Path(cmd[0]).name.lower().startswith("python"):
+        return "python"
+    return "auto"
 
 
 def _contract_workdir(

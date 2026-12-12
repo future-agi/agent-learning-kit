@@ -651,6 +651,8 @@ class WalkResult:
     upload_others: int
     # Of `upload_others`, those inside side folders.
     upload_others_side: int
+    js_unread_files: int = 0
+    js_imports_capped: bool = False
 
 
 @dataclass(frozen=True)
@@ -3048,6 +3050,7 @@ class _Walk:
         self.template_files: dict[str, str] = {}
         self.prompt_paths: list[str] = []
         self.unread = 0
+        self.js_unread = 0
         # Unread files whose reader raised a kind not foreseen (a kit fault, not the file's).
         self.faults = 0
         # When the step after the walk must give up: see _RESULT_GRACE.
@@ -3058,6 +3061,7 @@ class _Walk:
         # Files the join works on (`_MAX_JOINED`).
         self.joined = 0
         self.js_joined = 0
+        self.js_imports_capped = False
         self.stopped: Literal["", "limit", "clock", "memory"] = ""
         self.source_outside_side = False
         self.script_outside_side = False
@@ -3073,7 +3077,7 @@ class _Walk:
         self.package_dirs: dict[str, tuple[tuple[tuple[str, ...], str], ...]] = {}
         # For the rows: the kept paths in order, and each row folder's names and tools.
         self._sorted: list[str] | None = None
-        self._owned_by: dict[str, _Owned] = {}
+        self._owned_by: dict[tuple[str, bool], _Owned] = {}
 
     def run(self) -> None:
         # The customer's own code first, then side folders, so tests and examples can't use
@@ -3146,7 +3150,10 @@ class _Walk:
         except _CapReached:
             self.stopped = "limit"
         except _FILE_ERRORS:
-            self.unread += 1
+            if is_script:
+                self.js_unread += 1
+            else:
+                self.unread += 1
         except MemoryError:
             raise
         except Exception:
@@ -3157,13 +3164,17 @@ class _Walk:
             if not self.faults:
                 logger.warning("agent walk: a file's reader failed", exc_info=True)
             self.faults += 1
-            self.unread += 1
+            if is_script:
+                self.js_unread += 1
+            else:
+                self.unread += 1
 
     def _keep_facts(self, path: str, facts: _Facts) -> None:
         if facts.js is not None:
             has_own_sign = _sign(path, facts, {}) is not None
             if facts.js.local_imports and not has_own_sign:
                 if self.js_joined >= _MAX_JS_JOINED:
+                    self.js_imports_capped = True
                     facts = replace(facts, js=replace(facts.js, local_imports=()))
                 else:
                     self.js_joined += 1
@@ -3640,10 +3651,10 @@ class _Walk:
                 if project in (stronger_any if side else stronger_own):
                     continue
             kept.append((entry, side))
-        sharing: dict[str, int] = {}
+        sharing: dict[tuple[str, bool], int] = {}
         for other, other_side in kept:
             if not other_side:
-                key = project_of(other)
+                key = (project_of(other), other.endswith(_SCRIPT_SUFFIXES))
                 sharing[key] = sharing.get(key, 0) + 1
         agents = []
         for entry, side in kept:
@@ -3665,16 +3676,22 @@ class _Walk:
     def _project_of(self, path: str) -> str:
         return self._projects_for(path).nearest(posixpath.dirname(path)) or ""
 
-    def _subfolder(self, entry: str, side: bool, sharing: dict[str, int]) -> str:
+    def _subfolder(
+        self, entry: str, side: bool, sharing: dict[tuple[str, bool], int]
+    ) -> str:
         folder = posixpath.dirname(entry)
         if side:
             return folder
         project = self._projects_for(entry).nearest(folder)
         if project is None:
             return folder
-        # Only agents of this same project count: one in a deeper project of its own
-        # doesn't move this agent's folder.
-        return project if sharing.get(project, 0) == 1 else folder
+        # Only agents of this same project and language count: one in a deeper project of its own
+        # or in another language doesn't move this agent's folder.
+        return (
+            project
+            if sharing.get((project, entry.endswith(_SCRIPT_SUFFIXES)), 0) == 1
+            else folder
+        )
 
     def _openai_agents_shadowed(self, path: str) -> bool:
         """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` package (one
@@ -3699,6 +3716,7 @@ class _Walk:
     def candidate(
         self, agent: _Agent, listed: list[_Agent], *, upload: bool
     ) -> Candidate:
+        is_js = agent.entry.endswith(_SCRIPT_SUFFIXES)
         subfolder = "" if upload else agent.subfolder
         deeper: list[str] = []
         if not upload:
@@ -3706,9 +3724,11 @@ class _Walk:
             deeper = [
                 other.subfolder
                 for other in listed
-                if other.subfolder != subfolder and _under(other.subfolder, subfolder)
+                if other.subfolder != subfolder
+                and _under(other.subfolder, subfolder)
+                and other.entry.endswith(_SCRIPT_SUFFIXES) == is_js
             ]
-        owned = self._owned(subfolder, deeper)
+        owned = self._owned(subfolder, deeper, is_js=is_js)
         names = list(owned.names)
         tools = owned.tools
         has_explicit_tools = owned.has_explicit_tools
@@ -3742,17 +3762,18 @@ class _Walk:
         for folder in dict.fromkeys((subfolder, "")):
             for name in sorted(self.templates.get(folder, ())):
                 templates.setdefault(name, self.template_files[folder])
-        names, tools = _apply_js_env_and_tools(
-            js_paths,
-            self.facts,
-            templates,
-            self._imported,
-            reads,
-            names,
-            tools,
-            has_explicit_tools,
-            fallback_tools,
-        )
+        if is_js and js_paths:
+            names, tools = _apply_js_env_and_tools(
+                js_paths,
+                self.facts,
+                templates,
+                self._imported,
+                reads,
+                names,
+                tools,
+                has_explicit_tools,
+                fallback_tools,
+            )
         env_names = _env_names(names, set(templates), keys, reads)
         project_file = self._projects_for(agent.entry).file_in(subfolder)
         effective_builds = (
@@ -3798,13 +3819,15 @@ class _Walk:
             ),
         )
 
-    def _owned(self, subfolder: str, deeper: list[str]) -> _Owned:
+    def _owned(self, subfolder: str, deeper: list[str], *, is_js: bool) -> _Owned:
         """The first setting names, the distinct tool names' count and the keys clients read for
         themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
-        ``deeper`` listed folders, and not in a side folder below it. Rows of one folder share
-        one pass over its range of the sorted paths. The tool names are let go once counted."""
-        if subfolder in self._owned_by:
-            return self._owned_by[subfolder]
+        ``deeper`` listed folders, in the row's own language, and not in a side folder below it.
+        Rows of one folder and language share one pass over its range of the sorted paths. The
+        tool names are let go once counted."""
+        cache_key = (subfolder, is_js)
+        if cache_key in self._owned_by:
+            return self._owned_by[cache_key]
         if self._sorted is None:
             self._sorted = sorted(self.facts)
         paths = self._sorted
@@ -3827,6 +3850,8 @@ class _Walk:
                 below = _below(path, subfolder)
                 if not _is_side_path(below) and not is_js_test_path(below):
                     facts = self.facts[path]
+                    if (facts.js is not None) != is_js:
+                        continue
                     if facts.js is not None:
                         js_paths.append(path)
                         if facts.js.fallback_tools and len(fallback_tools) < _TOOLS_COUNTED:
@@ -3852,7 +3877,7 @@ class _Walk:
             fallback_tools=tuple(sorted(fallback_tools))[:_TOOLS_COUNTED],
             js_paths=tuple(js_paths),
         )
-        self._owned_by[subfolder] = owned
+        self._owned_by[cache_key] = owned
         return owned
 
     def _imported_in_project(self) -> frozenset[str]:
@@ -3902,7 +3927,14 @@ class _Walk:
             else:
                 left_out += 1
         agents.sort(
-            key=lambda a: (a.side, -_STRENGTH[a.sign], a.subfolder, a.entry)
+            key=lambda a: (
+                a.side,
+                a.sign in _WEAKEST,
+                a.entry.endswith(_SCRIPT_SUFFIXES),
+                -_STRENGTH[a.sign],
+                a.subfolder,
+                a.entry,
+            )
         )
         listed = agents[:1] if upload else agents[:_MAX_AGENTS]
         outside = {sign for path, sign in signs.items() if not _is_side_path(path)}
@@ -3924,6 +3956,8 @@ class _Walk:
             upload_others_side=sum(agent.side for agent in agents[len(listed) :])
             if upload
             else 0,
+            js_unread_files=self.js_unread,
+            js_imports_capped=self.js_imports_capped,
         )
 
 
@@ -4097,6 +4131,8 @@ def _empty_result(walk: _Walk, stopped: Literal["limit", "memory", "clock"]) -> 
         paths_left_out=0,
         upload_others=0,
         upload_others_side=0,
+        js_unread_files=walk.js_unread,
+        js_imports_capped=walk.js_imports_capped,
     )
 
 
@@ -4144,9 +4180,11 @@ def walk_repo(
         walk.facts.clear()
         return _empty_result(walk, "limit")
     logger.info(
-        "agent walk: files_read=%d unread=%d reader_faults=%d agents=%d left_out=%d stopped=%s",
+        "agent walk: files_read=%d unread=%d js_unread=%d js_imports_capped=%s reader_faults=%d agents=%d left_out=%d stopped=%s",
         walk.reader.files_read,
         result.unread_files,
+        result.js_unread_files,
+        "yes" if result.js_imports_capped else "no",
         walk.faults,
         len(result.agents),
         result.paths_left_out,
@@ -4232,12 +4270,14 @@ class _Description:
         *,
         deadline: float,
         clock: Callable[[], float],
+        is_js: bool = False,
     ) -> None:
         self.top = top
         self.entry = entry
         self.subfolder = subfolder
         self.deadline = deadline
         self.clock = clock
+        self.is_js = is_js
         self.projects = _Projects(top, _PROJECT_FILES)
         self.facts: dict[str, _Facts] = {}
         self.templates: dict[str, str] = {}
@@ -4309,9 +4349,12 @@ class _Description:
             self.prompt_files += 1
         if path != self.entry and (_is_side_path(below) or is_js_test_path(below)):
             return
-        if not name.endswith((".py", *_SCRIPT_SUFFIXES)):
-            return
-        if not name.endswith(".py") and path != self.entry and not _is_written_script(path):
+        if self.is_js:
+            if not name.endswith(_SCRIPT_SUFFIXES):
+                return
+            if path != self.entry and not _is_written_script(path):
+                return
+        elif not name.endswith(".py"):
             return
         data = self._read(full)
         if data is None:
@@ -4368,7 +4411,14 @@ def describe_entry(
         return None
     top = os.fspath(source)
     entry_folder = posixpath.dirname(entry)
-    projects = _Projects(top, (*_PROJECT_FILES, _PACKAGE_FILE))
+    is_js = entry.endswith(_SCRIPT_SUFFIXES)
+    is_py = entry.endswith(".py")
+    manifest_files = (
+        (_PACKAGE_FILE,)
+        if is_js
+        else (_PROJECT_FILES if is_py else (*_PROJECT_FILES, _PACKAGE_FILE))
+    )
+    projects = _Projects(top, manifest_files)
     if upload:
         subfolder = ""
     elif (not folder or fits_path_rule(folder)) and _under(entry, folder):
@@ -4376,7 +4426,9 @@ def describe_entry(
     else:
         nearest = projects.nearest(entry_folder)
         subfolder = entry_folder if nearest is None else nearest
-    reading = _Description(top, entry, subfolder, deadline=deadline, clock=clock)
+    reading = _Description(
+        top, entry, subfolder, deadline=deadline, clock=clock, is_js=is_js
+    )
     try:
         reading.run()
     except MemoryError:
@@ -4428,17 +4480,21 @@ def describe_entry(
         js_edge_cache[path] = edges
         return edges
 
-    code, tools = _apply_js_env_and_tools(
-        js_paths,
-        reading.facts,
-        reading.templates,
-        describe_js_edges,
-        reads,
-        code_names,
-        min(len(explicit_tools), _TOOLS_COUNTED),
-        bool(explicit_tools),
-        fallback_tools,
-    )
+    if is_js and js_paths:
+        code, tools = _apply_js_env_and_tools(
+            js_paths,
+            reading.facts,
+            reading.templates,
+            describe_js_edges,
+            reads,
+            code_names,
+            min(len(explicit_tools), _TOOLS_COUNTED),
+            bool(explicit_tools),
+            fallback_tools,
+        )
+    else:
+        code = code_names
+        tools = min(len(explicit_tools), _TOOLS_COUNTED)
     env_names = _env_names(code, set(reading.templates), keys, reads)
     entry_shadowed = facts is not None and reading.shadows_openai(entry, facts)
     project_file = projects.file_in(subfolder)

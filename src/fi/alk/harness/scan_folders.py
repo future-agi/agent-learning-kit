@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from .forkserver_preload import PRELOAD
-from .framework_detection import detect_framework
+from .framework_detection import detect_frameworks
 from .instrumentation_evidence import (
     detect_instrumentation,
     detect_script_instrumentation,
@@ -46,6 +46,7 @@ class FolderWord:
     finished: bool
     instrumentation: str = "none"
     node_instrumentation: str = "none"
+    js_framework: dict[str, Any] | None = None
 
 
 class FolderCheckerBroken(Exception):
@@ -73,7 +74,7 @@ def _answer(source: Path, subfolder: str) -> dict[str, Any]:
         folder = agent_folder(source, subfolder) if subfolder else source
         # The build's own call for a named folder. Nothing is installed during a scan, so
         # there is no package folder to read.
-        result = detect_framework(
+        py_result, js_result, has_js = detect_frameworks(
             folder,
             repo_root=source,
             package_dir=None,
@@ -87,6 +88,9 @@ def _answer(source: Path, subfolder: str) -> dict[str, Any]:
         # trace so the parent logs it, with only the platform's secret values masked, and marks
         # the row unfinished.
         return {_FAILED: traceback.format_exc()}
+    result = dict(py_result)
+    if has_js:
+        result["js_framework"] = js_result
     instrumentation = _safe_instrumentation(detect_instrumentation, folder, manifests=True)
     if instrumentation in _INSTRUMENTATIONS:
         result["instrumentation"] = instrumentation
@@ -165,6 +169,7 @@ class FolderChecker:
                 known.finished,
                 known.instrumentation,
                 known.node_instrumentation,
+                dict(known.js_framework) if known.js_framework is not None else None,
             )
         if self._process is None:
             self._start()
@@ -193,6 +198,11 @@ class FolderChecker:
                 finished=True,
                 instrumentation=_instrumentation(answer, "instrumentation"),
                 node_instrumentation=_instrumentation(answer, "node_instrumentation"),
+                js_framework=(
+                    _framework(answer["js_framework"])
+                    if isinstance(answer, dict) and "js_framework" in answer
+                    else None
+                ),
             ),
         )
 
@@ -203,6 +213,7 @@ class FolderChecker:
             word.finished,
             word.instrumentation,
             word.node_instrumentation,
+            dict(word.js_framework) if word.js_framework is not None else None,
         )
 
     def _start(self) -> None:

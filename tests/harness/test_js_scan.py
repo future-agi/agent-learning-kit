@@ -420,6 +420,7 @@ def test_regex_scan_stays_linear_charges_work_and_preserves_inner_regex() -> Non
         "/[" * 2_000,
         "/[" * 2_000 + "]",
         "/[+/]" * 1_000 + "[",
+        "/" + "[+/]" * 1_000 + "[",
         "/[" * 2_000 + "\\\n",
     ):
         with pytest.raises(framework_detection._OverBudget):
@@ -440,6 +441,7 @@ def test_regex_scan_stays_linear_charges_work_and_preserves_inner_regex() -> Non
         "/[" * 32_000,
         "/[" * 32_000 + "]",
         "/[+/]" * 13_000 + "[",
+        "/" + "[+/]" * 13_000 + "[",
     ):
         work = framework_detection._Work(20_000_000)
         js_scan._tokenize_js(full_payload, work=work)
