@@ -121,28 +121,48 @@ def _holds_a_control(text: str) -> bool:
 
 
 def _plain_strings(tree: ast.Module) -> list[tuple[ast.expr, str]]:
-    """Each string expression made only of plain literals, with its value, outermost only.
+    """Each string expression made only of plain literals, with its value, outermost only, and
+    only where it stands as the text itself: not where code changes it when the agent runs (a
+    method called on it, a ``%``, a call's positional argument, a ``+`` with something else).
     Nothing here recurses: a file may hold a chain of ``+`` deeper than Python's call stack."""
     found: list[tuple[ast.expr, str]] = []
-    waiting: list[ast.AST] = [tree]
+    waiting: list[tuple[ast.AST, bool]] = [(tree, True)]
     while waiting:
-        node = waiting.pop()
+        node, stands_alone = waiting.pop()
         if not isinstance(node, ast.expr):
-            waiting.extend(ast.iter_child_nodes(node))
+            waiting.extend((child, True) for child in ast.iter_child_nodes(node))
             continue
         operands = _operands(node)
         values = [_literal_value(operand) for operand in operands]
         plain = [value for value in values if value is not None]
         if len(plain) == len(values):
-            found.append((node, "".join(plain)))
+            if stands_alone:
+                found.append((node, "".join(plain)))
             continue
         if len(operands) > 1:
-            # Joined with something else: each piece is looked at on its own.
-            waiting.extend(operands)
+            # Joined with something else: its pieces are parts of a text only known at run time.
+            waiting.extend((operand, False) for operand in operands)
         elif not isinstance(node, ast.JoinedStr):
             # An f-string with a {} in it: its pieces are not strings of their own.
-            waiting.extend(ast.iter_child_nodes(node))
+            waiting.extend(_inside(node))
     return found
+
+
+def _inside(node: ast.expr) -> list[tuple[ast.AST, bool]]:
+    """What ``node`` holds, each with whether a plain string there stands as the text itself."""
+    if isinstance(node, ast.Attribute):
+        return [(node.value, False)]
+    if isinstance(node, ast.BinOp):
+        # Only a ``+`` chain is read as one string (``_operands``); any other operator, ``%``
+        # among them, changes the text.
+        return [(node.left, False), (node.right, False)]
+    if isinstance(node, ast.Call):
+        return [
+            (node.func, False),
+            *((argument, False) for argument in node.args),
+            *((keyword, True) for keyword in node.keywords),
+        ]
+    return [(child, True) for child in ast.iter_child_nodes(node)]
 
 
 def _operands(node: ast.expr) -> list[ast.expr]:
