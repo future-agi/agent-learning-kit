@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from requests import Response
 
+from fi.evals.errors import EvaluationBatchDenied, InvalidAuthError
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
-from fi.utils.errors import EvaluationBatchDenied, InvalidAuthError
 
 EVAL_NAME = "synthetic_eval"
 EVAL_ROUTE = "/sdk/api/v1/new-eval/"

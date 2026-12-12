@@ -16,20 +16,39 @@ try:
     OTEL_AVAILABLE = True
 except ImportError:
     OTEL_AVAILABLE = False
+
     # Define stub types for when OTEL is not installed
-    SpanProcessor = object
+    class SpanProcessor:  # type: ignore[no-redef]
+        """No-op fallback when opentelemetry-sdk is not installed."""
+
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            return None
+
+        def _on_ending(self, span: Any) -> None:
+            return None
+
+        def on_end(self, span: Any) -> None:
+            return None
+
+        def shutdown(self) -> None:
+            return None
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return True
+
     ReadableSpan = Any
     Context = Any
 
 logger = logging.getLogger(__name__)
 
 
-class BaseSpanProcessor(ABC):
+class BaseSpanProcessor(SpanProcessor, ABC):
     """
     Base class for custom span processors.
 
     Span processors intercept spans at various lifecycle points:
     - on_start: When a span is started
+    - _on_ending: When a span is ending (OpenTelemetry SDK 1.40+ hook)
     - on_end: When a span is ended
 
     Subclasses can enrich spans with additional attributes,
@@ -80,6 +99,17 @@ class BaseSpanProcessor(ABC):
             parent_context: The parent context (if any)
         """
         pass
+
+    def _on_ending(self, span: Any) -> None:
+        """
+        Called when a span is ending (before it becomes read-only).
+
+        Required by OpenTelemetry SDK 1.40+ span lifecycle dispatch.
+        Override to perform pre-end work without raising into the SDK.
+
+        Args:
+            span: The span that is ending
+        """
 
     @abstractmethod
     def on_end(self, span: ReadableSpan) -> None:
@@ -199,6 +229,17 @@ class FilteringSpanProcessor(BaseSpanProcessor):
             logger.warning(f"Filter function error: {e}")
             return False
 
+    def _on_ending(self, span: Any) -> None:
+        """Delegate _on_ending if span passes the filter."""
+        if not self.enabled or not self._delegate:
+            return
+        on_ending = getattr(self._delegate, "_on_ending", None)
+        if callable(on_ending) and self.should_process(span):
+            try:
+                on_ending(span)
+            except Exception as e:
+                logger.warning(f"Delegate processor _on_ending error: {e}")
+
     def on_end(self, span: ReadableSpan) -> None:
         """Process span if it passes the filter."""
         if self.should_process(span) and self._delegate:
@@ -209,6 +250,17 @@ class FilteringSpanProcessor(BaseSpanProcessor):
         super().shutdown()
         if self._delegate:
             self._delegate.shutdown()
+
+    def force_flush(self, timeout_millis: int = 30000) -> bool:
+        """Force flush delegate processor."""
+        if self._delegate:
+            try:
+                result = self._delegate.force_flush(timeout_millis)
+                return True if result is None else bool(result)
+            except Exception as e:
+                logger.warning(f"Delegate processor force_flush error: {e}")
+                return False
+        return True
 
 
 class CompositeSpanProcessor(BaseSpanProcessor):
@@ -268,9 +320,25 @@ class CompositeSpanProcessor(BaseSpanProcessor):
 
         for processor in self._processors:
             try:
-                processor.on_start(span, parent_context)
+                if getattr(processor, "enabled", True):
+                    processor.on_start(span, parent_context)
             except Exception as e:
                 logger.warning(f"Processor on_start error: {e}")
+
+    def _on_ending(self, span: Any) -> None:
+        """Call _on_ending synchronously on all enabled child processors."""
+        if not self.enabled:
+            return
+
+        for processor in self._processors:
+            try:
+                if not getattr(processor, "enabled", True):
+                    continue
+                on_ending = getattr(processor, "_on_ending", None)
+                if callable(on_ending):
+                    on_ending(span)
+            except Exception as e:
+                logger.warning(f"Processor _on_ending error: {e}")
 
     def on_end(self, span: ReadableSpan) -> None:
         """Call on_end on all child processors."""
@@ -286,7 +354,7 @@ class CompositeSpanProcessor(BaseSpanProcessor):
         """Process span through all processors sequentially."""
         for processor in self._processors:
             try:
-                if processor.enabled:
+                if getattr(processor, "enabled", True):
                     processor.on_end(span)
             except Exception as e:
                 logger.warning(f"Processor on_end error: {e}")
@@ -298,7 +366,7 @@ class CompositeSpanProcessor(BaseSpanProcessor):
 
         def run_processor(processor: BaseSpanProcessor) -> None:
             try:
-                if processor.enabled:
+                if getattr(processor, "enabled", True):
                     processor.on_end(span)
             except Exception as e:
                 logger.warning(f"Processor on_end error: {e}")
@@ -432,6 +500,34 @@ class ConditionalProcessor(BaseSpanProcessor):
         self._conditions = conditions
         self._default = default
 
+    def _on_ending(self, span: Any) -> None:
+        """Route _on_ending to the first matching processor or default."""
+        if not self.enabled:
+            return
+
+        for condition_fn, processor in self._conditions:
+            try:
+                matched = bool(condition_fn(span))
+            except Exception as e:
+                logger.warning(f"Condition check error in _on_ending: {e}")
+                continue
+            if matched:
+                on_ending = getattr(processor, "_on_ending", None)
+                if callable(on_ending):
+                    try:
+                        on_ending(span)
+                    except Exception as e:
+                        logger.warning(f"Processor _on_ending error: {e}")
+                return
+
+        if self._default:
+            on_ending = getattr(self._default, "_on_ending", None)
+            if callable(on_ending):
+                try:
+                    on_ending(span)
+                except Exception as e:
+                    logger.warning(f"Default processor _on_ending error: {e}")
+
     def on_end(self, span: ReadableSpan) -> None:
         """Route span to appropriate processor."""
         if not self.enabled:
@@ -439,15 +535,23 @@ class ConditionalProcessor(BaseSpanProcessor):
 
         for condition_fn, processor in self._conditions:
             try:
-                if condition_fn(span):
-                    processor.on_end(span)
-                    return
+                matched = bool(condition_fn(span))
             except Exception as e:
                 logger.warning(f"Condition check error: {e}")
+                continue
+            if matched:
+                try:
+                    processor.on_end(span)
+                except Exception as e:
+                    logger.warning(f"Processor on_end error: {e}")
+                return
 
         # No condition matched, use default
         if self._default:
-            self._default.on_end(span)
+            try:
+                self._default.on_end(span)
+            except Exception as e:
+                logger.warning(f"Default processor on_end error: {e}")
 
     def shutdown(self) -> None:
         """Shutdown all delegate processors."""

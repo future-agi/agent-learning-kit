@@ -421,6 +421,12 @@ jobs:
         run: |
           uv pip install --system --python "$(command -v python)" . pytest pytest-asyncio 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
+      - name: Run PEP 420 namespace and OTel SpanProcessor tests on newest OTel SDK
+        if: matrix.dependencies == 'newest'
+        # Unpinned install resolves OpenTelemetry SDK >= 1.40 so real Span.end() -> _on_ending dispatch is exercised.
+        run: >-
+          python -c "import opentelemetry.sdk.trace as t; assert hasattr(t.SpanProcessor, '_on_ending'), 'expected OTel SDK >= 1.40'"
+          && python -m pytest -q tests/test_otel_and_namespace_packaging.py
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so
@@ -471,6 +477,7 @@ jobs:
           'opentelemetry-api==1.39.1' 'opentelemetry-sdk==1.39.1'
           'opentelemetry-exporter-otlp-proto-http==1.39.1' 'opentelemetry-proto==1.39.1'
           && python -m pytest -q tests/harness/test_simulation_measure.py
+          && python -m pytest -q tests/test_otel_and_namespace_packaging.py
       - name: Run the tracing cleaner on the locked fi-instrumentation-otel
         if: matrix.dependencies == 'minimum-livekit'
         # The hosted image installs what uv.lock pins (fi-instrumentation-otel 1.0.0, with the
