@@ -80,10 +80,7 @@ def _runtime() -> EnvironmentRuntime:
         state=RuntimeState.READY,
         endpoints={
             name: RuntimeEndpoint(
-                capability=name,
-                protocol=protocol,
-                address=address,
-                configuration_name=name,
+                capability=name, protocol=protocol, address=address, configuration_name=name
             )
             for name, protocol, address in (
                 (hosted_agent.WORLD_MCP_CAPABILITY, "http", "http://127.0.0.1:1"),
@@ -126,8 +123,7 @@ def _cancelled(tmp_path, monkeypatch, *, stop: bool):
         )
         task = asyncio.create_task(
             runner.run(
-                SimpleNamespace(scenario_key="one", scenario_id="scenario-1"),
-                _runtime(),
+                SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _runtime()
             )
         )
         await reached.wait()
@@ -193,8 +189,7 @@ def test_an_agent_failure_mid_call_keeps_the_call_and_bills_the_agent(
     with pytest.raises(CallAborted) as caught:
         asyncio.run(
             runner.run(
-                SimpleNamespace(scenario_key="one", scenario_id="scenario-1"),
-                _runtime(),
+                SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _runtime()
             )
         )
 
