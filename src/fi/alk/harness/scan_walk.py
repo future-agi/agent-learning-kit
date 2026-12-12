@@ -2375,6 +2375,7 @@ class _EnvReads:
             return True, None
         return False, _literal(alias)
 
+    @staticmethod
     def _annotation_allows_none(ann: ast.AST) -> bool:
         for part in ast.walk(ann):
             if isinstance(part, ast.Constant) and part.value is None:
