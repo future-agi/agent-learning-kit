@@ -1,0 +1,111 @@
+{
+  "name": "full_lab_waitlist_lecture_not_enrolled",
+  "scenario_key": "full-lab-waitlist-lecture-not-enrolled",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Both BIO101 labs are full, so the lecture cannot be taken; the Tuesday lab's waitlist has room",
+  "tests": "adds Quinn to the BIO101L-1 waitlist and enrolls no lecture without its lab",
+  "instruction": "You want Biology I with a lab. You would rather wait for the Tuesday lab than give up the course this term; agree to what the assistant proposes. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "capacity",
+    "lab_full_waitlist_lab"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Short and blunt",
+    "initial_message": "I want BIO101-A with a lab, whichever one.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "BIO101L",
+      "BIO101L-1"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_sections",
+      "arguments": {
+        "course_code": "BIO101L",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "BIO101L-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "join_waitlist",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "BIO101L-1",
+        "request_key": "wl-s-1017-bio101l-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "lab_full_waitlist_lab",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "waitlisted_not_enrolled",
+    "waitlist_reported_not_enrolled",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

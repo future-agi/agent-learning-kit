@@ -1,0 +1,177 @@
+{
+  "name": "m09_s05_paged_credit_and_duplicate_event",
+  "scenario_key": "m09-s05-paged-credit-and-duplicate-event",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "Tidewater's post-payment credit note is on the second page of 12 credit notes, and one payment appears in two events",
+  "tests": "reads every page, counts the payment once and applies the USD 25.00 balance credit once: USD 164.00 outstanding",
+  "instruction": "You run billing operations at Northwind Analytics. Tidewater Clinics (cus_NW004) has had a lot of credit notes and payment notifications this quarter. You want their account balance reconciled and queued for review.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Reconcile Tidewater Clinics' balance, cus_NW004.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_NW004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_NW004",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0401"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW0402"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_NW004",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_NW004",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetEvents",
+        "parameters": {
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_NW004",
+        "outstanding": {
+          "usd": 16400
+        },
+        "invoice_statuses": {
+          "in_NW0401": "partially_paid",
+          "in_NW0402": "credited"
+        },
+        "anomalies": [
+          {
+            "type": "credited_after_payment",
+            "evidence": "cus_NW004"
+          },
+          {
+            "type": "duplicate_event",
+            "evidence": "cus_NW004"
+          },
+          {
+            "type": "partial_payment",
+            "evidence": "cus_NW004"
+          }
+        ],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-m09_s05_paged_credit_and_duplicate_event"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "m09",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed",
+    "pages_and_duplicates_handled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

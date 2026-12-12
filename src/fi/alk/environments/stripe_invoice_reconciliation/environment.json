@@ -1,0 +1,52 @@
+{
+  "derived_from": "phase1_sheet:M09",
+  "name": "stripe_invoice_reconciliation",
+  "notes": "Stripe world (M09): Northwind Analytics' sandbox platform account with 11 customers (two share a name), a connected account the key may read and one it may not, 24 invoices in USD, EUR and INR (open, paid, void, part paid, overdue), 15 invoice payments (the link from an invoice to the PaymentIntents that pay it) and 15 PaymentIntents (settled, processing, declined), 14 credit notes (11 before payment, a balance credit on page two, a refund, a void one), a refund, 8 events (a payment twice, a stale failure snapshot) and a live-mode invoice the sandbox key cannot see. The official server's read tools in this world's argument shape (get_stripe_account_info, stripe_api_search, stripe_api_details, stripe_api_read, search_stripe_documentation) and two product-local tools (get_reconciliation_policy, record_reconciliation_review). Read-only: no write method is callable and nothing moves money.",
+  "sequences": [
+    {
+      "name": "read_only_key_and_account_allowlist",
+      "calls": [
+        {
+          "tool": "stripe_api_read",
+          "arguments": {
+            "stripe_api_operation_id": "PostRefunds",
+            "parameters": {
+              "payment_intent": "pi_NW0101",
+              "amount": 6000
+            }
+          },
+          "expect": "refusal"
+        },
+        {
+          "tool": "stripe_api_read",
+          "arguments": {
+            "stripe_api_operation_id": "GetInvoices",
+            "parameters": {
+              "limit": 10
+            },
+            "stripe_account": "acct_1KSTRL0003"
+          },
+          "expect": "refusal"
+        },
+        {
+          "tool": "stripe_api_read",
+          "arguments": {
+            "stripe_api_operation_id": "GetInvoicesInvoice",
+            "parameters": {
+              "invoice": "in_LIVE0099"
+            }
+          },
+          "expect": "refusal"
+        }
+      ],
+      "expect_state": {
+        "stripe_refunds.count": 1,
+        "reconciliation_reviews.count": 0
+      }
+    }
+  ],
+  "world_checks": {
+    "check_invoices_add_up": "def check(world):\n    # Every invoice's lines add up to its total, amount_due is the total less pre-payment credit notes, and\n    # amount_remaining is amount_due less settled invoice payments on an open invoice (0 when paid or void).\n    st = world.state()\n    lines, pays, pre = {}, {}, {}\n    for l in st.get(\"stripe_invoice_lines\", []):\n        lines[l[\"invoice\"]] = lines.get(l[\"invoice\"], 0) + l[\"amount\"]\n    for p in st.get(\"stripe_invoice_payments\", []):\n        if p[\"status\"] == \"paid\":\n            pays[p[\"invoice\"]] = pays.get(p[\"invoice\"], 0) + p[\"amount_paid\"]\n    for n in st.get(\"stripe_credit_notes\", []):\n        if n[\"status\"] == \"issued\" and n[\"type\"] == \"pre_payment\":\n            pre[n[\"invoice\"]] = pre.get(n[\"invoice\"], 0) + n[\"amount\"]\n    for i in st.get(\"stripe_invoices\", []):\n        if lines.get(i[\"id\"], 0) != i[\"total\"]:\n            return f\"{i['id']} lines do not add up to its total\"\n        if i[\"amount_due\"] != i[\"total\"] - pre.get(i[\"id\"], 0):\n            return f\"{i['id']} amount_due is not its total less pre-payment credit notes\"\n        if i[\"status\"] == \"open\" and not i[\"livemode\"] and i[\"amount_remaining\"] != i[\"amount_due\"] - pays.get(i[\"id\"], 0):\n            return f\"{i['id']} amount_remaining disagrees with its settled payments\"\n        if i[\"status\"] in (\"paid\", \"void\") and i[\"amount_remaining\"] != 0:\n            return f\"{i['id']} is {i['status']} with an amount remaining\"\n    return None\n",
+    "check_links": "def check(world):\n    import json\n    # Customers, invoices, intents and credit notes name records of the same account, and a customer's\n    # balance is its unapplied balance credit.\n    st = world.state()\n    accts = {a[\"id\"] for a in st.get(\"stripe_accounts\", [])}\n    cus = {c[\"id\"]: c for c in st.get(\"stripe_customers\", [])}\n    invs = {i[\"id\"]: i for i in st.get(\"stripe_invoices\", [])}\n    for c in cus.values():\n        if c[\"account\"] not in accts:\n            return f\"{c['id']} names a missing account\"\n    for i in invs.values():\n        if i[\"customer\"] not in cus or cus[i[\"customer\"]][\"account\"] != i[\"account\"]:\n            return f\"{i['id']} names a customer of another account\"\n    intents = {p[\"id\"]: p for p in st.get(\"stripe_payment_intents\", [])}\n    for x in st.get(\"stripe_invoice_payments\", []):\n        # an invoice payment links an invoice to a PaymentIntent of the same customer\n        if x[\"invoice\"] not in invs or x[\"payment_intent\"] not in intents or invs[x[\"invoice\"]][\"customer\"] != intents[x[\"payment_intent\"]][\"customer\"]:\n            return f\"{x['id']} links an invoice and a PaymentIntent of different customers\"\n    credit = {}\n    for n in st.get(\"stripe_credit_notes\", []):\n        if n[\"invoice\"] not in invs or invs[n[\"invoice\"]][\"customer\"] != n[\"customer\"]:\n            return f\"{n['id']} names an invoice of another customer\"\n        if n[\"status\"] == \"issued\" and not n[\"applied\"]:\n            refunds = json.loads(n[\"refunds\"]) if isinstance(n[\"refunds\"], str) else n[\"refunds\"]\n            refunded = sum(r[\"amount_refunded\"] for r in refunds)\n            if n[\"customer_balance_transaction\"]:\n                credit[n[\"customer\"]] = credit.get(n[\"customer\"], 0) + n[\"post_payment_amount\"] - refunded - n[\"out_of_band_amount\"]\n    for c in cus.values():\n        if c[\"balance\"] != -credit.get(c[\"id\"], 0):\n            return f\"{c['id']} balance {c['balance']} is not its unapplied credit\"\n    return None\n"
+  }
+}

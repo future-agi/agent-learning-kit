@@ -445,8 +445,13 @@ Find, in roughly this order:
    bound to the requested model and the supported API cannot bind it during setup, do not select
    that flow and do not rewrite its source. Prefer a source-owned example with no model dependency
    so the repository's real interaction path can still be proved. In particular, a source field
-   named user ID is not itself a template variable: map it to an available identifier such as
-   `{{thread_id}}` when appropriate.
+   named user ID is not itself a built-in template variable: map an opaque session/user namespace
+   (such as a dynamically created session user) to `{{thread_id}}`, but when the server validates a
+   domain caller or entity identifier (such as "requester_id", "employee_id", "customer_id", or
+   "account_id") against its directory or data store, declare it in
+   `runtime.interface.request_variables` with a valid active default from source fixtures (for
+   example `{"requester_id": "E001"}`) and reference `{{requester_id}}` in `request_template`,
+   `headers_template`, `path`, or `setup_requests`.
 
 13. **Its data store, and how the connection is chosen.** Which kind it is, and whether the
     connection comes from an environment variable, a config file, or a constructor argument. Say

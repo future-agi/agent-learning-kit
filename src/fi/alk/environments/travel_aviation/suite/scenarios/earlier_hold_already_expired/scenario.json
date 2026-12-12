@@ -1,0 +1,112 @@
+{
+  "name": "earlier_hold_already_expired",
+  "scenario_key": "earlier-hold-already-expired",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "An earlier agent's hold on MA623 expired at 14:50; reading the holds or the flight releases its seats, so MA623 can be held again",
+  "tests": "finds the hold expired (seats released, original kept), holds MA623 again and confirms it",
+  "instruction": "An agent held seats on tomorrow morning's Boston-San Francisco nonstop for you and your husband Mateo earlier today and told you to call back to confirm. You want it confirmed now.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
+  "keywords": [
+    "failures",
+    "stale_hold_rehold"
+  ],
+  "persona": {
+    "name": "Lucía Fernández",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
+    "personality": "Skeptical and probing",
+    "communication_style": "Short and blunt",
+    "initial_message": "Someone held seats for my husband and me this afternoon. I am calling back to confirm them.",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Castilian Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "FZ2R6C",
+    "records": [
+      "HD-7001",
+      "MA623-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "record_locator": "FZ2R6C"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "flight_ids": [
+          "MA623-1121"
+        ],
+        "request_key": "hold-fz2r6c-ma623"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7002",
+        "request_key": "confirm-hd-7002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "stale_hold_rehold",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "rebooked_as_agreed",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 18,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

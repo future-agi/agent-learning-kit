@@ -52,7 +52,7 @@ from .credentials import (
     _OS_ENVIRONMENT,
 )
 from .reading_entry import MaskSecrets
-from .secrets import RUNNER_RESERVED_ENVIRONMENT, agent_value_name_reserved
+from .secrets import agent_value_name_reserved, runner_name_reserved
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
 logger = logging.getLogger(__name__)
@@ -168,8 +168,9 @@ _TEMPLATES = (".env.example", ".env.sample", ".env.template")
 #   collector;
 # - LiteLLM's provider names and the provider keys of LiveKit's OpenAI plugin (`with_cerebras`,
 #   `with_x_ai`, ...), too many to list;
-# - `FI_API_KEY`, `FI_SECRET_KEY` and `FI_BASE_URL`: the platform's own tracing account, which
-#   the runner and the connect form refuse as reserved names;
+# - `FI_API_KEY`, `FI_SECRET_KEY` and `FI_BASE_URL`: omitted from `.env.example` auto-prompting
+#   because hosted simulation trace export uses platform ingest keys and setting `FI_BASE_URL`
+#   disables traceai simulation export; explicit code reads and manual entries remain accepted;
 # - the platform's own `ALK_*` names.
 _SDK_SETTINGS: frozenset[str] = frozenset(
     {
@@ -613,6 +614,17 @@ _SCRIPT_DESTRUCTURED = re.compile(
 _SCRIPT_DESTRUCTURED_NAME = re.compile(
     r"\s*([A-Za-z_$][\w$]*)\s*(?::\s*[A-Za-z_$][\w$]*\s*)?(=)?"
 )
+_SCRIPT_ENV_ALIAS = re.compile(
+    r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*process\.env(?![\w$.\[?])"
+)
+
+
+def _alias_reads(aliases: set[str]) -> re.Pattern[str]:
+    bound = "|".join(re.escape(alias) for alias in sorted(aliases))
+    return re.compile(
+        rf"(?<![\w$.])(?:{bound})(?:\?\.|\.)([A-Z_][A-Z0-9_]*)(?![\w$])"
+        rf"|(?<![\w$.])(?:{bound})(?:\?\.)?\[\s*(?:\"([A-Z_][A-Z0-9_]*)\"|'([A-Z_][A-Z0-9_]*)')\s*\]"
+    )
 
 
 @dataclass(frozen=True)
@@ -958,11 +970,15 @@ def _good_env_name(name: str) -> bool:
 def _is_reserved_env(name: str) -> bool:
     key = name.upper()
     return (
-        key in RUNNER_RESERVED_ENVIRONMENT
+        runner_name_reserved(key)
         or key in _RESERVED_ENV_NAMES
         or key.startswith(_RESERVED_ENV_PREFIXES)
         or agent_value_name_reserved(key)
     )
+
+
+def _empty_default(node: ast.AST) -> bool:
+    return isinstance(node, ast.Constant) and node.value in ("", None)
 
 
 def _keep_read(
@@ -1978,7 +1994,8 @@ class _EnvReads:
         if getenv or (
             isinstance(func, ast.Attribute) and func.attr == "get" and self._aliased(func.value)
         ):
-            default = len(node.args) > 1 or any(kw.arg == "default" for kw in node.keywords)
+            given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
+            default = any(not _empty_default(value) for value in given)
             direct = _dotted(func) == "os.getenv" or (
                 isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
             )
@@ -2399,21 +2416,27 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
         ):
             _keep_read(reads, name, kind, line)
 
-    counted = 0
-    line = 1
-    for match in _PROCESS_ENV.finditer(text):
-        line += text.count("\n", counted, match.start())
-        counted = match.start()
-        name = next(group for group in match.groups() if group is not None)
-        kind: EnvKind = "unclear"
-        if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
-            if _SCRIPT_THROWS.match(text, match.end()):
+    def direct(reads_of: re.Pattern[str]) -> None:
+        counted = 0
+        line = 1
+        for match in reads_of.finditer(text):
+            line += text.count("\n", counted, match.start())
+            counted = match.start()
+            name = next(group for group in match.groups() if group is not None)
+            kind: EnvKind = "unclear"
+            if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
+                if _SCRIPT_THROWS.match(text, match.end()):
+                    kind = "required"
+            elif _SCRIPT_FALLBACK.match(text, match.end()):
+                kind = "optional"
+            elif _SCRIPT_ASSERTED.match(text, match.end()):
                 kind = "required"
-        elif _SCRIPT_FALLBACK.match(text, match.end()):
-            kind = "optional"
-        elif _SCRIPT_ASSERTED.match(text, match.end()):
-            kind = "required"
-        keep(name, kind, line)
+            keep(name, kind, line)
+
+    direct(_PROCESS_ENV)
+    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {"process"}
+    if aliases:
+        direct(_alias_reads(aliases))
     counted = 0
     line = 1
     for match in _SCRIPT_DESTRUCTURED.finditer(text):

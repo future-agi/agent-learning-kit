@@ -18,7 +18,7 @@ import shutil
 import stat
 import subprocess
 import urllib.parse
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -269,7 +269,12 @@ def prepare_generated_runtime(
     if context.exists():
         shutil.rmtree(context)
     context.mkdir(parents=True)
-    _copy_sanitized_context(component, context, plan.context_excludes)
+    _copy_sanitized_context(
+        component,
+        context,
+        plan.context_excludes,
+        _required_context_paths(component, plan.dependency_file, plan.command),
+    )
     context.joinpath(GENERATED_DOCKERFILE).write_text(plan.dockerfile, encoding="utf-8")
     prepared = GeneratedRuntimePlan(
         **{**asdict(plan), "context_directory": str(context)}
@@ -1679,9 +1684,9 @@ def _node_dockerfile(
     )
 
 
-def _context_excludes(
-    component: Path, runtime: Any | None, dependency: str, command: list[str]
-) -> tuple[str, ...]:
+def _required_context_paths(
+    component: Path, dependency: str, command: Sequence[str]
+) -> set[Path]:
     required = {
         Path(name)
         for name in (dependency, "pyproject.toml", "package.json")
@@ -1697,6 +1702,13 @@ def _context_excludes(
         except OSError:
             # Inline interpreter programs are arguments, not filesystem paths.
             continue
+    return required
+
+
+def _context_excludes(
+    component: Path, runtime: Any | None, dependency: str, command: list[str]
+) -> tuple[str, ...]:
+    required = _required_context_paths(component, dependency, command)
     values: set[str] = set()
     for raw in getattr(runtime, "context_excludes", None) or []:
         if any(char in str(raw) for char in "?[]"):
@@ -1761,7 +1773,10 @@ def _context_path_excluded(relative: Path, exclusions: tuple[str, ...]) -> bool:
 
 
 def _copy_sanitized_context(
-    source: Path, destination: Path, exclusions: tuple[str, ...] = ()
+    source: Path,
+    destination: Path,
+    exclusions: tuple[str, ...] = (),
+    required: Collection[Path] = (),
 ) -> None:
     count = 0
     total = 0
@@ -1838,9 +1853,18 @@ def _copy_sanitized_context(
 
     copy_directory(source, Path(), frozenset())
     if rejected_files:
+        required_files = [
+            relative for relative in rejected_files if Path(relative) in required
+        ]
         raise GeneratedRuntimeError(
             "generated_runtime_secret_material_detected: "
-            + json.dumps({"files": rejected_files[:32], "total": len(rejected_files)})
+            + json.dumps(
+                {
+                    "files": rejected_files[:32],
+                    "total": len(rejected_files),
+                    "required": required_files[:32],
+                }
+            )
         )
 
 

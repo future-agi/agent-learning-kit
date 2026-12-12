@@ -3909,7 +3909,7 @@ def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed
     }
     assert _kinds(agent) == {
         "AGENTCC_MODEL": "optional",
-        "AGENT_FAKE_MODEL": "optional",
+        "AGENT_FAKE_MODEL": "unclear",
         "COPIED_FLAG": "optional",
         "GATEWAY_URL": "required",
         "LIVE_MODEL": "unclear",
@@ -3921,6 +3921,11 @@ def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed
     [
         ("x = os.environ['KEY']\n", "required"),
         ("x = os.getenv('KEY', 'fallback')\n", "optional"),
+        ("x = os.getenv('KEY', '')\n", "unclear"),
+        ("x = os.environ.get('KEY', None)\n", "unclear"),
+        ("x = os.getenv('KEY', default='')\n", "unclear"),
+        ("client = Client(api_key=os.environ.get('KEY', ''))\n", "required"),
+        ("settings = Settings(key=os.environ.get('KEY', ''))\n", "unclear"),
         ("x = os.environ.get('KEY') or 'fallback'\n", "optional"),
         ("x = os.environ.get('KEY') == '1'\n", "optional"),
         ("x = os.getenv('KEY')\n", "unclear"),
@@ -4016,9 +4021,22 @@ def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
 
     assert agent.required_env == ()
     assert _kinds(agent) == {
-        "ANTHROPIC_API_KEY": "optional",
-        "OPENAI_API_KEY": "optional",
+        "ANTHROPIC_API_KEY": "unclear",
+        "OPENAI_API_KEY": "unclear",
     }
+
+    from fi.alk.harness import scan_document
+
+    row = scan_document.Row(
+        candidate=agent,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    wired = scan_document._wire_row(row, name="agent", shares=False)
+
+    assert wired["required_env_names"] == []
+    assert wired["required_env_choices"] == [["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
 
 
 def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
@@ -4311,3 +4329,46 @@ def test_script_reads_keep_checks_and_destructured_names(tmp_path: Path) -> None
         "SUPPORT_DB_URL": ("unclear", 1),
         "WEBHOOK_TOKEN": ("required", 2),
     }
+
+
+def test_script_reads_follow_a_name_bound_to_process_env(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "export function apply(env = process.env) {\n"
+            "  const key = env.AGENTCC_API_KEY?.trim();\n"
+            "  const port = env['PORT'] ?? '8080';\n"
+            "  return env.hasOwnProperty('X');\n"
+            "}\n"
+            "export function create({ settings = process.env } = {}) {\n"
+            "  if (!settings.GATEWAY_TOKEN) throw new Error('missing');\n"
+            "}\n"
+            "const other = loadConfig();\n"
+            "const label = other.MODEL_NAME;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "AGENTCC_API_KEY": ("unclear", 2),
+        "GATEWAY_TOKEN": ("required", 7),
+        "PORT": ("optional", 3),
+    }
+
+
+def test_a_script_without_a_process_env_alias_reads_no_alias(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const env = loadEnv();\n"
+            "const key = env.OPENAI_API_KEY;\n"
+            "process.env.REGION = env.REGION;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name for name, *_ in described.env_reads} == {"REGION"}
