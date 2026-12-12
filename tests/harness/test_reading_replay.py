@@ -30,6 +30,7 @@ from test_bundle_author_v2 import (
 import fi.alk.harness as _harness_pkg
 from fi.alk.harness.bundle_author_v2 import (
     _CALLBACK_SPAN_ENVIRONMENT,
+    _SOURCE_TOOL_TRACE_VERSION,
     _callback_adapter_source,
 )
 from fi.alk.harness.tools import accept_contract
@@ -405,7 +406,10 @@ OBSERVED = ("livekit_voice_with_unreachable",)
     "name", sorted(set(cases()) - set(CHANGED) - set(TRACED) - set(SERVED) - set(OBSERVED) - set(_callback_cases()))
 )
 def test_a_contract_that_works_today_replays_byte_for_byte(tmp_path, name):
-    assert run_case(cases()[name], tmp_path) == _golden()[name]
+    before = dict(_golden()[name])
+    if before.get("trace_version") is not None:
+        before["trace_version"] = _SOURCE_TOOL_TRACE_VERSION
+    assert run_case(cases()[name], tmp_path) == before
 
 
 @pytest.mark.parametrize("name", sorted(SERVED))
@@ -415,7 +419,8 @@ def test_a_langgraph_dev_command_route_changes_only_as_served(tmp_path, name):
     assert after["run_command"] == command
     assert json.loads((tmp_path / "bundle" / "contract.json").read_text())["runtime"]["interface"]["path"] == path
     assert _without_uv_offline(after["control_environment"], after["run_command"]) == before["control_environment"]
-    for key in ("saved_sha", "saved_entries", "handlers", "trace_version"):
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
+    for key in ("saved_sha", "saved_entries", "handlers"):
         assert after[key] == before[key], key
 
 
@@ -426,7 +431,7 @@ def test_a_voice_agent_s_framework_spans_are_now_observed(tmp_path, name):
         **before["control_environment"],
         "ALK_OBSERVE_FRAMEWORKS": "1",
     }
-    assert (before["trace_version"], after["trace_version"]) == (None, 1)
+    assert (before["trace_version"], after["trace_version"]) == (None, _SOURCE_TOOL_TRACE_VERSION)
     for key in ("sealed_sha", "run_command", "handlers"):
         assert after[key] == before[key], key
 
@@ -446,7 +451,7 @@ def test_a_callback_bundle_differs_only_by_the_span_switch(tmp_path, name):
     assert after["control_environment"].get("ALK_TOOL_TRACE_BINDINGS") == before["control_environment"].get(
         "ALK_TOOL_TRACE_BINDINGS"
     )
-    assert after["trace_version"] == 1
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
     _assert_callback_run_command(after["run_command"], before["run_command"])
     normalized = _without_the_span_switch(after)
     normalized["control_environment"] = _without_uv_offline(normalized["control_environment"], after["run_command"])
@@ -461,7 +466,7 @@ def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
     assert json.loads(after["control_environment"]["ALK_TOOL_TRACE_BINDINGS"]) == [
         {"name": n, "module": "agent", "callable": n, "qualname": n} for n in TOOLS
     ]
-    assert after["trace_version"] == 1 and before["trace_version"] is None
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION and before["trace_version"] is None
     assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
     assert after["handlers"] == before["handlers"] == []
     _assert_callback_run_command(after["run_command"], before["run_command"])
@@ -486,7 +491,7 @@ def test_an_unreachable_entry_that_names_its_module_saves_as_it_did_and_is_now_t
     assert after["sealed_sha"] == before["sealed_sha"]
     assert "ALK_TOOL_TRACE_BINDINGS" not in before["control_environment"]
     assert "HARNESS_TOOL_TRACE" not in before["control_environment"]
-    assert before["trace_version"] is None and after["trace_version"] == 1
+    assert before["trace_version"] is None and after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
     bound = json.loads(after["control_environment"]["ALK_TOOL_TRACE_BINDINGS"])
     assert [(one["name"], one["module"]) for one in bound] == [
         (callable_, module) for _, module, callable_ in after["saved_entries"]

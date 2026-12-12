@@ -73,7 +73,7 @@
     "name": "booking-livekit-agent",
     "provider_ref": null,
     "schema_version": "1.0",
-    "setup_hash": "sh1:a3a3d29ac8bd079114a9150eb9cc55a7f2c235f7f9ae28938bf0f92ceeb98fac",
+    "setup_hash": "sh1:51c2dfa2a77bb0d1f8e1daf29cc2b538fbed20a9cc311005e0772a4bc50de7a8",
     "supports": [],
     "telephony": [],
     "tools": [
@@ -87,10 +87,7 @@
             "party_size": {},
             "time": {}
           },
-          "required": [
-            "time",
-            "party_size"
-          ],
+          "required": [],
           "type": "object"
         }
       }
