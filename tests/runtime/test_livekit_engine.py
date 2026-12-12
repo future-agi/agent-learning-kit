@@ -807,6 +807,62 @@ def test_report_messages_leave_the_caller_s_delivery_cues_unsaid() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("caller_text", "expected"),
+    [
+        ('Look, I said that. <emotion value="frust', "Look, I said that."),
+        ('Look, I said that. <EMOTION VALUE="ANG', "Look, I said that."),
+        ("Look, I said that. <emo", "Look, I said that."),
+        ("Look, I said that. <emotion val", "Look, I said that."),
+        ("Look, I said that. <", "Look, I said that."),
+        ('Hold on <break time="500', "Hold on"),
+        ('hello <emotion value="frustrated" then more', "hello then more"),
+        ("Hold on.\nOne more thing <emotion value=\"fru", "Hold on. One more thing"),
+        ('<emotion value="calm"/>Fine, [laughter] thanks.', "Fine, thanks."),
+        ('<emotion value="very angry"/> Fine.', "Fine."),
+        ('<break time="1 s"/> ok', "ok"),
+        ('<emotion value="calm" speed="slow"/> Fine.', "Fine."),
+        ('I\'m <emotion value="frust and my order is 1042, 5 > 3', "I'm and my order is 1042, 5 > 3"),
+        ('<emotion value="frust my order is 1042 -> next', "my order is 1042 -> next"),
+        ("It costs x < 5 dollars.", "It costs x < 5 dollars."),
+        ("if a<b then c", "if a<b then c"),
+        ("so a<b", "so a<b"),
+        ("my name is <John Smith", "my name is <John Smith"),
+        ("Hold on <spe my order is 1042", "Hold on <spe my order is 1042"),
+        ("line one <emo\nline two", "line one <emo line two"),
+    ],
+)
+def test_report_messages_drop_a_delivery_cue_cut_off_mid_turn(caller_text: str, expected: str) -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[SimpleNamespace(type="message", role="assistant", text_content=caller_text)]
+        )
+    )
+
+    assert _role_content(livekit._canonical_report_messages(session)) == [
+        {"role": "user", "content": expected},
+    ]
+
+
+def test_report_messages_keep_the_words_after_a_fragment_cut_inside_a_cue() -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    type="message", role="assistant", text_content="Look, I said that. <emo", interrupted=True
+                ),
+                SimpleNamespace(
+                    type="message", role="assistant", text_content="Sorry, go on, my order is 1042."
+                ),
+            ]
+        )
+    )
+
+    assert _role_content(livekit._canonical_report_messages(session)) == [
+        {"role": "user", "content": "Look, I said that. Sorry, go on, my order is 1042."},
+    ]
+
+
 def test_report_messages_merge_interrupted_same_role_fragments() -> None:
     session = SimpleNamespace(
         history=SimpleNamespace(
@@ -3698,6 +3754,32 @@ def test_no_conversation_guard_parks_once_turns_exist() -> None:
         await asyncio.gather(task, return_exceptions=True)
 
     asyncio.run(run())
+
+
+def test_a_cut_cue_is_cleaned_in_the_report_only_and_live_checks_read_it_as_said() -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[
+                SimpleNamespace(type="message", role="assistant", text_content="<emo", interrupted=True),
+            ]
+        )
+    )
+
+    # Live checks read the fragment as said: the conversation counts as started, as on dev.
+    assert [message["content"] for message in livekit._session_messages(session)] == ["<emo"]
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            livekit._wait_for_conversation_never_started(session, timeout_seconds=0.05)
+        )
+        done, _pending = await asyncio.wait({task}, timeout=0.3)
+        assert not done
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    # The reported transcript has no raw cue.
+    assert _role_content(livekit._canonical_report_messages(session)) == [{"role": "user", "content": ""}]
 
 
 class _FakeTranscriptionReader:
