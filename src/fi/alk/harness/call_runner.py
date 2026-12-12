@@ -6488,6 +6488,7 @@ class CallRunnerImpl:
 
         transcript_artifact: str | None = None
         recording_artifacts: list[str] = []
+        uploaded_files: list[tuple[str | None, str]] = []
         recording: str | None = None
         # Evidence belongs to the call attempt, not only to successful calls.  Collect it before
         # interpreting the simulator status so a timeout/agent failure still carries the exact
@@ -6738,6 +6739,7 @@ class CallRunnerImpl:
                     kind=kind,
                     scenario_key=scenario_key,
                 )
+                uploaded_files.append((artifact_id, str(path)))
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
 
@@ -6753,6 +6755,7 @@ class CallRunnerImpl:
             transcript_artifact=transcript_artifact,
             recording_artifacts=tuple(recording_artifacts),
             recording=recording,
+            uploaded_files=tuple(uploaded_files),
             messages=tuple(
                 case.result.messages or ()
                 if case is not None and case.result is not None

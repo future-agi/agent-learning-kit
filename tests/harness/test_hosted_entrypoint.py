@@ -2935,16 +2935,46 @@ def test_call_aborted_with_no_ended_at_still_produces_a_receipt() -> None:
 # =================================================================================================
 
 
-def test_outbound_delivery_is_mirrored_for_control_plane_recovery() -> None:
+def test_outbound_delivery_is_mirrored_for_control_plane_recovery_when_offline() -> (
+    None
+):
+    from types import SimpleNamespace
+
     async def scenario() -> None:
         scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
         harness = _build_harness(scenarios=scenarios, instances=1)
+        default_builder = harness.deps.build_call_runner
 
-        code = await he.run_job(
+        class AlwaysDownArtifacts:
+            def __init__(self, real: Any) -> None:
+                self._real = real
+
+            def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.CHANNEL_FAILED,
+                        None,
+                        "channel_failed",
+                        "offline",
+                    )
+                )
+
+            def push_manifest(self, *args: Any, **kwargs: Any) -> Any:
+                return self._real.push_manifest(*args, **kwargs)
+
+        def build_offline_runner(
+            adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> Any:
+            adapter._artifacts = AlwaysDownArtifacts(adapter._artifacts)
+            adapter._upload_retry_backoff = ()
+            return default_builder(adapter, context)
+
+        harness.deps.build_call_runner = build_offline_runner
+
+        await he.run_job(
             harness.job_path, harness.source, harness.output, deps=harness.deps
         )
 
-        assert code == he.EXIT_OK
         mirror = harness.work / he.EVENTS_SPOOL_DIR_NAME
         manifest = json.loads((mirror / "manifest.json").read_text(encoding="utf-8"))
         receipt_paths = list((mirror / "receipts").glob("*.json"))
@@ -2968,6 +2998,39 @@ def test_outbound_delivery_is_mirrored_for_control_plane_recovery() -> None:
             assert (
                 mirror / "artifacts" / f"{metadata['digest']}.bin"
             ).stat().st_size == metadata["size"]
+
+    asyncio.run(scenario())
+
+
+def test_outbound_delivery_removes_acked_artifact_mirrors_while_keeping_manifest_and_receipts() -> (
+    None
+):
+    async def scenario() -> None:
+        scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+        harness = _build_harness(scenarios=scenarios, instances=1)
+
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+
+        assert code == he.EXIT_OK
+        mirror = harness.work / he.EVENTS_SPOOL_DIR_NAME
+        manifest = json.loads((mirror / "manifest.json").read_text(encoding="utf-8"))
+        receipt_paths = list((mirror / "receipts").glob("*.json"))
+        assert manifest["complete"] is True
+        assert {entry["kind"] for entry in manifest["entries"]} >= {
+            "build",
+            "result",
+            "log",
+        }
+        assert len(receipt_paths) == 1
+        assert (
+            json.loads(receipt_paths[0].read_text(encoding="utf-8"))["scenario_key"]
+            == "s1"
+        )
+        artifacts_dir = mirror / "artifacts"
+        assert list(artifacts_dir.glob("*.json")) == []
+        assert list(artifacts_dir.glob("*.bin")) == []
 
     asyncio.run(scenario())
 
@@ -6921,10 +6984,8 @@ def test_an_uploaded_tool_trace_is_masked_and_named_by_its_masked_bytes() -> Non
         "arguments": {"password": "[redacted]"},
         "result": "***",
     }
-    spooled = list((adapter._spool.root / "artifacts").rglob(f"{digest}*"))
-    assert spooled and all(
-        b"plainpass1" not in path.read_bytes() for path in spooled if path.is_file()
-    )
+    # Acked upload removes its offline mirror; raw secret never remains in the spool.
+    assert list((adapter._spool.root / "artifacts").rglob(f"{digest}*")) == []
     assert [entry["artifact_id"] for entry in adapter._manifest_entries] == [
         artifact_id
     ]
@@ -7023,10 +7084,13 @@ def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
         adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
     )
 
-    (queued, kind, _) = adapter._failed_uploads[artifact_id.removeprefix("sha256:")]
+    digest = artifact_id.removeprefix("sha256:")
+    (queued, kind, _) = adapter._failed_uploads[digest]
     assert kind is ob.ArtifactKind.TOOL_TRACE
-    assert b"plainpass1" not in queued and b"[redacted]" in queued
-    assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")
+    assert queued is None
+    mirrored = (adapter._spool.root / "artifacts" / f"{digest}.bin").read_bytes()
+    assert b"plainpass1" not in mirrored and b"[redacted]" in mirrored
+    assert hashlib.sha256(mirrored).hexdigest() == digest
 
 
 def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> (
@@ -7290,3 +7354,386 @@ def test_default_max_artifact_bytes_is_5_gib() -> None:
         inspect.signature(seal_artifacts).parameters["max_bytes"].default
         == 5_368_709_120
     )
+
+
+def test_acked_upload_removes_offline_mirror() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            b"acked-bytes", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    digest = artifact_id.removeprefix("sha256:")
+    assert adapter.acknowledged(artifact_id) is True
+    assert adapter._failed_uploads == {}
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert not (artifacts_dir / f"{digest}.json").exists()
+    assert not (artifacts_dir / f"{digest}.bin").exists()
+
+
+def test_queued_upload_keeps_mirror_until_retry_acks() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+    adapter._upload_retry_backoff = ()
+
+    class Flaky:
+        def __init__(self, real: Any, fails: int) -> None:
+            self.real, self.fails = real, fails
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if self.fails > 0:
+                self.fails -= 1
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    adapter._artifacts = Flaky(adapter._artifacts, fails=1)
+    payload = b"queued-then-acked"
+
+    async def exercise() -> None:
+        artifact_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert artifact_id is not None
+        digest = artifact_id.removeprefix("sha256:")
+        artifacts_dir = adapter._spool.root / "artifacts"
+        assert adapter.acknowledged(artifact_id) is False
+        assert digest in adapter._failed_uploads
+        assert (artifacts_dir / f"{digest}.json").is_file()
+        assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+        await adapter.retry_failed_uploads()
+        assert adapter.acknowledged(artifact_id) is True
+        assert adapter._failed_uploads == {}
+        assert transport.artifacts[digest] == payload
+        assert not (artifacts_dir / f"{digest}.json").exists()
+        assert not (artifacts_dir / f"{digest}.bin").exists()
+
+    asyncio.run(exercise())
+
+
+def test_final_refusal_keeps_mirror() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    class PermanentRefusal:
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                error=ob.ChannelError(
+                    ob.ChannelOutcome.PERMANENT_ITEM,
+                    422,
+                    "invalid_artifact",
+                    "rejected permanently",
+                )
+            )
+
+    adapter._artifacts = PermanentRefusal()
+    payload = b"permanently-refused"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is None
+    assert adapter.acknowledged(f"sha256:{digest}") is False
+    assert adapter._failed_uploads == {}
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert (artifacts_dir / f"{digest}.json").is_file()
+    assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+
+def test_receipt_dropped_digest_stays_mirrored_after_late_ack() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+    adapter._upload_retry_backoff = ()
+
+    class FlakyThenUp:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.online = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.online:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.CHANNEL_FAILED,
+                        None,
+                        "channel_failed",
+                        "temporarily down",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    flaky = FlakyThenUp(adapter._artifacts)
+    adapter._artifacts = flaky
+
+    async def exercise() -> None:
+        transcript_id = await adapter.upload_artifact(
+            b'{"messages": []}', kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
+        recording_id = await adapter.upload_artifact(
+            b"RIFF-audio", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert transcript_id is not None and recording_id is not None
+
+        class Call:
+            started_at = "2026-01-01T00:00:00.000Z"
+            ended_at = "2026-01-01T00:00:01.000Z"
+            duration_ms = 1000
+            turns = 1
+            transcript_artifact = transcript_id
+            recording_artifacts = (recording_id,)
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s1",
+                scenario_id="platform-s1",
+                scenario_attempt=1,
+                world_index=0,
+                status="passed",
+                sub_goals=(),
+                evaluations=(),
+                call=Call(),
+                failure=None,
+            )
+        )
+        receipt_body = transport.receipts[("job-1", "s1")]
+        assert receipt_body["call"]["transcript_artifact"] is None
+        assert receipt_body["call"]["recording_artifacts"] == []
+
+        flaky.online = True
+        await adapter.retry_failed_uploads()
+
+        artifacts_dir = adapter._spool.root / "artifacts"
+        for artifact_id in (transcript_id, recording_id):
+            digest = artifact_id.removeprefix("sha256:")
+            assert adapter.acknowledged(artifact_id) is True
+            assert (artifacts_dir / f"{digest}.json").is_file()
+            assert (artifacts_dir / f"{digest}.bin").is_file()
+        assert adapter._failed_uploads == {}
+
+    asyncio.run(exercise())
+
+
+def test_same_digest_acked_by_another_upload_leaves_retry_queue() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    class FailOnce:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.failed = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.failed:
+                self.failed = True
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    adapter._artifacts = FailOnce(adapter._artifacts)
+    payload = b"shared-payload"
+
+    async def exercise() -> None:
+        first_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert first_id is not None
+        digest = first_id.removeprefix("sha256:")
+        assert digest in adapter._failed_uploads
+        assert adapter.acknowledged(first_id) is False
+
+        second_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s2"
+        )
+        assert second_id == first_id
+        assert adapter.acknowledged(first_id) is True
+        assert adapter._failed_uploads == {}
+        artifacts_dir = adapter._spool.root / "artifacts"
+        assert not (artifacts_dir / f"{digest}.json").exists()
+        assert not (artifacts_dir / f"{digest}.bin").exists()
+
+    asyncio.run(exercise())
+
+
+def test_mirror_unlink_error_does_not_fail_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.parent.name == "artifacts":
+            raise OSError("permission denied")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            b"unlink-fails", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    assert adapter.acknowledged(artifact_id) is True
+
+
+def test_mirror_json_unlink_error_preserves_bin_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    real_unlink = Path.unlink
+    bin_unlink_attempted = False
+
+    def fail_json_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        nonlocal bin_unlink_attempted
+        if self.parent.name == "artifacts" and self.suffix == ".json":
+            raise OSError("json locked")
+        if self.parent.name == "artifacts" and self.suffix == ".bin":
+            bin_unlink_attempted = True
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_json_unlink)
+    payload = b"keep-bin-if-json-stays"
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    digest = artifact_id.removeprefix("sha256:")
+    assert adapter.acknowledged(artifact_id) is True
+    assert bin_unlink_attempted is False
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert (artifacts_dir / f"{digest}.json").is_file()
+    assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+
+def test_queued_upload_holds_no_bytes_when_mirrored_and_keeps_bytes_when_mirror_write_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class Flaky:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.online = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.online:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    async def exercise() -> None:
+        # Case 1: mirror write succeeds -> no bytes pinned in _failed_uploads, retry reads .bin.
+        transport1 = FakeTransport()
+        adapter1 = _build_adapter(transport1)
+        adapter1.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter1._upload_retry_backoff = ()
+        flaky1 = Flaky(adapter1._artifacts)
+        adapter1._artifacts = flaky1
+
+        payload1 = b"mirrored-bytes"
+        id1 = await adapter1.upload_artifact(
+            payload1, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert id1 is not None
+        digest1 = id1.removeprefix("sha256:")
+        assert adapter1._failed_uploads[digest1] == (
+            None,
+            ob.ArtifactKind.RECORDING_COMBINED,
+            "s1",
+        )
+        flaky1.online = True
+        await adapter1.retry_failed_uploads()
+        assert transport1.artifacts[digest1] == payload1
+        assert adapter1._failed_uploads == {}
+
+        # Case 2: mirror write fails -> bytes kept in memory, retry still succeeds.
+        transport2 = FakeTransport()
+        adapter2 = _build_adapter(transport2)
+        adapter2.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter2._upload_retry_backoff = ()
+        flaky2 = Flaky(adapter2._artifacts)
+        adapter2._artifacts = flaky2
+        monkeypatch.setattr(adapter2, "_persist_offline_artifact", lambda **_kw: False)
+
+        payload2 = b"in-memory-fallback-bytes"
+        id2 = await adapter2.upload_artifact(
+            payload2, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s2"
+        )
+        assert id2 is not None
+        digest2 = id2.removeprefix("sha256:")
+        assert adapter2._failed_uploads[digest2] == (
+            payload2,
+            ob.ArtifactKind.RECORDING_COMBINED,
+            "s2",
+        )
+        flaky2.online = True
+        await adapter2.retry_failed_uploads()
+        assert transport2.artifacts[digest2] == payload2
+        assert adapter2._failed_uploads == {}
+
+        # Case 3: mirrored .bin disappears before retry -> logged and dropped without crashing.
+        transport3 = FakeTransport()
+        adapter3 = _build_adapter(transport3)
+        adapter3.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter3._upload_retry_backoff = ()
+        flaky3 = Flaky(adapter3._artifacts)
+        adapter3._artifacts = flaky3
+
+        payload3 = b"missing-bin-bytes"
+        id3 = await adapter3.upload_artifact(
+            payload3, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s3"
+        )
+        assert id3 is not None
+        digest3 = id3.removeprefix("sha256:")
+        (adapter3._spool.root / "artifacts" / f"{digest3}.bin").unlink()
+        flaky3.online = True
+        await adapter3.retry_failed_uploads()
+        assert digest3 not in adapter3._failed_uploads
+        assert digest3 not in transport3.artifacts
+
+    asyncio.run(exercise())
