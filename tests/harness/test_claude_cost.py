@@ -269,7 +269,9 @@ def _with_writer(session, model_usage, usage):
     )
 
 
-@pytest.mark.parametrize("first_usage", [{"input_tokens": 30_000, "output_tokens": 300}, None])
+@pytest.mark.parametrize(
+    "first_usage", [{"input_tokens": 30_000, "output_tokens": 300}, None]
+)
 def test_a_resumed_turn_bills_the_writer_workers_tokens(tmp_path, first_usage):
     """TH-12332: a builder turn on a resumed connection bills its scenario writer's tokens too.
 
@@ -278,13 +280,18 @@ def test_a_resumed_turn_bills_the_writer_workers_tokens(tmp_path, first_usage):
     The second result's totals grow by N (20k/100). The ledger must hold M + W + N."""
     env = {"CLAUDE_CONFIG_DIR": str(tmp_path / "config")}
     old = ClaudeSession(SimpleNamespace(resume=None, env=env))
-    _with_writer(old, {M: _usage(500_000, 5_000)}, {"input_tokens": 1, "output_tokens": 1})
+    _with_writer(
+        old, {M: _usage(500_000, 5_000)}, {"input_tokens": 1, "output_tokens": 1}
+    )
 
     resumed = ClaudeSession(SimpleNamespace(resume="builder-session", env=env))
     first = _with_writer(resumed, {M: _usage(730_000, 7_300)}, first_usage)
     second = _with_writer(resumed, {M: _usage(750_000, 7_400)}, None)
 
-    assert (first.tokens_in + second.tokens_in, first.tokens_out + second.tokens_out) == (
+    assert (
+        first.tokens_in + second.tokens_in,
+        first.tokens_out + second.tokens_out,
+    ) == (
         30_000 + 200_000 + 20_000,
         300 + 2_000 + 100,
     )
@@ -811,7 +818,8 @@ def test_ci_reruns_these_tests_on_the_locked_sdk():
         name
         for name, job in jobs.items()
         for step in job["steps"]
-        if "pytest" in step.get("run", "") and "tests/harness/test_spend.py" in step["run"]
+        if "pytest" in step.get("run", "")
+        and "tests/harness/test_spend.py" in step["run"]
     ]
     assert main_jobs == ["kit-tests"]
     job = jobs["clean-install"]
@@ -874,7 +882,11 @@ class _DelegatingStub(_MessagesStub):
         if "count_tokens" in self.path:
             self._json({"input_tokens": 10})
             return
-        who = "reader" if "You trace an agent's tools" in json.dumps(request.get("system")) else "main"
+        who = (
+            "reader"
+            if "You trace an agent's tools" in json.dumps(request.get("system"))
+            else "main"
+        )
         offered = {tool.get("name") for tool in request.get("tools") or []}
         if not request.get("stream") or not offered:
             _DelegatingStub.served_by.append("other")
@@ -896,7 +908,9 @@ class _DelegatingStub(_MessagesStub):
             n = len(_DelegatingStub.served_by)
             call = sum(1 for each in _DelegatingStub.served_by if each != "other")
             messages = request.get("messages") or []
-            earlier = sum(1 for message in messages if message.get("role") == "assistant")
+            earlier = sum(
+                1 for message in messages if message.get("role") == "assistant"
+            )
             _DelegatingStub.seen.append((who, earlier, _DelegatingStub.running))
             if who == "reader":
                 _DelegatingStub.running += 1
@@ -912,7 +926,9 @@ class _DelegatingStub(_MessagesStub):
 
     def _reply(self, request: dict, who: str, offered: set, n: int, call: int) -> None:
         earlier = sum(
-            1 for message in request.get("messages") or [] if message.get("role") == "assistant"
+            1
+            for message in request.get("messages") or []
+            if message.get("role") == "assistant"
         )
         plan = _DelegatingStub.main_plan
         step = plan[min(earlier, len(plan) - 1)] if plan and who == "main" else ""
@@ -980,10 +996,15 @@ class _DelegatingStub(_MessagesStub):
                 {
                     "type": "content_block_delta",
                     "index": index,
-                    "delta": {"type": "input_json_delta", "partial_json": json.dumps(arguments)},
+                    "delta": {
+                        "type": "input_json_delta",
+                        "partial_json": json.dumps(arguments),
+                    },
                 },
             )
-            self._event("content_block_stop", {"type": "content_block_stop", "index": index})
+            self._event(
+                "content_block_stop", {"type": "content_block_stop", "index": index}
+            )
         self._event(
             "message_delta",
             {
@@ -1013,7 +1034,11 @@ class _DelegatingStub(_MessagesStub):
         said = _DelegatingStub.reader_says if who == "reader" else f"The {who} is done."
         self._event(
             "content_block_start",
-            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
         )
         if said:
             self._event(
@@ -1063,13 +1088,17 @@ def _read_against_the_stub(
     _DelegatingStub.running = _DelegatingStub.most_running = 0
     stub = ThreadingHTTPServer(("127.0.0.1", 0), _DelegatingStub)
     threading.Thread(target=stub.serve_forever, daemon=True).start()
-    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", f"http://127.0.0.1:{stub.server_address[1]}")
+    monkeypatch.setenv(
+        "ALK_CLAUDE_GATEWAY_URL", f"http://127.0.0.1:{stub.server_address[1]}"
+    )
     monkeypatch.setenv(agent_reading.CALL_LIMIT_ENV, str(budget))
     monkeypatch.setenv("ALK_READING_MAX_DURATION_SECONDS", "90")
     monkeypatch.setattr(harness_session, "resolve", lambda *a, **k: ClaudeBackend())
     source = tmp_path / "source"
     source.mkdir()
-    (source / "agent.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (source / "agent.py").write_text(
+        "def add(a, b):\n    return a + b\n", encoding="utf-8"
+    )
     job = tmp_path / "job.json"
     job.write_text(
         json.dumps(
@@ -1104,7 +1133,9 @@ def _read_against_the_stub(
     return code, output
 
 
-@pytest.mark.parametrize(("fan_out", "hold"), [(1, 0.0), (6, 0.3)], ids=["one-reader", "six-at-once"])
+@pytest.mark.parametrize(
+    ("fan_out", "hold"), [(1, 0.0), (6, 0.3)], ids=["one-reader", "six-at-once"]
+)
 def test_the_cli_reading_stops_at_its_call_budget_counting_the_readers(
     cli, tmp_path, monkeypatch, fan_out, hold
 ):
@@ -1120,8 +1151,16 @@ def test_the_cli_reading_stops_at_its_call_budget_counting_the_readers(
     after = [who for who in _DelegatingStub.served_by if who != "other"]
     failure = json.loads((output / "failure.json").read_text(encoding="utf-8"))
     cost = json.loads((output / "cost.json").read_text(encoding="utf-8"))
-    print("served:", _DelegatingStub.served_by, "seen:", _DelegatingStub.seen,
-          "most at once:", _DelegatingStub.most_running, "failure:", failure)
+    print(
+        "served:",
+        _DelegatingStub.served_by,
+        "seen:",
+        _DelegatingStub.seen,
+        "most at once:",
+        _DelegatingStub.most_running,
+        "failure:",
+        failure,
+    )
     assert code == 78
     assert failure["code"] == "agent_reading_call_limit"
     # The readers' calls reach the stream, so the budget counts them with the main loop's.
@@ -1140,7 +1179,9 @@ def test_the_cli_reading_stops_at_its_call_budget_counting_the_readers(
     assert [stage.get("call_limit") for stage in cost["stages"]] == [6]
 
 
-def test_the_cli_call_that_reaches_the_budget_may_still_save(cli, tmp_path, monkeypatch):
+def test_the_cli_call_that_reaches_the_budget_may_still_save(
+    cli, tmp_path, monkeypatch
+):
     # As on the Gemini backend, the budget-th call is inside the budget, so the save it asks
     # for runs; the reading stops on the call after it.
     from fi.alk.harness import tools
@@ -1198,12 +1239,22 @@ def _cli_in_use() -> str:
     import subprocess
 
     import claude_agent_sdk
-    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+    from claude_agent_sdk._internal.transport.subprocess_cli import (
+        SubprocessCLITransport,
+    )
 
-    path = SubprocessCLITransport._find_bundled_cli(None) or shutil.which("claude") or "none"
-    version = subprocess.run(
-        [path, "--version"], capture_output=True, text=True, timeout=30, check=False
-    ).stdout.strip() if path != "none" else ""
+    path = (
+        SubprocessCLITransport._find_bundled_cli(None)
+        or shutil.which("claude")
+        or "none"
+    )
+    version = (
+        subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=30, check=False
+        ).stdout.strip()
+        if path != "none"
+        else ""
+    )
     return f"claude-agent-sdk {claude_agent_sdk.__version__}, CLI {path} {version}"
 
 
@@ -1213,7 +1264,11 @@ def test_the_cli_counts_a_readers_closing_reply_that_never_reaches_the_stream(
     # The reader searches twice and then answers; the CLI hands that answer back as the delegate
     # tool's result and never streams its call (DevOps's rows 12 and 13, one short per reader).
     code, output = _read_against_the_stub(
-        tmp_path, monkeypatch, budget=60, main_plan=("agent", "answer"), reader_answers_after=2
+        tmp_path,
+        monkeypatch,
+        budget=60,
+        main_plan=("agent", "answer"),
+        reader_answers_after=2,
     )
 
     print(_cli_in_use(), "served:", _DelegatingStub.served_by, "closing:", closing)
@@ -1258,8 +1313,17 @@ def test_the_cli_counts_a_readers_empty_answer(cli, tmp_path, monkeypatch, closi
         reader_says="",
     )
 
-    print(_cli_in_use(), "served:", _DelegatingStub.served_by, "seen:", _DelegatingStub.seen,
-          "retried:", _retried(), "closing:", closing)
+    print(
+        _cli_in_use(),
+        "served:",
+        _DelegatingStub.served_by,
+        "seen:",
+        _DelegatingStub.seen,
+        "retried:",
+        _retried(),
+        "closing:",
+        closing,
+    )
     # More than one repeat would leave more than one call per reader uncounted: that must fail here.
     assert _retried() <= 1
     assert _streamed().count("reader") - _retried() == 3
@@ -1267,10 +1331,17 @@ def test_the_cli_counts_a_readers_empty_answer(cli, tmp_path, monkeypatch, closi
     assert _counted(output) == len(_streamed()) - _retried()
 
 
-def test_the_cli_counts_a_closing_reply_the_stream_shows_once(cli, tmp_path, monkeypatch, closing):
+def test_the_cli_counts_a_closing_reply_the_stream_shows_once(
+    cli, tmp_path, monkeypatch, closing
+):
     # A CLI that does put the reader's closing reply in the stream, before its result: the kit
     # counts it there and not again from the result.
-    from claude_agent_sdk import AssistantMessage, ClaudeSDKClient, TextBlock, ToolResultBlock
+    from claude_agent_sdk import (
+        AssistantMessage,
+        ClaudeSDKClient,
+        TextBlock,
+        ToolResultBlock,
+    )
     from claude_agent_sdk import ToolUseBlock, UserMessage
 
     receive = ClaudeSDKClient.receive_messages
@@ -1278,11 +1349,15 @@ def test_the_cli_counts_a_closing_reply_the_stream_shows_once(cli, tmp_path, mon
     async def streaming_the_closing_reply(self):
         sent = set()
         async for message in receive(self):
-            if isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
+            if (
+                isinstance(message, AssistantMessage)
+                and message.parent_tool_use_id is None
+            ):
                 sent.update(
                     block.id
                     for block in message.content
-                    if isinstance(block, ToolUseBlock) and block.name in ("Agent", "Task")
+                    if isinstance(block, ToolUseBlock)
+                    and block.name in ("Agent", "Task")
                 )
             if isinstance(message, UserMessage) and isinstance(message.content, list):
                 for block in message.content:
@@ -1295,10 +1370,16 @@ def test_the_cli_counts_a_closing_reply_the_stream_shows_once(cli, tmp_path, mon
                         )
             yield message
 
-    monkeypatch.setattr(ClaudeSDKClient, "receive_messages", streaming_the_closing_reply)
+    monkeypatch.setattr(
+        ClaudeSDKClient, "receive_messages", streaming_the_closing_reply
+    )
 
     code, output = _read_against_the_stub(
-        tmp_path, monkeypatch, budget=60, main_plan=("agent", "answer"), reader_answers_after=2
+        tmp_path,
+        monkeypatch,
+        budget=60,
+        main_plan=("agent", "answer"),
+        reader_answers_after=2,
     )
 
     print(_cli_in_use(), "served:", _DelegatingStub.served_by, "closing:", closing)
@@ -1316,7 +1397,15 @@ def test_the_cli_counts_nothing_for_a_delegate_call_the_gate_refused(
     )
 
     failure = json.loads((output / "failure.json").read_text(encoding="utf-8"))
-    print(_cli_in_use(), "served:", _DelegatingStub.served_by, "closing:", closing, "failure:", failure)
+    print(
+        _cli_in_use(),
+        "served:",
+        _DelegatingStub.served_by,
+        "closing:",
+        closing,
+        "failure:",
+        failure,
+    )
     assert "reader" not in _streamed()
     assert closing == [(True, 0)]
     assert failure["details"] == {"calls": 2, "limit": 1}
@@ -1335,12 +1424,18 @@ def test_the_cli_counts_a_reader_whose_turn_limit_it_does_not_know_and_says_so(
     monkeypatch.setattr(
         backend,
         "_definition",
-        lambda worker, parent: dataclasses.replace(definition(worker, parent), maxTurns=None),
+        lambda worker, parent: dataclasses.replace(
+            definition(worker, parent), maxTurns=None
+        ),
     )
     caplog.set_level(logging.WARNING, logger="fi.alk.harness.backends.claude")
 
     code, output = _read_against_the_stub(
-        tmp_path, monkeypatch, budget=60, main_plan=("agent", "answer"), reader_answers_after=2
+        tmp_path,
+        monkeypatch,
+        budget=60,
+        main_plan=("agent", "answer"),
+        reader_answers_after=2,
     )
 
     print(_cli_in_use(), "served:", _DelegatingStub.served_by, "closing:", closing)

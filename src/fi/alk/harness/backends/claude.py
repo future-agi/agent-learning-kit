@@ -74,6 +74,7 @@ DEFAULT_MODEL = "gemini-3.7-flash"
 # The SDK reports its worker tool under either name depending on version, so both are granted.
 DELEGATION_TOOLS = ("Agent", "Task")
 
+
 def _can_reach_its_workers(spec: SessionSpec, allowed: list[str]) -> None:
     """Refuse a session whose workers it has no way to call."""
     if not spec.workers:
@@ -169,7 +170,9 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         system_prompt=worker.instructions,
         servers=dict(worker.servers or parent.servers),
         builtins=tuple(
-            name for name in (worker.builtins or parent.builtins) if name != DELEGATE_TOOL
+            name
+            for name in (worker.builtins or parent.builtins)
+            if name != DELEGATE_TOOL
         ),
         cwd=parent.cwd,
         max_turns=worker.max_turns,
@@ -255,7 +258,9 @@ class _CallCount:
         """Whether a tool may run: always before the budget is reached, and after it only when
         the call that asked for it was inside the budget. A tool whose call is not counted yet
         belongs to a call past the budget, since every call up to it has been counted."""
-        return not self.spent or (tool_use_id is not None and tool_use_id in self._tools_inside)
+        return not self.spent or (
+            tool_use_id is not None and tool_use_id in self._tools_inside
+        )
 
 
 def _closing_reply(is_error: bool, calls: list[bool], limit: int | None) -> int:
@@ -327,7 +332,9 @@ def _refuse_after_budget(
     )
     save_tools = TERMINAL_SAVE_TOOLS | {_CONTRACT_SAVE_TOOL} | extra_save_tools
 
-    async def refuse(payload: dict[str, Any], tool_use_id: Any, _context: Any) -> dict[str, Any]:
+    async def refuse(
+        payload: dict[str, Any], tool_use_id: Any, _context: Any
+    ) -> dict[str, Any]:
         if not calls.may_run(tool_use_id or payload.get("tool_use_id")):
             return {
                 "hookSpecificOutput": {
@@ -416,7 +423,10 @@ def _stop_after_terminal_save(
         return {"continue_": False, "stopReason": "terminal save succeeded"}
 
     hooks = dict(options.hooks or {})
-    hooks["PostToolUse"] = [*hooks.get("PostToolUse", []), HookMatcher(hooks=[stop_after_save])]
+    hooks["PostToolUse"] = [
+        *hooks.get("PostToolUse", []),
+        HookMatcher(hooks=[stop_after_save]),
+    ]
     options.hooks = hooks
 
 
@@ -513,7 +523,9 @@ class ClaudeSession:
         async for received in self._client.receive_response():
             if terminal and not isinstance(received, ResultMessage):
                 continue
-            counted = isinstance(received, AssistantMessage) and self._calls.see(received)
+            counted = isinstance(received, AssistantMessage) and self._calls.see(
+                received
+            )
             if isinstance(received, AssistantMessage):
                 self._follow_workers(received)
             closing = self._closing_replies(received)
@@ -541,7 +553,11 @@ class ClaudeSession:
                         reply = dataclasses.replace(
                             reply, outcome="success", is_error=False, errors=[]
                         )
-                    elif not terminal and self._rereads is not None and self._rereads.stopped:
+                    elif (
+                        not terminal
+                        and self._rereads is not None
+                        and self._rereads.stopped
+                    ):
                         errors = (
                             list(reply.errors)
                             if self._rereads.stopped in reply.errors
@@ -575,7 +591,9 @@ class ClaudeSession:
     def _closing_replies(self, received: Any) -> int:
         """Model calls made by sub-agents for closing replies the stream did not show, one
         delegate tool's result at a time (see ``_closing_reply``)."""
-        if not isinstance(received, UserMessage) or not isinstance(received.content, list):
+        if not isinstance(received, UserMessage) or not isinstance(
+            received.content, list
+        ):
             return 0
         counted = 0
         for block in received.content:
@@ -661,9 +679,7 @@ class ClaudeSession:
             return [
                 ModelReply(
                     parts=parts,
-                    model=self._reported_model
-                    or getattr(received, "model", "")
-                    or "",
+                    model=self._reported_model or getattr(received, "model", "") or "",
                 )
             ]
         if isinstance(received, ResultMessage):
@@ -723,10 +739,13 @@ class ClaudeSession:
             for block in blocks:
                 if isinstance(block, ToolResultBlock):
                     name = self._tool_names.pop(block.tool_use_id, "")
-                    self._terminal_save_succeeded = self._terminal_save_succeeded or bool(
-                        self._interrupt_on_terminal_save
-                        and name in self._terminal_save_tools
-                        and not getattr(block, "is_error", False)
+                    self._terminal_save_succeeded = (
+                        self._terminal_save_succeeded
+                        or bool(
+                            self._interrupt_on_terminal_save
+                            and name in self._terminal_save_tools
+                            and not getattr(block, "is_error", False)
+                        )
                     )
                     returned.append(
                         ToolReturned(
@@ -829,7 +848,9 @@ def _keep_totals(options: Any, session_id: Any, totals: dict[str, int]) -> None:
             json.dump(stored, handle, sort_keys=True)
         os.replace(temporary, path)
     except OSError:
-        logger.warning("could not keep a Claude session's totals for its resume", exc_info=True)
+        logger.warning(
+            "could not keep a Claude session's totals for its resume", exc_info=True
+        )
 
 
 def _cost(names: list[str], own: dict[str, int]) -> float | None:
@@ -946,15 +967,26 @@ class ClaudeBackend:
         # the CLI offers every one it has.
         asked_for = [
             *spec.builtins,
-            *(name for worker in spec.workers.values() for name in (worker.builtins or ())),
+            *(
+                name
+                for worker in spec.workers.values()
+                for name in (worker.builtins or ())
+            ),
         ]
         unknown = sorted({name for name in asked_for if name not in KNOWN_BUILTINS})
         if unknown:
-            raise ValueError(f"no host tool of these names to grant: {', '.join(unknown)}")
-        builtins = list(dict.fromkeys(name for name in asked_for if name != DELEGATE_TOOL))
+            raise ValueError(
+                f"no host tool of these names to grant: {', '.join(unknown)}"
+            )
+        builtins = list(
+            dict.fromkeys(name for name in asked_for if name != DELEGATE_TOOL)
+        )
         # Union per server name; each agent is still restricted by its own `tools` allowlist.
         servers: dict[str, ToolServer] = {}
-        for source in (spec.servers, *(worker.servers for worker in spec.workers.values())):
+        for source in (
+            spec.servers,
+            *(worker.servers for worker in spec.workers.values()),
+        ):
             for server_name, server in (source or {}).items():
                 existing = servers.get(server_name)
                 if existing is None:
@@ -963,7 +995,10 @@ class ClaudeBackend:
                 seen = {tool.name for tool in existing.tools}
                 servers[server_name] = dataclasses.replace(
                     existing,
-                    tools=[*existing.tools, *(t for t in server.tools if t.name not in seen)],
+                    tools=[
+                        *existing.tools,
+                        *(t for t in server.tools if t.name not in seen),
+                    ],
                 )
         environment = dict(provider_env(spec.model))
         # A whole skill with its references is one tool result; the default cap refuses it.
@@ -994,7 +1029,9 @@ class ClaudeBackend:
             # Naming the session up front disables Claude Code's background
             # `generate_session_title` calls and their unrecognized-model stderr warnings.
             extra_args["name"] = (
-                (context.session_id or "alk-stage") if context is not None else "alk-stage"
+                (context.session_id or "alk-stage")
+                if context is not None
+                else "alk-stage"
             )
         options = ClaudeAgentOptions(
             tools=builtins,
@@ -1003,9 +1040,7 @@ class ClaudeBackend:
             # callback, and so before the stage's ask, is consulted.
             allowed_tools=[name for name in allowed if name != ASK_TOOL],
             mcp_servers={
-                server_name: _sdk_server(
-                    server, gateway_compatible=gateway_compatible
-                )
+                server_name: _sdk_server(server, gateway_compatible=gateway_compatible)
                 for server_name, server in servers.items()
             },
             agents=(
@@ -1021,7 +1056,9 @@ class ClaudeBackend:
             model=wire_model,
             env=environment,
             extra_args=extra_args,
-            stderr=_filter_non_claude_stderr if "claude" not in wire_model.lower() else None,
+            stderr=_filter_non_claude_stderr
+            if "claude" not in wire_model.lower()
+            else None,
             include_partial_messages=bool(context and context.streaming),
             resume=context.resume_session_id if context is not None else None,
             session_store=context.transcript_store if context is not None else None,
@@ -1048,7 +1085,11 @@ class ClaudeBackend:
         # arguments) can't do for a search that starts above a credential file.
         options.disallowed_tools = [
             # A worker's granted built-ins are the session's too, so none of them is disallowed.
-            *([name for name in UNWANTED if name not in builtins] if spec.gated else []),
+            *(
+                [name for name in UNWANTED if name not in builtins]
+                if spec.gated
+                else []
+            ),
             *internal_read_rules(),
             *secret_read_rules(),
         ]
