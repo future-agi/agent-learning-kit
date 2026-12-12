@@ -3542,3 +3542,8 @@ def test_world_mcp_beside_a_door_it_cant_reach_runs_no_call(door_worlds, tmp_pat
     assert "door is out of reach" in added[1]
     with psycopg.connect(superuser, autocommit=True) as connection:
         assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_mcp_stdio.py" in workflows.read_text(encoding="utf-8")

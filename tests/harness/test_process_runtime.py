@@ -272,16 +272,18 @@ def _fake_user_resolver(
     return resolver
 
 
-def _reap(handle: Any, *, attempts: int = 50, interval: float = 0.05) -> None:
-    """Waits for a real spawned subprocess to exit. `pytest.fail`s loudly on exhaustion rather
-    than falling through to an assertion that would blame the wrong thing — a hung reap here means
-    the child never exited, not that its output was wrong."""
-    for _ in range(attempts):
-        if not handle.is_running():
-            return
-        time.sleep(interval)
-    else:
-        pytest.fail(f"subprocess did not exit within {attempts * interval}s")
+# Only for a child that never exits: `_reap` returns the moment it does.
+_HUNG_CHILD_SECONDS = 60.0
+
+
+def _reap(handle: Any) -> None:
+    """Waits for a real spawned subprocess to exit and for its log thread to drain what it wrote,
+    so `captured_output()` reads all of it. Blocks on the exit itself (`handle.wait`), not on a
+    fixed number of polls: a child that starts slowly on a loaded runner is waited for, however
+    long it takes. `pytest.fail`s loudly only for a child that hangs, rather than falling through
+    to an assertion that would blame its output."""
+    if not handle.wait(_HUNG_CHILD_SECONDS):
+        pytest.fail(f"subprocess did not exit, or its output did not drain, in {_HUNG_CHILD_SECONDS}s")
 
 
 # --- §2b port allocation ------------------------------------------------------------------------

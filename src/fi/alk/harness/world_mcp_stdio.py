@@ -123,16 +123,59 @@ async def _awaited(result: Any) -> Any:
     return await result
 
 
+def _darwin_environment(pid: int) -> list[bytes]:
+    """`pid`'s environment as macOS keeps it (`sysctl` KERN_PROCARGS2, which a process may read of its own user's):
+    argc, the executable's path and its padding, the arguments, then the environment, each entry NUL-ended, the
+    environment ending at an empty entry."""
+    import ctypes
+    import ctypes.util
+
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    libc.sysctl.argtypes = [
+        ctypes.POINTER(ctypes.c_int), ctypes.c_uint, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t,
+    ]
+    ctl_kern, kern_argmax, kern_procargs2 = 1, 8, 49
+
+    def sysctl(names: tuple[int, ...], buffer: Any, size: int) -> int:
+        mib = (ctypes.c_int * len(names))(*names)
+        length = ctypes.c_size_t(size)
+        if libc.sysctl(mib, len(names), buffer, ctypes.byref(length), None, 0) != 0:
+            raise OSError(ctypes.get_errno(), "sysctl refused")
+        return length.value
+
+    most = ctypes.c_int()
+    sysctl((ctl_kern, kern_argmax), ctypes.byref(most), ctypes.sizeof(most))
+    buffer = ctypes.create_string_buffer(most.value)
+    length = sysctl((ctl_kern, kern_procargs2, pid), buffer, most.value)
+    raw = buffer.raw[:length]
+    if len(raw) < 4:
+        return []
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    path_end = raw.find(b"\0", 4)
+    if path_end < 0:
+        return []
+    start = path_end
+    while start < len(raw) and raw[start] == 0:  # the path's padding
+        start += 1
+    entries = raw[start:].split(b"\0")[argc:]
+    return entries[: entries.index(b"")] if b"" in entries else entries
+
+
 def _agent_environment() -> dict[str, str]:
     """The environment of the process that started this one, the agent. An MCP client passes a server it starts
     almost none of it, and the agent's own function needs the settings the agent runs with (its backend's address,
-    its keys). Read from the kernel, so none of it is written anywhere; empty where that can't be read."""
+    its keys). Read from the kernel (`/proc` on Linux, `sysctl` on macOS, where a local run starts the agent), so
+    none of it is written anywhere; empty where that can't be read."""
     try:
-        with open(f"/proc/{os.getppid()}/environ", "rb") as handle:
-            raw = handle.read()
-    except OSError:
+        if sys.platform == "darwin":
+            entries = _darwin_environment(os.getppid())
+        else:
+            with open(f"/proc/{os.getppid()}/environ", "rb") as handle:
+                entries = handle.read().split(b"\0")
+    except (OSError, ValueError):
         return {}
-    pairs = (item.split(b"=", 1) for item in raw.split(b"\0") if b"=" in item)
+    pairs = (item.split(b"=", 1) for item in entries if b"=" in item)
     return {name.decode("utf-8", "replace"): value.decode("utf-8", "replace") for name, value in pairs}
 
 

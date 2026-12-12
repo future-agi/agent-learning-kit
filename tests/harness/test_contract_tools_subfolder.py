@@ -2376,12 +2376,20 @@ def test_an_instrumentation_part_that_raises_twice_is_read_by_the_save_itself(tm
     from fi.alk.harness.save_checker import SessionChecksFailed
 
     (repo / "agents" / "a" / "agent.py").write_text("import traceai_openai\n")
-    _session(repo, instrumentation={"first": 2, "how": "raise"})
+    # The child asks the session as soon as it is up, before any call: the first failure is held
+    # until the first call waits on the checker, so it is that call's to report. Left to timing,
+    # it can land before the call begins, and the call then asks again and finds it cut.
+    _session(repo, instrumentation={"first": 2, "how": "raise", "after": ".instrumentation-go"})
     destination, submit, checker = _child_server(tmp_path, repo)
 
     async def calls():
+        first = asyncio.ensure_future(submit(_plain("first")))
+        while not checker._watchers:
+            assert not first.done(), first
+            await asyncio.sleep(0.005)
+        (repo / ".instrumentation-go").write_text("")
         with pytest.raises(SessionChecksFailed):
-            await submit(_plain("first"))
+            await first
         return await submit(_plain("second"))
 
     answer = asyncio.run(calls())
