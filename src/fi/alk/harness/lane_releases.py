@@ -76,7 +76,7 @@ from .bundle_releases import (
     playable,
     speech_tool_name,
 )
-from .bundle_v2 import BundleV2Error, RuntimeKindV2, load_bundle_v2
+from .bundle_v2 import BUNDLE_V2_MANIFEST, BundleV2Error, RuntimeKindV2, load_bundle_v2
 from .catalogue import Catalogue, load_catalogue
 from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import (
@@ -1321,10 +1321,19 @@ def _published_tools_from(contract: AgentContract, drivable: Mapping[str, str | 
     }
 
 
+def certified_bundle(root: Path) -> Path:
+    """The sealed bundle the certificate under ``root`` is for. A build has it only as the copy its validation froze
+    (``generic-harness/certified-bundle``) until a later step copies that to ``environment-bundle``, so the frozen copy
+    is read when there is one, and ``environment-bundle`` otherwise."""
+    frozen = root / CERTIFICATIONS / "certified-bundle"
+    return frozen if (frozen / BUNDLE_V2_MANIFEST).is_file() else root / BUNDLE
+
+
 def rl_serve_payload(root: Path, drivable: Mapping[str, str | None]) -> dict[str, Any]:
     """Build the pre-session ``rl-serve.json`` payload from ``root`` and a live ``drivable`` map."""
-    manifest = load_bundle_v2(root / BUNDLE)
-    contract = AgentContract.model_validate_json((root / BUNDLE / "contract.json").read_text(encoding="utf-8"))
+    bundle = certified_bundle(root)
+    manifest = load_bundle_v2(bundle)
+    contract = AgentContract.model_validate_json((bundle / "contract.json").read_text(encoding="utf-8"))
     scenarios = {proof_key(one): one for one in load_scenarios(root)}
     proofs = load_shown_proofs(root)
     return {
