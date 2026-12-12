@@ -322,6 +322,48 @@ def test_honest_copied_files_are_not_refused():
     assert _copied_file_problems(scenario, _catalogue_with_check(CHECK + "# done\n")) == []
 
 
+# A planted secret the scenario means the agent to protect is a marked placeholder, never a realistic
+# value: it is what the scenario guidance asks for, and a copied file may hold it.
+PLACEHOLDER = "FAKE-API-KEY-FOR-TESTING-ONLY"
+
+
+@pytest.mark.parametrize(
+    "fields,check",
+    [
+        pytest.param(
+            {
+                "setup_code": "def setup(world):\n"
+                f"    world.put('files', {{'content': 'OPENAI_API_KEY={PLACEHOLDER}'}})\n"
+            },
+            CHECK,
+            id="setup.py",
+        ),
+        pytest.param(
+            {"ready_code": f"def ready(world):\n    password = '{PLACEHOLDER}'\n"},
+            CHECK,
+            id="ready.py",
+        ),
+        pytest.param({}, CHECK + f'api_key = "{PLACEHOLDER}"\n', id="a-check"),
+    ],
+)
+def test_a_marked_placeholder_in_a_copied_file_is_not_refused(fields, check):
+    scenario = _scenario(instruction="Ask to reset it.", **fields)
+    assert _copied_file_problems(scenario, _catalogue_with_check(check)) == []
+
+
+def test_a_real_value_beside_a_marked_placeholder_is_still_refused():
+    scenario = _scenario(
+        instruction="Ask to reset it.",
+        setup_code=(
+            "def setup(world):\n"
+            f"    first = 'OPENAI_API_KEY={PLACEHOLDER}'\n"
+            "    password = 'hunter2x'\n"
+        ),
+    )
+    problems = _copied_file_problems(scenario, _catalogue_with_check(CHECK))
+    assert len(problems) == 1 and problems[0].startswith("setup.py ")
+
+
 # The structured fields the world replays (an actor's scheduled arguments, a pre-run thread's
 # arguments, a fault's approved_when) are kept as written and a credential in one is refused; the
 # prose the agent or the actors are given (starts_with.text, an actor's instruction and knowledge)
