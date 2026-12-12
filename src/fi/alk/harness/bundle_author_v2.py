@@ -106,6 +106,7 @@ from .generated_runtime import (
     _minor_in_specifier,
     _python_install,
     _uv_environment_filter,
+    filter_declared_python_extras,
     framework_instrumentation_command,
     uv_run_project,
     _python_language_version,
@@ -117,6 +118,7 @@ from .generated_runtime import (
     supplemental_requirements_command,
     validate_local_install_extras,
 )
+from .input_requests import InputPolicy, active_input_policy, use_input_policy
 from .credentials import assess_configuration, discover_credentials
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
@@ -1669,6 +1671,8 @@ def _plan_python(
     requirements_files: list[str] | None = None,
     context_excludes: tuple[str, ...] = (),
     run_folder: Path | None = None,
+    python_version_override: str | None = None,
+    python_extras_override: Sequence[str] | None = None,
 ) -> SourceProcess:
     excluded_names = {Path(p).name for p in context_excludes}
     if (
@@ -1730,17 +1734,30 @@ def _plan_python(
         depends_on=depends_on,
     )
     try:
-        if version:
-            python = _python_language_version(root, version, interpreter_selector=True)
+        if version or python_version_override:
+            python = _python_language_version(
+                root,
+                version,
+                interpreter_selector=True,
+                override=python_version_override,
+            )
             if not any(marker in python for marker in "<>=!~,*"):
                 python = f"python{python}"
         else:
             python = _docker_python(root)
+        effective_extras = list(extras or [])
+        if python_extras_override:
+            allowed_overrides = filter_declared_python_extras(
+                root,
+                tuple(python_extras_override),
+                context_excludes=workspace_excludes,
+            )
+            effective_extras = list(dict.fromkeys([*effective_extras, *allowed_overrides]))
         validate_local_install_extras(
-            component, install, extras or [], context_excludes=context_excludes
+            component, install, effective_extras, context_excludes=context_excludes
         )
         selection = select_python_extras(
-            root, extras or [], context_excludes=workspace_excludes
+            root, effective_extras, context_excludes=workspace_excludes
         )
         requirements = select_python_requirements(
             component, requirements_files or [], context_excludes=context_excludes
@@ -1791,7 +1808,7 @@ def _plan_python(
             ]
             opt_deps = proj.get("optional-dependencies") or {}
             if isinstance(opt_deps, dict):
-                selected_groups = set(extras or [])
+                selected_groups = set(effective_extras)
                 for grp, items in opt_deps.items():
                     if grp in selected_groups and isinstance(items, list):
                         dep_entries.extend(str(d) for d in items if isinstance(d, str))
@@ -3011,12 +3028,18 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         if path.is_symlink() or not path.resolve().is_relative_to(source):
             raise BundleAuthorError("runtime_node_manifest_unsafe")
 
+    node_lockfile = kwargs.get("node_lockfile")
+    ignore_npm_lockfile = (
+        lock_manager == "npm"
+        and lock_path is not None
+        and node_lockfile == "ignore_and_resolve"
+    )
     run_command = _node_run_command(
         command,
         lock_manager,
         member_manifest,
         yarn_berry=yarn_berry,
-        unlocked=lock_name is None and not pinned,
+        unlocked=(lock_name is None or ignore_npm_lockfile) and not pinned,
     )
     if run_command[:1] == ["node"]:
         _node_startup_files(member, run_command)
@@ -3031,7 +3054,7 @@ def _plan_node_process(source: Path, **kwargs: Any) -> SourceProcess:
         ]
 
     if lock_manager == "npm":
-        if lock_path is not None:
+        if lock_path is not None and not ignore_npm_lockfile:
             install_cmd = list(_NPM_INSTALL if pinned else _NPM_INSTALL_UNPINNED)
         else:
             install_cmd = list(
@@ -3098,12 +3121,18 @@ def _plan_source_process(
     root = kwargs["root"]
     command = kwargs.get("run_override") or []
     if _is_node(language, command):
-        return _plan_node_process(source, **kwargs)
+        node_kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in {"python_version_override", "python_extras_override"}
+        }
+        return _plan_node_process(source, **node_kwargs)
     is_bun = language.lower() == "bun" or (
         not language and command and command[0] == "bun"
     )
     if not is_bun:
-        return _plan_python(source, **kwargs)
+        python_kwargs = {k: v for k, v in kwargs.items() if k != "node_lockfile"}
+        return _plan_python(source, **python_kwargs)
     if not command or command[0] != "bun":
         raise BundleAuthorError("runtime_bun_command_required: expected bun argv")
     if (
@@ -3505,7 +3534,9 @@ _MODULE_LEVEL_CALLBACK = re.compile(
 )
 
 
-def _discover_callback_entrypoint(root: Path) -> str | None:
+def _discover_callback_entrypoint(
+    root: Path, *, input_policy: InputPolicy | None = None
+) -> str | None:
     """Return the repository's unique module-level ``agent_callback``, if present.
 
     Callback support is a source property, not an LLM-authored contract property.  Contract
@@ -3548,6 +3579,10 @@ def _discover_callback_entrypoint(root: Path) -> str | None:
     if not candidates:
         return None
     if len(candidates) != 1:
+        policy = active_input_policy(input_policy)
+        chosen = policy.entrypoint_choice() if policy is not None else None
+        if chosen and chosen in candidates:
+            return chosen
         raise BundleAuthorError(
             "callback_entrypoint_ambiguous: " + ", ".join(candidates),
             reason=FailureReason(
@@ -3559,9 +3594,11 @@ def _discover_callback_entrypoint(root: Path) -> str | None:
     return candidates[0]
 
 
-def _callback_entrypoint(root: Path) -> str:
+def _callback_entrypoint(
+    root: Path, *, input_policy: InputPolicy | None = None
+) -> str:
     """Find the callback promised by an explicitly callable runtime contract."""
-    candidate = _discover_callback_entrypoint(root)
+    candidate = _discover_callback_entrypoint(root, input_policy=input_policy)
     if candidate is None:
         raise BundleAuthorError(
             "callback_entrypoint_missing: callable runtime requires one module-level "
@@ -5814,6 +5851,7 @@ def resolve_environment_plan(
 ) -> EnvironmentPlanV2:
     """Resolve packaging once.  Authoring and provisioning consume this same immutable plan. ``dependencies`` are the
     contract's own, read beside ``runtime_dependencies`` for a service the agent's tools call."""
+    input_policy = InputPolicy.from_job(job)
     root = Path(source).resolve()
     if not root.is_dir():
         raise BundleAuthorError(f"source_unavailable: {root}")
@@ -6348,6 +6386,21 @@ def resolve_environment_plan(
                 if service_name == control_name
                 else (),
                 run_override=service_command,
+                python_version_override=(
+                    input_policy.python_version_override()
+                    if service_name == control_name
+                    else None
+                ),
+                python_extras_override=(
+                    input_policy.python_extras_override()
+                    if service_name == control_name
+                    else None
+                ),
+                node_lockfile=(
+                    input_policy.node_lockfile_override()
+                    if service_name == control_name
+                    else None
+                ),
             )
             if (
                 port
@@ -6478,7 +6531,7 @@ def resolve_environment_plan(
             or js_runtime == "node"
             or (contract_is_callback and contract_interface_entrypoint)
             or (runtime_model.execution == "native" and runtime_command)
-            else _discover_callback_entrypoint(run_folder)
+            else _discover_callback_entrypoint(run_folder, input_policy=input_policy)
         )
         graph_entrypoint = (
             _langgraph_entrypoint(run_folder)
@@ -6620,7 +6673,7 @@ def resolve_environment_plan(
             (
                 contract_interface_entrypoint
                 or discovered_callback
-                or _callback_entrypoint(run_folder)
+                or _callback_entrypoint(run_folder, input_policy=input_policy)
             )
             if is_callback
             else None
@@ -6697,6 +6750,9 @@ def resolve_environment_plan(
                 )
             ),
             run_folder=run_folder if subfolder and not js_runtime else None,
+            python_version_override=input_policy.python_version_override(),
+            python_extras_override=input_policy.python_extras_override(),
+            node_lockfile=input_policy.node_lockfile_override(),
         )
         if is_graph:
             python_command = process.run_command
@@ -8029,6 +8085,26 @@ def author_bundle_v2(
     include_scenarios: bool = True,
     reviewed_scenarios_only: bool = False,
 ) -> EnvironmentBundleV2:
+    with use_input_policy(InputPolicy.from_job(job)):
+        return _author_bundle_v2_impl(
+            source=source,
+            job=job,
+            authoring=authoring,
+            output=output,
+            include_scenarios=include_scenarios,
+            reviewed_scenarios_only=reviewed_scenarios_only,
+        )
+
+
+def _author_bundle_v2_impl(
+    *,
+    source: str | Path,
+    job: HarnessJob,
+    authoring: str | Path,
+    output: str | Path,
+    include_scenarios: bool = True,
+    reviewed_scenarios_only: bool = False,
+) -> EnvironmentBundleV2:
     source_root = Path(source).resolve()
     authoring_root = Path(authoring).resolve()
     output_root = Path(output).resolve()
@@ -8113,7 +8189,10 @@ def author_bundle_v2(
                 contract_interface_kind = "http"
         elif (
             contract_modality == "chat"
-            and _discover_callback_entrypoint(run_folder) is not None
+            and _discover_callback_entrypoint(
+                run_folder, input_policy=InputPolicy.from_job(job)
+            )
+            is not None
         ):
             # The callback is a deterministic source property.  Do not let a stochastic
             # authoring omission make the compiled adapter unreachable at call time: the
@@ -8187,7 +8266,10 @@ def author_bundle_v2(
             contract_modality == "chat"
             and contract_interface_kind == "callable"
             and runtime.get("command")
-            and _discover_callback_entrypoint(run_folder) is None
+            and _discover_callback_entrypoint(
+                run_folder, input_policy=InputPolicy.from_job(job)
+            )
+            is None
         ):
             raise BundleAuthorError(
                 "generated_runtime_entrypoint_ambiguous: callable interface requires a "

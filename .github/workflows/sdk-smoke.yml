@@ -728,6 +728,11 @@ jobs:
               tests/harness/test_failure_cause_file.py \
               tests/harness/test_failure_reasons.py \
               tests/harness/test_failure_reasons_contract.py \
+              tests/harness/test_build_overrides.py \
+              tests/harness/test_hosted_authoring_exit76.py \
+              tests/harness/test_input_requests.py \
+              tests/harness/test_repair_controller_ask.py \
+              tests/harness/test_validate_and_repair_ask.py \
               tests/test_pydantic_floor.py
             echo "::endgroup::"
           done
