@@ -1584,8 +1584,8 @@ def _without_cut_cue(fragment: str) -> str:
     pieces: list[str] = []
     last = 0
     for match in _UNCLOSED_CUE.finditer(fragment):
-        if fragment[match.end() : match.end() + 1] == ">":
-            continue  # a complete cue, removed later with the others
+        if re.match(r"[^<]*>", fragment[match.end() :]):
+            continue  # a complete cue (its ">" comes before the next "<"), removed later with the others
         pieces.append(fragment[last : match.start()])
         last = match.end()
     fragment = "".join(pieces) + fragment[last:]
