@@ -23,12 +23,14 @@ from .contract import AgentContract, runtime_owns_tools
 from .runtime_selection import charged_path
 from .source_tool_evidence import (
     adk_agent_tool_names,
+    contract_search_bases,
     module_defines_top_level_function,
     script_module_defines,
 )
 from .world_door import READ_METHODS
 
 if TYPE_CHECKING:
+    from .failure_reasons import ToolBinding
     from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
@@ -259,36 +261,7 @@ def javascript_runtime(contract: AgentContract) -> bool:
 
 
 def _script_search_bases(contract: AgentContract, source: Path) -> list[Path]:
-    root = source.resolve()
-    start = root
-    runtime = contract.runtime
-    if runtime is not None and runtime.workdir.strip():
-        workdir = runtime.workdir.strip().strip("/")
-        subfolder = (runtime.source_subfolder or "").strip().strip("/")
-        if subfolder and (workdir == subfolder or workdir.startswith(subfolder + "/")):
-            rel = workdir[len(subfolder) :].lstrip("/")
-        else:
-            rel = workdir
-        if rel and "\\" not in rel and ".." not in Path(rel).parts:
-            candidate_raw = root / rel
-            try:
-                candidate = candidate_raw.resolve()
-                if candidate.is_relative_to(root) and candidate.is_dir():
-                    start = candidate
-            except OSError:
-                pass
-    bases: list[Path] = []
-    seen: set[Path] = set()
-    cur = start
-    while True:
-        for folder in (cur, cur / "src"):
-            if folder not in seen:
-                seen.add(folder)
-                bases.append(folder)
-        if cur == root or not cur.is_relative_to(root):
-            break
-        cur = cur.parent
-    return bases
+    return contract_search_bases(contract, source)
 
 
 def _script_defined_in_source(
@@ -303,7 +276,22 @@ def _script_defined_in_source(
     )
 
 
-def _js_runtime_only_certification(tool_name: str, entry: Any) -> ToolCertification:
+def _js_runtime_only_certification(
+    tool_name: str, entry: Any, *, binding: ToolBinding | None = None
+) -> ToolCertification:
+    from .failure_reasons import Binding
+
+    if binding is not None and binding.code is Binding.FACTORY_CREATED:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            f"created inside {entry.callable}() each conversation, so no harness tracer "
+            "binds it and its calls are observed only in the agent's responses"
+        )
+    else:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            "no harness tracer binds it, so its calls are observed only in the agent's responses"
+        )
     return ToolCertification(
         tool=tool_name,
         entrypoint_mode=entry.mode or "unreachable",
@@ -311,10 +299,7 @@ def _js_runtime_only_certification(tool_name: str, entry: Any) -> ToolCertificat
         availability=ToolAvailability.RUNTIME_ONLY,
         schema_validated=True,
         implementation_validated=False,
-        reason=(
-            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
-            "no harness tracer binds it, so its calls are observed only in the agent's responses"
-        ),
+        reason=reason,
     )
 
 
@@ -448,6 +433,7 @@ def certify_tool_inventory(
 
     results: list[ToolCertification] = []
     is_js = javascript_runtime(contract)
+    js_bindings: dict[str, Any] | None = None
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
         if external_provider and not _http_seam(matches):
@@ -569,7 +555,15 @@ def certify_tool_inventory(
             if not reachable and is_js and source is not None and _script_defined_in_source(
                 contract, tool.name, entry, source
             ):
-                results.append(_js_runtime_only_certification(tool.name, entry))
+                if js_bindings is None:
+                    from .tool_binding import tool_bindings
+
+                    js_bindings = tool_bindings(contract, source)
+                results.append(
+                    _js_runtime_only_certification(
+                        tool.name, entry, binding=js_bindings.get(tool.name)
+                    )
+                )
             else:
                 results.append(
                     ToolCertification(
@@ -608,7 +602,15 @@ def certify_tool_inventory(
             and entry.mode in {"", "unreachable"}
             and _script_defined_in_source(contract, tool.name, entry, source)
         ):
-            results.append(_js_runtime_only_certification(tool.name, entry))
+            if js_bindings is None:
+                from .tool_binding import tool_bindings
+
+                js_bindings = tool_bindings(contract, source)
+            results.append(
+                _js_runtime_only_certification(
+                    tool.name, entry, binding=js_bindings.get(tool.name)
+                )
+            )
         elif source is not None and not is_js and _watched_in_source(entry, source):
             # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
             # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
