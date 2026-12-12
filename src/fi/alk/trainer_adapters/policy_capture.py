@@ -276,11 +276,6 @@ class PolicyCaptureProxy:
         return self._inbound_api_key
 
     @property
-    def auth_token(self) -> str:
-        """The same bearer token as ``inbound_api_key``; pass it as ``policy_api_key`` to ``start_run``."""
-        return self._inbound_api_key
-
-    @property
     def public_url(self) -> str | None:
         """Public ``https://`` tunnel URL for ``POST /runs``, if configured."""
         return self._public_url
@@ -949,6 +944,7 @@ def make_path_b_rollout_func(
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> PathBRolloutFunc:
     """Build a TRL-compatible ``rollout_func(prompts, trainer)`` for Path B hosted-agent runs.
 
@@ -962,6 +958,7 @@ def make_path_b_rollout_func(
     """
     if url_mode not in ("path", "header"):
         raise ValueError("url_mode must be 'path' or 'header'")
+    sdk._check_wait_interval(poll_interval, sleep_fn)
     raw_policy_url = (
         policy_base_url
         if policy_base_url is not None
@@ -1097,7 +1094,7 @@ def make_path_b_rollout_func(
                 what=f"Path B run {run_id}",
                 poll_interval=poll_interval,
                 timeout=timeout,
-                sleep=time.sleep,
+                sleep=sleep_fn or time.sleep,
             )
             join_trials = (
                 1

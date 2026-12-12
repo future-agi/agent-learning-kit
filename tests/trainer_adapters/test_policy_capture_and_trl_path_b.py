@@ -465,6 +465,7 @@ def test_path_b_rollout_func_polls_and_joins_with_proxy(
             proxy,
             url_mode="path",
             poll_interval=0.0,
+            sleep_fn=lambda _s: None,
             start_run_fn=fake_start_run,
             run_episodes_fn=fake_run_episodes,
         )
@@ -543,6 +544,7 @@ def test_path_b_rollout_func_with_sdk_transport(mock_vllm: _MockVLLMServer) -> N
             proxy,
             url_mode="header",
             poll_interval=0.0,
+            sleep_fn=lambda _s: None,
             base_url="https://rl.example/simulate/api/rl/v1",
             api_key="k",
             secret_key="s",
@@ -748,6 +750,7 @@ def test_path_b_rollout_func_uses_trainer_num_generations_and_repeated_prompts(
             "retail@retail_base",
             proxy,
             poll_interval=0.0,
+            sleep_fn=lambda _s: None,
             start_run_fn=fake_start_run,
             run_episodes_fn=fake_run_episodes,
         )
@@ -826,6 +829,7 @@ def test_make_path_b_rollout_func_forwards_sdk_options_without_typeerror(
             "retail@retail_base",
             proxy=proxy,
             poll_interval=0.0,
+            sleep_fn=lambda _s: None,
             sdk_options={
                 "idempotency_key": "idem-path-b-1",
                 "base_url": "https://rl.example/simulate/api/rl/v1",
@@ -907,6 +911,7 @@ def test_path_b_unscored_and_missing_episodes_emit_pad_id_not_empty() -> None:
         policy_base_url="https://tunnel.example",
         policy_api_key="k",
         poll_interval=0.0,
+        sleep_fn=lambda _s: None,
         start_run_fn=lambda *_a, **_kw: {"run_id": "run-pad-1"},
         run_episodes_fn=lambda _run_id: {
             "run_id": "run-pad-1",
@@ -956,6 +961,7 @@ def test_path_b_rollout_func_records_run_ids_and_last_run_id() -> None:
         policy_base_url="https://tunnel.example",
         policy_api_key="k",
         poll_interval=0.0,
+        sleep_fn=lambda _s: None,
         start_run_fn=lambda *_a, **_kw: {"run_id": next(started)},
         run_episodes_fn=lambda run_id: {
             "run_id": run_id,

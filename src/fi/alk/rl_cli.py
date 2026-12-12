@@ -15,6 +15,8 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
+import requests
+
 from . import trainer
 
 _POLICY_KEY_ENV = "FI_POLICY_API_KEY"
@@ -80,6 +82,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--training-run", default=None)
     p.add_argument("--round", type=int, default=None)
     p.add_argument("--checkpoint", default=None)
+    p.add_argument("--release-digest", default=None, help="Pin the environment version you trained on.")
     p.add_argument("--idempotency-key", default=None)
 
     p = sub.add_parser("cancel", parents=[common], help="Stop a hosted run.")
@@ -182,6 +185,7 @@ def _dispatch(args: argparse.Namespace, sdk: dict[str, Any]) -> Any:
             training_run=args.training_run,
             round=args.round,
             checkpoint=args.checkpoint,
+            release_digest=args.release_digest,
             idempotency_key=args.idempotency_key,
             **sdk,
         )
@@ -228,7 +232,7 @@ def main(argv: Sequence[str] | None = None, *, transport: Any = None) -> int:
         sdk["transport"] = transport
     try:
         answer = _dispatch(args, sdk)
-    except (trainer.TrainerError, ValueError, TimeoutError, RuntimeError) as exc:
+    except (trainer.TrainerError, ValueError, TimeoutError, RuntimeError, requests.RequestException) as exc:
         print(f"alk rl: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(answer, indent=2, sort_keys=True, default=str))
