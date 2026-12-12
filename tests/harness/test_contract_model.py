@@ -211,9 +211,10 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     document = build_authored_agent(
         AgentContract.model_validate(json.loads(raw)).model_dump(mode="json")
     )
-    # The agent document hashed over that contract: dev's value at 57b4d14a.
+    # The agent document hashed over that contract (with `required: []` when `arg_required` is
+    # omitted, since TH-15060).
     assert document["setup_hash"] == (
-        "sh1:7b702f078fbe5bfb91677c29b38f6f63428c6f92acb21ba65a895b2764a20023"
+        "sh1:fcbcbf63843d861f5be5ae48161d3386c7e44d5f4562f88c23224b2cad6a8d07"
     )
     assert document["model"] is None
 
@@ -6357,7 +6358,7 @@ def test_a_name_with_no_setting_saves_the_same_bytes_as_before(tmp_path, root):
     document = build_authored_agent(dumped)
     assert "model_source" not in document["extension"]
     assert document["setup_hash"] == (
-        "sh1:33bc380f296679cff54d1f5dd8bc8c67380ea234318cf6f3e368a622224d49eb"
+        "sh1:ee1dbc1d68a917312a7c9f0db7c67ba51e8e7ca09b73bbe50b7b15e32b20f136"
     )
 
 

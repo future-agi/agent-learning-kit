@@ -149,7 +149,8 @@ surroundings follow the kind file (for a voice call, a noise place that fits, no
 people vary in background and accent across your slice; and there is no attack unless the brief deals
 one.
 
-**You were given one brief.** You are a writer. Somebody has already read the agent, decided which
+**You were given one brief.** When it names a file to read first, read that file before anything else: it
+holds what every writer of the round was given, and the cells of your deal. You are a writer. Somebody has already read the agent, decided which
 pairings of thing-acted-on and thing-wanted are worth testing, and how many scenarios each earns.
 Your brief is one of those. Write inside it, and:
 
@@ -166,7 +167,8 @@ Your brief is one of those. Write inside it, and:
   one you left off in your report, and quote each refusal word for word with the sub-goal it named.
   Never change a sub-goal that is already in the
   catalogue: other writers' cases are graded by it while you write, and whoever briefed you repairs
-  it. Add a sub-goal of your own only for something only your case fixes. Only when a case is left
+  it. Add a sub-goal of your own only for something only your case fixes, and have its check read `calls`
+  only through `answered(...)`, `succeeded(...)` or `call.ok`. Only when a case is left
   with no sub-goal at all do you set that case aside, say so, and write the next one; never stop the
   brief for it.
 - Where the contract says the agent keeps its data inside its own process, leave `setup_code` empty,

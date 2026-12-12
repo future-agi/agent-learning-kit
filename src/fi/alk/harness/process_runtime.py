@@ -70,7 +70,15 @@ from .bundle_v2 import (
     SourceProcess,
     StoreEntry,
 )
-from .diagnostics import DiagnosticLocation, HarnessDiagnostic
+from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_npm_lockfile,
+    classify_python_version,
+    find_pyproject_line,
+    is_portable_relative_path,
+)
 from .world_roles import (
     DECLARED_ROLES_MARKER,
     DOOR_ROLE_GROUP,
@@ -149,6 +157,7 @@ from .job import HarnessStage
 from .mcp_servers import READER_ROLE
 from .mcp_stdio_plan import (
     STDIO_PLAN_ENV,
+    STDIO_ROOT_ENV,
     STDIO_VALIDATION_ENV,
     WORLD_MCP_URL_ENV,
     rewrite_config,
@@ -221,6 +230,7 @@ class ProcessRuntimeError(RuntimeError):
         domain: FailureDomain | None = None,
         diagnostics: tuple[HarnessDiagnostic, ...] = (),
         cause: FailureCause | None = None,
+        reason: FailureReason | None = None,
     ) -> None:
         self.stage = stage
         self.code = code
@@ -228,6 +238,7 @@ class ProcessRuntimeError(RuntimeError):
         self.domain = domain
         self.diagnostics = diagnostics
         self.cause = cause
+        self.reason = reason
         located = f" ({process})" if process else ""
         super().__init__(f"{stage}/{code}{located}: {message}")
 
@@ -1846,10 +1857,15 @@ def _rewrite_stdio_servers(
     resolved_user: Any,
     chown: Any,
     validation: bool = False,
-) -> None:
+    door_url: str = "",
+) -> bool:
     """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
-    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
-    can't be rewritten the agent is not started either, since it would start them."""
+    (`world_mcp_stdio.py`), with this world's endpoint. The servers the plan names are never started (one it does
+    not name is left as written); when the file can't be rewritten the agent is not started either, since it would
+    start them. A tool the plan says a function
+    of the agent's own serves is given to the stand-in with the agent's folder and the door's address (`door_url`).
+    Returns False only when the agent's own functions serve every tool there is, so nothing waits on the world's
+    endpoint and validation without one stubs nothing."""
 
     def refuse(
         why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE
@@ -1868,9 +1884,11 @@ def _rewrite_stdio_servers(
         config = Path(str(plan["config"]))
         servers = dict(plan["servers"])
         passthrough = list(plan.get("passthrough") or ())
+        local = dict(plan.get("local") or {})
     except (ValueError, KeyError, TypeError) as exc:
         raise refuse(f"the plan is not readable ({exc})") from exc
-    if not world_url and not validation:
+    needs_world = bool(passthrough) or any(servers.values())
+    if needs_world and not world_url and not validation:
         raise refuse("the world's endpoint has no address")
     if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
         raise refuse(f"{config} is outside this world's copy")
@@ -1879,6 +1897,8 @@ def _rewrite_stdio_servers(
         raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
     stand_in = world_dir / STDIO_STAND_IN
     interpreter = shutil.which("python3", path=search_path) or sys.executable
+    # The agent's own interpreter, where its build made one: a tool its function serves needs its packages.
+    own_interpreter = runtime_dir / ".venv" / "bin" / "python"
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         rewritten = rewrite_config(
@@ -1889,6 +1909,9 @@ def _rewrite_stdio_servers(
             world_url=world_url,
             validation=validation and not world_url,
             passthrough=passthrough,
+            local=local,
+            local_environment={STDIO_ROOT_ENV: str(target.parent), "ALK_WORLD_DOOR_URL": door_url},
+            local_interpreter=str(own_interpreter) if own_interpreter.is_file() else "",
         )
         if validation and not world_url:
             logger.info(
@@ -1914,6 +1937,7 @@ def _rewrite_stdio_servers(
             chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
     except OSError as exc:
         raise refuse(str(exc)) from exc
+    return needs_world or not local
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -2053,6 +2077,197 @@ def _build_step_evidence(
     return evidence
 
 
+def _classify_build_step_failure(
+    build_dir: Path, working_directory: str, build_log: str
+) -> FailureReason | None:
+    """Classify deterministic source build failures from build output and project metadata."""
+    npm_reason = classify_npm_lockfile(build_log)
+    if npm_reason is not None:
+        return npm_reason
+
+    pyproject_path = build_dir / "pyproject.toml"
+    requires_python: str | None = None
+    pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
+    if pyproject_path.is_file():
+        try:
+            import tomllib
+
+            doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        project_table = doc.get("project") if isinstance(doc, dict) else None
+        if isinstance(project_table, dict):
+            raw_requires = project_table.get("requires-python")
+            if isinstance(raw_requires, str) and raw_requires.strip():
+                requires_python = raw_requires.strip()
+        rel_dir = working_directory.strip().strip("/")
+        rel_pyproject = (
+            "pyproject.toml"
+            if rel_dir in ("", ".")
+            else f"{rel_dir}/pyproject.toml"
+        )
+        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        if is_portable_relative_path(rel_pyproject) and line_no is not None:
+            pyproject_evidence = (
+                DiagnosticLocation(source_path=rel_pyproject, line=line_no),
+            )
+
+    py_reason = classify_python_version(
+        requires_python,
+        build_log=build_log,
+        evidence=pyproject_evidence,
+    )
+    if py_reason is not None:
+        return py_reason
+    if requires_python:
+        return classify_python_version(build_log=build_log, evidence=pyproject_evidence)
+    return None
+
+
+def _run_ladder_tier(
+    tier: Any,
+    *,
+    process_name: str,
+    build_dir: Path,
+    build_root: Path,
+    env: dict[str, str],
+    run: Callable[..., subprocess.CompletedProcess],
+    build_step_timeout_seconds: float,
+    build_step_network_retries: int,
+    sleep: Callable[[float], None],
+    spawn_uid: int | None,
+    spawn_gid: int | None,
+    secret_values: dict[str, str] | None,
+    retain_process_log: Callable[[Path], None] | None,
+    remaining_budget: Callable[[], float] | None = None,
+) -> bool | None:
+    """Execute one validated install ladder tier.
+
+    Returns ``True`` when every command in ``tier`` succeeds, ``False`` on a non-zero
+    exit / missing binary so the next tier can be tried, or ``None`` on a timeout or
+    exhausted budget so no further tiers run.
+    """
+
+    def _effective_timeout() -> float | None:
+        if remaining_budget is None:
+            return build_step_timeout_seconds
+        rem = remaining_budget()
+        if rem <= 0:
+            return None
+        return min(build_step_timeout_seconds, rem)
+
+    for rel_dir in tier.reset:
+        target = build_dir / rel_dir
+        _ensure_within(target, build_dir, process_name=process_name, stage="build")
+        step_timeout = _effective_timeout()
+        if step_timeout is None:
+            return None
+        reset_cmd = ["rm", "-rf", "--one-file-system", rel_dir]
+        try:
+            reset_result = run(
+                reset_cmd,
+                cwd=build_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=step_timeout,
+                user=spawn_uid,
+                group=spawn_gid,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _build_step_evidence(
+                exc.stdout,
+                exc.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return None
+        except FileNotFoundError:
+            return False
+        if reset_result.returncode != 0:
+            _build_step_evidence(
+                reset_result.stdout,
+                reset_result.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return False
+
+    for tier_cmd_tuple in tier.commands:
+        tier_cmd = list(tier_cmd_tuple)
+        tier_result: subprocess.CompletedProcess | None = None
+        for network_attempt in range(max(0, build_step_network_retries) + 1):
+            step_timeout = _effective_timeout()
+            if step_timeout is None:
+                return None
+            try:
+                tier_result = run(
+                    tier_cmd,
+                    cwd=build_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=step_timeout,
+                    user=spawn_uid,
+                    group=spawn_gid,
+                )
+            except subprocess.TimeoutExpired as exc:
+                _build_step_evidence(
+                    exc.stdout,
+                    exc.stderr,
+                    step=tier_cmd,
+                    process=process_name,
+                    attempt=network_attempt,
+                    directory=build_root.parent,
+                    secret_values=secret_values,
+                    retain_log=retain_process_log,
+                )
+                return None
+            except FileNotFoundError:
+                return False
+            if tier_result.returncode == 0:
+                break
+            _build_step_evidence(
+                tier_result.stdout,
+                tier_result.stderr,
+                step=tier_cmd,
+                process=process_name,
+                attempt=network_attempt,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            if network_attempt < max(
+                0, build_step_network_retries
+            ) and _is_transient_build_network_failure(tier_result):
+                delay = min(8.0, 2.0**network_attempt)
+                if remaining_budget is not None and remaining_budget() <= delay:
+                    return None
+                logger.warning(
+                    "transient package-network failure building %s (ladder %s); retrying %r in %.1fs (%d/%d)",
+                    process_name,
+                    tier.id,
+                    tier_cmd,
+                    delay,
+                    network_attempt + 1,
+                    build_step_network_retries,
+                )
+                sleep(delay)
+                continue
+            break
+        if tier_result is None or tier_result.returncode != 0:
+            return False
+    return True
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2068,6 +2283,7 @@ def build_process_tree(
     sleep: Callable[[float], None] = time.sleep,
     secret_values: dict[str, str] | None = None,
     retain_process_log: Callable[[Path], None] | None = None,
+    ladder: Any = None,
 ) -> Path:
     """§2b: copy `source_root/<working_directory>` to `build_root/<name>/`, chowned to the
     process's `user` (F1), then argv-exec each `build_commands` step there under that same user —
@@ -2159,6 +2375,11 @@ def build_process_tree(
             "build_failed",
             "could not prepare build caches",
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
+            reason=FailureReason(
+                code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
         ) from exc
     if resolved_user is not None:
         user_files.own_tree(
@@ -2278,13 +2499,92 @@ def build_process_tree(
                 process=process.name,
                 domain=FailureDomain.ENVIRONMENT,
             )
+        if result.returncode == 0:
+            if ladder is not None and hasattr(ladder, "silent_empty_venv_evidence"):
+                silent_evidence = ladder.silent_empty_venv_evidence(step, build_dir)
+                if silent_evidence is not None:
+                    tier_succeeded = False
+                    remaining_budget = (
+                        (lambda: ladder.remaining_seconds(process.name))
+                        if hasattr(ladder, "remaining_seconds")
+                        else None
+                    )
+                    for tier in ladder.next(process, step, silent_evidence, build_dir):
+                        outcome = _run_ladder_tier(
+                            tier,
+                            process_name=process.name,
+                            build_dir=build_dir,
+                            build_root=build_root,
+                            env=env,
+                            run=run,
+                            build_step_timeout_seconds=build_step_timeout_seconds,
+                            build_step_network_retries=build_step_network_retries,
+                            sleep=sleep,
+                            spawn_uid=spawn_uid,
+                            spawn_gid=spawn_gid,
+                            secret_values=secret_values,
+                            retain_process_log=retain_process_log,
+                            remaining_budget=remaining_budget,
+                        )
+                        if outcome is True:
+                            ladder.record(process.name, tier, step)
+                            tier_succeeded = True
+                            break
+                        if outcome is None:
+                            break
+                    if not tier_succeeded:
+                        raise ProcessRuntimeError(
+                            "build",
+                            "build_failed",
+                            f"install ladder exhausted after empty uv sync on non-PEP-621 pyproject.toml: {step!r}",
+                            process=process.name,
+                            domain=FailureDomain.AGENT,
+                        )
+            continue
         if result.returncode != 0:
+            raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if ladder is not None and not _is_transient_build_network_failure(result):
+                tier_succeeded = False
+                remaining_budget = (
+                    (lambda: ladder.remaining_seconds(process.name))
+                    if hasattr(ladder, "remaining_seconds")
+                    else None
+                )
+                for tier in ladder.next(process, step, raw_build_log, build_dir):
+                    outcome = _run_ladder_tier(
+                        tier,
+                        process_name=process.name,
+                        build_dir=build_dir,
+                        build_root=build_root,
+                        env=env,
+                        run=run,
+                        build_step_timeout_seconds=build_step_timeout_seconds,
+                        build_step_network_retries=build_step_network_retries,
+                        sleep=sleep,
+                        spawn_uid=spawn_uid,
+                        spawn_gid=spawn_gid,
+                        secret_values=secret_values,
+                        retain_process_log=retain_process_log,
+                        remaining_budget=remaining_budget,
+                    )
+                    if outcome is True:
+                        ladder.record(process.name, tier, step)
+                        tier_succeeded = True
+                        break
+                    if outcome is None:
+                        break
+                if tier_succeeded:
+                    continue
+            build_reason = _classify_build_step_failure(
+                build_dir, process.working_directory, raw_build_log
+            )
             raise ProcessRuntimeError(
                 "build",
                 "build_failed",
                 f"build step exited {result.returncode}: {evidence[-2000:]}",
                 process=process.name,
                 domain=FailureDomain.AGENT,
+                reason=build_reason,
             )
     return build_dir
 
@@ -2366,6 +2666,9 @@ class PopenProcess:
 
     def is_running(self) -> bool:
         return self.popen.poll() is None
+
+    def exit_code(self) -> int | None:
+        return self.popen.poll()
 
     def captured_output(self) -> str:
         if self.log_thread and self.popen.poll() is not None:
@@ -3284,21 +3587,28 @@ def postgres_bootstrap_argv(
     ]
 
 
-def postgres_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
+def postgres_daemon_argv(
+    *, data_dir: Path, port: int, socket_dir: Path | None = None
+) -> list[str]:
     # n1, p6-review-r1: every connection this module makes is TCP `-h localhost` (seed, sentinel,
     # canary, probes) — nothing ever dials the unix socket, so `-k ""` closes that listening
-    # surface entirely instead of leaving it open at `data_dir` unused.
-    return [
+    # surface entirely instead of leaving it open at `data_dir` unused. When a caller explicitly
+    # requests a unix socket directory (e.g. live schema capture across a network namespace),
+    # listen on that directory with world-connectable socket permissions.
+    argv = [
         _resolve_postgres_binary("postgres"),
         "-D",
         str(data_dir),
         "-p",
         str(port),
         "-k",
-        "",
+        str(socket_dir) if socket_dir is not None else "",
         "-h",
         "localhost",
     ]
+    if socket_dir is not None:
+        argv.extend(["-c", "unix_socket_permissions=0777"])
+    return argv
 
 
 def redis_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
@@ -3690,6 +4000,7 @@ def spawn_source_process(
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
     runtime_validation: bool = False,
+    build_inputs: Mapping[str, str] | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -3840,13 +4151,22 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    # Validation may start a bundle without its world-mcp; the stand-in is stubbed then, so the address it would
+    # have been given renders empty instead of failing the render.
+    from .releases import WORLD_MCP_CAPABILITY
+
+    effective_addresses = (
+        {f"{WORLD_MCP_CAPABILITY.upper()}_URL": "", **configuration_addresses}
+        if runtime_validation
+        else configuration_addresses
+    )
     rendered = render_environment(
         process,
         job_id=job_id,
         world_index=world_index,
         world_dir=world_dir,
         port_plan=port_plan,
-        configuration_addresses=configuration_addresses,
+        configuration_addresses=effective_addresses,
         site_key=site_key,
     )
     injected = select_process_secrets(
@@ -3913,31 +4233,20 @@ def spawn_source_process(
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
     validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
     if not stdio_plan and runtime_validation:
-        from .bundle_author_v2 import _unwrapped_start
-        from .mcp_stdio_plan import MCP_CONFIG_FILE, plan_stdio_servers
+        from .mcp_stdio_plan import plan_process_stdio_servers
 
-        root = build_dir.resolve()
-        _, folder = _unwrapped_start(list(process.run_command))
-        config_file = root / folder / MCP_CONFIG_FILE
-        if config_file.exists() or config_file.is_symlink():
-            start = (root / folder).resolve()
-            if not start.is_relative_to(root):
-                if plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None:
-                    logger.warning(
-                        "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
-                        config_file,
-                        process.name,
-                        start,
-                        root,
-                    )
-            else:
-                relative = start.relative_to(root) / MCP_CONFIG_FILE
-                stdio = plan_stdio_servers(
-                    start, (), (), config_path=relative.as_posix()
-                )
-                if stdio is not None and not stdio.unreadable:
-                    stdio_plan = stdio.as_environment()
-                    validation = True
+        result = plan_process_stdio_servers(build_dir, process.run_command)
+        if result.outside_root:
+            logger.warning(
+                "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                result.config_file,
+                process.name,
+                result.start,
+                result.root,
+            )
+        elif result.plan is not None and not result.plan.unreadable:
+            stdio_plan = result.plan.as_environment()
+            validation = True
     private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
@@ -3979,7 +4288,7 @@ def spawn_source_process(
     stubbed_stdio_mcp = False
     if stdio_plan:
         world_url = rendered.get(WORLD_MCP_URL_ENV, "")
-        _rewrite_stdio_servers(
+        stubbed_without_world = _rewrite_stdio_servers(
             process,
             stdio_plan,
             runtime_dir=runtime_dir,
@@ -3989,8 +4298,10 @@ def spawn_source_process(
             resolved_user=resolved_user,
             chown=chown,
             validation=validation,
+            door_url=rendered.get("ALK_WORLD_DOOR_URL", ""),
         )
-        stubbed_stdio_mcp = validation and not world_url
+        # A tool the agent's own function serves runs for real in validation too.
+        stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -4058,11 +4369,25 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    safe_build_inputs: dict[str, str] = {}
+    if build_inputs and process.user is ProcessUser.SVC_AGENT:
+        from .input_requests import is_allowed_input_env_name, is_secret_env_name
+
+        safe_build_inputs = {
+            str(key): str(value)
+            for key, value in build_inputs.items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and value
+            and is_allowed_input_env_name(key)
+            and not is_secret_env_name(key)
+        }
     env = _base_process_env(
         runtime_dir,
         {
             **(process.build_environment or {}),
             **rendered,
+            **safe_build_inputs,
             **injected,
             **config_environment,
             **authoritative_endpoints,
@@ -4490,6 +4815,49 @@ def default_capability_prober(
     return _tcp_probe(host, port)
 
 
+def _unwrap_process_handle(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> SpawnedProcess | None:
+    if handle is None:
+        return None
+    inner = getattr(handle, "handle", None)
+    return inner if inner is not None else handle
+
+
+def _observed_exit_code(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> int | None:
+    """Return an observed integer exit code if ``handle`` exposes one, else ``None``."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return None
+    exit_code_fn = getattr(raw, "exit_code", None)
+    if callable(exit_code_fn):
+        code = exit_code_fn()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    returncode = getattr(raw, "returncode", None)
+    if isinstance(returncode, int) and not isinstance(returncode, bool):
+        return returncode
+    popen = getattr(raw, "popen", None)
+    poll = getattr(popen, "poll", None) if popen is not None else None
+    if callable(poll):
+        code = poll()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _handle_exited(handle: SpawnedProcess | SpawnedWorldProcess | None) -> bool:
+    """Return True when ``handle`` has an observed exit code or is no longer running."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return False
+    if _observed_exit_code(raw) is not None:
+        return True
+    return not raw.is_running()
+
+
 def _poll_until(
     condition: Callable[[], bool],
     *,
@@ -4611,28 +4979,70 @@ def wait_for_dependency(
                         else FailureDomain.INFRASTRUCTURE
                     ),
                     cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                    reason=(
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                        if isinstance(dependency, SourceProcess)
+                        else None
+                    ),
                 )
             return False
 
         combined_timeout = max(probe.timeout_seconds for probe in probes)
+
+        def _probe_timeout_error() -> ProcessRuntimeError:
+            exited_source = isinstance(dependency, SourceProcess) and _handle_exited(
+                spawned.handle
+            )
+            return ProcessRuntimeError(
+                "depends_on",
+                "depends_on_timeout",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
+                process=dependency_name,
+                domain=(
+                    FailureDomain.AGENT
+                    if exited_source
+                    else FailureDomain.INFRASTRUCTURE
+                ),
+                cause=(
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if is_agent
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                ),
+                reason=(
+                    (
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                    )
+                    if exited_source
+                    else FailureReason(
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
+                    )
+                ),
+            )
+
         _poll_until(
             probe_ready_or_exited,
             timeout=combined_timeout,
             interval=min(probe.interval_seconds for probe in probes),
             clock=clock,
             sleep=sleep,
-            timeout_error=lambda: ProcessRuntimeError(
-                "depends_on",
-                "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
-                process=dependency_name,
-                domain=FailureDomain.INFRASTRUCTURE,
-                cause=(
-                    FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent
-                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-                ),
-            ),
+            timeout_error=_probe_timeout_error,
         )
         return
 
@@ -4672,8 +5082,54 @@ def wait_for_dependency(
                 process=dependency_name,
                 domain=FailureDomain.AGENT,
                 cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                reason=(
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                ),
             )
         return False
+
+    def _started_check_timeout_error() -> ProcessRuntimeError:
+        exited = _handle_exited(spawned.handle)
+        return ProcessRuntimeError(
+            "depends_on",
+            "depends_on_timeout",
+            f"{dependency_name}: started_check did not pass within "
+            f"{started_check.timeout_seconds}s{given}"
+            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
+            process=dependency_name,
+            domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
+            cause=(
+                FailureCause.AGENT_NOT_READY_IN_TIME
+                if is_agent
+                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+            ),
+            reason=(
+                (
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                )
+                if exited
+                else FailureReason(
+                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                    owner=RepairOwner.INFRASTRUCTURE,
+                )
+            ),
+        )
 
     _poll_until(
         condition_or_exited,
@@ -4681,20 +5137,7 @@ def wait_for_dependency(
         interval=0.25,
         clock=clock,
         sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
-            "depends_on",
-            "depends_on_timeout",
-            f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s{given}"
-            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
-            process=dependency_name,
-            domain=FailureDomain.INFRASTRUCTURE,
-            cause=(
-                FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent
-                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-            ),
-        ),
+        timeout_error=_started_check_timeout_error,
     )
 
 
@@ -6117,6 +6560,7 @@ def apply_store_seed(
                     domain=failed.domain or FailureDomain.ENVIRONMENT,
                     diagnostics=failed.diagnostics,
                     cause=failed.cause,
+                    reason=failed.reason,
                 ) from failed
         if files is store.migrations and after_migrations is not None:
             after_migrations()
@@ -6311,6 +6755,9 @@ class SpawnContext:
     rabbitmq_import: RabbitmqDefinitionsImporter = default_rabbitmq_definitions_importer
     bundle_dir: Path | None = None
     generic_artifact_root: Path | None = None
+    kit_root: Path | None = None
+    ladder: Any = None
+    job_metadata: Mapping[str, Any] = field(default_factory=dict, repr=False)
     retain_process_log: Callable[[Path], None] | None = None
     local_auth_values: dict[int, dict[str, str]] = field(
         default_factory=dict, repr=False
@@ -6318,6 +6765,7 @@ class SpawnContext:
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
     site_keys: dict[int, str] = field(default_factory=dict, repr=False)
     site_tls: dict[int, Any] = field(default_factory=dict, repr=False)
+    build_inputs: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -6511,6 +6959,7 @@ def spawn_world(
                         context.runtime_validation
                         and name == manifest.runtime.control_service
                     ),
+                    build_inputs=context.build_inputs or None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -6542,6 +6991,13 @@ def build_process_trees(
     """Builds every `source` process's tree once — the caller invokes this exactly once per job,
     before the first `spawn_world` call for any world (§2b: `build_commands` run "once per
     job")."""
+    from . import install_ladder
+
+    ladder = (
+        context.ladder
+        if context.ladder is not None
+        else install_ladder.for_context(context)
+    )
     return {
         process.name: build_process_tree(
             process,
@@ -6557,6 +7013,7 @@ def build_process_trees(
             build_step_timeout_seconds=context.build_step_timeout_seconds,
             secret_values=context.secret_values,
             retain_process_log=context.retain_process_log,
+            ladder=ladder,
         )
         for process in manifest.processes
         if isinstance(process, SourceProcess)
@@ -6804,6 +7261,7 @@ def _wait_for_store_ready(
     *,
     port: int,
     context: SpawnContext,
+    handle: SpawnedProcess | SpawnedWorldProcess | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -6862,20 +7320,31 @@ def _wait_for_store_ready(
                 return False
         return True
 
-    _poll_until(
-        ready,
-        timeout=timeout,
-        interval=interval,
-        clock=clock,
-        sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
+    def _store_timeout_error() -> ProcessRuntimeError:
+        # Kit-managed stores (Postgres, Redis, RabbitMQ) are infrastructure — even if the
+        # store process exited before becoming ready, match wait_for_dependency's treatment
+        # of ManagedProcess and never blame user source.
+        _ = handle
+        return ProcessRuntimeError(
             "baseline",
             "depends_on_timeout",
             f"{process.name}: did not become ready within {timeout}s",
             process=process.name,
             domain=FailureDomain.INFRASTRUCTURE,
             cause=FailureCause.DEPENDENCY_NOT_READY_IN_TIME,
-        ),
+            reason=FailureReason(
+                code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
+        )
+
+    _poll_until(
+        ready,
+        timeout=timeout,
+        interval=interval,
+        clock=clock,
+        sleep=sleep,
+        timeout_error=_store_timeout_error,
     )
 
 
@@ -7124,7 +7593,9 @@ def _freeze_one_store(
     try:
         # B4, p6-review-r1: the engine has just been `exec`'d — the very next thing this function
         # does is talk to it.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=handle
+        )
 
         baseline_dbname = (
             _template_database_name(process.name)
@@ -7469,7 +7940,9 @@ def _seal_world_store(
         )
         # B4, p6-review-r1: fresh spawn from a just-restored data directory — the next line talks
         # to it immediately.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=new_handle
+        )
         if process.engine is ManagedEngine.POSTGRES:
             credentials = _require_credentials(
                 credentials, stage="reset", process_name=process.name
@@ -7527,7 +8000,7 @@ def _seal_world_store(
     )
     # B4, p6-review-r1: fresh spawn over a wiped data directory — the CREATE DATABASE/apply_
     # store_seed below talk to it immediately.
-    _wait_for_store_ready(manifest, process, port=port, context=context)
+    _wait_for_store_ready(manifest, process, port=port, context=context, handle=handle)
     if store is not None and strategy is BaselineStrategy.EMPTY:
         dbname = f"w{world_index}" if process.engine is ManagedEngine.POSTGRES else ""
         if process.engine is ManagedEngine.POSTGRES:
@@ -9876,6 +10349,18 @@ def _dispatch_identity(job_id: str, attempt_id: str | None) -> str:
     return f"{job_id}-{attempt[:12]}" if attempt else job_id
 
 
+def _read_job_metadata(work_directory: Path) -> dict[str, Any]:
+    """Read raw ``metadata`` dict from ``work_directory/job.json``, or ``{}`` when absent."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    metadata = raw.get("metadata")
+    return dict(metadata) if isinstance(metadata, dict) else {}
+
+
 def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     """Return the platform's per-run environment for customer processes, or ``{}``.
 
@@ -10422,8 +10907,10 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        kit_root: Path | None = None,
         check_host_engine_binaries: bool = False,
         runtime_validation: bool = False,
+        build_inputs_path: Path | None = None,
     ) -> None:
         self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
@@ -10463,7 +10950,10 @@ class ProcessRuntimeProvider:
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
+        self._kit_root = kit_root
         self._runtime_validation = runtime_validation
+        self._build_inputs_path = build_inputs_path
+        self._build_input_env: dict[str, str] = {}
         self._diagnostic_work_directory: Path | None = None
         self._diagnostic_logs_retained = 0
         self._diagnostic_engine_secrets: dict[str, str] = {}
@@ -11005,6 +11495,20 @@ class ProcessRuntimeProvider:
                     secret_purpose_map=self._secret_purpose_map,
                 )
                 self._secrets_loaded = True
+            from .input_requests import BUILD_INPUTS_RELPATH, load_build_input_env
+
+            # Build inputs always live OUTSIDE the sealed bundle directory so preflight's
+            # strict manifest file-list check (`_verify_path_safety`) stays untouched.
+            merged_build_inputs: dict[str, str] = {}
+            for candidate_inputs in (
+                bundle_dir.parent.parent / BUILD_INPUTS_RELPATH,
+                bundle_dir.parent / BUILD_INPUTS_RELPATH,
+                work_directory / "authoring" / BUILD_INPUTS_RELPATH,
+                self._build_inputs_path,
+            ):
+                if candidate_inputs is not None:
+                    merged_build_inputs.update(load_build_input_env(candidate_inputs))
+            self._build_input_env = merged_build_inputs
             # C2 §4 item 1b / D10: a per-ref resolution gap is a typed JOB FAILURE (fail closed);
             # a corrupt/missing file already raised inside the load above.
             self._verify_secret_refs_resolved(work_directory)
@@ -11129,8 +11633,11 @@ class ProcessRuntimeProvider:
                 rabbitmq_import=self._rabbitmq_import,
                 bundle_dir=bundle_dir,
                 generic_artifact_root=self._generic_artifact_root,
+                kit_root=self._kit_root,
+                job_metadata=_read_job_metadata(work_directory),
                 retain_process_log=self._retain_process_log,
                 runtime_validation=self._runtime_validation,
+                build_inputs=dict(self._build_input_env),
             )
             # N3, p6-review-r2 (MAJOR): the job identity (`_manifest`/`_bundle_digest`) is
             # committed only AFTER `build_process_trees`/`freeze_baseline` both succeed —
@@ -12920,7 +13427,13 @@ class ProcessRuntimeProvider:
                 require_declared_user=context.require_declared_user,
                 chown=context.chown,
             )
-            _wait_for_store_ready(self._manifest, process, port=port, context=context)
+            _wait_for_store_ready(
+                self._manifest,
+                process,
+                port=port,
+                context=context,
+                handle=new_handle,
+            )
             if process.engine is ManagedEngine.POSTGRES:
                 record = next(
                     (r for r in build_output.stores if r.process_name == process_name),

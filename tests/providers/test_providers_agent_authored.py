@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from fi.alk.harness.bindings import AgentTool, agent_call_problems
 from fi.alk.harness.contract import AgentContract
 from fi.alk.providers.agent import AgentBuildError, build_authored_agent
 from fi.alk.providers.setup_hash import compute_setup_hash
@@ -99,8 +100,54 @@ def test_authored_tool_parameters() -> None:
     )["parameters"] == {
         "type": "object",
         "properties": {"order_id": {}, "region": {"enum": ["eu", "us"]}},
-        "required": ["order_id", "region"],
+        "required": [],
     }
+    assert _only_tool(
+        spec={
+            "args": ["order_id", "region"],
+            "arg_required": ["order_id"],
+            "arg_values": {"region": ["eu", "us"], "order_id": "A-1"},
+        }
+    )["parameters"] == {
+        "type": "object",
+        "properties": {"order_id": {}, "region": {"enum": ["eu", "us"]}},
+        "required": ["order_id"],
+    }
+
+
+def test_a_call_leaving_out_unrecorded_arguments_is_not_refused() -> None:
+    """When a contract records no arg_required for a tool, authored tool parameters must
+    leave required empty so calls omitting optional parameters are not refused."""
+    contract = _contract(
+        tools=[
+            {
+                "name": "search_threads",
+                "description": "Search email threads.",
+                "args": ["query", "pageSize", "pageToken", "includeTrash", "view"],
+            },
+            {
+                "name": "get_return_status",
+                "description": "Look up a return by return_id or order_id.",
+                "args": ["order_id", "return_id"],
+            },
+        ]
+    )
+    agent = build_authored_agent(contract)
+    agent_tools = [
+        AgentTool(
+            name=tool["name"],
+            description=tool["description"] or "",
+            parameters=tool["parameters"],
+            admission="routed",
+        )
+        for tool in agent["tools"]
+    ]
+
+    assert agent_call_problems(agent_tools, "search_threads", {"query": "O22"}) == []
+    assert (
+        agent_call_problems(agent_tools, "get_return_status", {"order_id": "O462"})
+        == []
+    )
 
 
 @pytest.mark.parametrize("modality", ["sms", "", ["voice", "chat"]])
@@ -857,3 +904,63 @@ def test_repeated_unit_labels_take_linear_lookups() -> None:
     assert len(set(taken)) == 2000
     assert taken[-1] == "step_2000"
     assert Counting.lookups < 3 * 2000
+
+
+def test_tool_binding_extension_is_included_with_source_omitted_without_and_covered_by_hash(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scenario_source import authored_agent_document
+    from fi.alk.providers.agent import Agent
+
+    source = tmp_path / "source"
+    tools_file = source / "src" / "tools.ts"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text(
+        """export function createTools(backend: unknown) {
+  return [{ name: "verify_requester" }];
+}
+""",
+        encoding="utf-8",
+    )
+    contract_text = json.dumps(
+        _contract(
+            modality="chat",
+            runtime={"language": "node", "command": ["node", "index.js"]},
+            tools=[{"name": "verify_requester", "args": ["employee_id"]}],
+            tool_entrypoints=[
+                {
+                    "tool": "verify_requester",
+                    "mode": "unreachable",
+                    "module": "src/tools.ts",
+                    "callable": "createTools",
+                }
+            ],
+        )
+    )
+
+    without_source = authored_agent_document(
+        contract_text, subfolder=None, framework=None, source=None
+    )["agent"]
+    with_source = authored_agent_document(
+        contract_text, subfolder=None, framework=None, source=source
+    )["agent"]
+
+    assert "tool_binding" not in without_source["extension"]
+    assert with_source["extension"]["tool_binding"] == {
+        "tools": [
+            {
+                "name": "verify_requester",
+                "binding": "factory_created",
+                "path": "src/tools.ts",
+                "line": 1,
+            }
+        ]
+    }
+    assert with_source["setup_hash"] == compute_setup_hash(with_source)
+    assert with_source["setup_hash"] != without_source["setup_hash"]
+    Agent.model_validate(with_source)
+
+    tampered = copy.deepcopy(with_source)
+    tampered["extension"]["tool_binding"]["tools"][0]["binding"] = "bound"
+    with pytest.raises(ValueError, match="setup_hash_mismatch"):
+        Agent.model_validate(tampered)

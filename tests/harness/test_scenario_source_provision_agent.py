@@ -274,12 +274,13 @@ def test_no_subfolder_setup_hash_is_pinned(tmp_path: Path) -> None:
 
     payload = _provision(tmp_path, SourceKind.GITHUB)
 
-    # The value dev's build gives this contract (with `workers`, since #226, and each tool's
-    # empty `arg_units`, `returns`, `tables_read` and `tables_changed` since 01d752bc, 0f11648c and
-    # e1287f3c): a build without a folder sends the same document as dev's, with no `source` in it.
+    # The value dev's build gives this contract (with `workers`, since #226, each tool's empty
+    # `arg_units`, `returns`, `tables_read` and `tables_changed` since 01d752bc, 0f11648c and
+    # e1287f3c, and `required: []` when `arg_required` is omitted since TH-15060): a build without
+    # a folder sends the same document as dev's, with no `source` in it.
     assert (
         payload["agent"]["agent"]["setup_hash"]
-        == "sh1:bcdc593f335df95cc744c79a7225dc336263aabddd1a3a11c672be456333dad4"
+        == "sh1:3c207fac83efdcdc056a4ba6e9d0297373f7903af1eaef6fd1ab6ac935c23289"
     )
 
 
@@ -318,7 +319,9 @@ def test_agent_document_carries_framework(
     framework = {"name": "crewai", "version": None}
     assert payload["agent"]["agent"]["extension"]["framework"] == framework
     assert payload["agent"]["agent"] == build_authored_agent(
-        contract, framework=framework
+        contract,
+        framework=framework,
+        tool_binding={"tools": [{"name": "find_slots", "binding": "no_entrypoint"}]},
     )
 
 
