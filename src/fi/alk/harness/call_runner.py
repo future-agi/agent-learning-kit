@@ -95,6 +95,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
+from .failure_reasons import NO_ERROR_GIVEN
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -4080,6 +4081,10 @@ def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
     return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
 
 
+def _has_real_error(call: Call) -> bool:
+    return bool(call.error and call.error != NO_ERROR_GIVEN)
+
+
 def _stays_on(
     kept: Call,
     told: dict[str, Any] | None,
@@ -4105,11 +4110,11 @@ def _stays_on(
         )
     )
     answer = (
-        not (other.result not in (None, "") if other.ok else other.error)
+        not (other.result not in (None, "") if other.ok else _has_real_error(other))
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
         or _is_its_text(kept, other)
-        or (not kept.ok and (kept.error or other.ok) and no_more)
+        or (not kept.ok and (_has_real_error(kept) or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
     return bool(arguments and answer and outcome)
@@ -4422,12 +4427,17 @@ def _read_file_tool_calls(
             arguments = _unwrapped_arguments(arguments)
         # Text read as JSON just now may hold what its own text did not.
         arguments, result = _storable(arguments), _storable(result)
+        raw_error = _storable(failed)
+        if not raw_error and is_error:
+            output_text = str(output).strip() if output is not None else ""
+            span_error = str(record.get("error") or "").strip()
+            raw_error = output_text or span_error or NO_ERROR_GIVEN
         call = Call(
             name=name,
             arguments=arguments,
             result=result,
             ok=not is_error,
-            error=_storable(failed) or (str(output) if is_error and output is not None else None),
+            error=raw_error,
             **tool_call_attribution(record),
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",
@@ -5281,6 +5291,10 @@ def _lend_span(span: Call, other: Call) -> None:
             span.parent_span_id,
             span.relationship,
         )
+    # When the kept call failed without real error words and the paired span carries a real error,
+    # adopt the span's words so the merged record never loses the error.
+    if not other.ok and not _has_real_error(other) and not span.ok and _has_real_error(span):
+        other.error = span.error
     # The call's time is not a graded fact: it comes from the source that measured it. A span starts when the call
     # does; another tracer may stamp a call only once it reads its result.
     other.at = span.at or other.at
@@ -6688,11 +6702,16 @@ class CallRunnerImpl:
                 if said:
                     # A fault that did not take effect is said, never only logged: the trial ran without it.
                     transcript_document["notices"] = said
-                recording_offset_ms = result.metadata.get("recording_offset_ms")
-                if isinstance(recording_offset_ms, (int, float)):
-                    transcript_document["recording_offset_ms"] = int(
-                        recording_offset_ms
-                    )
+                for timing_key in (
+                    "recording_offset_ms",
+                    "media_connected_offset_ms",
+                    "ttfw_ms",
+                ):
+                    timing_value = result.metadata.get(timing_key)
+                    if isinstance(timing_value, (int, float)) and not isinstance(
+                        timing_value, bool
+                    ):
+                        transcript_document[timing_key] = int(timing_value)
                 transcript_payload = json.dumps(
                     transcript_document,
                     sort_keys=True,

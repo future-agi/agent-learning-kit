@@ -1131,6 +1131,7 @@ class FailureCause(str, Enum):
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
     EGRESS_BLOCKED = "egress_blocked"
+    TOOL_NOT_BOUND = "tool_not_bound"
 
 
 class FailureOwner(str, Enum):

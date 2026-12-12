@@ -915,6 +915,22 @@ class BuilderConversation:
             self.stage = None
 
 
+# Exceptions whose own text is the SDK's wire detail, not a reason anyone can act on. The
+# traceback (printed where the turn fails) keeps that detail in the sandbox log.
+_READABLE_TURN_EXCEPTIONS = {
+    # claude-agent-sdk: a line of the Claude CLI's output that could not be parsed, or that
+    # exceeded the SDK's message buffer.
+    "CLIJSONDecodeError": "the builder's reply couldn't be read.",
+}
+
+
+def _turn_exception_reason(exc: BaseException) -> str:
+    readable = _READABLE_TURN_EXCEPTIONS.get(type(exc).__name__)
+    if readable is not None:
+        return readable
+    return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
+
+
 class HostedChatRuntime:
     reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
@@ -1126,6 +1142,8 @@ class HostedChatRuntime:
         )
         if stage.tool_progress_at is None:
             stage.tool_progress_at = lambda: self._last_finish_progress
+        if self._control_only():
+            stage.validation_progress = self._progress_mark
         return stage
 
     def _hosted_prompt(self) -> str:
@@ -1413,8 +1431,9 @@ class HostedChatRuntime:
         except Exception:  # noqa: BLE001
             parsed_job = None
         source_root = self.source if self.source.is_dir() else None
-        # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
-        catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
+        # World tools and the planner must see each other's edits on the first build too.
+        # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
+        catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
         stage = open_builder(
             contract,
@@ -3472,6 +3491,7 @@ class HostedChatRuntime:
         )
         emitted_text: list[str] = []
         turn_failures: list[str] = []
+        self._terminal_turn_failure = ""
         finished_before = self._build_finished_stamp()
         progress_before = await asyncio.to_thread(self._progress_mark)
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
@@ -3536,6 +3556,8 @@ class HostedChatRuntime:
             )
             return
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
+            from .session import StageStalled
+
             traceback.print_exc()
             await queue.put(None)
             await pump
@@ -3545,8 +3567,12 @@ class HostedChatRuntime:
                 message_id,
                 assistant_message_id,
                 invocation_id,
-                f"I couldn't complete that turn: {type(exc).__name__}: {_redact(str(exc))[:400]}",
-                type(exc).__name__,
+                (
+                    _redact(str(exc))
+                    if isinstance(exc, StageStalled)
+                    else f"I couldn't complete that turn: {_turn_exception_reason(exc)}"
+                ),
+                "build_stalled" if isinstance(exc, StageStalled) else type(exc).__name__,
                 progressed=(
                     progress_before is not None
                     and progress_after is not None
@@ -3610,7 +3636,7 @@ class HostedChatRuntime:
                 assistant_message_id,
                 invocation_id,
                 f"I couldn't complete that turn: {_redact(detail.strip())[:400]}",
-                "stage_failed",
+                self._terminal_turn_failure or "stage_failed",
                 progressed=(
                     progress_before is not None
                     and progress_after is not None
@@ -3678,9 +3704,16 @@ class HostedChatRuntime:
         )
 
     def _progress_mark(self) -> tuple[str, str | None] | None:
-        """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
+        """Build artifacts and workbench state, or None if a file moved mid-read."""
         try:
-            env_fp = self._environment_fingerprint()
+            digest = hashlib.sha256(self._environment_fingerprint().encode())
+            # In-progress checks and bindings are work even before save_world succeeds.
+            for name in ("build-draft.json", "manifest.json", "world.py"):
+                path = self.workspace / name
+                if path.is_file():
+                    digest.update(name.encode())
+                    digest.update(path.read_bytes())
+            env_fp = digest.hexdigest()
             workbench = getattr(self, "workbench", None)
             wb_fp = workbench.fingerprint() if self._adapting() and workbench is not None else None
             return (env_fp, wb_fp)
@@ -3724,6 +3757,9 @@ class HostedChatRuntime:
         before composing it."""
         waits = _FAILED_TURN_BACKOFF_SECONDS
         self._last_failure_error = error
+        if error in {"build_stalled", "build_turn_limit"} and self._control_only() and not self._side_chat():
+            text = f"{text.rstrip()} The build stopped and will not retry automatically."
+            self._write_build_failure(FailureDomain.ARTIFACT, error, text, retryable=False)
         if progressed:
             self._partial_turns += 1
             self._retry_at = time.monotonic() + waits[0]
@@ -3850,6 +3886,11 @@ class HostedChatRuntime:
                             traceback.print_exc()
                     return
                 if event.kind == DONE and event.detail.get("outcome") == "failed":
+                    reason = event.detail.get("stop_reason")
+                    if reason in {"read_loop", "validation_loop"}:
+                        self._terminal_turn_failure = "build_stalled"
+                    elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
+                        self._terminal_turn_failure = "build_turn_limit"
                     turn_failures.append(
                         str(event.detail.get("error") or "stage failed")
                     )

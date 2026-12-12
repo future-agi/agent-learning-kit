@@ -41,10 +41,11 @@ import re
 import threading
 import warnings
 from collections import deque
+from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping
 
 from .. import trainer as sdk
 from ._core import (
@@ -53,16 +54,18 @@ from ._core import (
     ORG_SESSION_LIMIT,
     TRAINING_SESSION_SHARE,
     Dropped,
+    LabelState,
     RewardFn,
     SessionGate,
     classify,
     clean_speech_text,
     label,
     observation,
+    resolve_pad_id,
     speech_tool_from_listing,
 )
+from .policy_capture import PathBRolloutFunc, make_path_b_rollout_func
 from .policy_capture import join_path_b_rollouts as join_path_b_rollouts
-from .policy_capture import make_path_b_rollout_func
 from .trl_callbacks import (
     DEFAULT_WEIGHT_SYNC_PROMPT as DEFAULT_WEIGHT_SYNC_PROMPT,
 )
@@ -95,44 +98,6 @@ _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SPEECH_NAME = re.compile(r"^say_*$")
 
 
-@dataclass(eq=False)
-class _LabelState:
-    """Mutable per-environment label state shared between ``FutureAGILabels`` and opened episodes."""
-
-    training_run: str | None = None
-    round: int | None = None
-    checkpoint: str | None = None
-
-    def __post_init__(self) -> None:
-        self._lock = threading.Lock()
-
-    def set_labels(
-        self,
-        *,
-        training_run: str | None = None,
-        round: int | None = None,  # noqa: A002
-        checkpoint: str | None = None,
-    ) -> None:
-        with self._lock:
-            if training_run is not None:
-                self.training_run = training_run
-            if round is not None:
-                self.round = round
-            if checkpoint is not None:
-                self.checkpoint = checkpoint
-
-    def as_kwargs(self) -> dict[str, Any]:
-        with self._lock:
-            out: dict[str, Any] = {}
-            if self.training_run is not None:
-                out["training_run"] = self.training_run
-            if self.round is not None:
-                out["round"] = self.round
-            if self.checkpoint is not None:
-                out["checkpoint"] = self.checkpoint
-            return out
-
-
 class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
     """TRL ``TrainerCallback`` that updates ``round`` on each step and ``checkpoint`` on each save."""
 
@@ -151,7 +116,7 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
         )
         self.round: int | None = None
         self.checkpoint: str | None = None
-        self._bound: list[_LabelState] = []
+        self._bound: list[LabelState] = []
         if environment is not None:
             self.bind(environment)
 
@@ -166,7 +131,7 @@ class FutureAGILabels(_TrainerCallback):  # type: ignore[misc,valid-type]
                 self.bind(env_cls)
             return
         state = getattr(environment, "_label_state", None)
-        if isinstance(state, _LabelState) and state not in self._bound:
+        if isinstance(state, LabelState) and state not in self._bound:
             self._bound.append(state)
             state.set_labels(
                 training_run=self.training_run,
@@ -364,10 +329,11 @@ class FutureAgiEnvironment:
     sdk_options: Mapping[str, Any] = {}
     reward_fn: RewardFn | None = None
     gate: SessionGate
-    _label_state: _LabelState | None = None
+    _label_state: LabelState | None = None
     _coordinator: _RoundCoordinator | None = None
     _tool_names: tuple[str, ...] = ()
     _tool_name_map: Mapping[str, str] = {}
+    _listed_tool_schemas: Mapping[str, Mapping[str, Any]] = {}
     _speech_tool: str | None = None
     _terminal_tool: str | None = None
 
@@ -396,6 +362,15 @@ class FutureAgiEnvironment:
     @classmethod
     def _tool_methods(cls) -> list[Any]:
         return [getattr(cls, name) for name in cls._tool_names if hasattr(cls, name)]
+
+    @classmethod
+    def _tool_schemas(cls) -> list[Any]:
+        """Tools for the chat template: each typed method, or the listed openai schema for a tool whose
+        parameters carry ``enum`` or ``items``, which the typed method cannot express in full."""
+        return [
+            cls._listed_tool_schemas.get(method.__name__) or method
+            for method in cls._tool_methods()
+        ]
 
     @classmethod
     def rollout_func(cls, prompts: list[Any], trainer: Any) -> dict[str, Any]:
@@ -593,6 +568,85 @@ def _sanitize_tool_name(name: str, used: set[str]) -> str:
     return candidate
 
 
+def _function_part(spec: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The function body of an openai tool entry, or the spec itself for an ORS tool spec."""
+    fn = spec.get("function")
+    return fn if isinstance(fn, Mapping) else spec
+
+
+def _schema_to_annotation(pdef: Mapping[str, Any]) -> Any:
+    """Map a JSON Schema property definition to a Python type annotation for TRL/transformers.
+
+    Used by the typed tool methods. The stock ``trl.GRPOTrainer`` path renders every tool from its method through
+    ``transformers.get_json_schema``, so this is what gives that path ``enum`` and typed ``items``. An enum holding
+    anything but scalars keeps the plain type, as ``typing.Literal`` cannot hold it.
+    """
+    enum_vals = pdef.get("enum")
+    if (
+        isinstance(enum_vals, Sequence)
+        and not isinstance(enum_vals, (str, bytes))
+        and enum_vals
+        and all(v is None or isinstance(v, (str, int, float, bool)) for v in enum_vals)
+    ):
+        return Literal[tuple(enum_vals)]  # type: ignore[valid-type]
+    declared = pdef.get("type")
+    if isinstance(declared, list):
+        # A union such as ["number", "string"] (a number that may also arrive as text) keeps its non-text type.
+        typed = [t for t in declared if t not in ("string", "null")]
+        declared = typed[0] if len(typed) == 1 else "string"
+    raw_type = str(declared or "")
+    if raw_type == "array":
+        items = pdef.get("items")
+        if isinstance(items, Mapping):
+            elem = _schema_to_annotation(items)
+            return list[elem]  # type: ignore[valid-type]
+        return list
+    return _JSON_TYPES.get(raw_type, str)
+
+
+def _has_enum_or_items(schema: Any) -> bool:
+    """Whether a JSON Schema, or any schema nested in it, carries ``enum`` or ``items``."""
+    if not isinstance(schema, Mapping):
+        return False
+    if "enum" in schema or "items" in schema:
+        return True
+    nested: list[Any] = []
+    for key in ("properties", "$defs", "definitions"):
+        if isinstance(schema.get(key), Mapping):
+            nested.extend(schema[key].values())
+    for key in ("anyOf", "oneOf", "allOf"):
+        if isinstance(schema.get(key), list):
+            nested.extend(schema[key])
+    return any(_has_enum_or_items(sub) for sub in nested)
+
+
+def _openai_tool_schema(
+    spec: Mapping[str, Any], method_name: str | None = None
+) -> dict[str, Any]:
+    """Normalize an ORS or OpenAI tool spec into the OpenAI tool dict accepted by apply_chat_template.
+
+    An openai ``function`` entry is kept as listed, renamed to ``method_name`` when given.
+    """
+    fn = _function_part(spec)
+    name = method_name or str(fn.get("name") or "")
+    if spec.get("type") == "function" and fn is not spec:
+        return {**spec, "function": {**fn, "name": name}}
+    description = str(fn.get("description") or f"Call {name}.")
+    parameters = (
+        fn.get("parameters")
+        or fn.get("input_schema")
+        or {"type": "object", "properties": {}}
+    )
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": dict(parameters),
+        },
+    }
+
+
 def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any:
     """A typed method for one tool, with a Google-style docstring, so TRL can build the model's tool schema."""
     name = str(spec["name"])
@@ -617,7 +671,7 @@ def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any
     annotations: dict[str, Any] = {"return": str}
     lines = []
     for pname, pdef in ordered:
-        annotations[pname] = _JSON_TYPES.get(str(pdef.get("type")), str)
+        annotations[pname] = _schema_to_annotation(pdef)
         default = inspect.Parameter.empty if pname in required else pdef.get("default")
         params.append(
             inspect.Parameter(
@@ -646,7 +700,7 @@ def _tool_method(spec: Mapping[str, Any], method_name: str | None = None) -> Any
 def _speech_tool_from_specs(tools: Iterable[Mapping[str, Any]]) -> str | None:
     """Fallback speech-tool detection from tool specs, matching ``rl_test_trials._speech_of``."""
     for spec in reversed(list(tools)):
-        fn = spec.get("function") if isinstance(spec.get("function"), Mapping) else spec
+        fn = _function_part(spec)
         name = str(fn.get("name") or "")
         if not _SPEECH_NAME.match(name):
             continue
@@ -673,13 +727,14 @@ def environment_factory(
     When ``tools`` is omitted, the probe episode opens and closes before ``SessionGate`` is created, so it runs
     outside the gate. Pass ``tools=`` (for example from a prior listing) to avoid opening that probe episode.
     """
+    openai_by_name: dict[str, Mapping[str, Any]] = {}
     if training_run is not None:
         training_run = sdk._validate_label_str("training_run", training_run)
     if round is not None:
         sdk._validate_round(round)
     if checkpoint is not None:
         checkpoint = sdk._validate_label_str("checkpoint", checkpoint)
-    label_state = _LabelState(
+    label_state = LabelState(
         training_run=training_run,
         round=round,
         checkpoint=checkpoint,
@@ -694,6 +749,11 @@ def environment_factory(
             tools = probe.tools()
             terminal = probe.terminal_tool
             openai_listing = probe._listing(format="openai")
+            for entry in openai_listing.get("tools") or []:
+                if isinstance(entry, Mapping):
+                    ename = str(_function_part(entry).get("name") or "")
+                    if ename:
+                        openai_by_name[ename] = entry
             if terminal and not any(
                 str(s.get("name") or "") == terminal for s in tools
             ):
@@ -722,19 +782,27 @@ def environment_factory(
     }
     tool_names: list[str] = []
     tool_name_map: dict[str, str] = {}
+    listed_tool_schemas: dict[str, dict[str, Any]] = {}
     used = set(namespace) | _RESERVED | set(dir(FutureAgiEnvironment))
     for spec in tools:
-        name = str(spec.get("name") or "")
+        fn = _function_part(spec)
+        name = str(fn.get("name") or "")
         if not name:
             continue
         method_name = _sanitize_tool_name(name, used)
-        if (method := _tool_method(spec, method_name=method_name)) is not None:
+        if (method := _tool_method(fn, method_name=method_name)) is not None:
             used.add(method_name)
             namespace[method_name] = method
             tool_names.append(method_name)
             tool_name_map[method_name] = name
+            listed = _openai_tool_schema(
+                openai_by_name.get(name) or spec, method_name=method_name
+            )
+            if _has_enum_or_items(listed["function"].get("parameters")):
+                listed_tool_schemas[method_name] = listed
     namespace["_tool_names"] = tuple(tool_names)
     namespace["_tool_name_map"] = tool_name_map
+    namespace["_listed_tool_schemas"] = listed_tool_schemas
     namespace["_speech_tool"] = speech_tool
     namespace["_terminal_tool"] = terminal
     return type(
@@ -755,6 +823,18 @@ def train_dataset(environment: str, *, split: str = "train", **sdk_options: Any)
             for handle in handles
         ]
     )
+
+
+def path_b_train_dataset(environment: str, **sdk_options: Any) -> Any:
+    """One row per train task for a Path B ``rollout_func``, as a ``datasets.Dataset`` (a hosted run is train-only).
+
+    The hosted agent gets its prompt from the environment, so a row's ``prompt`` is the task handle itself: it is what
+    ``path_b_rollout_func`` reads to know which tasks a step runs.
+    """
+    from datasets import Dataset  # lazy: an extra of ``trainer-trl``
+
+    handles = sdk.tasks(environment, **sdk_options)
+    return Dataset.from_list([{"prompt": handle, "task": handle} for handle in handles])
 
 
 def rollout_reward_func(
@@ -1168,9 +1248,7 @@ def make_rollout_func(
         if max_iters is None:
             max_iters = DEFAULT_MAX_TOOL_CALLING_ITERATIONS
         clipped_by_max_completion = False
-        pad_id = getattr(tokenizer, "eos_token_id", None)
-        if pad_id is None:
-            pad_id = getattr(tokenizer, "pad_token_id", 0) or 0
+        pad_id = resolve_pad_id(tokenizer)
 
         try:
             # Phase 1: concurrent sandbox boot + reset across all N rollouts.
@@ -1197,7 +1275,7 @@ def make_rollout_func(
                     _tokenize_prompt(
                         processing_class,
                         aug_prompt,
-                        tools=env_classes[i]._tool_methods(),
+                        tools=env_classes[i]._tool_schemas(),
                         chat_template=chat_template,
                         chat_template_kwargs=chat_template_kwargs,
                     )
@@ -1266,7 +1344,7 @@ def make_rollout_func(
                                 tokenizer,
                                 last_turn_ids[idx],
                                 prefix=last_prefix_ids[idx],
-                                tools=env_classes[idx]._tool_methods(),
+                                tools=env_classes[idx]._tool_schemas(),
                             )
                         except Exception as exc:
                             warnings.warn(
@@ -1453,6 +1531,8 @@ def make_rollout_func(
             for cls in distinct_classes:
                 cls.close_round()
 
+    # Tells ``GRPOTrainer`` this rollout is ours, so it keeps each batch on ``last_rollout``.
+    rollout_func._alk_rollout = True  # type: ignore[attr-defined]
     return rollout_func
 
 
@@ -1490,13 +1570,19 @@ def _get_grpo_trainer_class() -> type:
             **kwargs: Any,
         ) -> None:
             self._alk_batch_inputs: list[dict[str, Any]] | None = None
-            if (
-                environment_factory is not None
-                and _is_futureagi_environment(environment_factory)
-            ):
+            # The newest batch a rollout produced, exactly as TRL trained on it: ``prompt_ids``, ``completion_ids``,
+            # ``logprobs``, ``env_mask`` and ``rewards`` row by row, plus each row's ``tasks`` handle.
+            self.last_rollout: dict[str, Any] | None = None
+            # Labels reach whichever side plays the episodes: the environment class (Path A) or a Path B rollout.
+            label_target = (
+                environment_factory
+                if environment_factory is not None and _is_futureagi_environment(environment_factory)
+                else rollout_func
+            )
+            if label_target is not None:
                 for cb in kwargs.get("callbacks") or ():
                     if isinstance(cb, FutureAGILabels):
-                        cb.bind(environment_factory)
+                        cb.bind(label_target)
             train_args = kwargs.get("args")
             if (
                 train_args is not None
@@ -1537,7 +1623,7 @@ def _get_grpo_trainer_class() -> type:
                     reward_funcs = [rollout_reward_func, reward_funcs]
                 super().__init__(
                     *args,
-                    rollout_func=rollout_func,
+                    rollout_func=self._remembering(rollout_func),
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
@@ -1546,10 +1632,25 @@ def _get_grpo_trainer_class() -> type:
                 super().__init__(
                     *args,
                     environment_factory=environment_factory,
-                    rollout_func=rollout_func,
+                    rollout_func=self._remembering(rollout_func),
                     reward_funcs=reward_funcs,
                     **kwargs,
                 )
+
+        def _remembering(self, rollout_func: Any) -> Any:
+            """One of our rollouts (Path A or Path B), with each batch it returns kept on ``last_rollout``; any other
+            ``rollout_func`` is passed through untouched. TRL calls it as ``rollout_func(prompts, trainer)``."""
+            if not getattr(rollout_func, "_alk_rollout", False):
+                return rollout_func
+
+            def remembered(prompts: list[Any], trainer: Any) -> dict[str, Any]:
+                output = rollout_func(prompts, trainer)
+                rows = self._alk_batch_inputs or []
+                tasks = [row.get("task") if isinstance(row, Mapping) else None for row in rows]
+                self.last_rollout = {**output, "tasks": tasks}
+                return output
+
+            return remembered
 
         def _configure_tool_chat_template(self, env_factory: Any) -> None:
             _ensure_tool_chat_template(self, env_factory)
@@ -1581,14 +1682,21 @@ def path_b_rollout_func(
     trials: int = 1,
     poll_interval: float = 2.0,
     timeout: float = 1800.0,
+    training_run: str | None = None,
+    checkpoint: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
-) -> Callable[..., dict[str, list[Any]]]:
-    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``."""
+) -> PathBRolloutFunc:
+    """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``.
+
+    ``training_run`` labels every step's hosted run as one training, with the trainer's step as its ``round``. Pass
+    the returned callable to ``FutureAGILabels(training_run, environment=rollout_func)`` to also label each saved
+    checkpoint.
+    """
     return make_path_b_rollout_func(
         environment,
         proxy=proxy,
@@ -1598,6 +1706,8 @@ def path_b_rollout_func(
         trials=trials,
         poll_interval=poll_interval,
         timeout=timeout,
+        training_run=training_run,
+        checkpoint=checkpoint,
         base_url=base_url,
         api_key=api_key,
         secret_key=secret_key,
