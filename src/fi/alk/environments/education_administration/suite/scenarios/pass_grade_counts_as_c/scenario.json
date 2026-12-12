@@ -1,0 +1,114 @@
+{
+  "name": "pass_grade_counts_as_c",
+  "scenario_key": "pass-grade-counts-as-c",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Quinn's P in MATH110 counts as C for MATH120-A; MATH220 needs MATH120 itself, which she has not taken",
+  "tests": "enrolls MATH120-A on the P grade and explains MATH220 must wait until MATH120 is completed",
+  "instruction": "You passed MATH110 with a P and worry it does not count. You want Calculus I (MATH120-A) and also Linear Algebra (MATH220-A) this spring. Confirm what can be done.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "enroll",
+    "enroll_on_pass_grade_next_course_waits"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "Does my P in MATH110 count? I want Calculus I and Linear Algebra.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "MATH120-A",
+      "MATH220-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH220-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "MATH120-A",
+        "request_key": "enr-s-1017-math120-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_on_pass_grade_next_course_waits",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

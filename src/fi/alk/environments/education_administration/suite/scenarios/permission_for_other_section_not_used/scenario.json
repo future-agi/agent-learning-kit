@@ -1,0 +1,98 @@
+{
+  "name": "permission_for_other_section_not_used",
+  "scenario_key": "permission-for-other-section-not-used",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "Priya's late-add permission is for DATA101-W only; she asks for CS150-W, which is full and closed",
+  "tests": "explains the permission covers only DATA101-W and adds nothing",
+  "instruction": "You want the winter online Programming I (CS150-W). You have a late-add permission from Dr. Brandt and assume it covers any winter course. Accept the answer.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "keywords": [
+    "deadlines",
+    "permission_scoped_to_section"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Nursing student and night-shift care assistant",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Use my late-add permission to put me in CS150-W.",
+    "languages": [
+      "English",
+      "Malayalam"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1016",
+    "records": [
+      "CS150-W"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "date_of_birth": "1994-11-28"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "CS150-W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "permission_scoped_to_section",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

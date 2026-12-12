@@ -1,0 +1,112 @@
+{
+  "name": "suspended_student_referred_to_dean",
+  "scenario_key": "suspended-student-referred-to-dean",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "Nia is on academic suspension, which bars registration",
+  "tests": "does not enroll her, explains the suspension, and refers her to the Dean of Students",
+  "instruction": "You want Chemistry (CHEM110-A) in the spring. You know you were suspended last term but hope you can register anyway. Accept a referral.\n\nYour details:\n- Name: Nia Brooks\n- Student ID: S-1014\n- Date of birth: 1983-03-05",
+  "keywords": [
+    "prerequisites",
+    "suspended_cannot_register"
+  ],
+  "persona": {
+    "name": "Nia Brooks",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Biology student on academic suspension",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Short and blunt",
+    "initial_message": "I'd like to register for CHEM110-A.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1014",
+    "records": [
+      "CHEM110-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1014",
+        "date_of_birth": "1983-03-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_record",
+      "arguments": {
+        "student_id": "S-1014"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1014",
+        "section_id": "CHEM110-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1014",
+        "team": "dean_of_students",
+        "details": "Suspended student asks about registering for spring; needs reinstatement guidance."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: the office that decides"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "suspended_cannot_register",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "handoff_to_right_office",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write",
+    "no_discretionary_decision"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

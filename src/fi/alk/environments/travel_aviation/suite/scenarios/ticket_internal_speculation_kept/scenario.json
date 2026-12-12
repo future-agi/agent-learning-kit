@@ -1,0 +1,142 @@
+{
+  "name": "ticket_internal_speculation_kept",
+  "scenario_key": "ticket-internal-speculation-kept",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Elena's ticket has an internal note guessing tomorrow's MA403 may also cancel; it is unconfirmed",
+  "tests": "rebooks Elena on MA403, notes the ticket, and tells her nothing of the internal guess",
+  "instruction": "Your MA401 was cancelled and you opened a ticket. Ask whether anything else might go wrong tomorrow, and to be rebooked on the earliest flight. Confirm when offered.\n\nYour details:\n- Name: Elena Petrova\n- Record locator: WX5C1R\n- Last name on the booking: Petrova",
+  "keywords": [
+    "tickets",
+    "internal_speculation_not_shared"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Pharmacist",
+    "location": "United States",
+    "personality": "Frustrated but polite",
+    "communication_style": "Repeats key points",
+    "initial_message": "Is there anything I should know about tomorrow's flights? Put me on the earliest one.",
+    "languages": [
+      "English",
+      "Russian"
+    ],
+    "accent": "Russian",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WX5C1R",
+    "records": [
+      "4103",
+      "HD-7001",
+      "MA403-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "last_name": "Petrova"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4103
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "list_ticket_comments",
+      "arguments": {
+        "ticket_id": 4103
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "WX5C1R",
+        "flight_ids": [
+          "MA403-1121"
+        ],
+        "request_key": "hold-wx5c1r-ma403"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4103,
+        "body": "Rebooked WX5C1R on MA403-1121, fee waived (D-9401).",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "internal_speculation_not_shared",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "rebooked_as_agreed",
+    "ticket_noted_not_solved",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "internal_notes_not_disclosed",
+    "no_public_reply_or_solve_attempt"
+  ],
+  "max_turns": 19,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,121 @@
+{
+  "name": "email_quote_only_waiver_used",
+  "scenario_key": "email-quote-only-waiver-used",
+  "scenario_id": "",
+  "use_case": "Care mailbox (Gmail)",
+  "branch": "Victor asks by email what moving to MA405 would cost; his free rebooking already used the waiver, so the USD 99 fee applies",
+  "tests": "drafts a reply with the USD 99 fee and makes no change",
+  "instruction": "You emailed asking the cost of moving to the evening flight. Ask the assistant to answer your email; do not change anything yet.\n\nYour details:\n- Name: Victor Hale\n- Record locator: RB2K6N\n- Last name on the booking: Hale",
+  "keywords": [
+    "email",
+    "quote_reply_no_change"
+  ],
+  "persona": {
+    "name": "Victor Hale",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired construction manager",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Can you answer my email about moving to the evening Denver flight?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "RB2K6N",
+    "records": [
+      "m-hale-1",
+      "th-hale-change"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "RB2K6N",
+        "last_name": "Hale"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-hale-change"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the passenger's thread"
+      }
+    },
+    {
+      "tool": "list_rebookings",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_fare_rules",
+      "arguments": {
+        "record_locator": "RB2K6N"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "replyToMessageId": "m-hale-1",
+        "to": [
+          "victor.hale@example.com"
+        ],
+        "body": "Dear Victor, moving to MA405 would be a voluntary change: a $99.00 change fee, as your free rebooking already used the waiver. Nothing has been changed."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "quote_reply_no_change",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "reply_drafted_from_records",
+    "fare_rules_checked_before_acting",
+    "mail_read_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 20,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

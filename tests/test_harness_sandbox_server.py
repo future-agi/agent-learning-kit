@@ -3178,7 +3178,13 @@ def test_a_rerun_refuses_a_name_no_agent_needs():
 
 @pytest.mark.parametrize(
     "name",
-    ["alk_sandbox_token", "Alk_Anything", "pythonpath", "fi_api_key", "harness_platform_url"],
+    [
+        "alk_sandbox_token",
+        "Alk_Anything",
+        "pythonpath",
+        "harness_observability_api_key",
+        "harness_platform_url",
+    ],
 )
 def test_a_runner_name_is_refused_in_any_case(name):
     with pytest.raises(ValidationError, match="name_reserved"):
@@ -4137,7 +4143,7 @@ def test_a_target_provider_ref_under_a_neutral_alias_reaches_only_the_runtime_na
     assert worker[_ALIASES_ENV] == "MY_AGENT_KEY"
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url", "Alk_X"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url", "Alk_X"])
 def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
     with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
         LocalSandboxRequest(
@@ -4145,7 +4151,7 @@ def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
         )
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url"])
 def test_a_runner_name_is_refused_in_any_case_for_an_upload(tmp_path, name):
     from fastapi import HTTPException
 
@@ -5010,9 +5016,95 @@ def test_the_worker_allow_list_is_the_one_written_here():
         "ALK_HARNESS_THINKING", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
         "ALK_VERTEX_LOCATION", "ANTHROPIC_MODEL", "ANTHROPIC_VERTEX_PROJECT_ID",
         "CARTESIA_API_KEY", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION", "DOCKER_HOST",
-        "FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CLOUD_PROJECT", "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY",
-        "HARNESS_PLATFORM_URL", "HARNESS_RUNTIME_WEBHOOK_URL", "HARNESS_VOICE_INFRA_RETRIES",
-        "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT", "HARNESS_WEBHOOK_URL", "HOME", "LANG",
-        "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
+        "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY", "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY", "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_WORKSPACE_ID", "HARNESS_RUNTIME_WEBHOOK_URL",
+        "HARNESS_VOICE_INFRA_RETRIES", "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT",
+        "HARNESS_WEBHOOK_URL", "HOME", "LANG", "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH",
+        "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize("name", ["FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL"])
+def test_sandbox_requests_accept_customer_fi_variables_and_target_refs(request_type, name):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    req_env = request_type(**extra, environment_values={name: "customer-fi-value"})
+    assert req_env.environment_values[name].get_secret_value() == "customer-fi-value"
+    req_ref = request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+    assert name in req_ref.secret_refs
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
+        "harness_observability_api_key",
+        "harness_platform_workspace_id",
+    ],
+)
+def test_sandbox_requests_reject_harness_observability_and_platform_names_case_insensitively(
+    request_type, name
+):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    with pytest.raises(ValidationError, match=f"environment_name_reserved: {name}"):
+        request_type(**extra, environment_values={name: "attempt"})
+    with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
+        request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+
+
+def test_sandbox_routes_customer_fi_values_into_runtime_namespace_not_controller_env(
+    local_sandbox, launched_workers, monkeypatch
+):
+    monkeypatch.setenv("FI_API_KEY", "host-fi-canary")
+    monkeypatch.setenv("FI_SECRET_KEY", "host-fi-secret-canary")
+    monkeypatch.setenv("FI_BASE_URL", "https://host-fi.invalid")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+
+    job = _run_local_job(
+        local_sandbox,
+        environment_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+        },
+    )
+
+    assert _state(local_sandbox, job)["stage"] == "completed"
+    worker_env = _only_worker_env(launched_workers)
+    assert "FI_API_KEY" not in worker_env
+    assert "FI_SECRET_KEY" not in worker_env
+    assert "FI_BASE_URL" not in worker_env
+    assert worker_env["ALK_RUNTIME_VALUE_FI_API_KEY"] == "customer-fi-key"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_SECRET_KEY"] == "customer-fi-secret"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_BASE_URL"] == "https://customer-fi.example"
+    assert worker_env["HARNESS_OBSERVABILITY_API_KEY"] == "platform-obs-key"
+    assert worker_env["HARNESS_OBSERVABILITY_SECRET_KEY"] == "platform-obs-secret"
+
+
+def test_sandbox_allows_uploading_customer_fi_secret_file_and_rejects_observability_alias(tmp_path):
+    sandbox = LocalSandbox(
+        tmp_path / "state",
+        upload_root=tmp_path / "uploads",
+        secret_file_root=tmp_path / "secret-files",
+    )
+
+    key = asyncio.run(_upload_credential(sandbox, "FI_API_KEY"))
+    assert isinstance(key, str) and key
+    LocalSandboxRequest(
+        source_path="/tmp/agent",
+        secret_refs={"FI_API_KEY": _ref("mounted", key)},
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(_upload_credential(sandbox, "harness_observability_api_key"))
+    assert refused.value.status_code == 400

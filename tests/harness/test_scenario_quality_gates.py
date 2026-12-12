@@ -995,3 +995,45 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     red_team_payload = {**_case_payload(0, "none"), "coverage": _cell("clarification", "none")}
     red_team_refusal = asyncio.run(fixed_handlers["submit_scenario"](red_team_payload))
     assert red_team_refusal.get("is_error") and "red-team" in red_team_refusal["content"][0]["text"]
+
+
+def test_validate_scenario_requires_declared_http_request_variables():
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.scenario import Scenario, validate_scenario
+
+    catalogue = Catalogue(
+        sub_goals=[SubGoal(name="check_leave", description="Check leave balance.", kind="task")]
+    )
+    base = dict(
+        name="check_leave_balance",
+        instruction="You are Tomasz Reyes (employee ID E004). Ask for your leave balance.",
+        sub_goals=["check_leave"],
+        solution=[{"tool": "get_leave_balance", "arguments": {"employee_id": "E004"}}],
+    )
+    missing = validate_scenario(
+        Scenario(**base, variables={}),
+        catalogue,
+        {},
+        spoken=False,
+        required_request_variables={"requester_id": "E001"},
+    )
+    assert any("requester_id" in item for item in missing)
+
+    for bad_val in ("", "   ", "E004\nX-Bad: 1", "{{other}}", "x" * 257):
+        invalid = validate_scenario(
+            Scenario(**base, variables={"requester_id": bad_val}),
+            catalogue,
+            {},
+            spoken=False,
+            required_request_variables={"requester_id": "E001"},
+        )
+        assert any("requester_id" in item for item in invalid), bad_val
+
+    present = validate_scenario(
+        Scenario(**base, variables={"requester_id": "E004"}),
+        catalogue,
+        {},
+        spoken=False,
+        required_request_variables={"requester_id": "E001"},
+    )
+    assert not any("requester_id" in item for item in present)

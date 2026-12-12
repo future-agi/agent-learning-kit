@@ -5,6 +5,8 @@ from typing import Mapping
 
 from fi.alk._mode import NEVER_UPLOADED_PREFIXES
 
+from .secrets import runner_name_reserved
+
 
 @dataclass(frozen=True)
 class SecretPlan:
@@ -19,7 +21,12 @@ def plan_secrets(source: Path, environ: Mapping[str, str]) -> SecretPlan:
     values, files, skipped = {}, {}, []
     for name in _declared_connection_env_names(source, include_reserved=True):
         value = environ.get(name, '')
-        if name.startswith(NEVER_UPLOADED_PREFIXES) or not value.strip():
+        if (
+            name.startswith(NEVER_UPLOADED_PREFIXES)
+            or name.upper().startswith("SIMULATOR_")
+            or runner_name_reserved(name)
+            or not value.strip()
+        ):
             skipped.append(name)
             continue
         path = Path(value).expanduser()

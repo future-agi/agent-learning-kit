@@ -23,12 +23,14 @@ from .. import __version__ as _sdk_version
 from ..providers.agent import build_authored_agent
 from . import cli, hosted_authoring_entrypoint, spend
 from .contract import AgentContract
+from .secrets import mark_controller_process
 
 AGENT_DOCUMENT = "agent.json"
 
 
 def _read(source: Path, output: Path, name: str) -> None:
     hosted_authoring_entrypoint.configure_authoring_credentials()
+    mark_controller_process()
     output.mkdir(parents=True, exist_ok=True)
     journal = os.environ.get(spend.JOURNAL_ALIAS, "").strip()
     if journal:

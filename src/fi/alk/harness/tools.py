@@ -46,6 +46,7 @@ from .agent_type_check import (
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
 from .backends.files import secret_text
+from .source_discovery import parse_schema_from_entries
 
 from .contract import (
     conversational_flag,
@@ -2113,9 +2114,13 @@ def contract_tools(
                             "the agent, so say if it is hardcoded.",
                         },
                         "schema_from": {
-                            "type": "string",
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
                             "description": "Where the schema comes from: its migrations, a DDL "
-                            "file, its ORM models.",
+                            "file, or its ORM models. Give a single path/directory string or a "
+                            "list of paths in apply order (one path per entry).",
                         },
                         "loaded_by": {
                             "type": "string",
@@ -2396,10 +2401,16 @@ def contract_tools(
                                     "accepted by one turn. Supported placeholders include "
                                     "{{thread_id}}, {{execution_id}}, {{turn_index}}, "
                                     "{{scenario_name}}, {{messages}}, {{new_message}}, "
-                                    "{{new_message_content}}, {{tools}}, and {{metadata}}. A "
-                                    "whole-value placeholder preserves arrays/objects; embedded "
-                                    "placeholders become strings. The source's user_id field can "
-                                    "use {{thread_id}}; {{user_id}} is not a provided placeholder. "
+                                    "{{new_message_content}}, {{tools}}, {{metadata}}, plus any "
+                                    "names declared in request_variables or captured by "
+                                    "setup_requests. A whole-value placeholder preserves "
+                                    "arrays/objects; embedded placeholders become strings. Use "
+                                    "{{thread_id}} only for opaque session/user namespaces (such "
+                                    "as a dynamically created session user). When the endpoint "
+                                    "validates a domain caller/entity ID (such as requester_id, "
+                                    "employee_id, customer_id, or account_id) against its "
+                                    "directory or store, declare it in request_variables with a "
+                                    "valid fixture default and reference {{<name>}} here. "
                                     "Unknown placeholders are rejected.",
                                 },
                                 "response_path": {
@@ -2439,6 +2450,14 @@ def contract_tools(
                                     "additionalProperties": {"type": "string"},
                                     "maxProperties": 16,
                                     "description": "Map private setup placeholder names to declared target-provider secret aliases. Values resolve privately into setup bodies/headers only. Never put credential values in this declaration.",
+                                },
+                                "request_variables": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "maxProperties": 16,
+                                    "description": RuntimeInterface.model_fields[
+                                        "request_variables"
+                                    ].description,
                                 },
                                 "failure_rule": {
                                     "type": "object",
@@ -2699,6 +2718,10 @@ def contract_tools(
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
+        try:
+            parse_schema_from_entries(data_store.get("schema_from"))
+        except ValueError as exc:
+            return _problems([str(exc)])
         source_has_seed_loader = bool(
             str(data_store.get("loaded_by") or "").strip()
             or str(data_store.get("loader_module") or "").strip()

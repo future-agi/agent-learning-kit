@@ -152,9 +152,15 @@ def compile_postgres(
         for row in world_table.rows:
             columns: list[str] = []
             params: list[Any] = []
+            # NULL world cells an insert stores as NULL: a reconciled row gets NULL too.
+            cleared: list[str] = []
             for column in source_table.columns:
                 authored = row.values.get(column.name)
                 if authored is None or authored.state is ValueState.ABSENT:
+                    if authored is not None and column.nullable and not (
+                        column.has_default or column.generated or column.identity
+                    ):
+                        cleared.append(column.name)
                     if column.has_default:
                         decisions.append(
                             CompileDecision(
@@ -200,10 +206,13 @@ def compile_postgres(
                     for column in columns
                     if column not in source_table.primary_key
                 ]
-                if mutable_columns:
+                if mutable_columns or cleared:
                     assignments = ", ".join(
-                        f"{_identifier(column)} = EXCLUDED.{_identifier(column)}"
-                        for column in mutable_columns
+                        [
+                            f"{_identifier(column)} = EXCLUDED.{_identifier(column)}"
+                            for column in mutable_columns
+                        ]
+                        + [f"{_identifier(column)} = NULL" for column in cleared]
                     )
                     statement += (
                         f" ON CONFLICT ({conflict_columns}) DO UPDATE SET {assignments}"
@@ -257,10 +266,13 @@ def compile_postgres(
 class PostgresApplyError(Exception):
     """A compiled statement PostgreSQL refused, with the table it was writing and the driver's own error."""
 
-    def __init__(self, table: str | None, error: BaseException) -> None:
+    def __init__(
+        self, table: str | None, error: BaseException, row_identity: str | None = None
+    ) -> None:
         super().__init__(str(error))
         self.table = table
         self.error = error
+        self.row_identity = row_identity
 
 
 def apply_postgres(connection: Any, compiled: PostgresCompileResult) -> None:
@@ -273,7 +285,9 @@ def apply_postgres(connection: Any, compiled: PostgresCompileResult) -> None:
             except Exception as error:
                 # PostgreSQL names no table for a value it cannot parse (22P02): carry the
                 # table being written so the diagnosis can point the repair at it.
-                raise PostgresApplyError(operation.table, error) from error
+                raise PostgresApplyError(
+                    operation.table, error, operation.row_identity
+                ) from error
         for reset in compiled.sequence_resets:
             qualified = f"{_identifier(reset.schema_name)}.{_identifier(reset.table)}"
             column = _identifier(reset.column)
