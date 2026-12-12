@@ -1703,7 +1703,7 @@ def test_a_line_too_deep_to_clean_elsewhere_still_cleans_the_text_it_keeps():
     assert cleaned["uuid"] == UUIDS["u3"]
     assert cleaned["message"] == "[redacted]"
     assert "hunter2pass" not in cleaned["cwd"]
-    assert "api.example.com" in cleaned["cwd"]
+    assert cleaned["cwd"] == "https://api.example.com/work"
 
 
 def test_a_batch_with_nothing_left_to_mirror_is_not_posted():
