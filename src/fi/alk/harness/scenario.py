@@ -382,9 +382,6 @@ DIFFICULTY_RUNG_SPEC: dict[str, dict[str, Any]] = {
         "verifiers": ("db", "guard"),
     },
 }
-_FORBIDDEN_START_URL_HOSTS = frozenset(
-    {"169.254.169.254", "metadata.google.internal", "metadata"}
-)
 
 
 class SurfaceInputFile(BaseModel):
@@ -448,7 +445,9 @@ class SurfaceTask(BaseModel):
     perturbation_params: dict[str, dict[str, Any]] = Field(default_factory=dict)
     required_interactions: list[Literal["type", "click"]] = Field(default_factory=list)
     verifiers: list[
-        Literal["db", "dom", "file", "download", "network", "visual", "guard"]
+        Literal[
+            "db", "dom", "file", "download", "network", "visual", "guard", "web_judge"
+        ]
     ] = Field(default_factory=list)
     verifier_specs: list[dict[str, Any]] = Field(default_factory=list)
     milestones: list[dict[str, Any]] = Field(default_factory=list)
@@ -500,9 +499,19 @@ class SurfaceTask(BaseModel):
             raise ValueError(
                 f"surface_task.start_url {value!r} must be an absolute http(s):// URL with a host"
             )
-        if host in _FORBIDDEN_START_URL_HOSTS:
+        from .egress_proxy import LOOPBACK, is_forbidden_host_name, is_forbidden_ip
+
+        is_blocked_metadata = False
+        if host not in LOOPBACK and not host.endswith(".localhost"):
+            try:
+                is_blocked_metadata = is_forbidden_ip(host, allow_loopback=True)
+            except ValueError:
+                is_blocked_metadata = is_forbidden_host_name(
+                    host, include_non_public_suffixes=False
+                )
+        if is_blocked_metadata:
             raise ValueError(
-                f"surface_task.start_url {value!r} targets a blocked metadata host"
+                f"surface_task.start_url {value!r} targets a blocked private or metadata host"
             )
         return cleaned
 
@@ -1252,6 +1261,7 @@ def validate_scenario(
     allow_empty_solution: bool = False,
     spoken: bool = True,
     require_task_sub_goal: bool = True,
+    required_request_variables: dict[str, str] | None = None,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
@@ -1376,6 +1386,23 @@ def validate_scenario(
             problems.append(
                 f"the simulator prompt asks for {', '.join(unfilled)}, which this scenario does "
                 "not supply. An unfilled slot reaches the caller verbatim"
+            )
+    if required_request_variables:
+        from fi.simulate.agent.wrappers.http import is_valid_request_variable_value
+
+        invalid_request_vars = sorted(
+            name
+            for name in required_request_variables
+            if not is_valid_request_variable_value(scenario.variables.get(name))
+        )
+        if invalid_request_vars:
+            examples = ", ".join(
+                f"{name} (e.g. {required_request_variables[name]!r})"
+                for name in invalid_request_vars
+            )
+            problems.append(
+                f"the agent's HTTP interface requires valid request variable(s) {examples}, "
+                "which this scenario does not supply in variables"
             )
 
     if not scenario.solution and not allow_empty_solution:

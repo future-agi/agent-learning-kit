@@ -35,8 +35,9 @@ def sync_enabled() -> bool:
 
     if kill_switch_on():
         return False
-    config = AgentLearningConfig.from_env()
-    return bool(config.api_key and config.secret_key)
+    from fi.alk import _mode
+
+    return _mode.keys_present()
 
 
 def sync_destination() -> dict[str, Any]:
@@ -44,8 +45,13 @@ def sync_destination() -> dict[str, Any]:
     never (the dry-run transparency surface prints this, UI-UX §4.1)."""
 
     config = AgentLearningConfig.from_env()
+    # FI_TRACES_URL names a separate trace collector (self-hosted Docker); the
+    # exporter sends there, so the printed endpoint and preflight follow it.
     base_url = (
-        os.environ.get("FI_BASE_URL") or config.api_url or DEFAULT_API_URL
+        os.environ.get("FI_TRACES_URL", "").strip()
+        or os.environ.get("FI_BASE_URL")
+        or config.api_url
+        or DEFAULT_API_URL
     ).rstrip("/")
     return {
         "endpoint": f"{base_url}{SYNC_PATH}",

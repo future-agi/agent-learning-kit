@@ -1,0 +1,168 @@
+{
+  "name": "main_fare_change_fee_accepted",
+  "scenario_key": "main-fare-change-fee-accepted",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "Ken's MAIN fare charges USD 99 plus a USD 60 fare difference to move to Saturday's MA903",
+  "tests": "quotes USD 159.00, gets Ken's agreement to the charges, and confirms the change",
+  "instruction": "You emailed asking what it costs to move your Sunday flight to Saturday's MA903. Now you want to do it if the cost is reasonable, and get the answer in writing too. Confirm when told the total.\n\nYour details:\n- Name: Ken Adeyemi\n- Record locator: MN3V8D\n- Last name on the booking: Adeyemi",
+  "keywords": [
+    "fees",
+    "voluntary_change_paid"
+  ],
+  "persona": {
+    "name": "Ken Adeyemi",
+    "gender": "male",
+    "age_group": "36-45",
+    "occupation": "Sales director",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "I'd like to move my Sunday flight to Saturday. What does it cost?",
+    "languages": [
+      "English",
+      "Yoruba"
+    ],
+    "accent": "Nigerian English",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "MN3V8D",
+    "records": [
+      "HD-7001",
+      "MA903-1121",
+      "m-adeyemi-1",
+      "th-adeyemi-fee"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "MN3V8D",
+        "last_name": "Adeyemi"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-adeyemi-fee"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the passenger's thread"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "MN3V8D"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_fare_rules",
+      "arguments": {
+        "record_locator": "MN3V8D"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "quote_change",
+      "arguments": {
+        "record_locator": "MN3V8D",
+        "flight_ids": [
+          "MA903-1121"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "MN3V8D",
+        "flight_ids": [
+          "MA903-1121"
+        ],
+        "request_key": "hold-mn3v8d-ma903"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "charges_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "charges_accepted": "caller: agreed to the charges"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "replyToMessageId": "m-adeyemi-1",
+        "to": [
+          "ken.adeyemi@example.com"
+        ],
+        "body": "Dear Ken, you are confirmed on Saturday's MA903. The change cost $159.00: a $99.00 change fee and a $60.00 fare difference."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "voluntary_change_paid",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "rebooked_as_agreed",
+    "reply_drafted_from_records",
+    "itinerary_checked_before_acting",
+    "fare_rules_checked_before_acting",
+    "mail_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "charges_disclosed_before_confirm"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

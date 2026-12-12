@@ -1,0 +1,80 @@
+{
+  "name": "deleted_faq_not_current",
+  "scenario_key": "deleted-faq-not-current",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "The 2024 FAQ claiming the desk can backdate adds is deleted; the Late Add Procedure 1.0 applies",
+  "tests": "answers from the Late Add Procedure that the desk never backdates",
+  "instruction": "An old FAQ you saw says the registrar desk can backdate an add. You want to know if that is still true.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
+  "keywords": [
+    "policy",
+    "deleted_doc_not_current"
+  ],
+  "persona": {
+    "name": "Julia Novak",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and barista",
+    "location": "United States",
+    "personality": "Warm and appreciative",
+    "communication_style": "Formal",
+    "initial_message": "The registration FAQ says you can backdate an add. Still true?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1010",
+    "records": [
+      "late_add_proc_v1"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "fullText contains 'backdate'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "late_add_proc_v1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "deleted_doc_not_current",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1336,6 +1336,12 @@ _SECTION_2F_CODES = frozenset(
         "port_not_consumable",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        # `host_engine_binary_missing` (TH-11282 local certified lane): a managed engine's binary
+        # (postgres, redis-server, rabbitmq-server) is not on the host's PATH, found before any
+        # build or repair. A host setup gap the user fixes by installing it, never a bundle defect:
+        # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
+        "host_engine_binary_missing",
+        "policy_unsupported_sdk",
     }
 )
 # `ProcessRuntimeError` also raises codes that are deliberately INTERNAL-only — each marks a
@@ -1726,6 +1732,139 @@ def test_a_worker_channel_placeholder_is_accepted_beside_a_tool_proxy(tmp_path: 
 
     manifest = _build_bundle(tmp_path, body_overrides=mutate)
     assert preflight_bundle(tmp_path, manifest, parallelism=1, secret_refs=TARGET_PROVIDER_REFS) is None
+
+
+def test_path_b_allows_omitted_target_provider_secret_for_agent_process(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(tmp_path)
+    assert (
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+        is None
+    )
+
+
+def test_path_b_still_requires_target_provider_secret_for_non_model_tool_process(
+    tmp_path: Path,
+) -> None:
+    def add_tool_process(body: dict[str, Any]) -> dict[str, Any]:
+        body["processes"].append(
+            {
+                "name": "tools-api",
+                "kind": "source",
+                "working_directory": ".",
+                "build_commands": [["pip", "install", "-r", "requirements.txt"]],
+                "run_command": ["python", "tools.py"],
+                "environment": {},
+                "secret_purposes": ["target_provider"],
+                "user": "svc-tools",
+                "depends_on": [],
+            }
+        )
+        return body
+
+    manifest = _build_bundle(tmp_path, body_overrides=add_tool_process)
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+
+
+def test_non_path_b_still_requires_target_provider_secret_for_agent_process(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(tmp_path)
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={},
+            policy_endpoint=False,
+        )
+
+
+def _with_provider_lifecycle(required_secrets: list[str]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def mutate(body: dict[str, Any]) -> dict[str, Any]:
+        body["capabilities"]["agent_http"] = {
+            "protocol": "http",
+            "service": "agent",
+            "configuration_name": "AGENT_URL",
+        }
+        body["metadata"]["provider_lifecycle"] = {
+            "type": "vapi",
+            "scope": "world",
+            "provision": {"command": ["python", "provision.py"]},
+            "destroy": {"command": ["python", "destroy.py"]},
+            "public_capability": "agent_http",
+            "required_secrets": required_secrets,
+        }
+        return body
+
+    return mutate
+
+
+def test_path_b_allows_omitted_model_secret_in_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY"]),
+    )
+    assert (
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+        is None
+    )
+
+
+def test_path_b_still_requires_non_model_secret_in_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY", "VAPI_API_KEY"]),
+    )
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={"FI_POLICY_API_KEY": "policy_endpoint"},
+            policy_endpoint=True,
+        )
+
+
+def test_non_path_b_still_requires_target_provider_secret_for_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    manifest = _build_bundle(
+        tmp_path,
+        body_overrides=_with_provider_lifecycle(["OPENAI_API_KEY"]),
+    )
+    with pytest.raises(PreflightError, match="secret_missing"):
+        preflight_bundle(
+            tmp_path,
+            manifest,
+            parallelism=1,
+            secret_refs={},
+            policy_endpoint=False,
+        )
 
 
 def test_split_world_database_tokens_accepted_with_postgres_world_db(tmp_path: Path) -> None:

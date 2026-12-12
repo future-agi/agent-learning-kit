@@ -184,9 +184,12 @@ what the gates check. Then:
   number, place and run history, and proves it again unless only the name changed. Never drop a
   scenario and submit it again to edit or rename it: it would come back as a new one, without its
   history.
-- **Add**: `aim_for` the new total first, then write and submit each one. For more than a handful,
-  write them in this session too: dealing a round to parallel `scenario_writer` sub-agents is held until a
-  deal's brief carries the records the agent's tools can read. When the person asks for a level of an axis (no
+- **Add**: `aim_for` the new total first, then hand the new ones to `scenario_writer`
+  sub-agents, even when it is one scenario: brief them as plan-suite section 7 says (you choose how many writers,
+  one writer per `suite_progress` deal, all in one message). Write a new one in this session only
+  where it has no `scenario_writer` to brief; if `submit_scenario` then asks for a deal, call `suite_progress`
+  with `deal: false` first. When a writer returns with cases unwritten, hand those to a new writer at once.
+  When the person asks for a level of an axis (no
   background noise, only one kind of caller), pass it in `aim_for`'s `asked_for` so it is not held to
   its usual share.
 - **Delete**: resolve numbers, a range or a description to names with `find_scenarios` (filters find
@@ -245,7 +248,10 @@ what the gates check. Then:
   each with the current rule and its share of the list, and say how many of the total are reviewed as
   they come back. Ask before saving whether to review the rest now or leave them marked Source changed.
 - **Duplicate or vary**: read the original, then submit a copy under a new name with only the asked
-  difference. "Twenty more like #5" is `aim_for` plus a writer brief naming #5's cell and what differs.
+  difference. "Twenty more like #5" is `aim_for` (pass `variations=true` on each `aim_for` call in
+  a targeted variation batch so narrow grids relax cell-uniqueness and share bounds while keeping
+  name, key, and prompt/opening uniqueness; omit it for ordinary additions) plus a writer brief
+  naming #5's cell and what differs.
 - **Prove again without changing**: `prove_scenarios`.
 - **Sub-goals**: `add_sub_goal` defines or repairs one in the shared catalogue.
 - **Actors**, where `add_actor` is offered: `add_actor` and `drop_actor` change the
@@ -273,8 +279,9 @@ what the gates check. Then:
   person about the mismatch instead of recording their unit. When your summary names a field's unit, read it from
   the tool's `arg_units`, never from how the person worded it: the summary says what the contract holds.
 - **The contract's reading of the agent**: `amend_contract`, `add_rule`, `drop_rule`, `fix_tool`, and
-  `declare_tool` for a tool the contract lacks (with the line in the agent's source that defines it),
-  always with the reason. This corrects the harness's understanding; it never changes the agent.
+  `declare_tool` for a tool the contract lacks (with the line in the agent's source that defines it,
+  and its `tool_entrypoint` when the agent's own code runs the tool), always with the reason. This
+  corrects the harness's understanding; it never changes the agent.
 - **Which tools a participant may use**: `set_worker_tools`, only when the person asks for it, and nothing else.
   Tell them this changes what is tested by their say, not what the agent's code shows. A changed description, effect or
   argument value never lets a participant use a tool. Say a participant may use a tool only after

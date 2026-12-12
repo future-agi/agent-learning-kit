@@ -667,3 +667,244 @@ def test_all_logical_types_round_trip_through_real_postgres() -> None:
         "source-default",
         "7",
     )
+
+
+def _either_or_source() -> SourceModel:
+    """A table whose CHECK wants exactly one of two nullable columns set."""
+    return SourceModel.create(
+        source_digest=SOURCE_DIGEST,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="results",
+                columns=(
+                    _column("id", LogicalType.INTEGER, "bigint"),
+                    _column("call_id", LogicalType.INTEGER, "bigint", nullable=True),
+                    _column("trace_id", LogicalType.STRING, "text", nullable=True),
+                    _column("note", LogicalType.STRING, "text", default="'kept'::text"),
+                    _column("label", LogicalType.STRING, "text", nullable=True),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+
+
+def _either_or_world(source: SourceModel, rows: dict[int, dict]) -> WorldIR:
+    return WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="results",
+                rows=tuple(
+                    WorldRow(
+                        identity=f"result-{key}",
+                        values={
+                            "id": WorldValue.present(LogicalType.INTEGER, key),
+                            **values,
+                        },
+                    )
+                    for key, values in rows.items()
+                ),
+            ),
+        ),
+    )
+
+
+def test_reconcile_clears_a_nullable_column_the_row_names_with_no_value() -> None:
+    source = _either_or_source()
+    trace = WorldValue.present(LogicalType.STRING, "t-1")
+    # Row 1 names call_id with no value, as a NULL cell of a SQLite world imports; row 2 does not name it.
+    world = _either_or_world(
+        source,
+        {
+            1: {"trace_id": trace, "call_id": WorldValue.absent()},
+            2: {"trace_id": trace},
+        },
+    )
+    insert = 'INSERT INTO "public"."results" ("id", "trace_id") VALUES (%s, %s)'
+    update = ' ON CONFLICT ("id") DO UPDATE SET "trace_id" = EXCLUDED."trace_id"'
+
+    named, unnamed = compile_postgres(source, world, reconcile_existing=True).operations
+
+    # The insert lists what the row gives, as before; the column with a default is left alone.
+    assert named.columns == unnamed.columns == ("id", "trace_id")
+    assert named.statement == insert + update + ', "call_id" = NULL'
+    # A column the row does not name keeps the value of the row already there.
+    assert unnamed.statement == insert + update
+    assert [
+        operation.statement for operation in compile_postgres(source, world).operations
+    ] == [insert, insert]
+
+
+def test_a_null_cell_of_a_sqlite_world_is_cleared_on_reconcile() -> None:
+    import sqlite3
+
+    from fi.alk.harness.world_import.sqlite import import_sqlite_world
+
+    source = _either_or_source()
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE results (id, call_id, trace_id, note, label)")
+        connection.execute("INSERT INTO results VALUES (1, NULL, 't-1', 'n', 'l')")
+        world = import_sqlite_world(connection, source, validate=False).world
+
+    operation = compile_postgres(source, world, reconcile_existing=True).operations[0]
+
+    assert operation.statement.endswith('"call_id" = NULL')
+
+
+def test_a_column_a_sqlite_world_table_lacks_is_cleared_on_reconcile() -> None:
+    """Pins a known limit: the import gives a column the SQLite table lacks the same shape as
+    a NULL cell, so reconcile clears it. Telling them apart needs the World IR to record the
+    columns a world authored; change this test with that."""
+    import sqlite3
+
+    from fi.alk.harness.world_import.sqlite import import_sqlite_world
+
+    source = _either_or_source()
+    with sqlite3.connect(":memory:") as connection:
+        connection.execute("CREATE TABLE results (id, call_id, trace_id, note)")
+        connection.execute("INSERT INTO results VALUES (1, 7, NULL, 'n')")
+        world = import_sqlite_world(connection, source, validate=False).world
+
+    operation = compile_postgres(source, world, reconcile_existing=True).operations[0]
+
+    assert operation.statement.endswith('"trace_id" = NULL, "label" = NULL')
+
+
+def test_reconciled_row_satisfies_a_cross_column_check_in_real_postgres() -> None:
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real compiler test")
+    psycopg = pytest.importorskip("psycopg")
+    from fi.alk.harness.compile.postgres import PostgresApplyError
+    from fi.alk.harness.diagnostic_adapters.postgres import diagnose_postgres_error
+    from fi.alk.harness.job import HarnessStage
+
+    source = _either_or_source()
+    trace = WorldValue.present(LogicalType.STRING, "t-1")
+    empty = WorldValue.absent()
+    # Row 1 is already there with call_id set; row 2 is new; row 3 is there and stays a call row;
+    # no world row names label, which the rows already there hold.
+    world = _either_or_world(
+        source,
+        {
+            1: {"trace_id": trace, "call_id": empty},
+            2: {"trace_id": trace, "call_id": empty},
+            3: {"call_id": WorldValue.present(LogicalType.INTEGER, 9), "trace_id": empty},
+        },
+    )
+    neither = _either_or_world(source, {4: {}})
+    schema = "compiler_either_or"
+
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        connection.execute(f"CREATE SCHEMA {schema}")
+        try:
+            connection.execute(
+                f"CREATE TABLE {schema}.results (id bigint PRIMARY KEY, call_id bigint, "
+                "trace_id text, note text NOT NULL DEFAULT 'kept', label text, "
+                "CHECK ((call_id IS NULL) <> (trace_id IS NULL)))"
+            )
+            connection.execute(
+                f"INSERT INTO {schema}.results (id, call_id, note, label) "
+                "VALUES (1, 7, 'source', 'agent'), (3, 8, 'source', 'agent')"
+            )
+            apply_postgres(
+                connection,
+                compile_postgres(source, world, schema=schema, reconcile_existing=True),
+            )
+            rows = connection.execute(
+                f"SELECT id, call_id, trace_id, note, label FROM {schema}.results ORDER BY id"
+            ).fetchall()
+            with pytest.raises(PostgresApplyError) as raised:
+                apply_postgres(
+                    connection,
+                    compile_postgres(
+                        source, neither, schema=schema, reconcile_existing=True
+                    ),
+                )
+        finally:
+            connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+    # The row already there ends as the world wrote it; a column with a source default keeps its
+    # value, and so does a nullable column the world rows do not name (label).
+    assert rows == [
+        (1, None, "t-1", "source", "agent"),
+        (2, None, "t-1", "kept", None),
+        (3, 9, None, "source", "agent"),
+    ]
+    # A row the CHECK really refuses is named: its table, the constraint and the world row.
+    diagnostic = diagnose_postgres_error(
+        raised.value, stage=HarnessStage.VALIDATING_ENVIRONMENT
+    )
+    assert diagnostic.code == "constraint_value_invalid"
+    assert diagnostic.location.table == "results"
+    assert diagnostic.location.constraint == "results_check"
+    assert diagnostic.redacted_message.endswith("(world row result-4)")
+
+
+def test_plain_schema_reconciles_as_before_in_real_postgres() -> None:
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real compiler test")
+    psycopg = pytest.importorskip("psycopg")
+    source = SourceModel.create(
+        source_digest=SOURCE_DIGEST,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="tickets",
+                columns=(
+                    _column("id", LogicalType.INTEGER, "bigint"),
+                    _column("title", LogicalType.STRING, "text"),
+                    _column("state", LogicalType.STRING, "text", default="'open'::text"),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="tickets",
+                rows=tuple(
+                    WorldRow(
+                        identity=f"ticket-{key}",
+                        values={
+                            "id": WorldValue.present(LogicalType.INTEGER, key),
+                            "title": WorldValue.present(LogicalType.STRING, title),
+                        },
+                    )
+                    for key, title in ((1, "Renamed"), (2, "New"))
+                ),
+            ),
+        ),
+    )
+    schema = "compiler_plain"
+    compiled = compile_postgres(source, world, schema=schema, reconcile_existing=True)
+
+    assert [operation.statement for operation in compiled.operations] == [
+        f'INSERT INTO "{schema}"."tickets" ("id", "title") VALUES (%s, %s) '
+        'ON CONFLICT ("id") DO UPDATE SET "title" = EXCLUDED."title"'
+    ] * 2
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        connection.execute(f"CREATE SCHEMA {schema}")
+        try:
+            connection.execute(
+                f"CREATE TABLE {schema}.tickets (id bigint PRIMARY KEY, "
+                "title text NOT NULL, state text NOT NULL DEFAULT 'open')"
+            )
+            connection.execute(
+                f"INSERT INTO {schema}.tickets VALUES (1, 'Old', 'closed')"
+            )
+            apply_postgres(connection, compiled)
+            rows = connection.execute(
+                f"SELECT id, title, state FROM {schema}.tickets ORDER BY id"
+            ).fetchall()
+        finally:
+            connection.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+
+    assert rows == [(1, "Renamed", "closed"), (2, "New", "open")]

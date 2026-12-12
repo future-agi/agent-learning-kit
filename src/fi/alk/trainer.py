@@ -52,7 +52,7 @@ import uuid
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol
 from urllib.parse import quote
 
 import httpx
@@ -774,7 +774,7 @@ class Episode:
     @staticmethod
     def _parse_prompt(body: Any) -> str:
         blocks = body if isinstance(body, list) else []
-        return "\n".join(
+        return "\n\n".join(
             str(block.get("text") or "")
             for block in blocks
             if block.get("type") == "text"
@@ -1130,6 +1130,66 @@ def tasks(
     return list((body or {}).get("tasks") or [])
 
 
+_MAX_LABEL_CHARS = 128
+
+
+def _validate_label_str(name: str, value: str) -> str:
+    """Validate and strip a training_run or checkpoint label (1..128 printable ASCII chars, non-empty)."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{name} must be a non-empty printable ASCII string of at most {_MAX_LABEL_CHARS} characters"
+        )
+    stripped = value.strip()
+    if (
+        not stripped
+        or len(stripped) > _MAX_LABEL_CHARS
+        or any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in stripped)
+    ):
+        raise ValueError(
+            f"{name} must be a non-empty printable ASCII string of at most {_MAX_LABEL_CHARS} characters"
+        )
+    return stripped
+
+
+def _validate_round(value: int) -> int:
+    """Validate a training round (non-negative integer, rejecting bool)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("round must be a non-negative integer")
+    return value
+
+
+def _label_headers(
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
+) -> dict[str, str]:
+    """Validate optional attempt labels and return their HTTP headers."""
+    out: dict[str, str] = {}
+    if training_run is not None:
+        out["X-FI-Training-Run"] = _validate_label_str("training_run", training_run)
+    if round is not None:
+        out["X-FI-Round"] = str(_validate_round(round))
+    if checkpoint is not None:
+        out["X-FI-Checkpoint"] = _validate_label_str("checkpoint", checkpoint)
+    return out
+
+
+def _label_fields(
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
+) -> dict[str, Any]:
+    """Validate optional attempt labels and return their JSON body fields."""
+    out: dict[str, Any] = {}
+    if training_run is not None:
+        out["training_run"] = _validate_label_str("training_run", training_run)
+    if round is not None:
+        out["round"] = _validate_round(round)
+    if checkpoint is not None:
+        out["checkpoint"] = _validate_label_str("checkpoint", checkpoint)
+    return out
+
+
 @contextmanager
 def episode(
     environment: str,
@@ -1137,6 +1197,9 @@ def episode(
     split: str = "train",
     index: int | None = None,
     task: str | None = None,
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
     secret_key: str | None = None,
@@ -1170,7 +1233,11 @@ def episode(
 
     base = _root(base_url)
     # A session plays one environment, named when it opens: ORS leaves that to the deployment.
-    headers = {**_headers(api_key, secret_key), "X-Deployment": environment}
+    headers = {
+        **_headers(api_key, secret_key),
+        "X-Deployment": environment,
+        **_label_headers(training_run, round, checkpoint),
+    }
     # A transport made here is closed here, however the episode ends; one passed in belongs to the caller.
     owned = (
         RequestsTransport(create_timeout=create_timeout) if transport is None else None
@@ -1294,8 +1361,12 @@ def start_run(
     *,
     policy_base_url: str,
     policy_api_key: str,
+    policy_url_mode: str | None = None,
     tasks: list[str] | None = None,
     trials: int = 1,
+    training_run: str | None = None,
+    round: int | None = None,  # noqa: A002
+    checkpoint: str | None = None,
     idempotency_key: str | None = None,
     base_url: str | None = None,
     api_key: str | None = None,
@@ -1309,16 +1380,68 @@ def start_run(
     headers = _headers(api_key, secret_key)
     if idempotency_key:
         headers["Idempotency-Key"] = idempotency_key
+    policy: dict[str, Any] = {
+        "base_url": policy_base_url,
+        "api_key": policy_api_key,
+    }
+    if policy_url_mode is not None:
+        policy["url_mode"] = policy_url_mode
     body: dict[str, Any] = {
         "env_name": environment,
         "trials": trials,
-        "policy": {"base_url": policy_base_url, "api_key": policy_api_key},
+        "policy": policy,
+        **_label_fields(training_run, round, checkpoint),
     }
     if tasks is not None:
         body["task_specs"] = list(tasks)
     client = _Patient(transport or RequestsTransport())
     status, answer = client.request(
         "POST", f"{base}/runs", headers=headers, json_body=body
+    )
+    Episode._raise_for(status, answer)
+    return dict(answer or {})
+
+
+def finish_training_run(
+    environment: str,
+    training_run: str,
+    *,
+    checkpoint: str | None = None,
+    policy_base_url: str | None = None,
+    policy_api_key: str | None = None,
+    policy_model: str | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+) -> dict[str, Any]:
+    """Mark a labelled training run finished, optionally starting a held-out evaluation on ``checkpoint``."""
+    training_run = _validate_label_str("training_run", training_run)
+    if checkpoint is not None:
+        checkpoint = _validate_label_str("checkpoint", checkpoint)
+    policy_parts = (policy_base_url, policy_api_key, policy_model)
+    if any(p is not None for p in policy_parts) and not all(
+        isinstance(p, str) and p.strip() for p in policy_parts
+    ):
+        raise ValueError(
+            "give all three of policy_base_url, policy_api_key, and policy_model, or none"
+        )
+    body: dict[str, Any] = {
+        "env_name": environment,
+        "training_run": training_run,
+    }
+    if checkpoint is not None:
+        body["checkpoint"] = checkpoint
+    if all(p is not None for p in policy_parts):
+        body["policy"] = {
+            "base_url": policy_base_url,
+            "api_key": policy_api_key,
+            "model": policy_model,
+        }
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    status, answer = client.request(
+        "POST", f"{base}/training_runs/finish", headers=_headers(api_key, secret_key), json_body=body
     )
     Episode._raise_for(status, answer)
     return dict(answer or {})
@@ -1335,11 +1458,40 @@ def run_episodes(
     """A run and its episodes so far: each with its task, ``reward`` (1, 0 or None) and grading."""
     base = _root(base_url)
     client = _Patient(transport or RequestsTransport())
-    status, answer = client.request(
-        "GET", f"{base}/runs/{run_id}/episodes", headers=_headers(api_key, secret_key)
-    )
-    Episode._raise_for(status, answer)
-    return dict(answer or {})
+    headers = _headers(api_key, secret_key)
+    limit = 500
+    offset = 0
+    combined: dict[str, Any] | None = None
+    all_episodes: list[Any] = []
+    while True:
+        status, answer = client.request(
+            "GET",
+            f"{base}/runs/{run_id}/episodes?limit={limit}&offset={offset}",
+            headers=headers,
+        )
+        Episode._raise_for(status, answer)
+        page = dict(answer or {})
+        if combined is None:
+            combined = dict(page)
+        page_episodes = list(page.get("episodes") or [])
+        all_episodes.extend(page_episodes)
+        if not page.get("has_more"):
+            break
+        next_offset = page.get("next_offset")
+        if next_offset is not None and int(next_offset) > offset:
+            offset = int(next_offset)
+        elif page_episodes:
+            offset += len(page_episodes)
+        else:
+            break
+    if combined is None:
+        return {}
+    combined["episodes"] = all_episodes
+    if "has_more" in combined:
+        combined["has_more"] = False
+    if "next_offset" in combined:
+        combined["next_offset"] = None
+    return combined
 
 
 def session_record(
@@ -1359,3 +1511,75 @@ def session_record(
     )
     Episode._raise_for(status, answer)
     return dict(answer or {})
+
+
+def wait_for_evaluation(
+    evaluation_id: str,
+    *,
+    poll_interval: float = 5.0,
+    timeout: float | None = None,
+    base_url: str | None = None,
+    api_key: str | None = None,
+    secret_key: str | None = None,
+    transport: Transport | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
+) -> dict[str, Any]:
+    """Poll ``GET /evaluations/{evaluation_id}`` until the evaluation leaves pending/running."""
+    base = _root(base_url)
+    client = _Patient(transport or RequestsTransport())
+    headers = _headers(api_key, secret_key)
+    sleep = sleep_fn or time.sleep
+    deadline = time.monotonic() + timeout if timeout is not None else None
+    while True:
+        status, answer = client.request(
+            "GET", f"{base}/evaluations/{evaluation_id}", headers=headers
+        )
+        Episode._raise_for(status, answer)
+        ev = dict(answer or {})
+        state = ev.get("state")
+        if state not in ("pending", "running"):
+            if state != "completed":
+                raise RuntimeError(
+                    f"evaluation {evaluation_id} ended in state={state!r}: {ev}"
+                )
+            unreach = (ev.get("ungraded_by") or {}).get("checkpoint_unreachable", 0)
+            if unreach:
+                warnings.warn(
+                    f"evaluation {evaluation_id} recorded checkpoint_unreachable={unreach}; "
+                    "keep the eval server and tunnel alive until state == 'completed'",
+                    stacklevel=2,
+                )
+            return ev
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"evaluation {evaluation_id} still {state!r} after {timeout}s"
+            )
+        sleep(poll_interval)
+
+
+class EvalServerSession:
+    """Context manager that keeps an eval server running until all registered evals finish."""
+
+    def __init__(self, stop_server: Callable[[], Any]) -> None:
+        self._stop_server = stop_server
+        self._waiters: list[Callable[[], Mapping[str, Any]]] = []
+        self.results: list[Mapping[str, Any]] = []
+
+    def register(self, waiter: Callable[[], Mapping[str, Any]]) -> None:
+        self._waiters.append(waiter)
+
+    def wait_all(self) -> list[Mapping[str, Any]]:
+        while self._waiters:
+            waiter = self._waiters.pop(0)
+            self.results.append(waiter())
+        return list(self.results)
+
+    def __enter__(self) -> EvalServerSession:
+        return self
+
+    def __exit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        try:
+            if exc_type is None:
+                self.wait_all()
+        finally:
+            self._stop_server()

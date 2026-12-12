@@ -571,6 +571,8 @@ def test_drive_folder_allowlist_filters_search_and_listing(tmp_path: Path) -> No
         "notion_action_tracker",
         "sheets_expense_reconciliation",
         "hubspot_lead_followup",
+        "zendesk_ticket_triage",
+        "stripe_invoice_reconciliation",
     ],
 )
 def test_every_policy_parameter_is_read_by_a_handler(package: str) -> None:

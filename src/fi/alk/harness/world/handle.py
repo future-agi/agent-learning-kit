@@ -70,6 +70,7 @@ _WRITE_VERBS = frozenset(
 
 # A route in `endpoint_for` naming a tool the bundle's MCP Toolbox serves, rather than a path behind the tool proxy.
 MCP_ROUTE = "mcp:"
+WORLD_MCP_ROUTE = "world_mcp:"
 
 
 def _catalogue_text(value: Any) -> str:
@@ -149,6 +150,7 @@ class HostedWorld(HttpObservationHandle):
         self.calls: list[Call] = []
         self._tool_proxy = ""
         self._mcp_toolbox = ""
+        self._world_mcp = ""
         self._site_url = ""
         self._site_key = ""
         self._site_tools: set[str] = set()
@@ -319,11 +321,13 @@ class HostedWorld(HttpObservationHandle):
         runtime_tools: Sequence[str],
         *,
         mcp_toolbox: str = "",
+        world_mcp: str = "",
     ) -> None:
         """Let `call` play the tools in `endpoint_for`: a path goes through the tool proxy, an `MCP_ROUTE` to the
-        bundle's MCP Toolbox at `mcp_toolbox`."""
+        bundle's MCP Toolbox at `mcp_toolbox`, and a `WORLD_MCP_ROUTE` to `world_mcp`."""
         self._tool_proxy = str(tool_proxy or "").rstrip("/")
         self._mcp_toolbox = str(mcp_toolbox or "").rstrip("/")
+        self._world_mcp = str(world_mcp or "").rstrip("/")
         self.endpoint_for = {
             name: str(path).strip("/") for name, path in endpoint_for.items() if path
         }
@@ -616,6 +620,15 @@ class HostedWorld(HttpObservationHandle):
             return self._forward_mcp(
                 endpoint[len(MCP_ROUTE) :],
                 arguments,
+                address=self._mcp_toolbox,
+                record_as=record_as,
+                record=record,
+            )
+        if endpoint.startswith(WORLD_MCP_ROUTE):
+            return self._forward_mcp(
+                endpoint[len(WORLD_MCP_ROUTE) :],
+                arguments,
+                address=self._world_mcp,
                 record_as=record_as,
                 record=record,
             )
@@ -667,17 +680,19 @@ class HostedWorld(HttpObservationHandle):
         tool: str,
         arguments: Mapping[str, Any] | None,
         *,
+        address: str,
         record_as: str,
         record: bool,
     ) -> Call:
-        """Call `tool` on the bundle's MCP Toolbox, the server the agent's own toolbox client reaches."""
-        if not self._mcp_toolbox:
+        """Call `tool` on the MCP server at `address` (the bundle's MCP Toolbox, or the world's MCP endpoint)."""
+        target = address
+        if not target:
             raise WorldUnavailable(
-                f"no MCP Toolbox is bound to this world, so {tool} cannot be played"
+                f"no MCP server is bound to this world for it, so {tool} cannot be played"
             )
         args = dict(arguments or {})
         at = time.time()
-        ok, result, error, refused = mcp_tool_call(self._mcp_toolbox, tool, args)
+        ok, result, error, refused = mcp_tool_call(target, tool, args)
         call = Call(
             name=record_as or tool,
             arguments=args,
@@ -1017,6 +1032,7 @@ class ReadOnlyWorld(HttpObservationHandle):
         self._http_client = world._http_client.read_only()
         self.world_index = world.world_index
         self.rng = world.rng
+        self.isolated = bool(getattr(world, "isolated", False))
 
     def read_file(self, workspace: str, path: str) -> str:
         return self.__world.read_file(workspace, path)

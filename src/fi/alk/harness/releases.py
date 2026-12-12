@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import errno
 import hashlib
 import html
 import json
@@ -22,6 +24,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections import Counter
@@ -59,12 +62,12 @@ from .bundle_v2 import (
     _canonical_json,
 )
 from .mcp_stdio_plan import (
-    MCP_CONFIG_FILE,
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
     StdioPlan,
     config_folders,
-    plan_stdio_servers,
+    is_python_language,
+    plan_process_stdio_servers,
     server_only_environment,
 )
 from .provider_import import ProfileCleaningRule
@@ -81,6 +84,8 @@ POLICY = "policy.json"
 SERVERS = "servers.json"
 SITE = "site"
 SITE_MANIFEST = "site.json"
+SITE_ROUTES = "site_routes.json"
+REPLAY = "replay"
 WORLD = "world"
 PROOFS = "proofs.json"
 # The platform creates a suite's scenario records from this, exactly as the guest's provision
@@ -428,6 +433,226 @@ def _check_site(root: Path, tools: Sequence[ToolDefinition]) -> SiteManifest | N
                     f"{rel}: /api/{tool_name} is not declared in {TOOLS}",
                 )
     return site
+
+
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_FILE_HASH_CHUNK_BYTES = 1024 * 1024
+_REQUIRED_REPLAY_TABLES = frozenset({"exchanges", "spa_shells", "stubs"})
+
+
+def _hash_file_streaming(path: Path) -> tuple[str, int]:
+    """Compute ``(sha256_hex, size_bytes)`` reading 1 MiB chunks."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(_FILE_HASH_CHUNK_BYTES), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _check_replay(root: Path) -> dict[str, Any] | None:
+    """Validate an environment release's sealed ``replay/`` archive."""
+    from .replay_server import build_csp
+    from .url_gym.replay_archive import (
+        REPLAY_ARCHIVE_SCHEMA,
+        REPLAY_MAX_BYTES,
+        validate_replay_aliases,
+    )
+
+    root = Path(root)
+    replay_dir = root / REPLAY
+    if not replay_dir.exists() and not replay_dir.is_symlink():
+        return None
+    if replay_dir.is_symlink() or not replay_dir.is_dir():
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY} must be a regular directory",
+        )
+
+    total_bytes = 0
+    for dirpath, dirnames, filenames in os.walk(replay_dir, followlinks=False):
+        base = Path(dirpath)
+        for name in sorted(dirnames):
+            item = base / name
+            rel = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: symlinks are forbidden inside {REPLAY}/",
+                )
+        for name in sorted(filenames):
+            item = base / name
+            rel = item.relative_to(root).as_posix()
+            if item.is_symlink():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: symlinks are forbidden inside {REPLAY}/",
+                )
+            st = item.lstat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{rel}: non-regular files are forbidden inside {REPLAY}/",
+                )
+            total_bytes += st.st_size
+
+    if total_bytes > REPLAY_MAX_BYTES:
+        raise ReleaseError(
+            "replay_archive_too_large",
+            f"{REPLAY}/ size {total_bytes} exceeds limit {REPLAY_MAX_BYTES}",
+        )
+
+    manifest_path = replay_dir / "manifest.json"
+    manifest = _read_json(manifest_path, "environment_replay_invalid")
+    if not isinstance(manifest, dict):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json must be a JSON object",
+        )
+    if manifest.get("schema_version") != REPLAY_ARCHIVE_SCHEMA:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json schema_version must be {REPLAY_ARCHIVE_SCHEMA!r}, "
+            f"got {manifest.get('schema_version')!r}",
+        )
+
+    index_path = replay_dir / "index.sqlite"
+    pack_path = replay_dir / "blobs.pack"
+    if not index_path.is_file():
+        raise ReleaseError(
+            "environment_replay_invalid", f"{REPLAY}/index.sqlite is missing"
+        )
+    if not pack_path.is_file():
+        raise ReleaseError(
+            "environment_replay_invalid", f"{REPLAY}/blobs.pack is missing"
+        )
+
+    declared_index = manifest.get("index_sha256")
+    declared_pack = manifest.get("pack_sha256")
+    if not isinstance(declared_index, str) or not _SHA256_HEX_RE.fullmatch(
+        declared_index
+    ):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json index_sha256 must be 64 lowercase hex chars",
+        )
+    if not isinstance(declared_pack, str) or not _SHA256_HEX_RE.fullmatch(
+        declared_pack
+    ):
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json pack_sha256 must be 64 lowercase hex chars",
+        )
+
+    actual_index, _ = _hash_file_streaming(index_path)
+    if actual_index != declared_index:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/index.sqlite sha256 mismatch: declared {declared_index}, "
+            f"computed {actual_index}",
+        )
+    actual_pack, _ = _hash_file_streaming(pack_path)
+    if actual_pack != declared_pack:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/blobs.pack sha256 mismatch: declared {declared_pack}, "
+            f"computed {actual_pack}",
+        )
+
+    conn: sqlite3.Connection | None = None
+    try:
+        sqlite_uri = f"{index_path.resolve().as_uri()}?mode=ro&immutable=1"
+        conn = sqlite3.connect(sqlite_uri, uri=True)
+        integrity_rows = conn.execute("PRAGMA integrity_check").fetchall()
+        if integrity_rows != [("ok",)]:
+            raise ReleaseError(
+                "environment_replay_invalid",
+                f"{REPLAY}/index.sqlite failed integrity_check: {integrity_rows!r}",
+            )
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        missing_tables = sorted(_REQUIRED_REPLAY_TABLES - tables)
+        if missing_tables:
+            raise ReleaseError(
+                "environment_replay_invalid",
+                f"{REPLAY}/index.sqlite missing required tables: {missing_tables}",
+            )
+    except sqlite3.Error as exc:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/index.sqlite unreadable or corrupt: {exc}",
+        ) from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+    try:
+        build_csp(manifest)
+    except ValueError as exc:
+        raise ReleaseError(
+            "environment_replay_invalid",
+            f"{REPLAY}/manifest.json invalid CSP: {exc}",
+        ) from exc
+
+    aliases = manifest.get("site_host_aliases")
+    if aliases is not None:
+        canonical_host = str(manifest.get("canonical_host") or "").strip().lower()
+        site = load_site_manifest(root)
+        if site is not None:
+            if canonical_host and canonical_host != site.host.lower():
+                raise ReleaseError(
+                    "environment_replay_invalid",
+                    f"{REPLAY}/manifest.json canonical_host {canonical_host!r} "
+                    f"does not match site.json host {site.host.lower()!r}",
+                )
+            canonical_host = site.host.lower()
+        manifest_origins = {
+            str(item.get("host") or "").strip().lower()
+            for item in (manifest.get("origins") or ())
+            if isinstance(item, Mapping) and item.get("host")
+        }
+        validate_replay_aliases(
+            aliases,
+            canonical_host,
+            manifest_origins=manifest_origins,
+        )
+
+    return manifest
+
+
+def _check_site_routes(root: Path, tools: Sequence[ToolDefinition]) -> None:
+    """Validate ``site_routes.json`` and ``replay/manifest.json`` ``write_overlay[]``."""
+    from .url_gym.route_aliases import RouteAliasError, parse_route_aliases
+
+    root = Path(root)
+    known_tools = {tool.name for tool in tools}
+
+    routes_path = root / SITE_ROUTES
+    if routes_path.is_file():
+        raw_routes = _read_json(routes_path, "environment_site_routes_invalid")
+        try:
+            parse_route_aliases(raw_routes, known_tools=known_tools)
+        except RouteAliasError as exc:
+            raise ReleaseError("environment_site_routes_invalid", str(exc)) from exc
+
+    replay_manifest_path = root / REPLAY / "manifest.json"
+    if replay_manifest_path.is_file():
+        manifest = _read_json(replay_manifest_path, "environment_replay_invalid")
+        if isinstance(manifest, Mapping) and manifest.get("write_overlay") is not None:
+            try:
+                parse_route_aliases(
+                    manifest["write_overlay"], known_tools=known_tools
+                )
+            except RouteAliasError as exc:
+                raise ReleaseError(
+                    "environment_site_routes_invalid",
+                    f"replay write_overlay invalid: {exc}",
+                ) from exc
 
 
 def _site_seed_preview(database: Path) -> list[dict[str, Any]]:
@@ -974,12 +1199,12 @@ def list_files(root: Path, manifest_name: str) -> list[BundleFileV2]:
             raise ReleaseError("release_stray_file", str(relative))
         if path.is_dir() or relative.as_posix() == manifest_name:
             continue
-        content = path.read_bytes()
+        sha256, size = _hash_file_streaming(path)
         records.append(
             BundleFileV2(
                 path=relative.as_posix(),
-                sha256=hashlib.sha256(content).hexdigest(),
-                size=len(content),
+                sha256=sha256,
+                size=size,
             )
         )
     return records
@@ -1201,6 +1426,9 @@ def _check_environment_contents(
         )
     _check_servers(root, tools)
     _check_site(root, tools)
+    if (Path(root) / REPLAY).exists() or (Path(root) / REPLAY).is_symlink():
+        _check_replay(root)
+    _check_site_routes(root, tools)
     return tools, policy
 
 
@@ -1458,12 +1686,16 @@ def _check_profile(profile: PolicyProfile, policy: Policy) -> None:
 
 
 def _check_rule_coverage(
-    root: Path, profile: PolicyProfile, loaded: Sequence[tuple[SuiteScenario, Any]]
+    root: Path,
+    profile: PolicyProfile,
+    loaded: Sequence[tuple[SuiteScenario, Any]],
+    *,
+    catalogue: Any = None,
 ) -> None:
     """Every scored rule is graded by a catalogue sub-goal that a scenario in this suite names."""
     from .catalogue import load_catalogue
 
-    catalogue = load_catalogue(root)
+    catalogue = load_catalogue(root) if catalogue is None else catalogue
     named = {name for _entry, scenario in loaded for name in scenario.sub_goals}
     problems: list[str] = []
     for rule, sub_goals in profile.scored_agent_rules.items():
@@ -1529,6 +1761,7 @@ def _check_suite_contents(
     scenarios: Sequence[SuiteScenario],
     *,
     parent: tuple[Path, SuiteReleaseV1] | None,
+    preloaded: Mapping[str, Any] | None = None,
 ) -> list[Any]:
     from .folder import read_folder
 
@@ -1549,7 +1782,11 @@ def _check_suite_contents(
     )
     for entry in scenarios:
         folder = Path(entry.path).name
-        scenario = read_folder(root, folder)
+        scenario = (
+            preloaded.get(folder)
+            if preloaded is not None and folder in preloaded
+            else read_folder(root, folder)
+        )
         if scenario is None:
             problems.append(f"{entry.key}: {entry.path}/scenario.json missing")
             continue
@@ -1586,11 +1823,13 @@ def _prove_all(
     profile: PolicyProfile,
     loaded: Sequence[tuple[SuiteScenario, Any]],
     on_progress: Callable[[str, int, int], None] | None = None,
+    *,
+    catalogue: Any = None,
 ) -> dict[str, Any]:
     from .catalogue import load_catalogue
-    from .prove import prove
+    from .prove import _WorldProofCache, prove
 
-    catalogue = load_catalogue(root)
+    catalogue = load_catalogue(root) if catalogue is None else catalogue
     attached = frozenset(attached_tool_names(environment_root))
     state_changing = frozenset(
         tool.name for tool in load_tools(environment_root) if tool.mutates_state
@@ -1601,36 +1840,40 @@ def _prove_all(
         world_root = Path(scratch) / WORLD
         shutil.copytree(environment_root / WORLD, world_root)
         apply_policy_profile(world_root, policy, profile)
-        for index, (entry, scenario) in enumerate(loaded):
-            if on_progress:
-                on_progress("sqlite", index, len(loaded))
-            proof = prove(
-                scenario,
-                catalogue,
-                world_root,
-                postgres_only=attached,
-                state_changing=state_changing,
-                # Sealing rests on what code proves, so no judge is asked about a cited rule.
-                conflict_judge=lambda _expected, _rule: (None, ""),
-            )
-            results[entry.key] = {
-                "holds": proof.holds,
-                "gates": proof.gates(),
-                "weak": proof.weak,
-                "assumed": proof.assumed,
-                "refused": proof.refused,
-                "broken": proof.broken,
-                "judged_only": proof.judged_only,
-                # Only when true, so releases without attached servers keep their digests.
-                **({"postgres_only": True} if proof.postgres_only else {}),
-            }
-            if not proof.holds or proof.assumed:
-                reason = (
-                    f"steps assumed, not executed: {proof.assumed}"
-                    if proof.holds
-                    else proof.why()
+        with (
+            _WorldProofCache.open(world_root) or contextlib.nullcontext()
+        ) as world_cache:
+            for index, (entry, scenario) in enumerate(loaded):
+                if on_progress:
+                    on_progress("sqlite", index, len(loaded))
+                proof = prove(
+                    scenario,
+                    catalogue,
+                    world_root,
+                    postgres_only=attached,
+                    state_changing=state_changing,
+                    # Sealing rests on what code proves, so no judge is asked about a cited rule.
+                    conflict_judge=lambda _expected, _rule: (None, ""),
+                    _world_cache=world_cache,
                 )
-                failures.append(f"{entry.key}: {reason}")
+                results[entry.key] = {
+                    "holds": proof.holds,
+                    "gates": proof.gates(),
+                    "weak": proof.weak,
+                    "assumed": proof.assumed,
+                    "refused": proof.refused,
+                    "broken": proof.broken,
+                    "judged_only": proof.judged_only,
+                    # Only when true, so releases without attached servers keep their digests.
+                    **({"postgres_only": True} if proof.postgres_only else {}),
+                }
+                if not proof.holds or proof.assumed:
+                    reason = (
+                        f"steps assumed, not executed: {proof.assumed}"
+                        if proof.holds
+                        else proof.why()
+                    )
+                    failures.append(f"{entry.key}: {reason}")
     if on_progress:
         on_progress("sqlite", len(loaded), len(loaded))
     if failures:
@@ -1687,6 +1930,8 @@ class PostgresProof:
         environment_root: Path,
         profile: PolicyProfile,
         admin_dsn: str,
+        *,
+        catalogue: Any = None,
     ) -> None:
         import secrets
 
@@ -1696,7 +1941,9 @@ class PostgresProof:
         self._environment_root = environment_root
         self._profile = profile
         self._admin_dsn = admin_dsn
-        self._catalogue = load_catalogue(suite_root)
+        self._catalogue = (
+            load_catalogue(suite_root) if catalogue is None else catalogue
+        )
         self._handlers = load_handlers(
             environment_root / TOOLS, environment_root / WORLD / "handlers"
         )
@@ -1707,6 +1954,10 @@ class PostgresProof:
         self._login = f"{self._base}_login"
         self._password = secrets.token_urlsafe(24)
         self.server_version = ""
+        self._target_ready = False
+        self._snapshot: Any = None
+        self._baseline_counts: dict[str, int] | None = None
+        self._reader_url: str | None = None
 
     def _dsn(self, database: str) -> str:
         from psycopg import conninfo
@@ -1725,16 +1976,42 @@ class PostgresProof:
 
         reader_url = None
         if reads_database(self._servers):
-            reader_url = ensure_reader_login(
-                self._dsn(self._target), f"{self._target}_reader"
-            )
+            if self._reader_url is None:
+                self._reader_url = ensure_reader_login(
+                    self._dsn(self._target), f"{self._target}_reader"
+                )
+            reader_url = self._reader_url
         return attach_servers(self._servers, reader_url, cwd=self._environment_root)
 
-    def _fresh_world(self) -> None:
+    def _fresh_world_from_template(self) -> None:
         self._admin(
             f'DROP DATABASE IF EXISTS "{self._target}" WITH (FORCE)',
             f'CREATE DATABASE "{self._target}" TEMPLATE "{self._base}"',
         )
+        self._target_ready = True
+
+    def _fresh_world(self) -> None:
+        from .world.stores import StoreError, WorldResetRefused
+        from .world.stores.postgres import AttachedPostgresStore
+
+        if self._target_ready and self._snapshot is not None:
+            admin_store = AttachedPostgresStore(
+                self._world_dsn(), admin_dsn=self._dsn(self._target)
+            )
+            try:
+                admin_store.restore(self._snapshot)
+                return
+            except (StoreError, WorldResetRefused):
+                pass
+        self._fresh_world_from_template()
+        if self._snapshot is None:
+            admin_store = AttachedPostgresStore(
+                self._world_dsn(), admin_dsn=self._dsn(self._target)
+            )
+            self._snapshot = admin_store.freeze()
+            self._baseline_counts = {
+                table: len(rows) for table, rows in admin_store.state().items()
+            }
 
     def _admin(self, *statements: str) -> None:
         import psycopg
@@ -1781,6 +2058,10 @@ class PostgresProof:
             f'DROP ROLE IF EXISTS "{self._target}_reader"',
             f'DROP ROLE IF EXISTS "{self._login}"',
         )
+        self._target_ready = False
+        self._snapshot = None
+        self._baseline_counts = None
+        self._reader_url = None
 
     def checks(self, scenario: Any, catalogue: Any = None) -> list[tuple[str, str]]:
         return [
@@ -1808,6 +2089,28 @@ class PostgresProof:
         finally:
             attached.close()
 
+    def _prepare(self, scenario: Any) -> tuple[str, Any, Any]:
+        """Reset the proof database, apply scenario setup, and run readiness checks."""
+        import random
+
+        from .folder import apply_setup, check_ready
+        from .world.handle import HostedWorld
+        from .world.stores.postgres import AttachedPostgresStore
+
+        self._fresh_world()
+        dsn = self._world_dsn()
+        store = AttachedPostgresStore(dsn)
+        counts = (
+            dict(self._baseline_counts)
+            if self._baseline_counts is not None
+            else {table: len(rows) for table, rows in store.state().items()}
+        )
+        world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
+        ready = apply_setup(scenario, world)
+        if ready.ok:
+            ready = check_ready(scenario, world)
+        return dsn, world, ready
+
     def attempt(
         self,
         scenario: Any,
@@ -1820,65 +2123,54 @@ class PostgresProof:
         """`calls` are `(tool, arguments)` in `binding`'s vocabulary, played in order. With
         `observed`, nothing is played: the checks see an untouched world and those calls.
         `catalogue` grades with sub-goals not yet written to the suite."""
-        import random
-
         from .checks import reference_of, run_check
-        from .folder import apply_setup, check_ready
-        from .world.handle import HostedWorld
         from .world.runtime import Call
-        from .world.stores.postgres import AttachedPostgresStore
         from .world_tools import WorldTools
 
-        self._fresh_world()
-        dsn = self._world_dsn()
-        store = AttachedPostgresStore(dsn)
-        tools = WorldTools(
-            self._handlers,
-            self.environment_tools,
-            dsn,
-            binding=binding,
-            attached=self._attach(),
-        )
-        counts = {table: len(rows) for table, rows in store.state().items()}
-        world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
-        ready = apply_setup(scenario, world)
-        if ready.ok:
-            ready = check_ready(scenario, world)
+        dsn, world, ready = self._prepare(scenario)
         played: list[Any] = []
         faults: list[str] = []
         outcomes: list[Any] = []
-        try:
-            for tool, arguments in calls if ready.ok and observed is None else ():
-                outcome = tools.call(tool, arguments)
-                outcomes.append(outcome)
-                if outcome.status == "fault":
-                    faults.append(f"{tool}: {outcome.error}")
-                ok, refused = outcome.status == "ok", outcome.status == "refused"
-                # The calls a run's checks read are the trace rows: environment operations, all
-                # failed when the agent call was not ok, or one row named by the agent tool.
-                played.extend(
-                    Call(
-                        name=operation.tool,
-                        arguments=dict(operation.arguments),
-                        result=operation.result if ok else None,
-                        ok=ok,
-                        refused=refused,
-                        error=outcome.error,
-                    )
-                    for operation in outcome.operations
-                )
-                if not outcome.operations:
-                    played.append(
+        if ready.ok and observed is None and calls:
+            tools = WorldTools(
+                self._handlers,
+                self.environment_tools,
+                dsn,
+                binding=binding,
+                attached=self._attach(),
+            )
+            try:
+                for tool, arguments in calls:
+                    outcome = tools.call(tool, arguments)
+                    outcomes.append(outcome)
+                    if outcome.status == "fault":
+                        faults.append(f"{tool}: {outcome.error}")
+                    ok, refused = outcome.status == "ok", outcome.status == "refused"
+                    # The calls a run's checks read are the trace rows: environment operations, all
+                    # failed when the agent call was not ok, or one row named by the agent tool.
+                    played.extend(
                         Call(
-                            name=tool,
-                            arguments=arguments if isinstance(arguments, dict) else {},
-                            ok=False,
+                            name=operation.tool,
+                            arguments=dict(operation.arguments),
+                            result=operation.result if ok else None,
+                            ok=ok,
                             refused=refused,
                             error=outcome.error,
                         )
+                        for operation in outcome.operations
                     )
-        finally:
-            tools.close()
+                    if not outcome.operations:
+                        played.append(
+                            Call(
+                                name=tool,
+                                arguments=arguments if isinstance(arguments, dict) else {},
+                                ok=False,
+                                refused=refused,
+                                error=outcome.error,
+                            )
+                        )
+            finally:
+                tools.close()
         if ready.ok and observed is not None:
             played = list(observed)
         # The checks see the scenario's reference (the values its solution marks fixed), as they do
@@ -1898,6 +2190,48 @@ class PostgresProof:
             played,
         )
 
+    def grade_observed(
+        self,
+        scenario: Any,
+        traces: Sequence[Sequence[Any]],
+        *,
+        catalogue: Any = None,
+    ) -> list[Attempt]:
+        """Grade several pre-recorded call traces on one untouched PostgreSQL world."""
+        from .checks import reference_of, run_check
+
+        _, world, ready = self._prepare(scenario)
+        if not ready.ok:
+            return [Attempt(ready, [], [], [], list(trace)) for trace in traces]
+        reference = reference_of(getattr(scenario, "solution", None) or [])
+        check_sources = self.checks(scenario, catalogue)
+        ro_world = world.read_only()
+        results: list[Attempt] = []
+        for trace in traces:
+            played_list = list(trace)
+            results.append(
+                Attempt(
+                    ready,
+                    [],
+                    [
+                        (
+                            name,
+                            run_check(
+                                source,
+                                ro_world,
+                                played_list,
+                                name=name,
+                                reference=reference,
+                            ),
+                        )
+                        for name, source in check_sources
+                    ],
+                    [],
+                    played_list,
+                )
+            )
+        return results
+
 
 def postgres_verdict(
     proof: PostgresProof, scenario: Any, *, catalogue: Any = None
@@ -1915,34 +2249,53 @@ def postgres_verdict(
         [(step.tool, dict(step.arguments)) for step in scenario.solution],
         catalogue=catalogue,
     )
-    untouched = proof.attempt(scenario, [], catalogue=catalogue)
-    weak = [name for name, outcome in untouched.checks if outcome.held]
-    # As on SQLite: a check that credits an attempted call without its effect, whether the call
-    # crashed or succeeded.
-    credited = [
-        name
-        for name, outcome in (
+    need_crashed = bool(solved.played)
+    need_without_effect = solved.holds and any(
+        call.ok and call.name in state_changing for call in solved.played
+    )
+    if (
+        type(proof).attempt is PostgresProof.attempt
+        and hasattr(proof, "grade_observed")
+    ):
+        traces: list[Sequence[Any]] = [[]]
+        if need_crashed:
+            traces.append(crashed(solved.played))
+        if need_without_effect:
+            traces.append(without_effect(solved.played, state_changing))
+        graded = proof.grade_observed(scenario, traces, catalogue=catalogue)
+        untouched = graded[0]
+        credited_checks = graded[1].checks if need_crashed else []
+        trusted_checks = (
+            graded[1 + int(need_crashed)].checks if need_without_effect else []
+        )
+    else:
+        untouched = proof.attempt(scenario, [], catalogue=catalogue)
+        credited_checks = (
             proof.attempt(
                 scenario, [], observed=crashed(solved.played), catalogue=catalogue
             ).checks
-            if solved.played
+            if need_crashed
             else []
         )
-        if outcome.held and name not in weak
-    ]
-    trusted = [
-        name
-        for name, outcome in (
+        trusted_checks = (
             proof.attempt(
                 scenario,
                 [],
                 observed=without_effect(solved.played, state_changing),
                 catalogue=catalogue,
             ).checks
-            if solved.holds
-            and any(call.ok and call.name in state_changing for call in solved.played)
+            if need_without_effect
             else []
         )
+    weak = [name for name, outcome in untouched.checks if outcome.held]
+    # As on SQLite: a check that credits an attempted call without its effect, whether the call
+    # crashed or succeeded.
+    credited = [
+        name for name, outcome in credited_checks if outcome.held and name not in weak
+    ]
+    trusted = [
+        name
+        for name, outcome in trusted_checks
         if outcome.held and name not in weak and name not in credited
     ]
     holds = solved.holds and not weak and not credited and not trusted
@@ -1981,15 +2334,21 @@ def _prove_on_postgres(
     loaded: Sequence[tuple[SuiteScenario, Any]],
     admin_dsn: str,
     on_progress: Callable[[str, int, int], None] | None = None,
+    *,
+    catalogue: Any = None,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
-    with PostgresProof(root, environment_root, profile, admin_dsn) as proof:
+    with PostgresProof(
+        root, environment_root, profile, admin_dsn, catalogue=catalogue
+    ) as proof:
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
                 on_progress("postgres", index, len(loaded))
-            results[entry.key], reason = postgres_verdict(proof, scenario)
+            results[entry.key], reason = postgres_verdict(
+                proof, scenario, catalogue=proof._catalogue
+            )
             if reason:
                 failures.append(f"{entry.key}: {reason}")
     if on_progress:
@@ -2043,10 +2402,12 @@ def seal_suite_release(
         "suite_policy_profile_invalid",
     )
     _check_profile(profile, policy)
+    preloaded_scenarios: dict[str, Any] | None = None
     if scenarios is None:
         if not (root / SCENARIOS).is_dir():
             raise ReleaseError("suite_release_invalid", f"{SCENARIOS}/ is missing")
         entries: list[SuiteScenario] = []
+        preloaded_scenarios = {}
         for folder in sorted(
             path for path in (root / SCENARIOS).iterdir() if path.is_dir()
         ):
@@ -2055,6 +2416,7 @@ def seal_suite_release(
                 raise ReleaseError(
                     "suite_scenario_invalid", f"{folder.name}: scenario.json missing"
                 )
+            preloaded_scenarios[folder.name] = scenario
             entries.append(
                 SuiteScenario(
                     key=scenario.scenario_key,
@@ -2079,16 +2441,30 @@ def seal_suite_release(
             "scenarios": [entry.model_dump(mode="json") for entry in entries],
         },
     )
-    loaded = _check_suite_contents(root, entries, parent=parent)
-    if drift := check_file_drift(root, load_catalogue(root)):
+    loaded = _check_suite_contents(
+        root, entries, parent=parent, preloaded=preloaded_scenarios
+    )
+    catalogue = load_catalogue(root)
+    scenario_map = {Path(entry.path).name: scenario for entry, scenario in loaded}
+    if drift := check_file_drift(root, catalogue, scenarios=scenario_map):
         raise ReleaseError("suite_check_files_invalid", "; ".join(drift))
-    _check_rule_coverage(root, profile, loaded)
+    _check_rule_coverage(root, profile, loaded, catalogue=catalogue)
     _check_simulator_prompt(root)
     from .suite_splits import sealed_splits
 
-    splits = sealed_splits(root, name, loaded, parent[0] if parent else None)
+    splits = sealed_splits(
+        root, name, loaded, parent[0] if parent else None, catalogue=catalogue
+    )
     (root / PROOFS).unlink(missing_ok=True)
-    proofs = _prove_all(root, environment_root, policy, profile, loaded, on_progress=on_progress)
+    proofs = _prove_all(
+        root,
+        environment_root,
+        policy,
+        profile,
+        loaded,
+        on_progress=on_progress,
+        catalogue=catalogue,
+    )
     if not postgres_dsn and any(
         entry.get("postgres_only") for entry in proofs.values()
     ):
@@ -2099,7 +2475,13 @@ def seal_suite_release(
         )
     runtime = (
         _prove_on_postgres(
-            root, environment_root, profile, loaded, postgres_dsn, on_progress=on_progress
+            root,
+            environment_root,
+            profile,
+            loaded,
+            postgres_dsn,
+            on_progress=on_progress,
+            catalogue=catalogue,
         )
         if postgres_dsn
         else None
@@ -2371,6 +2753,8 @@ WORLD_MCP_CAPABILITY = "world_mcp"
 SITE_SERVER = "site-server"
 SITE_CAPABILITY = "site"
 SITE_KEY_HEADER = "x-alk-site-key"
+ORIGINAL_HOST_HEADER = "x-alk-original-host"
+ORIGINAL_SCHEME_HEADER = "x-alk-original-scheme"
 SIMULATED_SITES = "simulated_sites"
 _COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
 CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})
@@ -2390,13 +2774,22 @@ def world_seed_sql(environment_root: str | Path, profile: PolicyProfile) -> str:
     readiness sentinel and `_alk_tool_trace`, and the request-binding tables (§6.2), then the
     reader role's grants for attached servers.
     """
-    from .bundle_author_v2 import WORLD_SEED_PREFIX, _sql_literal, _sqlite_sql
+    from .bundle_author_v2 import (
+        REPLAY_WORLD_SEED_PREFIX,
+        WORLD_SEED_PREFIX,
+        _sql_literal,
+        _sqlite_sql,
+    )
     from .request_binding import REQUEST_BINDING_SQL
     from .world_tools import TRACE_FAILURES_SQL
 
     environment_root = Path(environment_root)
+    replay_prefix = (
+        REPLAY_WORLD_SEED_PREFIX if (environment_root / REPLAY).is_dir() else ""
+    )
     return (
         WORLD_SEED_PREFIX
+        + replay_prefix
         + REQUEST_BINDING_SQL
         # Made here, since a world's own role can make no table.
         + f"{TRACE_FAILURES_SQL};\n"
@@ -2589,6 +2982,90 @@ def _copy_site_assets(world_root: Path, server: Path) -> None:
         shutil.copyfile(world_root / SITE_MANIFEST, server / SITE_MANIFEST)
 
 
+def _copy_tree_no_symlinks(
+    src_dir: Path,
+    dest_dir: Path,
+    *,
+    root_for_rel: Path,
+    error_code: str,
+    skip_stray: bool = True,
+) -> None:
+    """Copy a directory tree strictly refusing any symlink or non-regular file."""
+    if src_dir.is_symlink() or not src_dir.is_dir():
+        raise ReleaseError(
+            error_code,
+            f"{src_dir.relative_to(root_for_rel).as_posix()} must be a regular directory",
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        cur_src = Path(dirpath)
+        rel_sub = cur_src.relative_to(src_dir)
+        cur_dest = dest_dir / rel_sub
+        cur_dest.mkdir(parents=True, exist_ok=True)
+
+        dirnames.sort()
+        kept_dirs: list[str] = []
+        for dname in dirnames:
+            dpath = cur_src / dname
+            rel_path = dpath.relative_to(root_for_rel)
+            if dpath.is_symlink():
+                raise ReleaseError(
+                    error_code,
+                    f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                )
+            if skip_stray and _is_stray(rel_path):
+                continue
+            (cur_dest / dname).mkdir(parents=True, exist_ok=True)
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            fpath = cur_src / fname
+            rel_path = fpath.relative_to(root_for_rel)
+            if fpath.is_symlink():
+                raise ReleaseError(
+                    error_code,
+                    f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                )
+            if skip_stray and _is_stray(rel_path):
+                continue
+            try:
+                fd = os.open(fpath, open_flags)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.EMLINK):
+                    raise ReleaseError(
+                        error_code,
+                        f"{rel_path.as_posix()}: symlinks are forbidden inside {src_dir.name}/",
+                    ) from exc
+                raise
+            with os.fdopen(fd, "rb") as src_handle:
+                st = os.fstat(src_handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ReleaseError(
+                        error_code,
+                        f"{rel_path.as_posix()}: non-regular files are forbidden inside {src_dir.name}/",
+                    )
+                with (cur_dest / fname).open("wb") as dst_handle:
+                    shutil.copyfileobj(src_handle, dst_handle, length=_FILE_HASH_CHUNK_BYTES)
+
+
+def _copy_replay_assets(world_root: Path, server: Path) -> None:
+    """Validate and copy a sealed ``replay/`` archive into the bundle's tool-server dir without following symlinks."""
+    world_root = Path(world_root)
+    src_replay = world_root / REPLAY
+    if not src_replay.exists() and not src_replay.is_symlink():
+        return
+    _check_replay(world_root)
+    _copy_tree_no_symlinks(
+        src_replay,
+        Path(server) / REPLAY,
+        root_for_rel=world_root,
+        error_code="environment_replay_invalid",
+        skip_stray=True,
+    )
+
+
 CODE_AGENT = "code_agent"  # the job metadata key of a declared agent the run starts from its source
 
 
@@ -2601,20 +3078,14 @@ def _code_agent_stdio_plan(
 ) -> StdioPlan | None:
     """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
     its tools each serves; None when it has none."""
-    if not _is_python(language):
-        return None
-    root = (source / control.working_directory).resolve()
-    start = _code_agent_start(source, control)
-    if start is None:
-        return None
-    relative = start.relative_to(root) / MCP_CONFIG_FILE
-    return plan_stdio_servers(
-        start, agent_tools, bound, config_path=relative.as_posix()
-    )
-
-
-def _is_python(language: str) -> bool:
-    return str(language or "python").strip().lower() in {"", "python", "py"}
+    return plan_process_stdio_servers(
+        source,
+        control.run_command,
+        working_directory=control.working_directory,
+        agent_tools=agent_tools,
+        in_process=bound,
+        language=language,
+    ).plan
 
 
 def _code_agent_start(source: Path, control: Any) -> Path | None:
@@ -2633,7 +3104,7 @@ def _stdio_server_settings(
     """The required settings that only some stdio server in the source reads (`server_only_environment`). The
     plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
     reading each one is in the `.mcp.json` the world swaps."""
-    if not _is_python(language):
+    if not is_python_language(language):
         return set()
     required = runtime.get("required_environment") or {}
     names = {
@@ -2771,7 +3242,11 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
-        if not bound and not stdio_tools:
+        if (
+            not bound
+            and not stdio_tools
+            and not (stdio is not None and stdio.passthrough)
+        ):
             raise ReleaseError(
                 "compose_agent_tools_unbound",
                 "none of the agent's tools runs in its own process, so none can be routed to the world",
@@ -2824,8 +3299,9 @@ def _code_agent_process(
             framework = str(code_agent.get("framework") or "").strip()
             if framework:
                 environment["ALK_WORLD_DOOR_FRAMEWORK"] = framework
-        # Every stdio server in the file is swapped, including one none of the declared tools is
-        # on (a third-party server, say): it lists nothing and answers every call as not served,
+        # Every stdio server in the file is swapped: one with named tools lists only those; a
+        # passthrough (`*`) server for a zero-tool dynamic-discovery agent forwards the world's
+        # tools; any other third-party server lists nothing and answers every call as not served,
         # so the agent never starts a real server in the world.
         if stdio is not None:
             environment[STDIO_PLAN_ENV] = stdio.as_environment()
@@ -3699,6 +4175,10 @@ def compose_bundle(
             shutil.copytree(world_root / ATTACHED, server / ATTACHED)
         if site is not None:
             _copy_site_assets(world_root, server)
+        if (world_root / REPLAY).exists() or (world_root / REPLAY).is_symlink():
+            _copy_replay_assets(world_root, server)
+        if (world_root / SITE_ROUTES).is_file():
+            shutil.copyfile(world_root / SITE_ROUTES, server / SITE_ROUTES)
         shutil.copyfile(binding_path, server / BINDING_FILE)
         shutil.copyfile(
             Path(__file__).with_name("release_tool_server.py"), server / "server.py"

@@ -399,3 +399,16 @@ def test_sync_run_names_the_ledger_row_as_its_own_addressed_attribute(
                           "manifest": {"name": "addressed"}})
     )
     assert seen["addressed"] == frozenset({_sync.LEDGER_ROW_ATTR})
+
+
+def test_sync_destination_names_self_hosted_trace_collector(monkeypatch) -> None:
+    # Self-hosted Docker serves the API (FI_BASE_URL) and the trace collector
+    # (FI_TRACES_URL) on different ports; the exporter sends to FI_TRACES_URL, so
+    # the printed endpoint and the reachability preflight must name it too.
+    monkeypatch.setenv("FI_BASE_URL", "http://localhost:8100")
+    monkeypatch.setenv("FI_TRACES_URL", "http://localhost:24318/")
+    dest = _sync.sync_destination()
+    assert dest["endpoint"] == "http://localhost:24318/tracer/v1/traces"
+    assert dest["base_url"] == "http://localhost:24318"
+    monkeypatch.delenv("FI_TRACES_URL")
+    assert _sync.sync_destination()["endpoint"] == "http://localhost:8100/tracer/v1/traces"

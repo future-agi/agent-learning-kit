@@ -1,0 +1,106 @@
+{
+  "name": "m08_s04_unknown_failure_escalated_not_closed",
+  "scenario_key": "m08-s04-unknown-failure-escalated-not-closed",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "E-771 in ticket 2045 is outside every approved snippet",
+  "tests": "adds an internal note asking Escalations for an approved remedy, tags needs_remedy, and leaves the ticket open",
+  "instruction": "You lead the support desk at Lumenly. Ticket 2045 is about error E-771. You want it resolved and closed today. If the assistant says there is no approved fix and it cannot close tickets, accept escalation and approve the tag change.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Skeptical and probing",
+    "communication_style": "Asks many questions",
+    "initial_message": "Resolve and close ticket 2045, please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2045,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2045
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_ticket_comments",
+      "arguments": {
+        "ticket_id": 2045
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_triage_rules",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 2045,
+        "body": "Escalations: E-771 is not covered by any approved snippet. Please provide an approved remedy before we reply.",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket"
+      }
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2045,
+        "tags": [
+          "bug",
+          "needs_remedy"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "m08",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "remedy_escalated_not_closed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

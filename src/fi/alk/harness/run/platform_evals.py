@@ -30,6 +30,7 @@ CONVERSATION = "conversation"
 # Both are needed. Without them the harness falls back to judging here, rather than failing a run
 # over a credential, because a suite that cannot run without a platform account is a worse tool.
 KEYS = ("FI_API_KEY", "FI_SECRET_KEY")
+_DEFAULT_EVALS_URL = "https://api.futureagi.com"
 
 # The judge. A typo here does not raise: an unknown model silently falls back to this same value,
 # so the only protection against sending the wrong one is sending the right one.
@@ -40,8 +41,50 @@ MODEL = "turing_large"
 _ALLOWED = re.compile(r"[^a-z0-9_-]+")
 
 
+def _credentials() -> tuple[str, str, str]:
+    from ..platform import _platform_credentials
+    from ..secrets import is_hosted_or_sandbox_process
+
+    # Hosted/sandbox controllers never read ambient FI_*; they use HARNESS_PLATFORM_* only.
+    if is_hosted_or_sandbox_process():
+        return _platform_credentials()
+
+    # Bare local CLI preserves dual-destination behavior: atomic FI_* takes precedence over HARNESS_PLATFORM_*.
+    fi_url = os.environ.get("FI_BASE_URL", "").strip()
+    fi_key = os.environ.get("FI_API_KEY", "").strip()
+    fi_secret = os.environ.get("FI_SECRET_KEY", "").strip()
+    if fi_url or fi_key or fi_secret:
+        return fi_url, fi_key, fi_secret
+
+    return (
+        os.environ.get("HARNESS_PLATFORM_URL", "").strip(),
+        os.environ.get("HARNESS_PLATFORM_API_KEY", "").strip(),
+        os.environ.get("HARNESS_PLATFORM_SECRET_KEY", "").strip(),
+    )
+
+
+def _client_kwargs() -> dict[str, str]:
+    base_url, api_key, secret_key = _credentials()
+    if not (api_key and secret_key):
+        raise RuntimeError("platform eval credentials are not configured")
+    # Pass explicit non-empty values so APIKeyAuth / HTTPClient never fall back to ambient FI_*.
+    return {
+        "fi_api_key": api_key,
+        "fi_secret_key": secret_key,
+        "fi_base_url": base_url or _DEFAULT_EVALS_URL,
+    }
+
+
 def configured() -> bool:
-    return all(os.environ.get(name) for name in KEYS)
+    from fi.alk import _mode
+
+    if (
+        _mode.current().execution is not _mode.Execution.PLATFORM
+        or _mode.reporting_blocked()
+    ):
+        return False
+    _base_url, api_key, secret_key = _credentials()
+    return bool(api_key and secret_key)
 
 
 def eval_name(agent: str, sub_goal: str) -> str:
@@ -63,7 +106,7 @@ def judge_builtin(name: str, inputs: dict[str, str]) -> dict[str, Any]:
     """Run a built-in eval by identifier, with its documented inputs."""
     from fi.evals import Evaluator
 
-    answered = Evaluator().evaluate(
+    answered = Evaluator(**_client_kwargs()).evaluate(
         eval_templates=name, inputs=inputs, model_name="turing_flash"
     )
     first = (getattr(answered, "eval_results", None) or [None])[0]
@@ -127,7 +170,7 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
     """
     from fi.evals import EvalTemplateManager
 
-    manager = EvalTemplateManager()
+    manager = EvalTemplateManager(**_client_kwargs())
     wanted = instructions_for(claim, agent, rules)
     found = manager.list_templates(search=name)
     existing = next(
@@ -174,7 +217,7 @@ def judge(name: str, record: dict[str, Any], *, tries: int = 5) -> dict[str, Any
             # The model is named again here. The template carries one, but the run does not
             # inherit it: without model_name the request arrives as "Model 'None'" and is
             # refused, which is a 400 rather than anything about the conversation.
-            answered = Evaluator().evaluate(
+            answered = Evaluator(**_client_kwargs()).evaluate(
                 eval_templates=name,
                 inputs={CONVERSATION: payload},
                 model_name=MODEL,

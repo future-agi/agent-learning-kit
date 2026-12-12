@@ -16,6 +16,7 @@ from pathlib import Path
 from . import observability
 from .authoring_entrypoint import main as authoring_main
 from .backends import GOOGLE_ADK_APPROVAL_ENV
+from .failure_file import write_failure_file
 from .privilege import IsolationUnavailable, establish_isolation
 from .secrets import mark_controller_process
 
@@ -85,9 +86,12 @@ def _span_secret_values(
     """The values spans replace whole: everything in both files, except the platform settings a
     span keeps. Each file is read on its own and the tuples joined, so a name in both masks both
     values."""
+    normalized_gateway = observability.normalize_platform_observability_aliases(
+        gateway_values
+    )
     return (
         *observability.declared_values(all_values, _PLATFORM_ONLY_SETTINGS),
-        *observability.declared_values(gateway_values),
+        *observability.declared_values(normalized_gateway),
     )
 
 
@@ -126,32 +130,40 @@ def _configure_generation_environment(values: dict[str, str]) -> None:
         )
 
 
-# Unprefixed, so read from the raw channel rather than the SIMULATOR_ view.
+# Unprefixed, so read from the platform gateway channel only (never customer secrets.json).
 _OBSERVABILITY_PASSTHROUGH = {
-    "FI_API_KEY",
-    "FI_BASE_URL",
-    "FI_HARNESS_PROJECT",
-    "FI_SECRET_KEY",
     "HARNESS_OBSERVABILITY",
+    "HARNESS_OBSERVABILITY_API_KEY",
+    "HARNESS_OBSERVABILITY_PROJECT",
+    "HARNESS_OBSERVABILITY_SECRET_KEY",
+    "HARNESS_OBSERVABILITY_URL",
 }
 
 
-def _configure_observability_environment(all_values: dict[str, str]) -> None:
-    # Read without consuming: the run process loads and deletes this file, and needs it intact.
-    values = dict(all_values)
-    try:
-        body = json.loads(_SIMULATOR_SECRETS_PATH.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        body = {}
-    if isinstance(body, dict):
-        values.update({str(k): str(v) for k, v in body.items() if v not in (None, "")})
+def _configure_observability_environment(gateway_values: dict[str, str]) -> None:
+    values = observability.normalize_platform_observability_aliases(gateway_values)
     for name in _OBSERVABILITY_PASSTHROUGH:
         if values.get(name):
             os.environ[name] = values[name]
 
 
-def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
-    """The ids authoring reports under. It is a separate process and is handed none of its own."""
+def _authoring_output_dir(forwarded: list[str]) -> Path | None:
+    """Locate the ``--output`` directory from forwarded authoring CLI arguments."""
+    for index, token in enumerate(forwarded):
+        if token == "--output" and index + 1 < len(forwarded):
+            return Path(forwarded[index + 1]).resolve()
+        if token.startswith("--output="):
+            value = token.partition("=")[2]
+            if value:
+                return Path(value).resolve()
+    return None
+
+
+def _authoring_job_context(
+    forwarded: list[str],
+) -> tuple[str, str, dict, str | None]:
+    """The ids authoring reports under, and the job's provider. It is a separate process and is
+    handed none of its own."""
     for candidate in forwarded:
         if candidate.startswith("-"):
             continue
@@ -159,11 +171,25 @@ def _authoring_job_context(forwarded: list[str]) -> tuple[str, str, dict]:
             body = json.loads(Path(candidate).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(body, dict) or "job_id" not in body:
+        if not isinstance(body, dict) or (
+            "job_id" not in body and not isinstance(body.get("agent"), dict)
+        ):
             continue
         telemetry = (body.get("metadata") or {}).get("telemetry") or {}
-        return str(body.get("job_id") or ""), str(body.get("run_id") or ""), telemetry
-    return "", "", {}
+        agent = body.get("agent") if isinstance(body.get("agent"), dict) else {}
+        connector = str(agent.get("connector") or "").strip().lower()
+        provider = {
+            "vapi": "vapi",
+            "retell": "retell",
+            "retell_chat": "retell",
+        }.get(connector)
+        return (
+            str(body.get("job_id") or ""),
+            str(body.get("run_id") or ""),
+            telemetry,
+            provider,
+        )
+    return "", "", {}, None
 
 
 def _write_failure_cause(cause: str | None) -> None:
@@ -195,9 +221,12 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
     # the file for hosted_entrypoint to consume and delete. Never copy customer target credentials
     # here.
     try:
-        gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
+        raw_gateway_values = _load_values(_SIMULATOR_SECRETS_PATH)
     except (OSError, ValueError):
-        gateway_values = {}
+        raw_gateway_values = {}
+    gateway_values = observability.normalize_platform_observability_aliases(
+        raw_gateway_values
+    )
     values.update(
         {
             name: gateway_values[name]
@@ -212,7 +241,7 @@ def configure_authoring_credentials() -> tuple[dict[str, str], dict[str, str]]:
         }
     )
     _configure_generation_environment(values)
-    _configure_observability_environment(all_values)
+    _configure_observability_environment(gateway_values)
     return all_values, gateway_values
 
 
@@ -241,7 +270,7 @@ def main(argv: list[str] | None = None) -> int:
         forwarded.extend(["--target-secrets", str(_TARGET_SECRETS_PATH)])
     if "--conversation-capabilities" in forwarded:
         os.environ["ALK_FOREGROUND_COORDINATOR"] = "1"
-    job_id, run_id, telemetry = _authoring_job_context(forwarded)
+    job_id, run_id, telemetry, default_provider = _authoring_job_context(forwarded)
     if job_id:
         # Spans carry tool output, and a tool can print a key.
         observability.begin(
@@ -253,11 +282,50 @@ def main(argv: list[str] | None = None) -> int:
         observability.stage("authoring")
     try:
         from .authoring_runtime_validation import RuntimeValidationError
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            BuildInputRequest,
+            checkpoint_resume_point,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
         from .outbound import redact_outbound_text
+
+        output_dir = _authoring_output_dir(forwarded)
+
+        def park(input_request: BuildInputRequest | None) -> int | None:
+            if input_request is None or output_dir is None:
+                return None
+            write_input_needed(input_request, output_dir)
+            print(
+                "InputNeeded: " + redact_outbound_text(input_request.summary),
+                file=sys.stderr,
+                flush=True,
+            )
+            return EXIT_NEEDS_INPUT
 
         try:
             return authoring_main(forwarded, validate_runtime=True)
         except RuntimeValidationError as exc:
+            if exc.failure is None:
+                parked = park(
+                    missing_inputs_from_exception(
+                        exc,
+                        failed_stage="validating_environment",
+                        resume_stage="validation",
+                        default_provider=default_provider,
+                    )
+                )
+                if parked is not None:
+                    return parked
+            elif output_dir is not None:
+                try:
+                    write_failure_file(exc.failure, output_dir)
+                except OSError as write_exc:
+                    print(
+                        f"could not record the failure file: {write_exc}",
+                        file=sys.stderr,
+                    )
             print(
                 "RuntimeValidationError: " + redact_outbound_text(str(exc)),
                 file=sys.stderr,
@@ -265,6 +333,23 @@ def main(argv: list[str] | None = None) -> int:
             _write_failure_cause(exc.cause.value if exc.cause else None)
             # EX_CONFIG: deterministic generated-environment failure, not retryable infra.
             return 78
+        except Exception as exc:
+            resume_stage, failed_stage = (
+                checkpoint_resume_point(output_dir)
+                if output_dir is not None
+                else ("start", "reading_agent")
+            )
+            parked = park(
+                missing_inputs_from_exception(
+                    exc,
+                    failed_stage=failed_stage,
+                    resume_stage=resume_stage,
+                    default_provider=default_provider,
+                )
+            )
+            if parked is not None:
+                return parked
+            raise
     finally:
         observability.end()
         try:

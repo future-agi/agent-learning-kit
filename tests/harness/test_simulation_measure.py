@@ -1261,3 +1261,13 @@ def test_register_needs_the_switch_the_destination_and_the_mark(
     monkeypatch.setenv("FI_SIMULATION_INSTRUMENT", "other")
     assert module.register({}, lines.append, _MARK) is False
     assert lines == ["failed", "failed"]
+
+
+def test_current_call_extracts_only_call_execution_id_when_attempt_line_is_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    call_file = tmp_path / "call"
+    call_file.write_text("call-1\n2\n", encoding="utf-8")
+    monkeypatch.setenv("FI_SIMULATION_CALL_FILE", str(call_file))
+
+    assert simulation_measure._current_call() == "call-1"

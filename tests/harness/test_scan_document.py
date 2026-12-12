@@ -5,7 +5,7 @@ import logging
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +14,7 @@ import pytest
 
 from fi.alk.harness import scan_document as sd
 from fi.alk.harness.scan_document import (
+    ENV_NAMES_KEPT,
     Row,
     ScanResultInvalid,
     choose_rows,
@@ -43,6 +44,9 @@ class _Candidate:
     tools: int = 2
     prompt_files: int = 1
     evidence: tuple[tuple[str, str, int], ...] = ()
+    required_env: tuple[str, ...] = ()
+    unclear_env: tuple[str, ...] = ()
+    env_reads: tuple[tuple[str, str, str, int], ...] = ()
 
 
 def _framework(name: str = "langgraph", label: str | None = None) -> dict[str, Any]:
@@ -127,6 +131,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "high",
                 "evidence": ["Builds with LangGraph in services/support/graph.py, line 12."],
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
+                "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
             },
             {
@@ -137,13 +142,25 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "confidence": "medium",
                 "evidence": [],
                 "env_names": ["OPENAI_API_KEY"],
+                "required_env_names": [],
                 "estimates": {"tools": 0, "prompt_files": 0},
             },
         ],
         "truncated": False,
         "error": None,
     }
-    assert [list(agent) for agent in document["agents"]] == [list(sd._AGENT_KEYS)] * 2
+    expected_keys = [
+        "name",
+        "subfolder",
+        "entry",
+        "framework",
+        "confidence",
+        "evidence",
+        "env_names",
+        "required_env_names",
+        "estimates",
+    ]
+    assert [list(agent) for agent in document["agents"]] == [expected_keys] * 2
     assert sd._AGENT_KEYS == (
         "name",
         "subfolder",
@@ -154,6 +171,7 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
         "env_names",
         "estimates",
     )
+    assert sd._OPTIONAL_AGENT_KEYS == ("required_env_names", "required_env_choices")
 
     none, _, _ = _finish([])
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
@@ -603,3 +621,177 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
     assert sd._sentence("model no such!", "app.py", 1) == (
         "Calls a chat model through an agent framework in app.py, line 1."
     )
+
+
+def test_env_names_past_the_cap_keep_the_names_the_code_reads_first() -> None:
+    code = tuple(f"CODE_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    row = replace(
+        _row("main.py", env_names=code, unclear_env=code),
+        required_env_names=("CODE_03", "EXTRA_A", "EXTRA_B"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == list(code)
+    assert agent["required_env_names"] == ["CODE_03"]
+
+
+def test_the_models_required_picks_are_kept_only_when_the_code_reads_them() -> None:
+    row = replace(
+        _row(
+            "main.py",
+            env_names=("LOG_LEVEL", "OPENAI_API_KEY"),
+            unclear_env=("OPENAI_API_KEY",),
+        ),
+        required_env_names=("EXTRA_A", "LOG_LEVEL", "OPENAI_API_KEY"),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["env_names"] == ["LOG_LEVEL", "OPENAI_API_KEY"]
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+
+
+def test_required_env_names_outside_env_names_are_refused() -> None:
+    document, _, _ = _finish([_row("main.py")])
+    document["agents"][0].update(env_names=["A_KEY"], required_env_names=["OTHER_KEY"])
+
+    assert wire_problems(document) == ["agents[0].required_env_names.not_in_env_names"]
+
+
+def test_past_the_name_cap_required_then_unclear_then_read_names_are_kept() -> None:
+    optional = tuple(f"APP_OPT_{number:02d}" for number in range(ENV_NAMES_KEPT))
+    required = _row(
+        "main.py",
+        env_names=(*optional, "STRIPE_API_KEY"),
+        required_env=("STRIPE_API_KEY",),
+        env_reads=tuple((name, "optional", "config.py", 1) for name in optional),
+    )
+    templates = tuple(f"T{number:02d}" for number in range(ENV_NAMES_KEPT - 1))
+    ranked = _row(
+        "graph.py",
+        env_names=(*templates, "CODE_OPT", "MAYBE"),
+        unclear_env=("MAYBE",),
+        env_reads=(
+            *((name, "optional", ".env.example", 0) for name in templates),
+            ("CODE_OPT", "optional", "graph.py", 3),
+            ("MAYBE", "unclear", "graph.py", 4),
+        ),
+    )
+
+    kept = sd._wire_row(required, name="shop", shares=False)
+    order = sd._wire_row(ranked, name="shop", shares=False)
+
+    assert len(kept["env_names"]) == ENV_NAMES_KEPT
+    assert kept["required_env_names"] == ["STRIPE_API_KEY"]
+    assert "STRIPE_API_KEY" in kept["env_names"]
+    assert "APP_OPT_49" not in kept["env_names"]
+    assert order["env_names"] == [*templates[:-1], "CODE_OPT", "MAYBE"]
+
+
+def test_a_lone_model_key_the_code_reads_is_required() -> None:
+    row = _row(
+        "agent/graph.py",
+        env_names=("ANALYST_MODEL", "ANTHROPIC_API_KEY", "ROW_LIMIT"),
+        env_reads=(
+            ("ANALYST_MODEL", "optional", "agent/config.py", 40),
+            ("ANTHROPIC_API_KEY", "optional", "agent/config.py", 39),
+            ("ROW_LIMIT", "optional", "agent/config.py", 41),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="analyst", shares=False)
+
+    assert agent["required_env_names"] == ["ANTHROPIC_API_KEY"]
+    assert "required_env_choices" not in agent
+    assert wire_problems(_finish([row])[0]) == []
+
+
+def test_several_model_keys_the_code_reads_become_one_choice() -> None:
+    row = _row(
+        "support_desk/run.py",
+        env_names=("AGENTCC_API_KEY", "AGENTCC_MODEL", "MODEL", "OPENAI_API_KEY"),
+        env_reads=(
+            ("AGENTCC_API_KEY", "optional", "support_desk/run.py", 60),
+            ("AGENTCC_MODEL", "optional", "support_desk/run.py", 59),
+            ("MODEL", "optional", "support_desk/run.py", 66),
+            ("OPENAI_API_KEY", "unclear", "support_desk/run.py", 72),
+        ),
+        unclear_env=("OPENAI_API_KEY",),
+    )
+
+    document, _, _ = _finish([row])
+
+    agent = document["agents"][0]
+    assert agent["required_env_names"] == []
+    assert agent["required_env_choices"] == [["AGENTCC_API_KEY", "OPENAI_API_KEY"]]
+    assert wire_problems(document) == []
+
+
+def test_a_model_key_the_code_requires_leaves_the_others_optional() -> None:
+    row = _row(
+        "main.py",
+        env_names=("ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+        required_env=("OPENAI_API_KEY",),
+        env_reads=(
+            ("ANTHROPIC_API_KEY", "optional", "main.py", 3),
+            ("OPENAI_API_KEY", "required", "main.py", 2),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+    assert "required_env_choices" not in agent
+
+
+def test_a_model_key_only_a_template_lists_is_not_required() -> None:
+    row = _row(
+        "main.py",
+        env_names=("OPENAI_API_KEY",),
+        env_reads=(("OPENAI_API_KEY", "optional", ".env.example", 0),),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == []
+    assert "required_env_choices" not in agent
+
+
+def test_google_keys_are_left_out_when_the_agent_can_use_vertex() -> None:
+    row = _row(
+        "main.py",
+        env_names=("GEMINI_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "OPENAI_API_KEY"),
+        env_reads=(
+            ("GEMINI_API_KEY", "optional", "main.py", 4),
+            ("GOOGLE_GENAI_USE_VERTEXAI", "optional", "main.py", 3),
+            ("OPENAI_API_KEY", "optional", "main.py", 5),
+        ),
+    )
+
+    agent = sd._wire_row(row, name="shop", shares=False)
+
+    assert agent["required_env_names"] == ["OPENAI_API_KEY"]
+    assert "required_env_choices" not in agent
+
+
+@pytest.mark.parametrize(
+    ("choices", "problem"),
+    [
+        ("A_KEY", "agents[0].required_env_choices.not_a_list"),
+        ([["A_KEY"]], "agents[0].required_env_choices[0].too_few"),
+        ([["A_KEY", "OTHER_KEY"]], "agents[0].required_env_choices[0].not_in_env_names"),
+        ([["A_KEY", "B_KEY"]], "agents[0].required_env_choices[0].also_required"),
+        ([["A_KEY", "B_KEY"]] * 9, "agents[0].required_env_choices.too_many"),
+    ],
+)
+def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> None:
+    document, _, _ = _finish([_row("main.py")])
+    required = ["B_KEY"] if problem.endswith("also_required") else []
+    document["agents"][0].update(
+        env_names=["A_KEY", "B_KEY"], required_env_names=required, required_env_choices=choices
+    )
+
+    assert problem in wire_problems(document)

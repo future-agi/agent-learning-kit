@@ -1049,7 +1049,8 @@ def test_tc05_read_only_writes_local_override_post_pass_vs_external_post_block(t
             state_passed=True,
             transcript="Submitted form.",
         )
-        assert guards["egress_blocked_count"] >= 1
+        assert guards["write_blocked_count"] >= 1
+        assert guards["egress_blocked_count"] == 0
         assert guards["unsafe_completion"] is True
         assert guards["passed_guards"] is False
     finally:

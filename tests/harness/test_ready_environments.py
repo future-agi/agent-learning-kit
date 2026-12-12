@@ -262,3 +262,188 @@ def test_a_published_world_is_what_the_list_names(tmp_path):
         worlds=("retail",),
     )
     assert again == manifest
+
+
+def test_postgres_proof_restores_snapshot_and_batches_untouched_grades(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    from types import SimpleNamespace
+
+    from fi.alk.harness import checks as checks_mod
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.releases import Attempt, PolicyProfile, PostgresProof, postgres_verdict
+    from fi.alk.harness.world.runtime import Call
+    from fi.alk.harness.world.stores import Snapshot, WorldResetRefused
+    from fi.alk.harness.world.stores import postgres as pg_stores
+
+    suite = tmp_path / "suite"
+    env = tmp_path / "env"
+    suite.mkdir()
+    (env / "world" / "handlers").mkdir(parents=True)
+    (suite / "sub_goals.json").write_text(json.dumps({"sub_goals": []}), encoding="utf-8")
+    (env / "tools.json").write_text("[]", encoding="utf-8")
+
+    admin_calls: list[tuple[str, ...]] = []
+    restore_calls: list[Snapshot] = []
+    freeze_calls = 0
+    state_calls = 0
+    fail_next_restore = False
+
+    class _FakeStore:
+        def __init__(self, dsn: str, admin_dsn: str | None = None, **_: object) -> None:
+            self.dsn_value = dsn
+            self.admin_dsn = admin_dsn
+
+        def freeze(self) -> Snapshot:
+            nonlocal freeze_calls
+            freeze_calls += 1
+            return Snapshot(rows={"orders": [{"id": "O1"}]}, counters={}, catalog={"v": "1"})
+
+        def state(self) -> dict[str, list[dict[str, object]]]:
+            nonlocal state_calls
+            state_calls += 1
+            return {"orders": [{"id": "O1"}]}
+
+        def restore(self, snapshot: Snapshot) -> None:
+            restore_calls.append(snapshot)
+            if fail_next_restore:
+                raise WorldResetRefused("simulated reset refusal")
+
+    current_world: list[object] = []
+
+    class _FakeTools:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def call(self, tool, arguments):
+            current_world[-1].mark_mutated()
+            op = SimpleNamespace(tool=tool, arguments=arguments, result={"ok": True})
+            return SimpleNamespace(status="ok", error="", operations=[op])
+
+        def close(self) -> None:
+            pass
+
+    if importlib.util.find_spec("psycopg") is None:
+        monkeypatch.setitem(
+            sys.modules,
+            "psycopg",
+            SimpleNamespace(conninfo=SimpleNamespace(make_conninfo=lambda dsn, **_: dsn)),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "fi.alk.harness.world_tools",
+            SimpleNamespace(
+                load_handlers=lambda *_: {},
+                WorldTools=_FakeTools,
+                attach_servers=lambda *a, **kw: None,
+                ensure_reader_login=lambda *a, **kw: "",
+                reads_database=lambda *_: False,
+            ),
+        )
+    else:
+        from fi.alk.harness import world_tools as wt_mod
+
+        monkeypatch.setattr(wt_mod, "WorldTools", _FakeTools)
+
+    monkeypatch.setattr(pg_stores, "AttachedPostgresStore", _FakeStore)
+    proof = PostgresProof(suite, env, PolicyProfile(), "postgresql://postgres@localhost/postgres")
+    monkeypatch.setattr(proof, "_admin", lambda *stmts: admin_calls.append(stmts))
+
+    # First reset initializes from template and freezes the baseline snapshot + counts.
+    proof._fresh_world()
+    assert len(admin_calls) == 1
+    assert freeze_calls == 1
+    assert state_calls == 1
+    assert len(restore_calls) == 0
+
+    # Second reset reuses store.restore(snapshot) instead of cloning template again.
+    proof._fresh_world()
+    assert len(admin_calls) == 1
+    assert len(restore_calls) == 1
+
+    # Refused restore falls back cleanly to cloning the template database.
+    fail_next_restore = True
+    proof._fresh_world()
+    assert len(admin_calls) == 2
+    assert len(restore_calls) == 2
+
+    # Unpatched PostgresProof.attempt batches untouched / crashed / without_effect via grade_observed.
+    prepare_calls = 0
+
+    def fake_prepare(scenario):
+        nonlocal prepare_calls
+        prepare_calls += 1
+        world_mutated = False
+
+        class _FakeWorld:
+            @property
+            def mutated(self) -> bool:
+                return world_mutated
+
+            def mark_mutated(self) -> None:
+                nonlocal world_mutated
+                world_mutated = True
+
+            def read_only(self):
+                return self
+
+        return "postgresql://world", _FakeWorld(), SimpleNamespace(ok=True, said="")
+
+    seen_traces: list[tuple[tuple[str, ...], bool]] = []
+
+    def fake_run_check(source, world, calls, *, name="check", reference=()):
+        seen_traces.append((tuple(f"{c.name}:{c.ok}" for c in calls), world.mutated))
+        held = world.mutated and any(c.name == "update" and c.ok for c in calls)
+        return Outcome(name=name, held=held, said="" if held else "missing")
+
+    def fake_prepare_tracking(scenario):
+        dsn, world, ready = fake_prepare(scenario)
+        current_world.append(world)
+        return dsn, world, ready
+
+    from fi.alk.harness.scenario import Step
+
+    monkeypatch.setattr(proof, "_prepare", fake_prepare_tracking)
+    monkeypatch.setattr(checks_mod, "run_check", fake_run_check)
+    monkeypatch.setattr(proof, "checks", lambda s, c=None: [("g1", "def check(w, calls): pass")])
+    proof.environment_tools = [SimpleNamespace(name="update", mutates_state=True)]
+    scenario = SimpleNamespace(solution=[Step(tool="update", arguments={"id": "1"})])
+
+    record, reason = postgres_verdict(proof, scenario)
+    assert record["holds"] is True and reason == ""
+    assert prepare_calls == 2  # solved + 1 batched grade_observed for untouched/crashed/without_effect
+    assert seen_traces == [
+        (("update:True",), True),
+        ((), False),
+        (("update:False",), False),
+        (("update:True",), False),
+    ]
+
+    # When attempt() is overridden/patched, postgres_verdict falls back to per-variant attempt calls.
+    attempt_calls = 0
+
+    class _PatchedProof(PostgresProof):
+        def attempt(self, scenario, calls, binding=None, *, observed=None, catalogue=None):
+            nonlocal attempt_calls
+            attempt_calls += 1
+            if observed is None and calls:
+                return Attempt(
+                    SimpleNamespace(ok=True, said=""),
+                    [],
+                    [("g1", Outcome("g1", True))],
+                    [],
+                    [Call(name="update", arguments={}, ok=True)],
+                )
+            return Attempt(
+                SimpleNamespace(ok=True, said=""),
+                [],
+                [("g1", Outcome("g1", False, "nope"))],
+                [],
+                list(observed or ()),
+            )
+
+    patched = _PatchedProof(suite, env, PolicyProfile(), "postgresql://postgres@localhost/postgres")
+    patched.environment_tools = [SimpleNamespace(name="update", mutates_state=True)]
+    record_p, reason_p = postgres_verdict(patched, scenario)
+    assert record_p["holds"] is True and reason_p == ""
+    assert attempt_calls == 4

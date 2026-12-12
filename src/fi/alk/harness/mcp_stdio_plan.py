@@ -14,6 +14,8 @@ A tool is assigned, in this order, when:
    `python -m tools.server`); that module never loads in the agent's process, so the door could not reach it;
 3. it is not a function of the agent's own process and the file lists exactly one tool server, a stdio one.
 
+When the agent declares no tools statically (`not agent_tools and not in_process`) and `.mcp.json` lists
+exactly one stdio server, that server is marked `passthrough` so the stand-in forwards the world's tools.
 Anything else is left to the caller, which refuses a tool nobody routes."""
 
 from __future__ import annotations
@@ -33,7 +35,11 @@ MCP_CONFIG_FILE = ".mcp.json"
 # The process environment that carries the plan from compose to spawn (`process_runtime`), and the world endpoint's
 # address the stand-in calls. Neither reaches the agent: spawn takes both off before the agent starts.
 STDIO_PLAN_ENV = "ALK_MCP_STDIO_PLAN"
+STDIO_VALIDATION_ENV = "ALK_MCP_STDIO_VALIDATION"
 WORLD_MCP_URL_ENV = "ALK_WORLD_MCP_URL"
+# Given to a stand-in that serves tools from the agent's own functions: those tools, and the agent's folder.
+STDIO_LOCAL_ENV = "ALK_MCP_STDIO_LOCAL"
+STDIO_ROOT_ENV = "ALK_MCP_STDIO_ROOT"
 _PREFIXED = re.compile(r"^mcp__(?P<rest>.+)$")
 
 
@@ -44,17 +50,28 @@ class StdioPlan:
 
     config: str
     servers: dict[str, dict[str, str]]
+    # Stdio servers in passthrough mode (only when the agent declares no static tools and has one stdio server).
+    passthrough: frozenset[str] = field(default_factory=frozenset)
     # Tools the reading recorded as functions in a server's module: the door is not put in front of them.
     moved: frozenset[str] = field(default_factory=frozenset)
     # Why the file could not be read, when it could not; nothing is assigned then.
     unreadable: str = ""
+    # Per server, the tools a function of the agent's own serves (the name the agent sees -> its module and
+    # callable, and what the contract declares of the tool): the stand-in calls it in a process the agent starts,
+    # behind the world's door.
+    local: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
 
     @property
     def tools(self) -> set[str]:
         return {world for tools in self.servers.values() for world in tools.values()}
 
     def as_environment(self) -> str:
-        return json.dumps({"config": self.config, "servers": self.servers}, sort_keys=True)
+        payload: dict[str, Any] = {"config": self.config, "servers": self.servers}
+        if self.passthrough:
+            payload["passthrough"] = sorted(self.passthrough)
+        if self.local:
+            payload["local"] = self.local
+        return json.dumps(payload, sort_keys=True)
 
 
 def read_config(path: Path) -> dict[str, Any]:
@@ -334,11 +351,13 @@ def plan_stdio_servers(
     in_process: Iterable[Mapping[str, str]],
     *,
     config_path: str = MCP_CONFIG_FILE,
+    mcp_tools: Iterable[str] = (),
 ) -> StdioPlan | None:
     """The stdio plan for an agent that starts in `folder` (`config_path` is the file's path below the build tree),
     or None when the folder has no `.mcp.json` or the file names no stdio server.
 
-    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`)."""
+    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`). `mcp_tools` are the
+    tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`)."""
     path = folder / MCP_CONFIG_FILE
     if not path.is_file():
         return None
@@ -349,10 +368,24 @@ def plan_stdio_servers(
     stdio = {name: entry for name, entry in entries.items() if is_stdio(entry)}
     if not stdio:
         return None
-    modules = {name: server_modules(entry) for name, entry in stdio.items()}
     door = {str(item["name"]): str(item.get("module") or "") for item in in_process}
+    if not agent_tools and not door:
+        # The agent names no tools statically (e.g., MultiServerMCPClient discovering tools at
+        # runtime from `.mcp.json`): allow passthrough only for a single stdio server so multi-server
+        # configs do not duplicate tools or expose third-party servers.
+        only = next(iter(stdio)) if len(stdio) == 1 else None
+        return StdioPlan(
+            config=config_path,
+            servers={name: {} for name in stdio},
+            passthrough=frozenset({only}) if only is not None else frozenset(),
+        )
+    modules = {name: server_modules(entry) for name, entry in stdio.items()}
     servers: dict[str, dict[str, str]] = {name: {} for name in stdio}
     moved: set[str] = set()
+    only = next(iter(stdio)) if len(entries) == 1 and len(stdio) == 1 else None
+    # A tool the contract reaches over MCP belongs to the only server when the sandbox can't start it, even when
+    # the reading also bound it to a function no server runs (a test fake of that server, say).
+    reached_over_mcp = set(mcp_tools) if only is not None and sandbox_cannot_start(stdio[only]) else set()
     # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
     by_length = sorted(stdio, key=len, reverse=True)
     for tool in agent_tools:
@@ -374,11 +407,135 @@ def plan_stdio_servers(
                 # process; then the door stays in front of it there too.
                 if not server_module_loaded_by_agent(folder, module):
                     moved.add(tool)
-            continue
-        if len(entries) == 1 and len(stdio) == 1:
-            [only] = stdio
+            if owner is not None or tool not in reached_over_mcp:
+                continue
+        if only is not None:
             servers[only][tool] = tool
     return StdioPlan(config=config_path, servers=servers, moved=frozenset(moved & set(door)))
+
+
+@dataclass(frozen=True)
+class ProcessStdioPlanResult:
+    """Result of planning stdio MCP servers for one process relative to its build/source root."""
+
+    plan: StdioPlan | None
+    outside_root: bool = False
+    config_file: Path | None = None
+    start: Path | None = None
+    root: Path | None = None
+
+
+def is_python_language(language: str) -> bool:
+    """Whether `language` names a Python agent (or is unset, which defaults to Python)."""
+    return str(language or "python").strip().lower() in {"", "python", "py"}
+
+
+_NODE_LAUNCHERS = frozenset({"npx", "node", "bunx", "bun", "pnpx", "pnpm", "yarn", "deno"})
+
+
+def sandbox_cannot_start(entry: Mapping[str, Any]) -> bool:
+    """Whether a `.mcp.json` stdio server can't start in the sandbox at all: one launched through Node, which the
+    sandbox image does not have. Every other server (a local python script, uvx, a binary) runs as on dev."""
+    command = str(entry.get("command") or "").strip()
+    return bool(command) and Path(command).name.lower() in _NODE_LAUNCHERS
+
+
+def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
+    """The planned stdio servers the sandbox can't start (`sandbox_cannot_start`): the only ones the world stands in
+    for in a user-built run. Empty when nothing was planned or the config can't be read."""
+    if result.plan is None or result.plan.unreadable or result.config_file is None:
+        return set()
+    try:
+        entries = read_config(result.config_file)
+    except ValueError:
+        return set()
+    return {
+        name
+        for name in result.plan.servers
+        if isinstance(entries.get(name), Mapping) and sandbox_cannot_start(entries[name])
+    }
+
+
+def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
+    """The tools the contract says the agent reaches through an MCP server: `used_by` of its dependencies whose
+    engine is `mcp`. The planner needs it for one case: a tool the reading also bound to a function no server runs
+    is otherwise taken for one the agent runs itself, and is never given to the server the sandbox can't start."""
+    return {
+        str(tool)
+        for dependency in dependencies or ()
+        if isinstance(dependency, Mapping) and str(dependency.get("engine") or "").strip().lower() == "mcp"
+        for tool in dependency.get("used_by") or ()
+    }
+
+
+def is_browser_only(
+    environment_needs: Iterable[str] = (),
+    agent_tools: Sequence[str] = (),
+    in_process: Iterable[Mapping[str, str]] = (),
+) -> bool:
+    """Whether an agent has a browser/desktop surface and no declared or in-process tools."""
+    needs = {
+        str(item).strip().lower()
+        for item in (environment_needs or ())
+        if str(item).strip()
+    }
+    return bool(
+        ("browser" in needs or "desktop" in needs)
+        and not list(agent_tools)
+        and not list(in_process)
+    )
+
+
+def plan_process_stdio_servers(
+    base: Path,
+    run_command: Sequence[str],
+    *,
+    working_directory: str = ".",
+    agent_tools: Sequence[str] = (),
+    in_process: Iterable[Mapping[str, str]] = (),
+    language: str = "python",
+    browser_only: bool = False,
+    mcp_tools: Iterable[str] = (),
+) -> ProcessStdioPlanResult:
+    """Shared stdio MCP planner for prebuilt, user-built Bundle V2, authoring, and validation runs.
+
+    Unwraps ``run_command`` to find the folder it starts in, gates non-Python and browser-only
+    agents, guards against start folders resolving outside ``base / working_directory``, and plans
+    stdio servers from ``.mcp.json``.
+    """
+    if browser_only or not is_python_language(language):
+        return ProcessStdioPlanResult(plan=None)
+    from .bundle_author_v2 import _unwrapped_start
+
+    root = (base / (working_directory or ".")).resolve()
+    _, folder = _unwrapped_start(list(run_command))
+    config_file = root / folder / MCP_CONFIG_FILE
+    if not (config_file.exists() or config_file.is_symlink()):
+        return ProcessStdioPlanResult(plan=None, config_file=config_file, root=root)
+    start = (root / folder).resolve()
+    if not start.is_relative_to(root):
+        outside = plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE) is not None
+        return ProcessStdioPlanResult(
+            plan=None,
+            outside_root=outside,
+            config_file=config_file,
+            start=start,
+            root=root,
+        )
+    relative = start.relative_to(root) / MCP_CONFIG_FILE
+    plan = plan_stdio_servers(
+        start,
+        agent_tools,
+        in_process,
+        config_path=relative.as_posix(),
+        mcp_tools=mcp_tools,
+    )
+    return ProcessStdioPlanResult(
+        plan=plan,
+        config_file=config_file,
+        start=start,
+        root=root,
+    )
 
 
 def rewrite_config(
@@ -387,25 +544,50 @@ def rewrite_config(
     *,
     interpreter: str,
     stand_in: str,
-    world_url: str,
+    world_url: str = "",
+    validation: bool = False,
+    passthrough: Iterable[str] = (),
+    local: Mapping[str, Mapping[str, Mapping[str, Any]]] | None = None,
+    local_environment: Mapping[str, str] | None = None,
+    local_interpreter: str = "",
 ) -> dict[str, Any]:
-    """`.mcp.json`'s content with each stdio server's entry replaced by our stand-in, given the world's address and
-    the tools it lists in the entry's own environment (the MCP client passes a stdio server almost none of the
-    agent's). Other entries and every other key stay as they are."""
+    """`.mcp.json`'s content with the entry of each stdio server the plan names replaced by our stand-in, given the
+    world's address and the tools it lists in the entry's own environment (the MCP client passes a stdio server
+    almost none of the agent's). Other entries and every other key stay as they are.
+
+    A server with `local` tools (`StdioPlan.local`) is also given those and `local_environment` (the agent's folder
+    and the door's address), and its stand-in runs on `local_interpreter` (the agent's own, with its packages) and
+    not isolated: it imports the agent's own modules."""
     servers = data.get("mcpServers")
     if not isinstance(servers, Mapping):
         raise ValueError("no mcpServers object")
+    passthrough_set = {str(one) for one in passthrough}
     rewritten = dict(servers)
     for name, entry in servers.items():
         if not is_stdio(entry):
             continue
+        if name not in plan_servers and name not in passthrough_set:
+            continue
+        tools_value = (
+            "*"
+            if name in passthrough_set
+            else json.dumps(dict(plan_servers.get(name) or {}), sort_keys=True)
+        )
+        env = {
+            "ALK_MCP_STDIO_SERVER": str(name),
+            "ALK_MCP_STDIO_TOOLS": tools_value,
+        }
+        if validation and not world_url:
+            env[STDIO_VALIDATION_ENV] = "1"
+        else:
+            env[WORLD_MCP_URL_ENV] = world_url
+        served_here = dict((local or {}).get(name) or {})
+        if served_here:
+            env[STDIO_LOCAL_ENV] = json.dumps(served_here, sort_keys=True)
+            env.update(local_environment or {})
         rewritten[name] = {
-            "command": interpreter,
-            "args": ["-I", stand_in],
-            "env": {
-                WORLD_MCP_URL_ENV: world_url,
-                "ALK_MCP_STDIO_SERVER": str(name),
-                "ALK_MCP_STDIO_TOOLS": json.dumps(dict(plan_servers.get(name) or {}), sort_keys=True),
-            },
+            "command": (local_interpreter or interpreter) if served_here else interpreter,
+            "args": [stand_in] if served_here else ["-I", stand_in],
+            "env": env,
         }
     return {**data, "mcpServers": rewritten}

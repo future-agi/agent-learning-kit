@@ -46,6 +46,7 @@ from .agent_type_check import (
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
 from .backends.files import secret_text
+from .source_discovery import parse_schema_from_entries
 
 from .contract import (
     conversational_flag,
@@ -215,12 +216,137 @@ def unwrapped(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def requires_tool_entrypoints(
+    *,
+    require_setup_contract: bool,
+    provider_owned_tools: bool,
+    source_root: Path | None,
+) -> bool:
+    """Whether declared tools must carry tool_entrypoints (shared by submit_contract and declare_tool)."""
+    return bool(
+        require_setup_contract
+        and not provider_owned_tools
+        and source_root is not None
+    )
+
+
+def module_problems(entries: list[Any]) -> list[str]:
+    """Return dotted-identifier errors for rooted tool entrypoints whose module looks like a path."""
+    problems: list[str] = []
+    for entry in entries:
+        if (
+            entry.mode in _ROOTED_MODES
+            and entry.module
+            and not all(part.isidentifier() for part in entry.module.split("."))
+        ):
+            problems.append(
+                f"tool[{entry.tool}]:module-not-dotted-identifier: module {entry.module[:80]!r} "
+                "must be a dotted Python name such as `agent` or `pkg.tools`, each part an "
+                "identifier; it is not a file path."
+            )
+    return problems
+
+
+TOOL_ENTRY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tool": {
+            "type": "string",
+            "description": "The tool name, exactly as in `tools`.",
+        },
+        "mode": {
+            "type": "string",
+            "enum": [
+                "import",
+                "construct",
+                "service",
+                "unreachable",
+            ],
+            "description": "import: a module-level function or a method on a "
+            "class, reachable directly. construct: it hangs off an object "
+            "that has to be built first. service: its effect is implemented "
+            "by a shipped HTTP service. unreachable: no runnable seam exists, "
+            "which blocks environment creation rather than generating a "
+            "replacement. The kit can't call it, but traces it when `module` "
+            "and `callable` say where it is. Use it for a tool whose module "
+            "attribute is an object the kit can't call, such as the OpenAI "
+            "Agents SDK's `@function_tool`: name the module and the def's own "
+            "name. A LangChain `@tool` or a LiveKit `@function_tool` method "
+            "stays `import` or `construct`.",
+        },
+        "module": {
+            "type": "string",
+            "description": "The dotted name the agent's own process imports, "
+            "from the folder it runs in: `agent` for the file agent.py "
+            "there, not the name counted from the repository root. For "
+            "`import` and `construct` the name is counted from the "
+            "subfolder, and is rewritten only when the runtime's workdir "
+            "is that subfolder. Not a filesystem path.",
+        },
+        "callable": {
+            "type": "string",
+            "description": "What to call inside that module. May be dotted "
+            "to reach a method on a class, e.g. TheClass.the_method.",
+        },
+        "factory": {
+            "type": "string",
+            "description": "For construct: the expression that builds the "
+            "object, including whatever it needs to be constructed with. "
+            "When the agent builds it in its entrypoint from things it sets "
+            "up there first (a LiveKit Agent given state, a client and context "
+            "after a call to its tools service), write those steps instead, "
+            "ending in `return TheClass(...)`, `await` allowed: the entrypoint's "
+            "setup without the room, media or session. They run once per "
+            "episode. Return `(agent, userdata)` when its tools read "
+            "`ctx.userdata`.",
+        },
+        "first_arg": {
+            "type": "string",
+            "description": "If the callable takes the agent's own state as "
+            "its first argument, its name. Empty when the callable opens its "
+            "own connection instead.",
+        },
+        "service": {
+            "type": "string",
+            "description": "For service mode, the Compose service or source "
+            "dependency that answers this tool.",
+        },
+        "endpoint": {
+            "type": "string",
+            "description": "The dependency POST path invoked by this tool, "
+            "without a leading slash. Record it even for import/construct "
+            "tools when their implementation calls a service, and especially "
+            "when it differs from the model-facing name (for example "
+            "check_status calling get_status). Leave empty only for a fully "
+            "local tool.",
+        },
+        "method": {
+            "type": "string",
+            "enum": ["POST"],
+            "description": "HTTP method used by the submitted implementation.",
+        },
+        "effect": {
+            "type": "string",
+            "enum": ["read", "write"],
+            "description": "read when the tool only reads (a lookup, a search, a list), write "
+            "when it changes anything. Leave out to go by the HTTP method.",
+        },
+        "notes": {
+            "type": "string",
+            "description": "Anything about reaching it that the fields above "
+            "do not carry, especially why a tool cannot be reached.",
+        },
+    },
+}
+
+
 def accept_contract(
     payload: dict[str, Any],
     destination: Path,
     *,
     source_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
 ) -> dict[str, Any]:
     """The gate itself: validate, and write only if it passes.
@@ -232,6 +358,7 @@ def accept_contract(
         payload,
         source_root=source_root,
         require_setup_contract=require_setup_contract,
+        provider_owned_tools=provider_owned_tools,
         subfolder=subfolder,
     )
     if isinstance(checked, dict):
@@ -245,6 +372,7 @@ def _checked_contract(
     source_root: Path | None,
     require_setup_contract: bool,
     subfolder: str | None,
+    provider_owned_tools: bool = False,
     reached: list[Path] | None = None,
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
@@ -272,17 +400,7 @@ def _checked_contract(
     _clear_copied_text(contract)
 
     problems = validate_contract(contract)
-    for entry in contract.tool_entrypoints:
-        if (
-            entry.mode in _ROOTED_MODES
-            and entry.module
-            and not all(part.isidentifier() for part in entry.module.split("."))
-        ):
-            problems.append(
-                f"tool[{entry.tool}]:module-not-dotted-identifier: module {entry.module[:80]!r} "
-                "must be a dotted Python name such as `agent` or `pkg.tools`, each part an "
-                "identifier; it is not a file path."
-            )
+    problems.extend(module_problems(contract.tool_entrypoints))
     if (
         require_setup_contract
         and contract.modality != "voice"
@@ -313,6 +431,7 @@ def _checked_contract(
             asked,
             held,
             require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
             instrumentation=instrumentation,
             progress=progress,
         )
@@ -430,6 +549,7 @@ def _checked_against_source(
     held: dict[str, str] | None = None,
     *,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -687,6 +807,27 @@ def _checked_against_source(
                 runtime, source_root, subfolder
             ):
                 problems.append(callable_problem)
+    if (
+        requires_tool_entrypoints(
+            require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
+            source_root=source_root,
+        )
+        and not subfolder_failed
+    ):
+        from .tool_certification import unseamed_tool_problems
+
+        try:
+            with path_lookup_budget():
+                problems.extend(
+                    unseamed_tool_problems(
+                        contract.model_copy(update={"runtime": runtime}),
+                        source_root,
+                    )
+                )
+        except PathLookupsSpent:
+            # Unproven under this budget; runtime certification still enforces it.
+            pass
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
@@ -1338,6 +1479,7 @@ def contract_tools(
     source_root: Path | None = None,
     scan_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
     save_checks: Mode | None = None,
     save_stand_in: str | None = None,
@@ -1943,97 +2085,7 @@ def contract_tools(
                     "description": "How to reach the agent's own implementation of each tool. "
                     "One entry per tool that has code. Without this the environment has to write "
                     "a replacement, which tests our reading of the agent instead of the agent.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "tool": {
-                                "type": "string",
-                                "description": "The tool name, exactly as in `tools`.",
-                            },
-                            "mode": {
-                                "type": "string",
-                                "enum": [
-                                    "import",
-                                    "construct",
-                                    "service",
-                                    "unreachable",
-                                ],
-                                "description": "import: a module-level function or a method on a "
-                                "class, reachable directly. construct: it hangs off an object "
-                                "that has to be built first. service: its effect is implemented "
-                                "by a shipped HTTP service. unreachable: no runnable seam exists, "
-                                "which blocks environment creation rather than generating a "
-                                "replacement. The kit can't call it, but traces it when `module` "
-                                "and `callable` say where it is. Use it for a tool whose module "
-                                "attribute is an object the kit can't call, such as the OpenAI "
-                                "Agents SDK's `@function_tool`: name the module and the def's own "
-                                "name. A LangChain `@tool` or a LiveKit `@function_tool` method "
-                                "stays `import` or `construct`.",
-                            },
-                            "module": {
-                                "type": "string",
-                                "description": "The dotted name the agent's own process imports, "
-                                "from the folder it runs in: `agent` for the file agent.py "
-                                "there, not the name counted from the repository root. For "
-                                "`import` and `construct` the name is counted from the "
-                                "subfolder, and is rewritten only when the runtime's workdir "
-                                "is that subfolder. Not a filesystem path.",
-                            },
-                            "callable": {
-                                "type": "string",
-                                "description": "What to call inside that module. May be dotted "
-                                "to reach a method on a class, e.g. TheClass.the_method.",
-                            },
-                            "factory": {
-                                "type": "string",
-                                "description": "For construct: the expression that builds the "
-                                "object, including whatever it needs to be constructed with. "
-                                "When the agent builds it in its entrypoint from things it sets "
-                                "up there first (a LiveKit Agent given state, a client and context "
-                                "after a call to its tools service), write those steps instead, "
-                                "ending in `return TheClass(...)`, `await` allowed: the entrypoint's "
-                                "setup without the room, media or session. They run once per "
-                                "episode. Return `(agent, userdata)` when its tools read "
-                                "`ctx.userdata`.",
-                            },
-                            "first_arg": {
-                                "type": "string",
-                                "description": "If the callable takes the agent's own state as "
-                                "its first argument, its name. Empty when the callable opens its "
-                                "own connection instead.",
-                            },
-                            "service": {
-                                "type": "string",
-                                "description": "For service mode, the Compose service or source "
-                                "dependency that answers this tool.",
-                            },
-                            "endpoint": {
-                                "type": "string",
-                                "description": "The dependency POST path invoked by this tool, "
-                                "without a leading slash. Record it even for import/construct "
-                                "tools when their implementation calls a service, and especially "
-                                "when it differs from the model-facing name (for example "
-                                "check_status calling get_status). Leave empty only for a fully "
-                                "local tool.",
-                            },
-                            "method": {
-                                "type": "string",
-                                "enum": ["POST"],
-                                "description": "HTTP method used by the submitted implementation.",
-                            },
-                            "effect": {
-                                "type": "string",
-                                "enum": ["read", "write"],
-                                "description": "read when the tool only reads (a lookup, a search, a list), write "
-                                "when it changes anything. Leave out to go by the HTTP method.",
-                            },
-                            "notes": {
-                                "type": "string",
-                                "description": "Anything about reaching it that the fields above "
-                                "do not carry, especially why a tool cannot be reached.",
-                            },
-                        },
-                    },
+                    "items": TOOL_ENTRY_SCHEMA,
                 },
                 "refusal_signature": {
                     "type": "string",
@@ -2062,9 +2114,13 @@ def contract_tools(
                             "the agent, so say if it is hardcoded.",
                         },
                         "schema_from": {
-                            "type": "string",
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
                             "description": "Where the schema comes from: its migrations, a DDL "
-                            "file, its ORM models.",
+                            "file, or its ORM models. Give a single path/directory string or a "
+                            "list of paths in apply order (one path per entry).",
                         },
                         "loaded_by": {
                             "type": "string",
@@ -2345,10 +2401,16 @@ def contract_tools(
                                     "accepted by one turn. Supported placeholders include "
                                     "{{thread_id}}, {{execution_id}}, {{turn_index}}, "
                                     "{{scenario_name}}, {{messages}}, {{new_message}}, "
-                                    "{{new_message_content}}, {{tools}}, and {{metadata}}. A "
-                                    "whole-value placeholder preserves arrays/objects; embedded "
-                                    "placeholders become strings. The source's user_id field can "
-                                    "use {{thread_id}}; {{user_id}} is not a provided placeholder. "
+                                    "{{new_message_content}}, {{tools}}, {{metadata}}, plus any "
+                                    "names declared in request_variables or captured by "
+                                    "setup_requests. A whole-value placeholder preserves "
+                                    "arrays/objects; embedded placeholders become strings. Use "
+                                    "{{thread_id}} only for opaque session/user namespaces (such "
+                                    "as a dynamically created session user). When the endpoint "
+                                    "validates a domain caller/entity ID (such as requester_id, "
+                                    "employee_id, customer_id, or account_id) against its "
+                                    "directory or store, declare it in request_variables with a "
+                                    "valid fixture default and reference {{<name>}} here. "
                                     "Unknown placeholders are rejected.",
                                 },
                                 "response_path": {
@@ -2388,6 +2450,14 @@ def contract_tools(
                                     "additionalProperties": {"type": "string"},
                                     "maxProperties": 16,
                                     "description": "Map private setup placeholder names to declared target-provider secret aliases. Values resolve privately into setup bodies/headers only. Never put credential values in this declaration.",
+                                },
+                                "request_variables": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "maxProperties": 16,
+                                    "description": RuntimeInterface.model_fields[
+                                        "request_variables"
+                                    ].description,
                                 },
                                 "failure_rule": {
                                     "type": "object",
@@ -2648,6 +2718,10 @@ def contract_tools(
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
+        try:
+            parse_schema_from_entries(data_store.get("schema_from"))
+        except ValueError as exc:
+            return _problems([str(exc)])
         source_has_seed_loader = bool(
             str(data_store.get("loaded_by") or "").strip()
             or str(data_store.get("loader_module") or "").strip()
@@ -2911,6 +2985,7 @@ def contract_tools(
             checked = await checker.check(
                 payload,
                 require_setup_contract=require_setup_contract,
+                provider_owned_tools=provider_owned_tools,
                 asked=asked_before,
                 held=held,
                 deadline=deadline,

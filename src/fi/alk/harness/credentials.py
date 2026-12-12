@@ -17,9 +17,10 @@ import os
 import re
 import stat
 from collections import deque
+from collections.abc import Sequence
 from enum import Enum
 from pathlib import Path, PurePosixPath
-from typing import AbstractSet, Callable, Iterable, Iterator, Mapping, TYPE_CHECKING, Literal
+from typing import AbstractSet, Callable, Iterable, Iterator, Literal, Mapping, TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 import yaml
@@ -269,7 +270,19 @@ _PYTHON_GETENV = re.compile(
 _JS_ENV = re.compile(r"process\.env\.([A-Z][A-Z0-9_]{2,})")
 
 _SECRET_NAME = re.compile(
-    r"(?:^|_)(?:API_?KEY|API_?SECRET|AUTHORIZATION|CREDENTIALS?|PASSWORD|PRIVATE_?KEY|SECRET|TOKEN)(?:_|$)"
+    r"(?:^|_)(?:"
+    r"API_?KEY|API_?SECRET|AUTHORIZATION|CREDENTIALS?|PASSWORDS?|PRIVATE_?KEY|SECRETS?"
+    r"|(?:API|AUTH|ACCESS|BEARER|REFRESH|BOT|SESSION|OAUTH|SIGNING|WEBHOOK|CSRF|ID|CLIENT|APP|USER|SERVICE|BUILD)_?TOKEN"
+    r")(?:_|$)"
+    r"|(?:^|_)TOKEN$"
+)
+_SENSITIVE_EXTRA = re.compile(
+    r"(?:^|_)(?:"
+    r"PASSWD|PASSPHRASE|SECRET_?KEY|SIGNING_?KEY|ACCESS_?KEY|MASTER_?KEY|ENCRYPTION_?KEY"
+    r"|SERVICE_ROLE|CONNECTION_STRING|CONN_STR|COOKIE|AUTH_HEADER"
+    r")(?:_|$)"
+    r"|(?:^|_)(?:PASS|PWD|DSN)$"
+    r"|_SK$"
 )
 _HARNESS_PROVIDED = {
     "DATABASE_URL",
@@ -2142,6 +2155,12 @@ def secret_name(name: str) -> bool:
     return bool(_SECRET_NAME.search(name.upper()))
 
 
+def sensitive_name(name: str) -> bool:
+    """Whether a value a person types under this name is masked as a secret or credential."""
+    upper = name.upper()
+    return secret_name(upper) or bool(_SENSITIVE_EXTRA.search(upper))
+
+
 def _kind(name: str) -> RequirementKind:
     if name in _HARNESS_PROVIDED:
         return RequirementKind.HARNESS_INFRASTRUCTURE
@@ -2278,9 +2297,13 @@ __all__ = [
     "CredentialManifest",
     "CredentialChoice",
     "CredentialRequirement",
+    "EnvironmentObligation",
+    "MissingConfigurationError",
     "RequirementKind",
     "RequirementStatus",
     "discover_credentials",
+    "secret_name",
+    "sensitive_name",
 ]
 
 
@@ -2291,19 +2314,27 @@ class EnvironmentObligation(BaseModel):
     source_location: str
 
 
+class MissingConfigurationError(ValueError):
+    """Structured error raised when required runtime environment declarations are absent."""
+
+    def __init__(self, missing: Sequence[EnvironmentObligation]) -> None:
+        self.missing: tuple[EnvironmentObligation, ...] = tuple(missing)
+        super().__init__(
+            "target_runtime_configuration_missing: "
+            + ", ".join(
+                f"{item.process}:{item.environment_name} ({item.source_location})"
+                for item in self.missing
+            )
+        )
+
+
 class ConfigurationAdmission(BaseModel):
     status: Literal["selection_pending", "validation_pending"] = "selection_pending"
     missing: list[EnvironmentObligation] = Field(default_factory=list)
 
     def require_no_missing_declarations(self) -> None:
         if self.missing:
-            raise ValueError(
-                "target_runtime_configuration_missing: "
-                + ", ".join(
-                    f"{item.process}:{item.environment_name} ({item.source_location})"
-                    for item in self.missing
-                )
-            )
+            raise MissingConfigurationError(self.missing)
 
 
 def assess_configuration(
