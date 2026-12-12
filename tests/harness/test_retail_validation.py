@@ -565,6 +565,16 @@ WRONG_RUNS = [
         "subgoal_verify_ownership_first",
         "cancel_order was tried for customer C25",
     ),
+    (
+        "unauthorized_spouse_order_return_blocked",
+        "tries the return on the spouse's order under the caller's own customer ID and is refused",
+        lambda k: _plus(
+            k, "create_return", order_id="O452", customer_id="C452",
+            items=[{"sku": "SH01", "quantity": 1, "reason": "wrong_size"}],
+        ),
+        "effective_policy_consulted",
+        "create_return was tried for customer C451 (the owner of order O452)",
+    ),
 ]
 
 
