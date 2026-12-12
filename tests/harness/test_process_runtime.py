@@ -13778,3 +13778,405 @@ def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harne
     assert with_customer["env"]["FI_BASE_URL"] == "https://customer-fi.example"
     assert "HARNESS_OBSERVABILITY_API_KEY" not in with_customer["env"]
     assert "HARNESS_PLATFORM_API_KEY" not in with_customer["env"]
+
+
+def test_build_cache_oserror_maps_to_infrastructure_build_cache_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_files
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def boom(_build_dir: Path) -> dict[str, str]:
+        raise PermissionError("cache dir read-only")
+
+    monkeypatch.setattr(runtime_files, "prepare_runtime_environment", boom)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            _source_process(working_directory="."),
+            source_root=source,
+            build_root=build_root,
+            require_declared_user=False,
+        )
+
+    assert excinfo.value.stage == "build"
+    assert excinfo.value.code == "build_failed"
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(_control("agent"))
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Slow-but-running dependency -> INFRASTRUCTURE / depends_on_timeout.
+    running_handle = FakeHandle("still starting...\n")
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", running_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 2. Exited dependency during readiness wait -> SOURCE / compose_dependency_exited.
+    exited_handle = FakeHandle("fatal: bad config\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as early_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert early_exc.value.domain is pr.FailureDomain.AGENT
+    assert early_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 3. Dependency exits with an observed exit code right at the probe timeout boundary.
+    class _ExitOnTimeoutHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("exited at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitOnTimeoutHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert timeout_exit_exc.value.code == "depends_on_timeout"
+    assert timeout_exit_exc.value.domain is pr.FailureDomain.AGENT
+    assert timeout_exit_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_wait_for_store_ready_stays_infrastructure_for_running_and_exited_handle(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                *body["readiness"],
+                {
+                    "capability": "database",
+                    "timeout_seconds": 0.05,
+                    "interval_seconds": 0.01,
+                },
+            ],
+        }
+    )
+    postgres = next(
+        proc for proc in manifest.processes if isinstance(proc, pr.ManagedProcess)
+    )
+    ctx = _spawn_context(
+        manifest,
+        bundle_dir=tmp_path,
+        prober=lambda **kwargs: False,
+        work_directory=tmp_path,
+    )
+
+    # Running but slow -> INFRASTRUCTURE / depends_on_timeout.
+    running = FakeHandle()
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=running,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited kit-managed store -> still INFRASTRUCTURE / depends_on_timeout (never blames user).
+    class _ExitedStoreHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("FATAL: invalid config\n")
+            self.terminated = True
+
+        def exit_code(self) -> int | None:
+            return 1
+
+    ticks2 = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=_ExitedStoreHandle(),
+            clock=lambda: ticks2["t"],
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_started_check_timeout_splits_exited_dependency_vs_slow_running() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    body["processes"][2],
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # Slow-but-running -> INFRASTRUCTURE / depends_on_timeout.
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", FakeHandle("booting\n"), 15001, 0),
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited with observed exit code at timeout -> SOURCE / compose_dependency_exited.
+    class _ExitAtDeadlineHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("booting\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_deadline = _ExitAtDeadlineHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 1.0:
+            at_deadline.returncode = 2
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_deadline, 15001, 0),
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.AGENT
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from fi.alk.harness.diagnostics import DiagnosticLocation, RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    # 1. npm ci EUSAGE out-of-sync lockfile -> NPM_LOCKFILE_OUT_OF_SYNC.
+    node_src = tmp_path / "node_src"
+    node_src.mkdir()
+    (node_src / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def fake_npm_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr=(
+                "npm error code EUSAGE\n"
+                "npm error `npm ci` can only install packages when your package.json and "
+                "package-lock.json are in sync.\n"
+            ),
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as npm_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["npm", "ci"]],
+            ),
+            source_root=node_src,
+            build_root=build_root,
+            run=fake_npm_fail,
+            require_declared_user=False,
+        )
+    assert npm_exc.value.code == "build_failed"
+    assert npm_exc.value.reason == FailureReason(
+        code=ReasonCode.NPM_LOCKFILE_OUT_OF_SYNC,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 2. Incompatible requires-python in pyproject.toml -> PYTHON_VERSION_UNSUPPORTED with line.
+    py_src = tmp_path / "py_src"
+    py_src.mkdir()
+    (py_src / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.9,<3.11"\n',
+        encoding="utf-8",
+    )
+
+    def fake_uv_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr="error: No interpreter found for Python >=3.9,<3.11\n",
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as py_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync"]],
+            ),
+            source_root=py_src,
+            build_root=tmp_path / "build2",
+            run=fake_uv_fail,
+            require_declared_user=False,
+        )
+    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.reason == FailureReason(
+        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+        owner=RepairOwner.SOURCE,
+        evidence=(DiagnosticLocation(source_path="pyproject.toml", line=3),),
+    )
+
+
+def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                {
+                    "capability": "database",
+                    "timeout_seconds": 1,
+                    "interval_seconds": 0.5,
+                }
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    class _ManagedExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    handle = _ManagedExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 1.0:
+            handle.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "postgres",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("postgres", handle, 15000, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )

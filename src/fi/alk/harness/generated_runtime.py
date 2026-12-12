@@ -29,6 +29,14 @@ from packaging.utils import canonicalize_name
 if TYPE_CHECKING:
     from packaging.specifiers import SpecifierSet
 
+from .diagnostics import DiagnosticLocation, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    find_pyproject_line,
+    find_pyproject_optional_dependency_line,
+    portable_candidates,
+)
 from .public_material import is_public_pem, inspect_public_file, is_public_npm_config
 
 GENERATED_DOCKERFILE = ".alk-generated.Dockerfile"
@@ -65,6 +73,14 @@ _NODE_ENTRYPOINTS = ("agent.js", "index.js", "main.js", "server.js")
 
 class GeneratedRuntimeError(ValueError):
     """The repository cannot be packaged without unsafe or ambiguous guessing."""
+
+    def __init__(
+        self,
+        *args: object,
+        reason: FailureReason | None = None,
+    ) -> None:
+        self.reason = reason
+        super().__init__(*args)
 
 
 @dataclass(frozen=True)
@@ -1505,8 +1521,25 @@ def validate_local_install_extras(
             root, [name], required_owner=owner, context_excludes=context_excludes
         )
         if name not in selected:
+            pyproject_path = owner / "pyproject.toml"
+            rel_pyproject = (
+                owner.relative_to(root.resolve()) / "pyproject.toml"
+            ).as_posix()
+            extra_line = (
+                find_pyproject_optional_dependency_line(pyproject_path, name)
+                or find_pyproject_line(pyproject_path, "optional-dependencies")
+                or 1
+            )
             raise GeneratedRuntimeError(
-                f"generated_runtime_extra_omitted: {owner.relative_to(root.resolve()) / 'pyproject.toml'} requires {name} in runtime.extras"
+                f"generated_runtime_extra_omitted: {owner.relative_to(root.resolve()) / 'pyproject.toml'} requires {name} in runtime.extras",
+                reason=FailureReason(
+                    code=ReasonCode.GENERATED_RUNTIME_EXTRA_OMITTED,
+                    owner=RepairOwner.SOURCE,
+                    candidates=portable_candidates((name,)),
+                    evidence=(
+                        DiagnosticLocation(source_path=rel_pyproject, line=extra_line),
+                    ),
+                ),
             )
 
 
@@ -1542,7 +1575,12 @@ def _python_command(root: Path) -> list[str]:
     if len(scripts) > 1:
         raise GeneratedRuntimeError(
             "generated_runtime_entrypoint_ambiguous: multiple pyproject scripts exist: "
-            + ", ".join(scripts)
+            + ", ".join(scripts),
+            reason=FailureReason(
+                code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(scripts),
+            ),
         )
     candidates = [name for name in _PYTHON_ENTRYPOINTS if root.joinpath(name).is_file()]
     runnable = [
@@ -1558,7 +1596,12 @@ def _python_command(root: Path) -> list[str]:
         detail = ", ".join(choices) if choices else "none"
         raise GeneratedRuntimeError(
             "generated_runtime_entrypoint_ambiguous: expected exactly one runnable Python "
-            f"entrypoint, found {detail}; set runtime.command"
+            f"entrypoint, found {detail}; set runtime.command",
+            reason=FailureReason(
+                code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(choices),
+            ),
         )
     command = ["python", choices[0]]
     content = root.joinpath(choices[0]).read_text(encoding="utf-8", errors="replace")
@@ -1616,7 +1659,12 @@ def _node_command(root: Path, runner: str) -> list[str]:
         detail = ", ".join(candidates) if candidates else "none"
         raise GeneratedRuntimeError(
             "generated_runtime_entrypoint_ambiguous: package.json needs a start script or "
-            f"one existing main file, found {detail}; set runtime.command"
+            f"one existing main file, found {detail}; set runtime.command",
+            reason=FailureReason(
+                code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(candidates),
+            ),
         )
     return ["node", candidates[0]]
 

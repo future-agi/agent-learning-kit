@@ -163,6 +163,13 @@ from .node_workspace_compile import (
     discover_node_workspace_packages,
     plan_node_workspace_compile,
 )
+from .diagnostics import DiagnosticLocation, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    normalize_unsupported_language,
+    portable_candidates,
+)
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 
 if TYPE_CHECKING:
@@ -178,12 +185,14 @@ class BundleAuthorError(RuntimeError):
         *,
         missing_inputs: Sequence[EnvironmentObligation | str] = (),
         reason_code: str = "",
+        reason: FailureReason | None = None,
     ) -> None:
         super().__init__(message)
         self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
             missing_inputs
         )
         self.reason_code: str = reason_code
+        self.reason: FailureReason | None = reason
 
 
 logger = logging.getLogger(__name__)
@@ -1674,7 +1683,11 @@ def _plan_python(
         and not any(root.glob("*.py"))
     ):
         raise BundleAuthorError(
-            f"runtime_language_unsupported: {name} requires a non-Python installer"
+            f"runtime_language_unsupported: {name} requires a non-Python installer",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+            ),
         )
     if (
         not run_override
@@ -1693,7 +1706,7 @@ def _plan_python(
         try:
             context = python_requirements_root(source, component)
         except GeneratedRuntimeError as exc:
-            raise BundleAuthorError(str(exc)) from exc
+            raise BundleAuthorError(str(exc), reason=exc.reason) from exc
     member = component.relative_to(root)
     workspace_excludes = tuple((member / path).as_posix() for path in context_excludes)
     relative = context.relative_to(source).as_posix() or "."
@@ -1734,7 +1747,7 @@ def _plan_python(
         )
         requirements = tuple((member / path).as_posix() for path in requirements)
     except GeneratedRuntimeError as exc:
-        raise BundleAuthorError(str(exc)) from exc
+        raise BundleAuthorError(str(exc), reason=exc.reason) from exc
     if (root / "pyproject.toml").is_file():
         arguments = selection.uv_arguments
         if component != root and not selection.all_packages:
@@ -3536,7 +3549,12 @@ def _discover_callback_entrypoint(root: Path) -> str | None:
         return None
     if len(candidates) != 1:
         raise BundleAuthorError(
-            "callback_entrypoint_ambiguous: " + ", ".join(candidates)
+            "callback_entrypoint_ambiguous: " + ", ".join(candidates),
+            reason=FailureReason(
+                code=ReasonCode.CALLBACK_ENTRYPOINT_AMBIGUOUS,
+                owner=RepairOwner.SOURCE,
+                candidates=portable_candidates(candidates),
+            ),
         )
     return candidates[0]
 
@@ -5856,7 +5874,15 @@ def resolve_environment_plan(
         )
         if voice_refusal is not None:
             raise BundleAuthorError(
-                f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {voice_refusal.reason}"
+                f"{UNSUPPORTED_VOICE_TRANSPORT_CODE}: {voice_refusal.reason}",
+                reason=FailureReason(
+                    code=ReasonCode.VOICE_TRANSPORT_UNSUPPORTED,
+                    owner=RepairOwner.UNSUPPORTED,
+                    evidence=tuple(
+                        DiagnosticLocation(source_path=path, line=1)
+                        for path in voice_refusal.evidence_paths
+                    ),
+                ),
             )
     needs_target_secrets = any(
         reference.purpose == SecretPurpose.TARGET_PROVIDER.value
@@ -5994,8 +6020,14 @@ def resolve_environment_plan(
         "bun",
         *_NODE_LANGUAGES,
     }:
+        lang = normalize_unsupported_language(runtime_model.language)
         raise BundleAuthorError(
-            "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source"
+            "runtime_language_unsupported: process lane supports Python, pinned Bun or pinned Node source",
+            reason=FailureReason(
+                code=ReasonCode.RUNTIME_LANGUAGE_UNSUPPORTED,
+                owner=RepairOwner.UNSUPPORTED,
+                candidates=(lang,) if lang else (),
+            ),
         )
     provider_connect_only = (
         job.source.kind is SourceKind.PROVIDER
@@ -7665,7 +7697,8 @@ def _package_process_sources(
             )
         except GeneratedRuntimeError as exc:
             raise GeneratedRuntimeError(
-                f"{exc}; process={process.name}; component={process.working_directory}"
+                f"{exc}; process={process.name}; component={process.working_directory}",
+                reason=exc.reason,
             ) from exc
         processes.append(
             process.model_copy(
@@ -8143,7 +8176,11 @@ def author_bundle_v2(
                     "(via stdin, ALK_USER_MESSAGE, or a {{user_message}} argv placeholder) "
                     "or launches a Streamlit chat app (`streamlit run <script>.py`). A "
                     "terminal REPL cannot serve a hosted chat; use the framework's web or "
-                    "API server command instead."
+                    "API server command instead.",
+                    reason=FailureReason(
+                        code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                        owner=RepairOwner.SOURCE,
+                    ),
                 )
             contract_body = {**contract_body, "runtime": runtime}
         if (
@@ -8158,7 +8195,11 @@ def author_bundle_v2(
                 "runtime.command alone does not establish a one-shot chat interface. "
                 "Inspect the source and declare its native chat transport, or kind=command "
                 "if the command accepts a chat request (stdin / {{user_message}} argv "
-                "placeholder) or launches `streamlit run <script>.py`."
+                "placeholder) or launches `streamlit run <script>.py`.",
+                reason=FailureReason(
+                    code=ReasonCode.GENERATED_RUNTIME_ENTRYPOINT_AMBIGUOUS,
+                    owner=RepairOwner.SOURCE,
+                ),
             )
     from .compose_integration import enabled as compose_enabled, compile_bundle
 
