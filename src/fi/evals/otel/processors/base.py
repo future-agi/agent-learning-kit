@@ -16,8 +16,26 @@ try:
     OTEL_AVAILABLE = True
 except ImportError:
     OTEL_AVAILABLE = False
+
     # Define stub types for when OTEL is not installed
-    SpanProcessor = object
+    class SpanProcessor:  # type: ignore[no-redef]
+        """No-op fallback when opentelemetry-sdk is not installed."""
+
+        def on_start(self, span: Any, parent_context: Any = None) -> None:
+            return None
+
+        def _on_ending(self, span: Any) -> None:
+            return None
+
+        def on_end(self, span: Any) -> None:
+            return None
+
+        def shutdown(self) -> None:
+            return None
+
+        def force_flush(self, timeout_millis: int = 30000) -> bool:
+            return True
+
     ReadableSpan = Any
     Context = Any
 
@@ -30,7 +48,7 @@ class BaseSpanProcessor(SpanProcessor, ABC):
 
     Span processors intercept spans at various lifecycle points:
     - on_start: When a span is started
-    - _on_ending: When a span is ending (OpenTelemetry SDK 1.39+ hook)
+    - _on_ending: When a span is ending (OpenTelemetry SDK 1.40+ hook)
     - on_end: When a span is ended
 
     Subclasses can enrich spans with additional attributes,
@@ -86,13 +104,12 @@ class BaseSpanProcessor(SpanProcessor, ABC):
         """
         Called when a span is ending (before it becomes read-only).
 
-        Required by OpenTelemetry SDK 1.39+ span lifecycle dispatch.
+        Required by OpenTelemetry SDK 1.40+ span lifecycle dispatch.
         Override to perform pre-end work without raising into the SDK.
 
         Args:
             span: The span that is ending
         """
-        pass
 
     @abstractmethod
     def on_end(self, span: ReadableSpan) -> None:
@@ -237,7 +254,12 @@ class FilteringSpanProcessor(BaseSpanProcessor):
     def force_flush(self, timeout_millis: int = 30000) -> bool:
         """Force flush delegate processor."""
         if self._delegate:
-            return bool(self._delegate.force_flush(timeout_millis))
+            try:
+                result = self._delegate.force_flush(timeout_millis)
+                return True if result is None else bool(result)
+            except Exception as e:
+                logger.warning(f"Delegate processor force_flush error: {e}")
+                return False
         return True
 
 
@@ -485,13 +507,18 @@ class ConditionalProcessor(BaseSpanProcessor):
 
         for condition_fn, processor in self._conditions:
             try:
-                if condition_fn(span):
-                    on_ending = getattr(processor, "_on_ending", None)
-                    if callable(on_ending):
-                        on_ending(span)
-                    return
+                matched = bool(condition_fn(span))
             except Exception as e:
-                logger.warning(f"Condition _on_ending error: {e}")
+                logger.warning(f"Condition check error in _on_ending: {e}")
+                continue
+            if matched:
+                on_ending = getattr(processor, "_on_ending", None)
+                if callable(on_ending):
+                    try:
+                        on_ending(span)
+                    except Exception as e:
+                        logger.warning(f"Processor _on_ending error: {e}")
+                return
 
         if self._default:
             on_ending = getattr(self._default, "_on_ending", None)
@@ -508,15 +535,23 @@ class ConditionalProcessor(BaseSpanProcessor):
 
         for condition_fn, processor in self._conditions:
             try:
-                if condition_fn(span):
-                    processor.on_end(span)
-                    return
+                matched = bool(condition_fn(span))
             except Exception as e:
                 logger.warning(f"Condition check error: {e}")
+                continue
+            if matched:
+                try:
+                    processor.on_end(span)
+                except Exception as e:
+                    logger.warning(f"Processor on_end error: {e}")
+                return
 
         # No condition matched, use default
         if self._default:
-            self._default.on_end(span)
+            try:
+                self._default.on_end(span)
+            except Exception as e:
+                logger.warning(f"Default processor on_end error: {e}")
 
     def shutdown(self) -> None:
         """Shutdown all delegate processors."""

@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 import requests
 
+from fi.evals.errors import InvalidValueType
 from fi.evals.guardrails.backends.base import BaseBackend
 from fi.evals.guardrails.backends.turing import TuringBackend
 from fi.evals.guardrails.base import Guardrails
@@ -36,7 +37,6 @@ from fi.evals.guardrails.config import (
 )
 from fi.evals.guardrails.types import GuardrailResult
 from fi.evals.protect import _NOT_RUN_MESSAGE, Protect
-from fi._alk_internal.utils.errors import InvalidValueType
 
 ALL_PASSED = "All checks passed"
 TEXT = "hello there"
