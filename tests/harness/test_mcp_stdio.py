@@ -2822,7 +2822,7 @@ _NOTE_TOOLS = {
         "callable": "count_notes",
         "tool": "count_notes",
         "description": "",
-        "parameters": {"type": "object", "properties": {"room": {"type": "string"}}, "required": ["room"]},
+        "parameters": {"type": "object", "properties": {"room": {"type": "string"}}, "required": []},
     },
 }
 
@@ -2850,6 +2850,55 @@ def test_run_launch_serves_an_npx_servers_tools_from_the_agents_own_functions(tm
     assert notes["env"]["ALK_WORLD_DOOR_URL"] == "http://127.0.0.1:8080"
     assert STDIO_PLAN_ENV not in launched["env"]
     assert world_side == set()
+
+
+def test_stand_in_tool_without_arg_required_marks_no_argument_required(tmp_path: Path) -> None:
+    """An import-bound tool whose contract omits `arg_required` gets `required: []` on the stand-in schema
+    rather than making every parameter required."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"notes": _NPX}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [
+            {
+                "name": "search_threads",
+                "description": "Search email threads.",
+                "args": ["query", "pageSize", "includeTrash"],
+                "arg_types": {"query": "str", "pageSize": "int", "includeTrash": "bool"},
+            },
+        ],
+        "tool_entrypoints": [
+            {
+                "tool": "search_threads",
+                "mode": "import",
+                "module": "helpers.notes",
+                "callable": "search_threads",
+            },
+        ],
+        "dependencies": [
+            {
+                "name": "notes",
+                "kind": "service",
+                "engine": "mcp",
+                "used_by": ["search_threads"],
+            }
+        ],
+    }
+    plan = with_stdio_mcp(_plan_with_control(["python", "agent.py"], door=True), tmp_path, contract)
+    control = next(p for p in plan.processes if p.name == "agent")
+    stood_in = json.loads(control.environment[STDIO_PLAN_ENV])["local"]["notes"]["search_threads"]
+    assert stood_in["parameters"] == {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "pageSize": {"type": "integer"},
+            "includeTrash": {"type": "boolean"},
+        },
+        "required": [],
+    }
 
 
 def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
@@ -2992,7 +3041,7 @@ def test_several_npx_servers_each_get_their_own_tools_and_a_runnable_one_is_left
                     "parameters": {
                         "type": "object",
                         "properties": {"title": {"type": "string"}},
-                        "required": ["title"],
+                        "required": [],
                     },
                 }
             }

@@ -668,7 +668,8 @@ def _authored_tool(
             "properties": {
                 arg: _parameter(arg_values.get(arg), arg_bounds.get(arg)) for arg in args
             },
-            "required": required or list(args),
+            # Empty or missing arg_required means none are required (matches chat_call_runner._tools).
+            "required": required,
         }
     return {
         "name": name,

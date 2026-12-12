@@ -5533,7 +5533,7 @@ def _stood_in_tool(tool: Mapping[str, Any], binding: Mapping[str, str]) -> dict[
         "parameters": {
             "type": "object",
             "properties": {one: _json_type(str(types.get(one, ""))) for one in arguments},
-            "required": [one for one in (tool.get("arg_required") or arguments) if one in arguments],
+            "required": [one for one in tool.get("arg_required") or [] if one in arguments],
         },
     }
 
