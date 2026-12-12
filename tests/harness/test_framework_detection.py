@@ -1866,3 +1866,294 @@ def test_an_installed_tree_adds_none_of_its_folders(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(fd, "_MAX_FOLDER_BYTES", exact)
 
     assert not folder_findings(top).over_limit
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        (
+            {
+                "src/graph.ts": (
+                    "import { StateGraph } from '@langchain/langgraph';\n"
+                    "export const g = new StateGraph<AppState>(annotation);\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
+                    "export const agent = createReactAgent({ llm, tools: [] });\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.cjs": (
+                    "const { StateGraph } = require('@langchain/langgraph');\n"
+                    "module.exports = new StateGraph(schema);\n"
+                )
+            },
+            _named("langgraph"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { AgentExecutor } from 'langchain/agents';\n"
+                    "export const exec = new AgentExecutor({ agent, tools: [] });\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "export const llm = new ChatOpenAI({ model: 'gpt-4o' }).bindTools([lookup]);\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "import { tool } from '@langchain/core/tools';\n"
+                    "const t = tool(async () => 'ok', { name: 'lookup' });\n"
+                    "export const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
+                )
+            },
+            _named("langchain"),
+        ),
+        (
+            {
+                "src/judge.ts": (
+                    "import { ChatOpenAI } from '@langchain/openai';\n"
+                    "const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
+                    "export const run = (q: string) => llm.invoke(q);\n"
+                )
+            },
+            UNKNOWN,
+        ),
+        (
+            {
+                "src/plain.ts": (
+                    "// import { StateGraph } from '@langchain/langgraph';\n"
+                    "/* new StateGraph(schema); */\n"
+                    "export const x = 1;\n"
+                )
+            },
+            UNKNOWN,
+        ),
+        (
+            {
+                "src/agent.ts": (
+                    "import { Agent, run } from '@openai/agents';\n"
+                    "const a = new Agent({ name: 'triage' });\n"
+                    "export const go = (q: string) => run(a, q);\n"
+                ),
+                "agents/__init__.py": "",
+                ".venv/lib/python3.12/site-packages/requests-2.0.dist-info/METADATA": "Version: 2.0\n",
+            },
+            _named("openai_agents"),
+        ),
+        (
+            {
+                "web/dist/bundle.js": (
+                    "import { StateGraph } from '@langchain/langgraph';\n"
+                    "new StateGraph(x);\n"
+                ),
+                "src/main.ts": "export const ok = true;\n",
+            },
+            UNKNOWN,
+        ),
+    ],
+    ids=[
+        "ts_langgraph_state_graph",
+        "ts_langgraph_create_react_agent",
+        "cjs_langgraph_require",
+        "ts_langchain_agent_executor",
+        "ts_langchain_chat_model_bind_tools",
+        "ts_langchain_chat_model_with_tool",
+        "ts_bare_chat_model_stays_unknown",
+        "ts_commented_import_stays_unknown",
+        "ts_scoped_openai_agents_not_shadowed_by_python_agents_or_venv",
+        "ts_nested_dist_skipped_before_read",
+    ],
+)
+def test_js_ts_framework_detection(
+    tmp_path: Path, files: dict[str, str], expected: dict[str, object]
+) -> None:
+    _write(tmp_path, files)
+    assert detect_framework(tmp_path) == expected
+
+
+def test_mixed_language_frameworks_are_detected_independently(tmp_path: Path) -> None:
+    ts_langgraph = (
+        "import { StateGraph } from '@langchain/langgraph';\n"
+        "export const g = new StateGraph<any>(s);\n"
+    )
+    ts_openai = (
+        "import { Agent, run } from '@openai/agents';\n"
+        "const a = new Agent({ name: 'triage' });\n"
+        "export const go = (q: string) => run(a, q);\n"
+    )
+    py_langchain = (
+        "from langchain.agents import create_agent\n"
+        "create_agent()\n"
+    )
+
+    # CrewAI Python beside LangGraph.js stays CrewAI for Python and LangGraph for JS.
+    crew_and_lg = tmp_path / "crew_and_lg"
+    _write(crew_and_lg, {"agent.py": CREW, "web/graph.ts": ts_langgraph})
+    assert detect_framework(crew_and_lg, language="python") == _named("crewai")
+    assert detect_framework(crew_and_lg, language="javascript") == _named("langgraph")
+    assert detect_framework(crew_and_lg) == _named("crewai")
+
+    # LangGraph Python beside @openai/agents JS keeps both accurate.
+    lg_and_oai = tmp_path / "lg_and_oai"
+    _write(lg_and_oai, {"agent.py": LANGGRAPH, "web/agent.ts": ts_openai})
+    assert detect_framework(lg_and_oai, language="python") == _named("langgraph")
+    assert detect_framework(lg_and_oai, language="javascript") == _named("openai_agents")
+
+    # Python LangChain beside LangGraph.js stays LangChain for Python, not LangGraph.
+    lc_and_lg = tmp_path / "lc_and_lg"
+    _write(lc_and_lg, {"agent.py": py_langchain, "web/graph.ts": ts_langgraph})
+    assert detect_framework(lc_and_lg, language="python") == _named("langchain")
+    assert detect_framework(lc_and_lg, language="javascript") == _named("langgraph")
+
+    # CrewAI beside plain TS marks js_seen=True and returns unknown for JS (never crewai).
+    crew_and_plain = tmp_path / "crew_and_plain"
+    _write(crew_and_plain, {"agent.py": CREW, "web/ui.ts": "export const x = 1;\n"})
+    found_plain = folder_findings(crew_and_plain)
+    assert found_plain.js_seen is True
+    assert detect_framework(crew_and_plain, language="python") == _named("crewai")
+    assert detect_framework(crew_and_plain, language="javascript") == UNKNOWN
+
+    # JS tests in a side folder do not mark js_seen=True on a Python-only repo.
+    crew_and_test = tmp_path / "crew_and_test"
+    _write(crew_and_test, {"agent.py": CREW, "tests/index.js": ts_langgraph})
+    assert folder_findings(crew_and_test).js_seen is False
+
+
+def test_js_and_python_framework_limits_are_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ts_langgraph = (
+        "import { StateGraph } from '@langchain/langgraph';\n"
+        "export const g = new StateGraph<any>(s);\n"
+    )
+
+    # 1. JS file-count cap must not set over_limit or hide a Python LangGraph agent.
+    many_ts = tmp_path / "many_ts"
+    _write(
+        many_ts,
+        {
+            **{f"a_web/f{i:02d}.ts": "export const x = 1;\n" for i in range(8)},
+            "z_agent.py": LANGGRAPH,
+        },
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(fd, "_MAX_FILES", 5)
+        found = folder_findings(many_ts)
+        assert found.over_limit is False
+        assert found.js_over_limit is True
+        assert detect_framework(many_ts, language="python") == _named("langgraph")
+        assert detect_framework(many_ts, language="javascript") == UNKNOWN
+
+    # 2. JS total-byte cap must not set over_limit or hide a Python LangGraph agent.
+    big_ts = tmp_path / "big_ts"
+    _write(
+        big_ts,
+        {
+            "a_web/big.ts": "export const s = '" + "x" * 300 + "';\n",
+            "z_agent.py": LANGGRAPH,
+        },
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(fd, "_MAX_TOTAL_BYTES", 200)
+        found = folder_findings(big_ts)
+        assert found.over_limit is False
+        assert found.js_over_limit is True
+        assert detect_framework(big_ts, language="python") == _named("langgraph")
+
+    # 3. JS work-budget overflow must not set over_limit for Python.
+    budget_ts = tmp_path / "budget_ts"
+    _write(
+        budget_ts,
+        {"a_web/heavy.ts": ts_langgraph, "z_agent.py": LANGGRAPH},
+    )
+    with monkeypatch.context() as mp:
+        def _blow_budget(*_args: Any, **_kwargs: Any) -> dict[tuple[str, str], int]:
+            raise fd._OverBudget()
+
+        mp.setattr(fd, "scan_js_framework", _blow_budget)
+        found = folder_findings(budget_ts)
+        assert found.over_limit is False
+        assert found.js_over_limit is True
+        assert detect_framework(budget_ts, language="python") == _named("langgraph")
+        assert detect_framework(budget_ts, language="javascript") == UNKNOWN
+
+    # 4. Reverse direction: Python file-count cap must not hide a JS LangGraph agent.
+    many_py = tmp_path / "many_py"
+    _write(
+        many_py,
+        {
+            **{f"a_py/m{i:02d}.py": PLAIN for i in range(8)},
+            "z_web/graph.ts": ts_langgraph,
+        },
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(fd, "_MAX_FILES", 5)
+        found = folder_findings(many_py)
+        assert found.over_limit is True
+        assert found.js_over_limit is False
+        assert detect_framework(many_py, language="javascript") == _named("langgraph")
+        assert detect_framework(many_py, language="python") == UNKNOWN
+
+
+@pytest.mark.parametrize(
+    ("pkg", "builder"),
+    [
+        ("@langchain/langgraph-supervisor", "createSupervisor"),
+        ("@langchain/langgraph-swarm", "createSwarm"),
+    ],
+    ids=["supervisor", "swarm"],
+)
+def test_langgraph_supervisor_and_swarm_js_packages_detect_langgraph(
+    tmp_path: Path, pkg: str, builder: str
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "src/agent.ts": (
+                f"import {{ {builder} }} from '{pkg}';\n"
+                f"export const app = {builder}({{ agents: [] }});\n"
+            )
+        },
+    )
+    assert detect_framework(tmp_path) == _named("langgraph")
+
+
+@pytest.mark.parametrize(
+    ("contract", "expected"),
+    [
+        (json.dumps({"runtime": {"language": "node"}}), "javascript"),
+        (json.dumps({"runtime": {"language": "ts"}}), "javascript"),
+        (json.dumps({"runtime": {"language": "js"}}), "javascript"),
+        (json.dumps({"runtime": {"language": "bun"}}), "javascript"),
+        (json.dumps({"runtime": {"command": ["node", "dist/main.js"]}}), "javascript"),
+        (json.dumps({"runtime": {"language": "python"}}), "python"),
+        (json.dumps({"runtime": {"language": "py"}}), "python"),
+        (json.dumps({"runtime": {"command": ["python3", "agent.py"]}}), "python"),
+        (json.dumps({"runtime": {}}), "auto"),
+        ("{bad json", "auto"),
+        (None, "auto"),
+    ],
+)
+def test_contract_framework_language_recognises_node_python_and_command_only(
+    contract: str | None, expected: str
+) -> None:
+    assert fd.contract_framework_language(contract) == expected

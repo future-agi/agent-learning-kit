@@ -34,7 +34,11 @@ from ..providers.agent import AgentBuildError, _redact, build_authored_agent
 from . import outbound as ob
 from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
-from .framework_detection import FrameworkFolders, detect_framework
+from .framework_detection import (
+    FrameworkFolders,
+    contract_framework_language,
+    detect_framework,
+)
 from .job import FailureDomain, SourceKind
 from .scenario import SurfaceTask
 
@@ -875,17 +879,22 @@ class BundleScenarioSource:
     def __init__(self, *, framework_folders: FrameworkFolders | None = None) -> None:
         self._framework_folders = framework_folders
 
-    async def _detect_framework(self) -> dict[str, Any] | None:
+    async def _detect_framework(self, *, language: str = "auto") -> dict[str, Any] | None:
         folders = self._framework_folders
         if folders is None:
             return None
         # The framework is only a label: a failure here must never cost the document.
         try:
+            kwargs: dict[str, Any] = {
+                "repo_root": folders.repo_root,
+                "package_dir": folders.package_dir,
+            }
+            if language != "auto":
+                kwargs["language"] = language
             return await asyncio.to_thread(
                 detect_framework,
                 folders.folder,
-                repo_root=folders.repo_root,
-                package_dir=folders.package_dir,
+                **kwargs,
             )
         except Exception as exc:
             logger.warning("framework detection failed: class=%s", type(exc).__name__)
@@ -950,11 +959,20 @@ class BundleScenarioSource:
         authored_agent = None
         source_kind = getattr(getattr(job, "source", None), "kind", None)
         if source_kind in (SourceKind.GITHUB, SourceKind.ARCHIVE):
-            framework = await self._detect_framework()
+            contract_text: str | None = None
+            try:
+                contract_text = (bundle_dir / "contract.json").read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                contract_text = None
+            framework = await self._detect_framework(
+                language=contract_framework_language(contract_text)
+            )
             try:
                 folders = self._framework_folders
                 authored_agent = authored_agent_document(
-                    (bundle_dir / "contract.json").read_text(encoding="utf-8"),
+                    contract_text
+                    if contract_text is not None
+                    else (bundle_dir / "contract.json").read_text(encoding="utf-8"),
                     subfolder=job.source.subfolder,
                     framework=framework,
                     source=folders.repo_root if folders is not None else None,

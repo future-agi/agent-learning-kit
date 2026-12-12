@@ -10,6 +10,12 @@ from typing import Any, Iterable, Sequence
 
 from .generated_runtime import NODE_LANGUAGES
 from .import_lines import import_lines
+from .js_scan import (
+    JS_SCRIPT_SUFFIXES,
+    is_js_built_or_config_path,
+    is_js_test_path,
+    scan_js_instrumentation_imports,
+)
 from . import workspace_glob
 from .python_source import EscapeBudget, ParseBudget, parsed_or_syntax_error, read_module
 from .source_folder import is_within
@@ -66,6 +72,58 @@ _LEADING_SLASH = re.compile(r"^\.?/+")
 _JAVASCRIPT_LAUNCHERS = frozenset({"node", "bun"})
 # A package manager starts the package the planner builds; the planner names its language.
 _PACKAGE_LAUNCHERS = frozenset({"npm", "pnpm", "yarn"})
+_SCRIPT_INST_MAX_FILES = 2_000
+_SCRIPT_INST_MAX_FILE_BYTES = 1_048_576
+_SCRIPT_INST_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_SCRIPT_INST_MAX_LINE_BYTES = 65_536
+_SCRIPT_INST_MAX_WORK = 256_000_000
+
+
+class _ScriptOverBudget(Exception):
+    pass
+
+
+class _ScriptWork:
+    def __init__(self, limit: int) -> None:
+        self._spent = 0
+        self._limit = limit
+
+    @property
+    def spent(self) -> int:
+        return self._spent
+
+    def charge(self, amount: int) -> None:
+        self._spent += amount
+        if self._spent > self._limit:
+            raise _ScriptOverBudget()
+_SCRIPT_SIDE_DIRECTORIES = frozenset(
+    {
+        "tests",
+        "test",
+        "__tests__",
+        "examples",
+        "example",
+        "samples",
+        "sample",
+        "demos",
+        "demo",
+        "docs",
+        "doc",
+        "evals",
+        "eval",
+        "scripts",
+        "legacy",
+        "notebooks",
+        "vendor",
+        "vendored",
+        "third_party",
+        "external",
+        "contrib",
+        "experiments",
+        "benchmarks",
+        "archive",
+    }
+)
 
 
 def detect_instrumentation(
@@ -216,6 +274,117 @@ def _maps_member(patterns: list[Any], member: str, budget: workspace_glob.Budget
 def _node_instrumentation(root: Path) -> str:
     """How a Node agent is traced, from the packages its package.json depends on."""
     return _node_answer(_dependencies(_package_manifest(root / _PACKAGE_JSON)))
+
+
+def _script_has_long_line(data: bytes) -> bool:
+    start = 0
+    while True:
+        newline = data.find(b"\n", start)
+        end = len(data) if newline < 0 else newline
+        if end - start > _SCRIPT_INST_MAX_LINE_BYTES:
+            return True
+        if newline < 0:
+            return False
+        start = newline + 1
+
+
+def _read_regular_bytes(path: str, limit: int) -> bytes | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = limit
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 1_048_576))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def detect_script_instrumentation(
+    source_root: Path | None, subfolder: str | None = ""
+) -> str:
+    """How a JS/TS agent is traced: from its package.json (with workspace hoisting) and
+    non-side static/dynamic `import()` / `require()` specifiers under ``subfolder``."""
+    if source_root is None:
+        return "none"
+    root = source_root.resolve()
+    workdir = (subfolder or "").strip()
+    manifest_answer = detect_node_instrumentation(root, workdir or ".")
+    if manifest_answer == "traceai":
+        return "traceai"
+    folder = (root / (workdir or ".")).resolve()
+    if not folder.is_relative_to(root) or not folder.is_dir():
+        return manifest_answer
+    top = os.fspath(folder)
+    files_read = 0
+    bytes_read = 0
+    otel_packages: set[str] = set()
+    stopped = False
+    work = _ScriptWork(_SCRIPT_INST_MAX_WORK)
+    for directory, subdirectories, files in os.walk(top, followlinks=False):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _SKIPPED_DIRECTORIES
+            and name not in _SCRIPT_SIDE_DIRECTORIES
+            and not name.startswith(".")
+            and not os.path.islink(os.path.join(directory, name))
+        )
+        rel_dir = os.path.relpath(directory, top).replace("\\", "/")
+        for file_name in sorted(files):
+            if not file_name.endswith(JS_SCRIPT_SUFFIXES) or file_name.startswith("."):
+                continue
+            rel_path = file_name if rel_dir == "." else f"{rel_dir}/{file_name}"
+            if is_js_built_or_config_path(rel_path) or is_js_test_path(rel_path):
+                continue
+            if files_read >= _SCRIPT_INST_MAX_FILES:
+                stopped = True
+                break
+            files_read += 1
+            remaining = min(
+                _SCRIPT_INST_MAX_FILE_BYTES + 1,
+                _SCRIPT_INST_MAX_TOTAL_BYTES - bytes_read + 1,
+            )
+            if remaining <= 0:
+                stopped = True
+                break
+            data = _read_regular_bytes(os.path.join(directory, file_name), remaining)
+            if data is None or len(data) > _SCRIPT_INST_MAX_FILE_BYTES:
+                continue
+            bytes_read += len(data)
+            if bytes_read > _SCRIPT_INST_MAX_TOTAL_BYTES:
+                stopped = True
+                break
+            if _script_has_long_line(data):
+                continue
+            try:
+                specs = scan_js_instrumentation_imports(data, work=work)
+            except _ScriptOverBudget:
+                stopped = True
+                break
+            for spec in specs:
+                if spec.startswith(_TRACEAI_SCOPE) or spec in _TRACEAI_PACKAGES:
+                    return "traceai"
+                if spec.startswith("@opentelemetry/"):
+                    parts = spec.split("/")
+                    if len(parts) >= 2:
+                        otel_packages.add(f"{parts[0]}/{parts[1]}")
+        if stopped:
+            break
+    if otel_packages & _NODE_OTEL_SDKS and _NODE_JSON_EXPORTER in otel_packages:
+        return "opentelemetry"
+    return manifest_answer
 
 
 def _node_answer(dependencies: set[str]) -> str:

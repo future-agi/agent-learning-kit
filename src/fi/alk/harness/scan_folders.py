@@ -20,7 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from .forkserver_preload import PRELOAD
-from .framework_detection import detect_framework
+from .framework_detection import detect_frameworks
+from .instrumentation_evidence import (
+    detect_instrumentation,
+    detect_script_instrumentation,
+)
 from .reading_entry import MaskSecrets
 from .source_folder import SubfolderNotFound, agent_folder
 
@@ -33,12 +37,16 @@ _PRELOAD = PRELOAD
 _JOIN_SECONDS = 5.0
 # The key of a child's answer that carries a failed check's trace instead of a framework.
 _FAILED = "failed"
+_INSTRUMENTATIONS = frozenset({"traceai", "opentelemetry"})
 
 
 @dataclass(frozen=True)
 class FolderWord:
     framework: dict[str, Any]
     finished: bool
+    instrumentation: str = "none"
+    node_instrumentation: str = "none"
+    js_framework: dict[str, Any] | None = None
 
 
 class FolderCheckerBroken(Exception):
@@ -53,12 +61,21 @@ def _unknown() -> dict[str, Any]:
     return {"name": "unknown", "version": None, "label": None}
 
 
+def _safe_instrumentation(fn: Callable[..., str], *args: Any, **kwargs: Any) -> str:
+    try:
+        found = fn(*args, **kwargs)
+    except Exception:
+        return "none"
+    return found if found in _INSTRUMENTATIONS else "none"
+
+
 def _answer(source: Path, subfolder: str) -> dict[str, Any]:
     try:
+        folder = agent_folder(source, subfolder) if subfolder else source
         # The build's own call for a named folder. Nothing is installed during a scan, so
         # there is no package folder to read.
-        return detect_framework(
-            agent_folder(source, subfolder) if subfolder else source,
+        py_result, js_result, has_js = detect_frameworks(
+            folder,
             repo_root=source,
             package_dir=None,
             raise_faults=True,
@@ -71,6 +88,18 @@ def _answer(source: Path, subfolder: str) -> dict[str, Any]:
         # trace so the parent logs it, with only the platform's secret values masked, and marks
         # the row unfinished.
         return {_FAILED: traceback.format_exc()}
+    result = dict(py_result)
+    if has_js:
+        result["js_framework"] = js_result
+    instrumentation = _safe_instrumentation(detect_instrumentation, folder, manifests=True)
+    if instrumentation in _INSTRUMENTATIONS:
+        result["instrumentation"] = instrumentation
+    node_instrumentation = _safe_instrumentation(
+        detect_script_instrumentation, source, subfolder
+    )
+    if node_instrumentation in _INSTRUMENTATIONS:
+        result["node_instrumentation"] = node_instrumentation
+    return result
 
 
 def _serve(conn: Connection) -> None:
@@ -81,6 +110,11 @@ def _serve(conn: Connection) -> None:
             conn.send(_answer(Path(source), subfolder))
         except (EOFError, OSError):
             return
+
+
+def _instrumentation(answer: Any, key: str) -> str:
+    value = answer.get(key) if isinstance(answer, dict) else None
+    return value if isinstance(value, str) and value in _INSTRUMENTATIONS else "none"
 
 
 def _framework(answer: Any) -> dict[str, Any]:
@@ -130,7 +164,13 @@ class FolderChecker:
         key = (os.fspath(source), subfolder)
         known = self._words.get(key)
         if known is not None:
-            return FolderWord(dict(known.framework), known.finished)
+            return FolderWord(
+                dict(known.framework),
+                known.finished,
+                known.instrumentation,
+                known.node_instrumentation,
+                dict(known.js_framework) if known.js_framework is not None else None,
+            )
         if self._process is None:
             self._start()
         conn = self._conn
@@ -151,11 +191,30 @@ class FolderChecker:
         if isinstance(answer, dict) and _FAILED in answer:
             logger.warning("folder checker: the check failed in the child\n%s", answer[_FAILED])
             return self._keep(key, FolderWord(_unknown(), finished=False))
-        return self._keep(key, FolderWord(_framework(answer), finished=True))
+        return self._keep(
+            key,
+            FolderWord(
+                _framework(answer),
+                finished=True,
+                instrumentation=_instrumentation(answer, "instrumentation"),
+                node_instrumentation=_instrumentation(answer, "node_instrumentation"),
+                js_framework=(
+                    _framework(answer["js_framework"])
+                    if isinstance(answer, dict) and "js_framework" in answer
+                    else None
+                ),
+            ),
+        )
 
     def _keep(self, key: tuple[str, str], word: FolderWord) -> FolderWord:
         self._words[key] = word
-        return FolderWord(dict(word.framework), word.finished)
+        return FolderWord(
+            dict(word.framework),
+            word.finished,
+            word.instrumentation,
+            word.node_instrumentation,
+            dict(word.js_framework) if word.js_framework is not None else None,
+        )
 
     def _start(self) -> None:
         parent: Connection | None = None

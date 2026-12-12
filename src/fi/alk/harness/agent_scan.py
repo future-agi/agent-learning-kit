@@ -48,7 +48,15 @@ from .scan_env_ai import (
     classify_required_envs,
 )
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
-from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
+from .scan_walk import (
+    _SCRIPT_SUFFIXES,
+    _WEAKEST,
+    Candidate,
+    Hazard,
+    WalkResult,
+    describe_entry,
+    walk_repo,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -243,7 +251,7 @@ def _hints(walk: WalkResult) -> str:
         "source files outside those folders: yes; "
         f"agent-like files inside them: {side}; "
         f"files outside them that only call a model: {weak}; "
-        f"files the check could not read: {walk.unread_files}."
+        f"files the check could not read: {walk.unread_files + walk.js_unread_files}."
     )
 
 
@@ -279,7 +287,24 @@ def _check_into(
                 _unchecked(left, found_by_ai=found_by_ai) for left in candidates[index:]
             )
             return
-        rows.append(Row(candidate, word.framework, word.finished, found_by_ai))
+        is_js = candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        framework = (
+            word.js_framework
+            if is_js and word.js_framework is not None
+            else word.framework
+        )
+        instrumentation = (
+            word.node_instrumentation if is_js else word.instrumentation
+        )
+        rows.append(
+            Row(
+                candidate,
+                framework,
+                word.finished,
+                found_by_ai,
+                instrumentation=instrumentation,
+            )
+        )
 
 
 def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row], bool]:
@@ -381,12 +406,17 @@ def _result(
             else:
                 error = SCAN_AI_NO_ANSWER if outcome.kind == "no_answer" else SCAN_TIMED_OUT
         truncated = truncated or outcome.refused > 0 or outcome.uncarried > 0
+    has_js_row = any(row.candidate.entry.endswith(_SCRIPT_SUFFIXES) for row in rows)
+    js_incomplete = (walk.js_unread_files > 0 or walk.js_imports_capped) and (
+        has_js_row or not rows
+    )
     truncated = (
         truncated
         or walk.more_than_fifty
         or bool(walk.stopped and rows)
         or walk.paths_left_out > 0
         or walk.unread_files > 0
+        or js_incomplete
         or scan.cut_by_clock
         or walk.upload_others > 0
         or any(row.candidate.partial or not row.finished for row in rows)

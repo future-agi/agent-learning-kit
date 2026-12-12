@@ -20,7 +20,11 @@ from .agent_type_check import EXIT_REFUSED
 from .backends import CALL_BUDGET_SPENT, READ_LOOP, StageDone
 from .contract import CONTRACT_FILE
 from .failure_file import FAILURE_FILE
-from .framework_detection import detect_framework, named_framework_folder
+from .framework_detection import (
+    contract_framework_language,
+    detect_framework,
+    named_framework_folder,
+)
 from .job import FailureDomain, HarnessJob
 from .reading_entry import (
     EXIT_DONE,
@@ -258,10 +262,13 @@ def document(
             # nothing here runs pydantic.
             logger.warning("reading record not written", exc_info=True)
         contract_text = raw.decode("utf-8")
+        fw_language = contract_framework_language(contract_text)
+        fw_kwargs: dict[str, Any] = {"repo_root": source, "package_dir": None}
+        if fw_language != "auto":
+            fw_kwargs["language"] = fw_language
         framework = detect_framework(
             _framework_folder(job, source, output, contract_text),
-            repo_root=source,
-            package_dir=None,
+            **fw_kwargs,
         )
         # The build's own document, made by the build's own code. A file the kit's own Python
         # can't parse was not read: the document says which and why, so an agent is never read
