@@ -179,9 +179,7 @@ def _mcp_http_client(streamable_client: Any, timeout: float) -> Any:
     )
     read_timeout = max(timeout, _MCP_MIN_SSE_READ_TIMEOUT_SECONDS)
     timeout_arg: Any = (
-        timeout_cls(timeout, read=read_timeout)
-        if timeout_cls is not None
-        else timeout
+        timeout_cls(timeout, read=read_timeout) if timeout_cls is not None else timeout
     )
     if callable(factory):
         return factory(timeout=timeout_arg)
