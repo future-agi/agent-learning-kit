@@ -41,6 +41,7 @@ from pydantic import ValidationError
 from ..providers.agent import _redact
 from . import observability
 from . import outbound as ob
+from .outbound import peek_secret_values
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
 from .artifact_masking import mask_artifact
@@ -321,23 +322,6 @@ def resolve_parallelism(job: HarnessJob) -> int:
 def job_secret_purposes(job: HarnessJob) -> dict[str, str]:
     """§1: `agent.secret_refs` alias -> `SecretRef.purpose`, the shape `preflight_bundle` wants."""
     return {alias: ref.purpose for alias, ref in job.agent.secret_refs.items()}
-
-
-def peek_secret_values(secrets_path: Path) -> tuple[str, ...]:
-    """A non-destructive read of `/run/futureagi/secrets.json`'s VALUES ONLY, for outbound
-    redaction (`extra_secret_values` — outbound.py's `redact_outbound_text`). §0.3's lifetime rule
-    ("the provisioner loads this file into memory at startup and deletes it") is honored by
-    `ProcessRuntimeProvider` itself; this is an additional, side-effect-free read (no unlink) done
-    once at boot so free-text event/log/failure fields can be scrubbed of every resolved secret
-    value, not just URL userinfo. Never fatal: a missing/malformed file just means no extra values
-    to scrub, matching `redact_outbound_text`'s own `extra_secret_values=()` default."""
-    try:
-        raw = json.loads(secrets_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ()
-    if not isinstance(raw, dict):
-        return ()
-    return tuple(str(value) for value in raw.values() if value)
 
 
 def peek_secret_values_for_purpose(

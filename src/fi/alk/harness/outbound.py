@@ -348,6 +348,26 @@ def _redact_benchmark_artifacts(
     return value
 
 
+# Here, beside the redaction it feeds, and not in hosted_entrypoint (which re-exports it): a reading's
+# log filter reads the secrets on its first record, and importing that module then -- compiling
+# it and building its models, holding the interpreter -- stalled the conversation it was logging.
+def peek_secret_values(secrets_path: Path) -> tuple[str, ...]:
+    """A non-destructive read of `/run/futureagi/secrets.json`'s VALUES ONLY, for outbound
+    redaction (`extra_secret_values` — outbound.py's `redact_outbound_text`). §0.3's lifetime rule
+    ("the provisioner loads this file into memory at startup and deletes it") is honored by
+    `ProcessRuntimeProvider` itself; this is an additional, side-effect-free read (no unlink) done
+    once at boot so free-text event/log/failure fields can be scrubbed of every resolved secret
+    value, not just URL userinfo. Never fatal: a missing/malformed file just means no extra values
+    to scrub, matching `redact_outbound_text`'s own `extra_secret_values=()` default."""
+    try:
+        raw = json.loads(secrets_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(str(value) for value in raw.values() if value)
+
+
 def redact_outbound_text(
     value: str,
     extra_secret_values: tuple[str, ...] = (),
