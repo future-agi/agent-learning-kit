@@ -3463,6 +3463,7 @@ class LiveKitEngine(BaseEngine):
                 else bool(captured_target_turns),
                 caller_lines=caller_lines,
             )
+        outcome_stop_reason: str | None = None
         if outcome is None:
             if transcription_errors:
                 outcome = _failure_outcome(
@@ -3473,6 +3474,7 @@ class LiveKitEngine(BaseEngine):
                     retryable=True,
                 )
             elif stop_reason is not None:
+                outcome_stop_reason = stop_reason
                 outcome = _conversation_outcome(
                     stop_reason,
                     messages,
@@ -3553,7 +3555,7 @@ class LiveKitEngine(BaseEngine):
                 _reconcile_provider_end(
                     outcome,
                     provider_summary,
-                    stop_reason=stop_reason,
+                    stop_reason=outcome_stop_reason,
                     min_turn_messages=min_turn_messages,
                     text_rehearsal=text_rehearsal,
                 )
@@ -5379,6 +5381,8 @@ def _reconcile_provider_end(
     end_reason = str(raw_reason).strip() if raw_reason else None
     outcome.metadata["provider_end_reason"] = end_reason
     if not end_reason:
+        return
+    if outcome.failure is not None and outcome.failure.stage != FailureStage.RUNNING:
         return
     normalized = end_reason.lower()
     effective_stop_reason = (

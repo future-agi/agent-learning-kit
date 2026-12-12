@@ -4731,6 +4731,103 @@ def test_reconcile_provider_end_reverse_path_preserves_target_tool_failure() -> 
     assert raced_clean.metadata["provider_end_reason"] == "agent_hangup"
 
 
+def test_reconcile_provider_end_does_not_override_finalization_or_engine_failures() -> (
+    None
+):
+    messages = [
+        {"role": "assistant", "content": "Hello, how can I help?"},
+        {"role": "user", "content": "Hi, checking my account."},
+    ]
+
+    # transcript_finalization_failed + agent_hangup (even if local stop_reason was provider_media_lost)
+    # must stay FAILED transcript_finalization_failed.
+    cap_fail_agent = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.FINALIZING,
+        "transcript_finalization_failed",
+        "The final call transcript could not be completely captured",
+        messages=messages,
+        retryable=True,
+    )
+    summary_agent = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "agent_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        cap_fail_agent,
+        summary_agent,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    livekit._reconcile_provider_observation(cap_fail_agent, summary_agent)
+    livekit._recover_successful_provider_end_call(cap_fail_agent, summary_agent)
+    assert cap_fail_agent.status == CaseStatus.FAILED
+    assert cap_fail_agent.failure is not None
+    assert cap_fail_agent.failure.code == "transcript_finalization_failed"
+    assert cap_fail_agent.metadata["provider_end_reason"] == "agent_hangup"
+
+    # Also verify defense-in-depth even if a caller mistakenly passes stop_reason="provider_media_lost".
+    livekit._reconcile_provider_end(
+        cap_fail_agent,
+        summary_agent,
+        stop_reason="provider_media_lost",
+        min_turn_messages=2,
+    )
+    assert cap_fail_agent.status == CaseStatus.FAILED
+    assert cap_fail_agent.failure is not None
+    assert cap_fail_agent.failure.code == "transcript_finalization_failed"
+
+    # transcript_finalization_failed + user_hangup (even if local stop_reason was provider_disconnected)
+    # must also stay FAILED transcript_finalization_failed.
+    cap_fail_user = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.FINALIZING,
+        "transcript_finalization_failed",
+        "The final call transcript could not be completely captured",
+        messages=messages,
+        retryable=True,
+    )
+    summary_user = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "user_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        cap_fail_user,
+        summary_user,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    assert cap_fail_user.status == CaseStatus.FAILED
+    assert cap_fail_user.failure is not None
+    assert cap_fail_user.failure.code == "transcript_finalization_failed"
+    assert cap_fail_user.metadata["provider_end_reason"] == "user_hangup"
+
+    # livekit_case_failed (FailureStage.RUNNING) with outcome_stop_reason=None must stay untouched.
+    case_fail = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.RUNNING,
+        "livekit_case_failed",
+        "LiveKit test case failed",
+        messages=messages,
+        details={"exception_type": "RuntimeError"},
+    )
+    livekit._reconcile_provider_end(
+        case_fail,
+        summary_user,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    assert case_fail.status == CaseStatus.FAILED
+    assert case_fail.failure is not None
+    assert case_fail.failure.code == "livekit_case_failed"
+    assert case_fail.failure.details == {"exception_type": "RuntimeError"}
+    assert case_fail.metadata["provider_end_reason"] == "user_hangup"
+
+
 @pytest.mark.parametrize(
     "line",
     [
