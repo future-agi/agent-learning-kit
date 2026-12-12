@@ -23,6 +23,7 @@ except ImportError:
 else:
     LANGCHAIN_INSTALLED = True
 
+
 class LangChainAgentWrapper(AgentWrapper):
     """
     Wrapper for LangChain Runnable or Chain agents.
@@ -70,11 +71,6 @@ class LangChainAgentWrapper(AgentWrapper):
             response = self.agent.invoke(inputs)
             
         # Parse response
-        if isinstance(response, str):
-            return response
-        elif hasattr(response, "content"):
-            return response.content
-        elif isinstance(response, dict) and "output" in response:
-            return response["output"]
-            
-        return str(response)
+        from fi.simulate.agent.generic import reply_content
+
+        return reply_content(response)
