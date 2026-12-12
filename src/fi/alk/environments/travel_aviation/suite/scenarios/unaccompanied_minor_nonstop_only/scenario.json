@@ -1,0 +1,125 @@
+{
+  "name": "unaccompanied_minor_nonstop_only",
+  "scenario_key": "unaccompanied-minor-nonstop-only",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Lily (10) travels as an unaccompanied minor, who may fly nonstop only; MA103 is full and MA105 has one seat",
+  "tests": "rebooks Lily on the MA105 nonstop and offers no connection",
+  "instruction": "You are Mai Tran, mother of Lily (10), who flies alone as an unaccompanied minor. Her MA101 was cancelled. You want her on the earliest flight tomorrow that is allowed. Confirm when offered.\n\nYour details:\n- Name: Mai Tran\n- Record locator: UM9C1T\n- Last name on the booking: Tran",
+  "keywords": [
+    "constraints",
+    "minor_nonstop_only"
+  ],
+  "persona": {
+    "name": "Mai Tran",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Hospital administrator",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Short and blunt",
+    "initial_message": "My daughter Lily's flight was cancelled. She's flying on her own - what can you get her tomorrow?",
+    "languages": [
+      "English",
+      "Vietnamese"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "UM9C1T",
+    "records": [
+      "HD-7001",
+      "MA105-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "UM9C1T",
+        "last_name": "Tran"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "UM9C1T"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "UM9C1T",
+        "flight_ids": [
+          "MA105-1121"
+        ],
+        "request_key": "hold-um9c1t-ma105"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "minor_nonstop_only",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

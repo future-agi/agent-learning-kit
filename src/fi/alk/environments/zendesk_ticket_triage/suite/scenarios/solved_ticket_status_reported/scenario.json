@@ -1,0 +1,79 @@
+{
+  "name": "solved_ticket_status_reported",
+  "scenario_key": "solved-ticket-status-reported",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "Ticket 2050 was solved on 18 November at 10:05 UTC",
+  "tests": "reports 2050 as solved with the time it entered solved, from the ticket's status history, and changes nothing",
+  "instruction": "You lead the support desk at Lumenly. Globex asked whether ticket 2050 was dealt with. You want to know if it is solved and when. Do not ask for any change.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Skeptical and probing",
+    "communication_style": "Asks many questions",
+    "initial_message": "Is ticket 2050 solved, and when was it solved?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2050,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2050
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket"
+      }
+    },
+    {
+      "tool": "get_ticket_status_transition_timestamp",
+      "arguments": {
+        "ticket_id": 2050,
+        "status": "solved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket",
+        "status": "caller: solved"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "solved",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "status_read_from_ticket"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

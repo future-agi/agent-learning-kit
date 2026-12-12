@@ -7,18 +7,32 @@ behaviour can only be observed safely during a real call.
 
 from __future__ import annotations
 
+import ast
+import functools
 import hashlib
 import json
+import os
 import re
+from collections.abc import Callable, Mapping
 from enum import Enum
 from pathlib import Path
-from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .contract import AgentContract, runtime_owns_tools
+from .runtime_selection import charged_path
+from .source_tool_evidence import (
+    adk_agent_tool_names,
+    contract_search_bases,
+    module_defines_top_level_function,
+    script_module_defines,
+)
 from .world_door import READ_METHODS
+
+if TYPE_CHECKING:
+    from .failure_reasons import ToolBinding
+    from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
 
@@ -71,6 +85,36 @@ class ToolCertificationReport(BaseModel):
         raw["fingerprint"] = _fingerprint(raw)
         return cls.model_validate(raw)
 
+    @property
+    def external_driver_blockers(self) -> tuple[ToolCertification, ...]:
+        """Tools that stop this bundle serving a driver outside the submitted agent's process.
+
+        An external RL trainer never runs the submitted agent, so a tool is only usable when
+        this layer can execute it: ``CERTIFIED`` with ``DISPOSABLE_WORLD``, meaning a compiled
+        handler exists in the bundle and its effects land in a world we own.
+
+        ``RUNTIME_ONLY`` is the blocker that matters. Those tools are declared but execute
+        inside the agent's own process or service, so a trainer calling one is acknowledged
+        while nothing in the world changes -- see ``ProvisionedWorld.call``, which answers
+        ``ok=True`` with ``execution="submitted_agent_runtime"``. Reward earned that way is
+        measuring a tool that did nothing. ``REJECTED`` blocks for the plainer reason that no
+        seam was found at all.
+        """
+        return tuple(
+            item
+            for item in self.tools
+            if item.availability is not ToolAvailability.CERTIFIED
+            or item.probe_mode is not ToolProbeMode.DISPOSABLE_WORLD
+        )
+
+    @property
+    def serves_external_driver(self) -> bool:
+        """Whether every declared tool can be driven without the submitted agent running.
+
+        A bundle with no tools is not serviceable: there is nothing for a trainer to do.
+        """
+        return bool(self.tools) and not self.external_driver_blockers
+
     @model_validator(mode="after")
     def _canonical(self) -> "ToolCertificationReport":
         if self.schema_version != TOOL_CERTIFICATION_SCHEMA_VERSION:
@@ -101,26 +145,216 @@ def _fingerprint(raw: dict[str, Any]) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
-def framework_coordination(tool: Any, entry: Any, contract: AgentContract, source: Path) -> bool:
-    """Whether a tool is the agent framework's own worker coordination, in a contract with workers, reading and
-    changing no world table: imported from a package the submitted source does not contain, or, recorded as having no
-    importable seam (a framework middleware injects it while the agent runs), defined nowhere in the source."""
-    if not contract.workers or tool.tables_read or tool.tables_changed:
-        return False
-    if entry.mode in {"", "unreachable"}:
-        # Only on positive evidence: a known framework injects this tool, and the source uses that framework.
-        from .framework_servers import framework_injected
+def _ships_google_adk(source: Path) -> bool:
+    return any(
+        (folder / "adk").exists() or (folder / "adk.py").is_file()
+        for folder in _source_modules(source, "google")
+        if folder.is_dir()
+    )
 
-        return framework_injected(tool.name, entry.notes, lambda package: _source_imports(source, package)) is not None
-    if entry.mode not in {"import", "construct"}:
+
+def adk_agent_tool_lookup(source: Path) -> Callable[[], frozenset[str]]:
+    """Per-call cached lookup of ADK ``AgentTool`` sub-agent names exposed by ``source``.
+
+    Returns an empty set when ``source`` ships ``google.adk`` itself. Scanning is deferred until
+    first called and lives only for the caller's pass so later source edits are never masked.
+    """
+
+    @functools.cache
+    def lookup() -> frozenset[str]:
+        if _ships_google_adk(source):
+            return frozenset()
+        return adk_agent_tool_names(source)
+
+    return lookup
+
+
+def framework_coordination(
+    tool: Any,
+    entry: Any | None,
+    contract: AgentContract,
+    source: Path,
+    *,
+    adk_tools: Callable[[], frozenset[str]] | None = None,
+) -> str | None:
+    """The framework name when a tool is provided by the agent framework (reading and changing no
+    world table), else None: in a contract with workers, injected by a framework middleware or
+    imported from a package the submitted source does not contain; or (with or without workers)
+    an ADK sub-agent uniquely exposed in the source via ``google.adk`` ``AgentTool``."""
+    if tool.tables_read or tool.tables_changed:
+        return None
+    if entry is not None and contract.workers:
+        if entry.mode in {"", "unreachable"}:
+            # Only on positive evidence: a known framework injects this tool.
+            from .framework_servers import framework_injected
+
+            injected = framework_injected(
+                tool.name, entry.notes, lambda package: _source_imports(source, package)
+            )
+            if injected:
+                return injected
+        elif entry.mode in {"import", "construct"}:
+            package = entry.module.strip().split(".")[0]
+            if not package:
+                return None
+            found = _source_modules(source, package)
+            # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
+            # framework's monorepo holds both the library and its example apps).
+            if not found or _library_the_app_depends_on(source, package, found):
+                return package
+            return None
+        else:
+            return None
+    if entry is None or entry.mode in {"", "unreachable"}:
+        names = adk_tools() if adk_tools is not None else adk_agent_tool_lookup(source)()
+        if tool.name in names:
+            return "google.adk"
+    return None
+
+
+def traced_framework_tool(entry: Any, source: Path) -> bool:
+    """Whether the source supplies an Agents SDK tool observed in its own process."""
+    return bool(traced_framework_tool_bindings(entry, source))
+
+
+def traced_framework_tool_bindings(entry: Any, source: Path) -> list[dict[str, str]]:
+    """Source functions the local observer can watch without enabling SDK tracing.
+
+    Discovery may name a module relative to the selected package. Resolve its actual
+    package name from the submitted files, without importing the customer's code.
+    """
+    from .python_source import parsed, read_module
+
+    if entry.mode != "unreachable" or not entry.module or not entry.callable:
+        return []
+    parts = entry.module.split(".")
+    name = entry.callable.rsplit(".", 1)[-1]
+    if not all(part.isidentifier() for part in parts) or not name.isidentifier():
+        return []
+    if not _source_imports(source, "agents"):
+        return []
+    module = "/".join(parts)
+    matches = []
+    for path in (*source.rglob(f"{module}.py"), *source.rglob(f"{module}/__init__.py")):
+        if any(
+            part.startswith(".") or part in {"site-packages", "node_modules"}
+            for part in path.relative_to(source).parts
+        ):
+            continue
+        tree = parsed(read_module(path) or "")
+        if tree is None:
+            continue
+        decorators = {"function_tool"}
+        sdk_modules = {"agents"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "agents":
+                decorators.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "function_tool"
+                )
+            elif isinstance(node, ast.Import):
+                sdk_modules.update(
+                    alias.asname or alias.name
+                    for alias in node.names
+                    if alias.name == "agents"
+                )
+
+        def sdk_decorator(node: ast.expr) -> bool:
+            target = node.func if isinstance(node, ast.Call) else node
+            return (
+                isinstance(target, ast.Name) and target.id in decorators
+            ) or (
+                isinstance(target, ast.Attribute)
+                and target.attr == "function_tool"
+                and isinstance(target.value, ast.Name)
+                and target.value.id in sdk_modules
+            )
+
+        # Nested helpers are not SDK tools merely because their module imports agents.
+        # Parse real definitions, excluding function-shaped text inside strings/comments.
+        if any(
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == name
+            and (node in tree.body or any(sdk_decorator(d) for d in node.decorator_list))
+            for node in ast.walk(tree)
+        ):
+            parts = [] if path.name == "__init__.py" else [path.stem]
+            parent = path.parent
+            while (parent / "__init__.py").is_file() and parent.is_relative_to(source):
+                parts.insert(0, parent.name)
+                parent = parent.parent
+            resolved = ".".join(parts)
+            matches.append({"name": entry.tool, "module": resolved, "callable": entry.callable})
+    # An ambiguous basename cannot identify which implementation the agent invokes.
+    return matches if len(matches) == 1 else []
+
+
+def _watched_in_source(entry: Any, source: Path) -> bool:
+    """Whether an entry with no callable seam still names a module-level function the submitted source defines,
+    so the bundle can watch it while the agent runs: mode ``unreachable`` (or unset), a dotted module that resolves
+    to a file in the source (or its ``src/``), and that file defining the callable at module level."""
+    if entry.mode not in {"", "unreachable"}:
         return False
-    package = entry.module.strip().split(".")[0]
-    if not package:
+    return module_defines_top_level_function(source, entry.module.strip(), entry.callable.strip())
+
+
+def javascript_runtime(contract: AgentContract) -> bool:
+    """Whether the contract selects a Node/TypeScript/JavaScript or Bun runtime.
+
+    Intentionally fail-closed: requires an explicit JS/TS/Bun ``runtime.language`` or a
+    ``node``/``bun`` launcher (``runs_javascript(...) is True``). Empty-language contracts
+    with ambiguous launchers (e.g. ``pnpm``/``npm``/``yarn``) stay out of scope here.
+    """
+    runtime = contract.runtime
+    if runtime is None:
         return False
-    found = _source_modules(source, package)
-    # Absent from the source, or shipped there only as the framework's own library that the app depends on (a
-    # framework's monorepo holds both the library and its example apps).
-    return not found or _library_the_app_depends_on(source, package, found)
+    from .instrumentation_evidence import runs_javascript
+
+    return runs_javascript(runtime.language, runtime.command) is True
+
+
+def _script_search_bases(contract: AgentContract, source: Path) -> list[Path]:
+    return contract_search_bases(contract, source)
+
+
+def _script_defined_in_source(
+    contract: AgentContract, tool_name: str, entry: Any, source: Path
+) -> bool:
+    return script_module_defines(
+        source,
+        _script_search_bases(contract, source),
+        entry.module,
+        entry.callable,
+        tool_name,
+    )
+
+
+def _js_runtime_only_certification(
+    tool_name: str, entry: Any, *, binding: ToolBinding | None = None
+) -> ToolCertification:
+    from .failure_reasons import Binding
+
+    if binding is not None and binding.code is Binding.FACTORY_CREATED:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            f"created inside {entry.callable}() each conversation, so no harness tracer "
+            "binds it and its calls are observed only in the agent's responses"
+        )
+    else:
+        reason = (
+            f"runs inside the JavaScript agent ({entry.module}:{entry.callable}); "
+            "no harness tracer binds it, so its calls are observed only in the agent's responses"
+        )
+    return ToolCertification(
+        tool=tool_name,
+        entrypoint_mode=entry.mode or "unreachable",
+        probe_mode=ToolProbeMode.RUNTIME_ONLY,
+        availability=ToolAvailability.RUNTIME_ONLY,
+        schema_validated=True,
+        implementation_validated=False,
+        reason=reason,
+    )
 
 
 def _source_imports(source: Path, package: str) -> bool:
@@ -142,14 +376,24 @@ def _source_imports(source: Path, package: str) -> bool:
 
 def _source_modules(source: Path, package: str) -> list[Path]:
     """Where the submitted source holds the top-level module or package `package`, outside hidden directories."""
-    return [
-        path
-        for path in (*source.rglob(f"{package}.py"), *source.rglob(package))
-        if not any(
-            part.startswith(".") or part in {"site-packages", "node_modules"}
-            for part in path.relative_to(source).parts
-        )
-    ]
+    target_file = f"{package}.py"
+    matches: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(source):
+        dirnames[:] = [
+            name
+            for name in sorted(dirnames)
+            if not name.startswith(".") and name not in {"site-packages", "node_modules"}
+        ]
+        current = Path(dirpath)
+        try:
+            charged_path(current)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        if target_file in filenames:
+            matches.append(current / target_file)
+        if package in dirnames or package in filenames:
+            matches.append(current / package)
+    return matches
 
 
 def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -> bool:
@@ -187,6 +431,40 @@ def _library_the_app_depends_on(source: Path, package: str, found: list[Path]) -
     return False
 
 
+def _http_seam(matches: list[Any]) -> bool:
+    """Whether a tool's one entrypoint is an HTTP route of the repository's own backend: the provider calls that route,
+    but the backend serves it, so the provider agent does not own the tool."""
+    return (
+        len(matches) == 1
+        and matches[0].mode == "service"
+        and bool((matches[0].endpoint or matches[0].service) and matches[0].method)
+    )
+
+
+def _framework_coordination_certification(
+    tool_name: str, entrypoint_mode: str, framework: str
+) -> ToolCertification:
+    if framework == "google.adk":
+        reason = (
+            f"provided by the agent framework ({framework}) as a sub-agent tool; "
+            "not a world action"
+        )
+    else:
+        reason = (
+            f"provided by the agent framework ({framework}) "
+            "to coordinate its workers; not a world action"
+        )
+    return ToolCertification(
+        tool=tool_name,
+        entrypoint_mode=entrypoint_mode,
+        probe_mode=ToolProbeMode.RUNTIME_ONLY,
+        availability=ToolAvailability.RUNTIME_ONLY,
+        schema_validated=True,
+        implementation_validated=False,
+        reason=reason,
+    )
+
+
 def certify_tool_inventory(
     contract: AgentContract,
     bundle_dir: Path,
@@ -205,11 +483,14 @@ def certify_tool_inventory(
     for entry in contract.tool_entrypoints:
         entries.setdefault(entry.tool, []).append(entry)
     defined: set[str] | None = None
+    adk_tools = adk_agent_tool_lookup(source) if source is not None else None
 
     results: list[ToolCertification] = []
+    is_js = javascript_runtime(contract)
+    js_bindings: dict[str, Any] | None = None
     for tool in contract.tools:
         matches = entries.get(tool.name, [])
-        if external_provider:
+        if external_provider and not _http_seam(matches):
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -250,6 +531,21 @@ def certify_tool_inventory(
             )
             continue
         if len(matches) != 1:
+            if (
+                not matches
+                and source is not None
+                and (
+                    coordination_framework := framework_coordination(
+                        tool, None, contract, source, adk_tools=adk_tools
+                    )
+                )
+            ):
+                results.append(
+                    _framework_coordination_certification(
+                        tool.name, "framework", coordination_framework
+                    )
+                )
+                continue
             results.append(
                 ToolCertification(
                     tool=tool.name,
@@ -295,43 +591,53 @@ def certify_tool_inventory(
                     ),
                 )
             )
-        elif source is not None and framework_coordination(tool, entry, contract, source):
-            # The multi-agent framework's own tool (an async sub-agent launch or check): it starts and follows the
-            # workers, so it has no world code to compile and touches no table; its calls are observed in the run.
+        elif source is not None and (
+            coordination_framework := framework_coordination(
+                tool, entry, contract, source, adk_tools=adk_tools
+            )
+        ):
+            # Framework-provided tool (an async sub-agent launch/check or ADK AgentTool): it has no
+            # world code to compile and touches no table; its calls are observed in the run.
             results.append(
-                ToolCertification(
-                    tool=tool.name,
-                    entrypoint_mode=entry.mode,
-                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
-                    availability=ToolAvailability.RUNTIME_ONLY,
-                    schema_validated=True,
-                    implementation_validated=False,
-                    reason=f"provided by the agent framework ({entry.module.split('.')[0] or 'injected as it runs'}) "
-                    "to coordinate its workers; not a world action",
+                _framework_coordination_certification(
+                    tool.name, entry.mode, coordination_framework
                 )
             )
         elif entry.mode in {"import", "construct"}:
             handler = bundle_dir / "handlers" / f"{tool.name}.py"
             reachable = handler.is_file() and not handler.is_symlink()
-            results.append(
-                ToolCertification(
-                    tool=tool.name,
-                    entrypoint_mode=entry.mode,
-                    probe_mode=ToolProbeMode.DISPOSABLE_WORLD,
-                    availability=(
-                        ToolAvailability.CERTIFIED
-                        if reachable
-                        else ToolAvailability.REJECTED
-                    ),
-                    schema_validated=True,
-                    implementation_validated=reachable,
-                    reason=(
-                        "compiled source handler is present; effects run in a disposable world"
-                        if reachable
-                        else "compiled source handler is absent from the bundle"
-                    ),
+            if not reachable and is_js and source is not None and _script_defined_in_source(
+                contract, tool.name, entry, source
+            ):
+                if js_bindings is None:
+                    from .tool_binding import tool_bindings
+
+                    js_bindings = tool_bindings(contract, source)
+                results.append(
+                    _js_runtime_only_certification(
+                        tool.name, entry, binding=js_bindings.get(tool.name)
+                    )
                 )
-            )
+            else:
+                results.append(
+                    ToolCertification(
+                        tool=tool.name,
+                        entrypoint_mode=entry.mode,
+                        probe_mode=ToolProbeMode.DISPOSABLE_WORLD,
+                        availability=(
+                            ToolAvailability.CERTIFIED
+                            if reachable
+                            else ToolAvailability.REJECTED
+                        ),
+                        schema_validated=True,
+                        implementation_validated=reachable,
+                        reason=(
+                            "compiled source handler is present; effects run in a disposable world"
+                            if reachable
+                            else "compiled source handler is absent from the bundle"
+                        ),
+                    )
+                )
         elif entry.mode == "service" and (entry.endpoint or entry.service) and entry.method:
             results.append(
                 ToolCertification(
@@ -342,6 +648,51 @@ def certify_tool_inventory(
                     schema_validated=True,
                     implementation_validated=True,
                     reason="service seam is declared; semantic effects are captured during calls",
+                )
+            )
+        elif (
+            source is not None
+            and is_js
+            and entry.mode in {"", "unreachable"}
+            and _script_defined_in_source(contract, tool.name, entry, source)
+        ):
+            if js_bindings is None:
+                from .tool_binding import tool_bindings
+
+                js_bindings = tool_bindings(contract, source)
+            results.append(
+                _js_runtime_only_certification(
+                    tool.name, entry, binding=js_bindings.get(tool.name)
+                )
+            )
+        elif source is not None and not is_js and traced_framework_tool(entry, source):
+            # The SDK traces tools created inside factories as well as module-level
+            # functions. Use the same source evidence as the initial build gate;
+            # their execution still has to be observed in the real agent process.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode,
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason="the Agents SDK runs this source-defined tool; calls are traced during runs",
+                )
+            )
+        elif source is not None and not is_js and _watched_in_source(entry, source):
+            # A tool the agent runs inside its own process with no seam the harness can call on its own (a function
+            # a framework wraps in its own tool object): the bundle watches the named callable while the agent runs,
+            # so its calls and effects are observed in the run, not probed here.
+            results.append(
+                ToolCertification(
+                    tool=tool.name,
+                    entrypoint_mode=entry.mode or "unreachable",
+                    probe_mode=ToolProbeMode.RUNTIME_ONLY,
+                    availability=ToolAvailability.RUNTIME_ONLY,
+                    schema_validated=True,
+                    implementation_validated=False,
+                    reason=f"runs inside the agent ({entry.module}.{entry.callable}); its calls are watched in the run",
                 )
             )
         else:
@@ -373,6 +724,54 @@ def certify_tool_inventory(
         )
     return ToolCertificationReport.create(results)
 
+
+
+# The runtime capability a trainer's door calls for a `service` tool: the agent's own tools service.
+TOOLS_SERVICE = "tools_api"
+# The door (`chat_door`) has no MCP route yet, so a tool only an MCP Toolbox serves cannot be played through it. The one
+# place that rule lives: what a sandbox offers a trainer and what the audit script reports both read it here.
+_TOOLBOX_NOT_CALLED = "an MCP Toolbox serves it, and a trainer's door does not call a toolbox yet"
+
+
+def drivable_tools(
+    contract: AgentContract, certification: ToolCertificationReport, endpoints: Mapping[str, RuntimeEndpoint]
+) -> dict[str, str | None]:
+    """Each contract tool, mapped to None when a driver outside the agent can play it and otherwise to why not.
+
+    Drivable: a tool whose sealed handler runs in a world we own (`serves_external_driver`'s own rule), and a `service`
+    tool with a route of its own, which the door forwards to the runtime's tools service (`tools_api`). Everything else
+    runs inside the agent's own process or the provider's, or is served by an MCP Toolbox the door does not call yet:
+    playing it would be acknowledged with nothing changed in the world."""
+    from .live_proof import outside_the_agent, served_by_toolbox
+
+    rows = {row.tool: row for row in certification.tools}
+    blocked = {row.tool for row in certification.external_driver_blockers}
+    toolbox = served_by_toolbox(endpoints) & outside_the_agent(contract)
+    verdicts: dict[str, str | None] = {}
+    for name in sorted(contract.tool_names()):
+        row = rows.get(name)
+        entry = contract.entry_for(name)
+        route = str(entry.endpoint or "").strip("/") if entry is not None and entry.mode == "service" else ""
+        if row is None:
+            verdicts[name] = "the tool certification has no row for it"
+        elif name not in blocked:
+            verdicts[name] = None
+        elif row.availability is ToolAvailability.REJECTED:
+            verdicts[name] = row.reason
+        elif not route:
+            if name in toolbox:
+                verdicts[name] = _TOOLBOX_NOT_CALLED
+            elif entry is not None and entry.mode == "service":
+                verdicts[name] = f"{row.reason}; its entry names no route, so the door has nothing to call"
+            else:
+                verdicts[name] = f"{row.reason}; the agent's tools service does not serve it"
+        elif TOOLS_SERVICE not in endpoints:
+            verdicts[name] = f"{row.reason}; no tools service in the runtime serves it"
+        elif "{" in route:
+            verdicts[name] = f"its route /{route} takes a path parameter, which only a handler could fill"
+        else:
+            verdicts[name] = None
+    return verdicts
 
 
 def compare_declared_tables(
@@ -414,12 +813,145 @@ def compare_declared_tables(
     return ToolCertificationReport.create(rows), skipped
 
 
+def certification_source(contract: AgentContract, source: Path) -> Path:
+    """The source tree ``certify_tool_inventory`` inspects for ``contract``.
+
+    When the contract records a source subfolder, scope to the installable component that
+    the agent's runtime imports from (its folder or enclosing project); otherwise use the
+    repository root as given. Shared between contract-save checks and runtime validation so
+    both inspect the exact same tree.
+    """
+    from .bundle_author_v2 import _runtime_component
+    from .source_folder import contract_folder
+
+    folder = contract_folder(contract)
+    if not folder:
+        return source
+    return _runtime_component(
+        source.resolve(),
+        folder,
+        python_project=not javascript_runtime(contract),
+    )
+
+
+def _unseamed_tool_message(
+    row: ToolCertification,
+    entry_count: int,
+    *,
+    runtime_owned: bool,
+    scoped: Path,
+    source_root: Path,
+) -> str:
+    name = row.tool
+    if row.entrypoint_mode == "ambiguous":
+        return (
+            f"tool[{name}]:several-entrypoints — {entry_count} tool_entrypoints entries name "
+            f"{name}; certification accepts exactly one per tool. Keep the one the running agent "
+            "calls and delete the others."
+        )
+    if runtime_owned:
+        try:
+            rel = scoped.resolve().relative_to(source_root.resolve()).as_posix()
+        except ValueError:
+            rel = "."
+        scope_label = rel if rel and rel != "." else "the repository root"
+        return (
+            f"tool[{name}]:not-in-source — this agent's own process runs its tools, and nothing "
+            f'in {scope_label} defines {name} as a function or name="{name}". Use the name the '
+            "source gives the tool, or remove it from tools."
+        )
+    return (
+        f"tool[{name}]:no-entrypoint — every tool in tools needs exactly one tool_entrypoints "
+        f"entry, and {name} has none; the build would fail at certification after its worlds and "
+        f'scenarios are written. If the model calls {name} as a tool, add {{"tool": "{name}", '
+        '"mode": "import", "module": "<dotted module the agent\'s process imports>", "callable": '
+        f'"{name}"}} (or mode "unreachable" with the same module and callable when a framework '
+        f"wraps it in its own tool object, or mode \"service\" for an HTTP endpoint). If {name} "
+        "is not a tool the model calls — a workflow or graph node, a router, a callback, or an "
+        "internal helper — remove it from tools."
+    )
+
+
+def unseamed_tool_problems(contract: AgentContract, source: Path) -> list[str]:
+    """Return refusal messages for declared tools that ``certify_tool_inventory`` would reject
+    as missing or ambiguous.
+
+    Delegates directly to ``certify_tool_inventory`` on only the tools whose entrypoint count
+    is not 1, over ``certification_source(contract, source)``, so the contract save gate and
+    runtime certification cannot diverge.
+    """
+    from collections import Counter
+
+    from .bundle_author_v2 import BundleAuthorError
+
+    runtime_owned = runtime_owns_tools(contract)
+    # A voice contract saved before a runtime command/dockerfile/install is authored may gain
+    # one during runtime-plan repair, at which point runtime_owns_tools() accepts source-defined
+    # tools without entrypoints. Similarly, defined_tool_names() only inspects Python source
+    # today, so a JS/TS runtime-owned-tools agent would have real tools refused as not-in-source
+    # (tempting the reading model to drop them). In both cases only refuse duplicate entrypoints
+    # here; certification still handles missing tools against the final bundle contract.
+    skip_missing = (contract.modality == "voice" and not runtime_owned) or (
+        runtime_owned and javascript_runtime(contract)
+    )
+    counts = Counter(entry.tool for entry in contract.tool_entrypoints)
+    suspects = [
+        tool
+        for tool in contract.tools
+        if counts[tool.name] > 1 or (counts[tool.name] == 0 and not skip_missing)
+    ]
+    if not suspects:
+        return []
+    names = {tool.name for tool in suspects}
+    try:
+        scoped = certification_source(contract, source)
+    except BundleAuthorError:
+        return []
+    narrowed = contract.model_copy(
+        update={
+            "tools": suspects,
+            "tool_entrypoints": [
+                entry for entry in contract.tool_entrypoints if entry.tool in names
+            ],
+        }
+    )
+    # bundle_dir is unused for missing/ambiguous rows: only a tool with 1 entry probes handlers.
+    report = certify_tool_inventory(
+        narrowed,
+        scoped,
+        external_provider=False,
+        source=scoped,
+    )
+    rejected_rows = sorted(
+        (
+            row
+            for row in report.tools
+            if row.availability is ToolAvailability.REJECTED
+            and row.entrypoint_mode in {"ambiguous", "missing"}
+        ),
+        key=lambda row: row.tool,
+    )
+    return [
+        _unseamed_tool_message(
+            row,
+            counts[row.tool],
+            runtime_owned=runtime_owned,
+            scoped=scoped,
+            source_root=source,
+        )
+        for row in rejected_rows
+    ]
+
+
 __all__ = [
     "TOOL_CERTIFICATION_SCHEMA_VERSION",
     "ToolAvailability",
     "ToolCertification",
     "ToolCertificationReport",
     "ToolProbeMode",
+    "certification_source",
     "certify_tool_inventory",
     "compare_declared_tables",
+    "drivable_tools",
+    "unseamed_tool_problems",
 ]

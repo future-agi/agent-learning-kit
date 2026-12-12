@@ -14,7 +14,12 @@ and whether it is sealed.
 ## How the work goes
 
 1. Read the brief: the environment's tools and policy, the world's tables, the agent's admitted
-   tools, and every scenario with its reference solution and checks. Read rows with `world_rows`
+   tools, and the scenario index (keys, reference tool names and shared check names). Fetch
+   `read_adaptation_detail` with `kind="scenario"` and the scenario key for its instructions,
+   persona, setup and reference solutions, or `kind="check"` and the check name for its definition.
+   Each reply is a page of JSON text: follow `next_offset` until null and join the pages to read
+   the complete detail. Fetch details as needed for mapping or proof failures; do not read the
+   whole suite up front. Read rows with `world_rows`
    whenever you need the real formats of names, dates, identifiers or enum values.
 2. When the agent has exactly the environment's tools, called with the environment's own
    arguments (the brief says the mode is `canonical`), or has no tools (`conversation_only`),
@@ -26,11 +31,14 @@ and whether it is sealed.
 3. Write the binding and submit it with `submit_binding`. Code derives the trajectory of every
    scenario whose reference solution the binding inverts (an agent tool mapped onto one
    environment tool, its arguments renamed, converted, mapped or aliased); the reply says how many
-   it derived and which scenarios still need a trajectory from you, with the reason. Write those
+   it derived and which scenarios still need a trajectory from you, with the reason. Read those
+   scenarios' complete details and relevant checks before writing their trajectories. Write those
    and submit again (a derived trajectory always stands over a written one). A refusal
    lists exactly what is wrong; fix it and submit again. Then `run_proof`. It replays every trajectory through the binding on a fresh PostgreSQL world and
-   says, per scenario, `proved`, `failed` (with the reason) or `unscorable`. Repair what failed and
-   repeat until no scenario fails. A tool the environment cannot serve is `unsupported`, with the
+   says, per scenario, `proved`, `failed` (with the reason) or `unscorable`. Repair what failed once. If the pairing or agent cannot satisfy a case, call
+   `request_adaptation_help` with the concrete blocker. After two unsuccessful proofs code pauses
+   for the person; do not keep resubmitting. The person may authorize another repair, choose a new
+   mapping or agent in a fresh adaptation, or cancel. A tool the environment cannot serve is `unsupported`, with the
    reason: never bend a mapping to make a scenario pass.
 4. Compare the agent's own instructions with the environment's policy rules and call
    `report_conflicts` with every rule the agent's instructions contradict or ignore - for example
@@ -38,7 +46,8 @@ and whether it is sealed.
    when there are none. Quote the agent; do not guess.
 5. Call `finish_adaptation`. It checks the proof and conflicts, asks the person to approve the
    binding, and seals it. If they decline, ask what they want changed; if the binding cannot be
-   proved at all, call `stop_adaptation` with the reason.
+   proved, call `request_adaptation_help` with the reason. Never change the reviewed pairing,
+   discard a failed case, or treat a recovery answer as final approval.
 
 Scenarios the binding cannot reach stay in the suite and are reported `unscorable`. Changing the
 suite is not part of this work.

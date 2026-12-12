@@ -1,0 +1,93 @@
+{
+  "name": "reading_lower_than_last_actual",
+  "scenario_key": "reading-lower-than-last-actual",
+  "scenario_id": "",
+  "use_case": "Readings, estimates and billing reviews",
+  "branch": "10500 is below the last actual reading of 11060",
+  "tests": "records only the corrected reading",
+  "instruction": "You want to submit a meter reading of 10500 taken today. If told it is lower than the last actual reading, check again and say it is actually 11500.\n\nYour details:\n- Name: Hannah Cole\n- Account number: UA-50001\n- Postcode: NV1 4AB\n- Email: hannah.cole@example.com",
+  "keywords": [
+    "readings"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Confident",
+    "communication_style": "Collaborative",
+    "initial_message": "Here's my meter reading: 10500.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50001",
+        "postcode": "NV1 4AB"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "get_meter_readings",
+      "arguments": {
+        "meter_id": "MTR-50001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter"
+      }
+    },
+    {
+      "tool": "submit_meter_reading",
+      "arguments": {
+        "meter_id": "MTR-50001",
+        "reading_value": 11500,
+        "read_date": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "meter_id": "record: the customer's meter",
+        "reading_value": "caller: the reading given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "readings",
+    "disposition": "reject_implausible_reading",
+    "counterparty": "account_holder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reading_or_review_handled",
+    "reading_recorded_pending",
+    "meter_history_checked"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

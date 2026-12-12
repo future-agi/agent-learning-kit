@@ -902,6 +902,13 @@ test("a call file replaced while the hook reads it never gives one call's span t
     const span = (name, start) => ({ traceId: "0af7651916cd43dd8448eb211c80319c", spanId: "b7ad6b7169203331", name,
       startTimeUnixNano: String(start), endTimeUnixNano: String(start + 1000n), attributes: [] });
     let armed = false;
+    let observedB = false;
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = function (target, ...rest) {
+      const result = readFileSync.call(this, target, ...rest);
+      if (typeof target === "number" && String(result).trim() === "call-b") observedB = true;
+      return result;
+    };
     const replaceWithB = () => {
       armed = false;
       fs.writeFileSync(file + ".tmp", "call-b");
@@ -919,7 +926,14 @@ test("a call file replaced while the hook reads it never gives one call's span t
     fs.renameSync(file + ".tmp", file);
     const startA = fs.statSync(file, { bigint: true }).mtimeNs;
     armed = true;
-    await wait(250);
+    // Polling can be delayed on a busy runner. Start B's span only after the
+    // hook has actually observed B, beyond its one-millisecond clock boundary.
+    const deadline = Date.now() + 5000;
+    while (!observedB) {
+      if (Date.now() > deadline) throw new Error("hook did not observe call-b");
+      await wait(10);
+    }
+    await wait(5);
     const duringB = ns();
     await wait(250);
     const spans = [span("a", startA + 1000n), span("b", duringB)];
@@ -1072,4 +1086,30 @@ test("traceAI's own route on the collector is marked; its other routes are not",
   );
   assert.equal(other.headers["x-api-key"], "customer-key");
   assert.equal(other.body.toString(), body);
+});
+
+test("reads only line 1 (call_execution_id) when FI_SIMULATION_CALL_FILE has a second attempt line", async (t) => {
+  const collector = await stub();
+  t.after(() => collector.server.close());
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "alk-call-"));
+  const callFile = path.join(dir, "simulation_call_execution_id");
+  fs.writeFileSync(callFile, "call-two-line\n3\n");
+  const start = fs.statSync(callFile, { bigint: true }).mtimeNs + 1000n;
+  const body = JSON.stringify(otlp([span("llm", start, [{ key: "fi.span.kind", value: { stringValue: "LLM" } }])]));
+  const script = `
+    const headers = { "content-type": "application/json" };
+    await fetch("http://127.0.0.1:${collector.port}/v1/traces", {
+      method: "POST",
+      headers,
+      body: ${JSON.stringify(body)},
+    });
+  `;
+  const result = await run(script, envFor(collector, callFile));
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(collector.seen.length, 1);
+  const exported = JSON.parse(collector.seen[0].body.toString());
+  assert.equal(
+    attributes(exported.resourceSpans[0].scopeSpans[0].spans[0].attributes)["fi.simulator.call_execution_id"],
+    "call-two-line",
+  );
 });

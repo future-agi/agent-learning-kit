@@ -1,0 +1,44 @@
+{
+  "agent": "generic-postgres-agent",
+  "one_liner": "Look up accounts.",
+  "modality": "chat",
+  "conversational": true,
+  "tools": [
+    {
+      "name": "lookup_account",
+      "args": [
+        "id"
+      ],
+      "arg_types": {
+        "id": "str"
+      },
+      "arg_values": {},
+      "description": "Look up an account."
+    }
+  ],
+  "data_schema": {},
+  "base_environment": {},
+  "dependencies": [],
+  "implementation": "present",
+  "tool_entrypoints": [],
+  "data_store": {
+    "kind": "postgres"
+  },
+  "runtime": {
+    "language": "python",
+    "compose_file": "compose.yml",
+    "dockerfile": "Dockerfile",
+    "command": [],
+    "interface": {
+      "kind": "http",
+      "protocol": "openai_chat",
+      "port": 8080,
+      "path": "/v1/chat/completions",
+      "health_path": "/health",
+      "include_tools": false
+    }
+  },
+  "real_use_cases": [
+    "Look up accounts."
+  ]
+}

@@ -259,12 +259,16 @@ def test_chat_investigation_cannot_exceed_already_consumed_environment_budget():
     assert controller.decide(CandidateObservation(candidate_hash="second", phase=RepairPhase.ENVIRONMENT, diagnostics=(diagnostic,))).action is RepairAction.REJECT
 
 
-@pytest.mark.parametrize("code", ["external_service_unavailable", "chat_ingress_timeout"])
+@pytest.mark.parametrize(
+    "code", ["external_service_unavailable", "chat_ingress_timeout", "simulator_failed"]
+)
 def test_ingress_failure_retry_budget_is_stable_and_does_not_reauthor(code):
     controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=2))
     actions = [controller.decide(_observation("same-candidate", code)).action for _ in range(4)]
     assert actions == [RepairAction.RETRY_INFRASTRUCTURE, RepairAction.RETRY_INFRASTRUCTURE,
                        RepairAction.REJECT, RepairAction.REJECT]
+    assert controller.history.environment_patches_used == 0
+    assert controller.history.runtime_patches_used == 0
     assert controller.decide(_observation("changed-candidate", code)).action is RepairAction.RETRY_INFRASTRUCTURE
 
 
@@ -402,3 +406,307 @@ def test_an_unreadable_generated_world_ir_ends_the_candidate(
     )
     assert decision.action is RepairAction.REJECT
     assert diagnostics[0].repair_strategy is None
+
+
+def test_infrastructure_stagnation_caps_identical_failure_across_patched_candidates() -> None:
+    """Patches that change candidate_hash without changing the infrastructure failure must stop
+    after infrastructure_stagnation_patches instead of burning all 8 runtime patches."""
+    controller = RepairController(
+        RepairBudgets(
+            runtime_patches=8,
+            infrastructure_retries_per_candidate=1,
+            infrastructure_stagnation_patches=2,
+        )
+    )
+    diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="runtime",
+        code="process_dependency_timeout",
+        message="agent readiness probe did not pass within 180.0s",
+    )
+
+    def _exhaust_and_decide(cand: str, d: HarnessDiagnostic):
+        first = controller.decide(
+            CandidateObservation(candidate_hash=cand, phase=RepairPhase.RUNTIME, diagnostics=(d,))
+        )
+        assert first.action is RepairAction.RETRY_INFRASTRUCTURE
+        controller.record_result(
+            first.sequence, after_candidate_hash=cand, outcome=RepairOutcome.APPLIED
+        )
+        return controller.decide(
+            CandidateObservation(candidate_hash=cand, phase=RepairPhase.RUNTIME, diagnostics=(d,))
+        )
+
+    # Candidate 1 -> patch 1 allowed
+    d1 = _exhaust_and_decide("cand-1", diag)
+    assert d1.action is RepairAction.PATCH_ENVIRONMENT
+    controller.record_result(d1.sequence, after_candidate_hash="cand-2", outcome=RepairOutcome.APPLIED)
+
+    # Candidate 2 (same failure) -> patch 2 allowed
+    d2 = _exhaust_and_decide("cand-2", diag)
+    assert d2.action is RepairAction.PATCH_ENVIRONMENT
+    controller.record_result(d2.sequence, after_candidate_hash="cand-3", outcome=RepairOutcome.APPLIED)
+
+    # Candidate 3 (still same failure) -> REJECT due to stagnation, well before 8 runtime patches
+    d3 = _exhaust_and_decide("cand-3", diag)
+    assert d3.action is RepairAction.REJECT
+    assert "did not move the failure" in d3.reason
+    assert controller.history.runtime_patches_used == 2
+
+    # A *different* infrastructure failure fingerprint still gets its own fresh stagnation budget
+    other_diag = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="tools-api",
+        code="tool_endpoint_unreachable",
+        message="tools-api refused connection",
+    )
+    d4 = _exhaust_and_decide("cand-4", other_diag)
+    assert d4.action is RepairAction.PATCH_ENVIRONMENT
+
+
+def _setup_deadline_harness(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import authoring_runtime_validation as arv
+
+    source = tmp_path / "src"
+    source.mkdir()
+    authoring = tmp_path / "auth"
+    (authoring / "generic-harness").mkdir(parents=True)
+    (authoring / "contract.json").write_text('{"modality": "chat"}\n', encoding="utf-8")
+
+    now = [1000.0]
+    mono = [100.0]
+    monkeypatch.setattr(arv, "_wall_clock", lambda: now[0])
+    monkeypatch.setattr(arv, "_held_clock", lambda: mono[0])
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    return arv, job, source, authoring, now, mono
+
+
+def test_validate_and_repair_stops_at_deadline_before_next_repair_round(
+    tmp_path, monkeypatch
+) -> None:
+    """When remaining time before deadline_at fits DEADLINE_MARGIN_SECONDS alone but not
+    attempt_seconds + DEADLINE_MARGIN_SECONDS + retry backoff, _validate_and_repair must
+    stop cleanly, record RepairOutcome.FAILED, and skip sleeper/repair."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0, "sleep": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        # Validation takes 90s; leaves DEADLINE_MARGIN_SECONDS + 50s remaining (exceeds
+        # margin + ~1s retry backoff, so only reserving attempt_seconds triggers the stop).
+        now[0] = 1090.0
+        mono[0] = 190.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="timed out",
+        )
+        raise arv.RuntimeValidationError("runtime", "timed out", diagnostics=(diag,))
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    async def fake_sleeper(seconds):
+        calls["sleep"] += 1
+
+    with pytest.raises(arv.RuntimeValidationError, match="timed out"):
+        asyncio.run(
+            arv.validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=fake_validate,
+                repair=fake_repair,
+                sleeper=fake_sleeper,
+                deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
+            )
+        )
+    assert calls == {"validate": 1, "repair": 0, "sleep": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "retry_infrastructure"
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"
+
+
+def test_validate_and_repair_continues_when_deadline_has_headroom(
+    tmp_path, monkeypatch
+) -> None:
+    """Negative control: when remaining time comfortably exceeds attempt_seconds +
+    DEADLINE_MARGIN_SECONDS + retry backoff, the loop retries and certifies on recovery."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0, "sleep": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] += 90.0
+        mono[0] += 90.0
+        if calls["validate"] == 1:
+            diag = HarnessDiagnostic.create(
+                stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                component="runtime",
+                code="process_dependency_timeout",
+                message="timed out once",
+            )
+            raise arv.RuntimeValidationError("runtime", "timed out once", diagnostics=(diag,))
+        return 1
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    async def fake_sleeper(seconds):
+        calls["sleep"] += 1
+
+    asyncio.run(
+        arv.validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=fake_validate,
+            repair=fake_repair,
+            sleeper=fake_sleeper,
+            deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 200.0,
+        )
+    )
+    assert calls == {"validate": 2, "repair": 0, "sleep": 1}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert [d["action"] for d in history["decisions"]] == ["retry_infrastructure", "certify"]
+    assert history["results"][0]["outcome"] == "applied"
+
+
+def test_validate_and_repair_stops_at_deadline_on_patch_environment_decision(
+    tmp_path, monkeypatch
+) -> None:
+    """Deadline headroom check must also stop before a PATCH_ENVIRONMENT repair round (needed == 0)."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] = 1090.0
+        mono[0] = 190.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="timed out",
+        )
+        raise arv.RuntimeValidationError("runtime", "timed out", diagnostics=(diag,))
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=0))
+    with pytest.raises(arv.RuntimeValidationError, match="timed out"):
+        asyncio.run(
+            arv.validate_and_repair(
+                job,
+                source,
+                authoring,
+                validate=fake_validate,
+                repair=fake_repair,
+                controller=controller,
+                deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
+            )
+        )
+    assert calls == {"validate": 1, "repair": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "patch_environment"
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"
+
+
+def test_validate_and_repair_seals_soft_cua_error_when_deadline_exhausted(
+    tmp_path, monkeypatch
+) -> None:
+    """When deadline headroom runs out on a soft-only CUA error, _validate_and_repair
+    must seal the eval-only outcome instead of raising."""
+    import asyncio
+    import json
+
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    arv, job, source, authoring, now, mono = _setup_deadline_harness(tmp_path, monkeypatch)
+    calls = {"validate": 0, "repair": 0}
+
+    async def fake_validate(job, src, auth):
+        calls["validate"] += 1
+        now[0] = 1090.0
+        mono[0] = 190.0
+        diag = HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component="runtime",
+            code="process_dependency_timeout",
+            message="soft cua failure",
+        )
+        raise arv.RuntimeValidationError(
+            "runtime",
+            "soft cua failure",
+            diagnostics=(diag,),
+            severity="soft",
+            soft_problems=(
+                arv.RepairProblem(
+                    code="cua_certification_failed:reference_rollout",
+                    detail="reference rollout missed soft gate",
+                    severity="soft",
+                ),
+            ),
+        )
+
+    async def fake_repair(phase, guidance):
+        calls["repair"] += 1
+        return 0
+
+    controller = RepairController(RepairBudgets(infrastructure_retries_per_candidate=0))
+    outcome = asyncio.run(
+        arv.validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=fake_validate,
+            repair=fake_repair,
+            controller=controller,
+            deadline_at=1090.0 + DEADLINE_MARGIN_SECONDS + 50.0,
+        )
+    )
+    assert isinstance(outcome, arv.ValidationRepairOutcome)
+    assert calls == {"validate": 1, "repair": 0}
+    history = json.loads(
+        (authoring / "generic-harness" / "repair-history.json").read_text(encoding="utf-8")
+    )
+    assert len(history["decisions"]) == 1
+    assert history["decisions"][0]["action"] == "patch_environment"
+    assert len(history["results"]) == 1
+    assert history["results"][0]["outcome"] == "failed"
+    validation = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert validation["status"] == "passed"
+    assert validation["rl_eligible"] is False
+    assert validation["rl_blocked_reason"] == "cua_certification_failed"

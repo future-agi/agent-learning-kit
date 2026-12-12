@@ -408,11 +408,11 @@ def _set_openai_agents_chat_style(module: Any, reason: str = "") -> None:
     )
 
 
-class _ChatStyleLoader:
-    """Stands in for the SDK's own loader on its spec only, so a loader shared with other
+class _PostExecLoader:
+    """Stands in for a target module's own loader on its spec only, so a loader shared with other
     modules (a zipimporter) is never changed."""
 
-    def __init__(self, finder: "_OpenAIAgentsFinder", loader: Any) -> None:
+    def __init__(self, finder: "_LazyImportFinder", loader: Any) -> None:
         self._finder = finder
         self._loader = loader
 
@@ -421,11 +421,16 @@ class _ChatStyleLoader:
         return create(spec) if create is not None else None
 
     def exec_module(self, module: Any) -> None:
-        # The SDK's own errors reach the importer unchanged, and the hook stays armed.
+        # The target module's own errors reach the importer unchanged, and the hook stays armed.
         self._loader.exec_module(module)
-        if self._finder.armed and module.__name__ == "agents":
-            self._finder.armed = False
-            _set_openai_agents_chat_style(module)
+        callback = self._finder._consume(module.__name__)
+        if callback is not None:
+            try:
+                callback(module)
+            except Exception as exc:  # noqa: BLE001 - a hook error must not break customer imports
+                sys.stderr.write(
+                    f"alk: post-import hook for {module.__name__} failed: {type(exc).__name__}\n"
+                )
 
     def __getattr__(self, name: str) -> Any:
         # Only reached for a name the wrapper lacks. Its own fields are absent while copy or
@@ -436,23 +441,26 @@ class _ChatStyleLoader:
 
     @property  # type: ignore[misc]
     def __class__(self) -> type:
-        # isinstance(agents.__loader__, SourceFileLoader) holds as it does without the kit, so a
+        # isinstance(mod.__loader__, SourceFileLoader) holds as it does without the kit, so a
         # tool that picks its handling by the loader's class (pkg_resources) is unchanged.
         return type(self._loader)
 
 
-class _OpenAIAgentsFinder:
-    """First on ``sys.meta_path``; armed until the SDK has run once, so the setting is made
-    after the SDK's own import but the SDK is never imported by this hook. It is never removed
-    from the list, since removing it while the import system walks the list skips the next
-    finder."""
+class _LazyImportFinder:
+    """First on ``sys.meta_path``; armed per module name until that module has executed once,
+    so third-party libraries are patched on first import without eagerly importing them. Never
+    removed from ``sys.meta_path``, since removing a finder during iteration skips the next one."""
 
-    def __init__(self) -> None:
-        self.armed = True
+    def __init__(self, hooks: dict[str, tuple[Any, Any | None]]) -> None:
+        self._hooks: dict[str, tuple[Any, Any | None]] = dict(hooks)
         self._walking = threading.local()
 
+    def _consume(self, fullname: str) -> Any | None:
+        entry = self._hooks.pop(fullname, None)
+        return entry[0] if entry is not None else None
+
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != "agents" or not self.armed:
+        if fullname not in self._hooks:
             return None
         # A finder ahead of this one that walks the list again (or a second copy of the hook)
         # must not call back into this walk without end.
@@ -475,7 +483,6 @@ class _OpenAIAgentsFinder:
             try:
                 spec = find_spec(fullname, path, target)
             except Exception:  # noqa: BLE001 - the import system reaches the same finder next
-                # The SDK may then load without the hook: the build's switch keeps its export off.
                 return None
             if spec is not None:
                 break
@@ -483,21 +490,18 @@ class _OpenAIAgentsFinder:
             return None
         loader = getattr(spec, "loader", None)
         if getattr(loader, "exec_module", None) is None:
-            # Not ours to load (a namespace package or an old-style loader): the SDK imports as
-            # without the kit, and the log says it stays on its default style.
-            self.armed = False
-            _set_openai_agents_chat_style(
-                None, "its loader cannot be wrapped (its tracing stays off)"
-            )
+            # Not ours to load (a namespace package or an old-style loader): disarm and notify.
+            entry = self._hooks.pop(fullname, None)
+            if entry is not None and entry[1] is not None:
+                entry[1]("its loader cannot be wrapped (its tracing stays off)")
             return spec
-        spec.loader = _ChatStyleLoader(self, loader)
+        spec.loader = _PostExecLoader(self, loader)
         return spec
 
 
-def _install_openai_agents_chat_style() -> None:
-    # The gateway serves the Responses request style only for OpenAI's own models, so a routed
-    # model name needs the SDK on chat completions. The check proves the openai-agents
-    # distribution is installed, not that the ``agents`` that gets imported came from it.
+def _install_openai_agents_chat_style(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
     if os.environ.get("ALK_OPENAI_AGENTS_CHAT_COMPLETIONS") != "1":
         return
     import importlib.metadata
@@ -509,15 +513,54 @@ def _install_openai_agents_chat_style() -> None:
     if "agents" in sys.modules:
         _set_openai_agents_chat_style(sys.modules["agents"])
         return
-    sys.meta_path.insert(0, _OpenAIAgentsFinder())
-
-
-try:
-    _install_openai_agents_chat_style()
-except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
-    sys.stderr.write(
-        f"alk: could not prepare the OpenAI Agents SDK setting: {type(exc).__name__}\n"
+    hooks["agents"] = (
+        _set_openai_agents_chat_style,
+        lambda reason: _set_openai_agents_chat_style(None, reason),
     )
+
+
+def _install_langgraph_postgres_setup(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
+    if os.environ.get("ALK_LANGGRAPH_POSTGRES_SETUP") != "1":
+        return
+    import importlib.metadata
+
+    try:
+        importlib.metadata.distribution("langgraph-checkpoint-postgres")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    import langgraph_postgres_bootstrap as lg_mod  # type: ignore[import-not-found]
+
+    for mod_name, callback in (
+        ("langgraph.checkpoint.postgres", lg_mod.patch_sync),
+        ("langgraph.checkpoint.postgres.aio", lg_mod.patch_async),
+    ):
+        if mod_name in sys.modules:
+            callback(sys.modules[mod_name])
+        else:
+            hooks[mod_name] = (callback, None)
+
+
+def _install_lazy_import_hooks() -> None:
+    hooks: dict[str, tuple[Any, Any | None]] = {}
+    try:
+        _install_openai_agents_chat_style(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the OpenAI Agents SDK setting: {type(exc).__name__}\n"
+        )
+    try:
+        _install_langgraph_postgres_setup(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the LangGraph Postgres setup hook: {type(exc).__name__}\n"
+        )
+    if hooks:
+        sys.meta_path.insert(0, _LazyImportFinder(hooks))
+
+
+_install_lazy_import_hooks()
 _install()
 _install_worker_isolation()
 
@@ -571,6 +614,8 @@ def _install_declared_python_tools() -> None:
     )
 
     def matches_module(frame: Any, module: str) -> bool:
+        # The world's door applies the same file rule at start under route mode
+        # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
         loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
@@ -1086,6 +1131,14 @@ if os.environ.get("ALK_WORLD_DOOR_URL", "").strip():
     try:
         import in_process_door_bootstrap
 
-        in_process_door_bootstrap.install()
+        _world_door_installed = in_process_door_bootstrap.install()
     except Exception:  # noqa: BLE001 - the door must never cost the agent its tools
+        _world_door_installed = False
         sys.stderr.write("world door hook: failed\n")
+    if not _world_door_installed and os.environ.get("ALK_WORLD_DOOR_ROUTE") == "mcp":
+        # Under route mode the agent's own backend is not in the world: without the
+        # door its tools would run their own bodies against it, so the process
+        # stops before any of them can.
+        sys.stderr.write("world door hook: not installed, so no tool can be routed\n")
+        sys.stderr.flush()
+        os._exit(1)

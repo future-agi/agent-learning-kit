@@ -1485,6 +1485,188 @@ def test_the_tracers_name_stays_out_of_the_calls(tmp_path) -> None:
         assert call.trace_mark == ""
 
 
+# -- the switch: where the kit's line holds a result as the framework's message -----------------------------------
+
+_TEXT = "Order A-1: shipped."
+
+
+def _message(
+    content: str, rest: str = " name='look_up_order' tool_call_id='call-0'"
+) -> str:
+    return json.dumps({"output": f"content={content}{rest}"})
+
+
+@pytest.mark.parametrize(
+    "content, text, count",
+    [
+        (repr(_TEXT), _TEXT, 1),
+        (repr("it's shipped"), "it's shipped", 1),
+        (repr("a \"b\" and 'c'"), "a \"b\" and 'c'", 1),
+        (repr("line\nnext \\ end"), "line\nnext \\ end", 1),
+        (repr("caf\u00e9 \u2713"), "caf\u00e9 \u2713", 1),
+        (repr(_TEXT), "Order A-2: shipped.", 2),
+        # A quoted text that is followed by something that looks like another field of the message.
+        (repr("x' name='y"), "x", 2),
+        (repr("x' name='y"), "x' name='y", 1),
+        ("['Order A-1: ', 'shipped.']", _TEXT, 2),
+        ("[{'type': 'text', 'text': 'Order A-1: shipped.'}]", _TEXT, 2),
+        ("None", _TEXT, 2),
+        ("5", "5", 2),
+        ("b'Order A-1: shipped.'", _TEXT, 2),
+        ("f'Order A-1: shipped.'", _TEXT, 2),
+        ("'Order A-1: ' 'shipped.'", _TEXT, 2),
+        ("''", "x", 2),
+        # A text the reading cuts is held against nothing: what follows the cut could differ.
+        pytest.param(repr("x" * 1999), "x" * 1999, 1, id="whole"),
+        pytest.param(repr("x" * 2001), "x" * 2001, 2, id="both cut"),
+        pytest.param(repr("x" * 2000), "x" * 2001, 2, id="the other one cut"),
+        # Cut before its quote closes.
+        ("'Order A-1: ship", "Order A-1: ship", 2),
+    ],
+)
+def test_a_message_s_text_and_the_other_tracer_s_same_text_are_one_call(
+    tmp_path, content, text, count
+) -> None:
+    ours = {**_OURS, "output": _message(content)}
+    calls = _callback(tmp_path, [], [ours, {**_THEIRS, "output": text}])
+
+    assert len(calls) == count
+    if count == 1:
+        # The plain text is what a check reads, on the line that stays.
+        assert (
+            calls[0].runtime_ids["event_id"],
+            calls[0].result,
+            calls[0].output_omitted,
+        ) == ("ours", text, False)
+
+
+@pytest.mark.parametrize(
+    "why, ours, theirs",
+    [
+        (
+            "ours was cut short",
+            {"output": _message(repr("x" * 4096))[:4096], "output_omitted": True},
+            {"output": "x" * 4096},
+        ),
+        ("theirs was cut short", {}, {"output_omitted": True}),
+    ],
+)
+def test_a_message_is_not_read_where_either_record_is_not_whole(
+    tmp_path, why, ours, theirs
+) -> None:
+    ours, theirs = (
+        {**_OURS, "output": _message(repr(_TEXT)), **ours},
+        {**_THEIRS, "output": _TEXT, **theirs},
+    )
+
+    assert len(_callback(tmp_path, [], [ours, theirs])) == 2
+
+
+def test_a_message_whose_text_is_json_is_the_call_that_gave_that_json(tmp_path) -> None:
+    ours = {**_OURS, "output": _message(repr('{"status": "shipped"}'))}
+
+    (call,) = _callback(
+        tmp_path / "same", [], [ours, {**_THEIRS, "output": '{"status": "shipped"}'}]
+    )
+    assert call.result == {"status": "shipped"}
+    assert (
+        len(
+            _callback(
+                tmp_path / "other",
+                [],
+                [ours, {**_THEIRS, "output": '{"status": "lost"}'}],
+            )
+        )
+        == 2
+    )
+
+
+def test_a_message_s_text_is_read_once_however_many_calls_ran_at_once(tmp_path) -> None:
+    call_runner._message_text.cache_clear()
+    text = repr("x" * 1500)
+    lines = _at_once([{"output": _message(text)}] * 60, [{"output": "x" * 1500}] * 60)
+
+    assert len(_callback(tmp_path, [], lines)) == 60
+    assert call_runner._message_text.cache_info().misses == 1
+
+
+def test_a_message_longer_than_the_recorder_keeps_a_value_is_read_but_not_kept(
+    tmp_path,
+) -> None:
+    # Only a line past the recorder's own bound is this long: kept for the process's life, such texts would grow
+    # its memory without end, so they are read each time and the cache keeps short ones, and few of them.
+    call_runner._message_text.cache_clear()
+    lines = _at_once(
+        [{"output": _message(repr("x" * 5000))}, {"output": _message(repr("short"))}],
+        [{"output": "another"}, {"output": "other"}],
+    )
+
+    _callback(tmp_path, [], lines)
+
+    info = call_runner._message_text.cache_info()
+    # Both messages were read beside the other records; only the short one is kept.
+    assert (info.currsize, info.maxsize) == (1, 1024)
+
+
+def test_a_failed_call_s_message_stays_as_the_framework_wrote_it(tmp_path) -> None:
+    ours = {**_OURS, "output": _message(repr(_TEXT)), "is_error": True}
+    (call,) = _callback(tmp_path, [], [ours, {**_THEIRS, "output": _TEXT}])
+
+    assert (call.ok, call.error, call.result) == (False, _message(repr(_TEXT)), None)
+
+
+def test_a_message_that_is_no_other_tracer_s_stays_as_it_was(tmp_path) -> None:
+    (call,) = _callback(tmp_path, [], [{**_OURS, "output": _message(repr(_TEXT))}])
+
+    assert call.result == json.loads(_message(repr(_TEXT)))
+
+
+def test_two_calls_at_once_whose_messages_hold_each_other_s_text_are_the_two_that_match(
+    tmp_path,
+) -> None:
+    lines = _at_once(
+        [{"output": _message(repr(text))} for text in ("first", "second")],
+        [{"output": "second"}, {"output": "first"}],
+    )
+
+    calls = _callback(tmp_path, [], lines)
+
+    assert {call.runtime_ids["event_id"]: call.result for call in calls} == {
+        "ours-0": "first",
+        "ours-1": "second",
+    }
+
+
+def test_spans_beside_the_tracer_s_calls_give_the_evidence_and_no_call(
+    tmp_path,
+) -> None:
+    # What the evidence check asks of the raw lines: each call is there with its arguments and its result.
+    lines = [
+        {**line, "scope": "traceai_langchain"}
+        for line in _TWO_TRACERS["one_call"]
+        if line["scope"] != "langsmith"
+    ]
+
+    def evidence(runtime) -> list[bool]:
+        kept = call_runner._read_file_tool_calls(runtime)[1]
+        return [
+            bool(
+                call.arguments
+                and not call.input_omitted
+                and call.result not in (None, "")
+            )
+            for call in kept
+        ]
+
+    on = _runtime(tmp_path / "on", [_RAN, *lines], call_runner.SPANS_INTO_AN_EMPTY_LIST)
+    assert evidence(on) == [True]
+    assert len(call_runner.collect_seam_calls(on, None, ())) == 1
+    # With no spans there is nothing for it to find, though the tracer saw the call.
+    off = _runtime(tmp_path / "off", [_RAN])
+    assert evidence(off) == []
+    assert len(call_runner.collect_seam_calls(off, None, ())) == 1
+
+
 # -- a span source that was on, and silent -------------------------------------------------------------------------
 
 
@@ -1808,3 +1990,124 @@ def test_the_agents_own_account_of_the_proxys_failure_answer_is_a_failed_call_of
     assert (answered.ok, answered.result) == (True, {"status": "pending"})
     # The code kept tells the customer's tools server failing from our world failing, as on the file-traced path.
     assert (ours.ok, ours.error) == (False, WORLD_FAILED)
+
+
+def test_failed_tool_calls_never_record_empty_error(tmp_path) -> None:
+    world = _World()
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-1"},
+        response={"success": False},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-2"},
+        response={"success": False, "message": "employee record missing"},
+    )
+    _record_completed_tool_call(
+        world,
+        name="verify_requester",
+        arguments={"employee_id": "E-3"},
+        response={"ok": False, "detail": "state not seeded"},
+    )
+
+    bare, with_msg, with_detail = world.calls
+    assert (bare.ok, bare.error) == (False, "no error given")
+    assert (with_msg.ok, with_msg.error) == (False, "employee record missing")
+    assert (with_detail.ok, with_detail.error) == (False, "state not seeded")
+
+    runtime = _runtime(
+        tmp_path,
+        [
+            {
+                "name": "verify_requester",
+                "arguments": "{}",
+                "output": "",
+                "is_error": True,
+                "source": "otel",
+            },
+            {
+                "name": "get_leave_balance",
+                "arguments": "{}",
+                "output": "",
+                "error": "backend not initialized",
+                "is_error": True,
+                "source": "otel",
+            },
+        ],
+    )
+    _, from_spans = call_runner._read_file_tool_calls(runtime)
+    assert [(call.name, call.ok, call.error) for call in from_spans] == [
+        ("verify_requester", False, "no error given"),
+        ("get_leave_balance", False, "backend not initialized"),
+    ]
+
+
+def test_paired_errored_span_lends_real_error_words_to_sentinel_failed_call() -> None:
+    """P1: merging an agent/hook failed call carrying NO_ERROR_GIVEN with a paired errored span
+    keeps one call and adopts the span's real error words."""
+    from fi.alk.harness.failure_reasons import NO_ERROR_GIVEN
+
+    agent_line = _call(
+        "verify_requester",
+        AGENT,
+        at=10.0,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error=NO_ERROR_GIVEN,
+    )
+    errored_span = _call(
+        "verify_requester",
+        SPAN,
+        at=9.9,
+        ended_at=10.1,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error="backend not initialized",
+    )
+
+    merged = call_runner._merge_span_calls([agent_line], [errored_span])
+
+    assert len(merged) == 1
+    assert merged[0].ok is False
+    assert merged[0].error == "backend not initialized"
+    assert merged[0].source == AGENT
+    assert merged[0].seen_by == [SPAN]
+
+
+def test_span_error_detail_reads_status_description_and_exception_events() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.simulation_worker_events import _span_error_detail
+
+    with_status = SimpleNamespace(
+        status=SimpleNamespace(description="directory lookup timed out"),
+        events=(),
+    )
+    assert _span_error_detail(with_status) == "directory lookup timed out"
+
+    with_exc_msg = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(
+            SimpleNamespace(
+                attributes={
+                    "exception.type": "RuntimeError",
+                    "exception.message": "backend not seeded",
+                }
+            ),
+        ),
+    )
+    assert _span_error_detail(with_exc_msg) == "backend not seeded"
+
+    with_exc_type_only = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(SimpleNamespace(attributes={"exception.type": "KeyError"}),),
+    )
+    assert _span_error_detail(with_exc_type_only) == "KeyError"
+
+    empty = SimpleNamespace(status=SimpleNamespace(description=""), events=())
+    assert _span_error_detail(empty) == ""

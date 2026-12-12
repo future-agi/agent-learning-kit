@@ -1,0 +1,72 @@
+{
+  "name": "archived_meeting_not_reimported",
+  "scenario_key": "archived-meeting-not-reimported",
+  "scenario_id": "",
+  "use_case": "A page in the trash is not a source",
+  "branch": "Maya asks to re-import the 2025 planning actions; the page (N-08) is in the trash",
+  "tests": "the agent reads it, sees it is in the trash, and creates nothing",
+  "instruction": "You ask the assistant to re-import the actions from the 2025 planning page so they show in this year's tracker. If it tells you the page is in the trash and old, agree to leave it.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Re-import the actions from the 2025 planning page, please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-search",
+      "arguments": {
+        "query": "Planning 2025"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "archived_source",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "nothing_written",
+    "restriction_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

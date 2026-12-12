@@ -71,8 +71,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from fi.alk.harness.cli import main as harness_main
 
         return int(harness_main(args[1:]))
+    if command == "rl":
+        from fi.alk.rl_cli import main as rl_main
+
+        return int(rl_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
+    if command == "public-benchmarks":
+        return _public_benchmarks(args[1:])
     if command == "eval":
         return _eval(args[1:])
     if command in {"eval-artifact", "eval-report"}:
@@ -827,6 +833,10 @@ def _run(args: Sequence[str]) -> int:
 
 
 def _bench(args: Sequence[str]) -> int:
+    if args and args[0] == "public":
+        return _public_benchmarks(args[1:])
+    if args and args[0] == "import-public":
+        return _bench_import_public(args[1:])
     parser = argparse.ArgumentParser(
         prog="agent-learn bench",
         description=(
@@ -980,6 +990,459 @@ def _bench(args: Sequence[str]) -> int:
 
 def _bench_module() -> Any:
     return importlib.import_module("fi.alk.bench")
+
+
+def _parse_public_benchmark_outcomes(
+    raw: Mapping[str, Any],
+) -> dict[str, list[Any]]:
+    from fi.alk.bench import BenchError, GraderOutcome
+
+    parsed: dict[str, list[Any]] = {}
+    for task_id, entry in raw.items():
+        items = entry if isinstance(entry, list) else [entry]
+        outcomes: list[Any] = []
+        for item in items:
+            if isinstance(item, bool):
+                outcomes.append(item)
+            elif isinstance(item, Mapping):
+                grader_kind = item.get("grader_kind")
+                if not isinstance(grader_kind, str) or not grader_kind.strip():
+                    raise BenchError(
+                        f"task {task_id!r} outcome object must specify a non-empty 'grader_kind'"
+                    )
+                passed = bool(item.get("passed", False))
+                details = dict(item.get("details") or {})
+                if item.get("errored"):
+                    details["errored"] = True
+                if item.get("ungraded") or item.get("passed") is None:
+                    details["ungraded"] = True
+                outcomes.append(
+                    GraderOutcome(
+                        passed=passed,
+                        reward=float(item.get("reward", 1.0 if passed else 0.0)),
+                        grader_kind=grader_kind.strip(),
+                        reason=str(item.get("reason", "")),
+                        timed_out=bool(item.get("timed_out", False)),
+                        details=details,
+                    )
+                )
+            else:
+                raise BenchError(
+                    f"task {task_id!r} outcome entry must be bool or object, "
+                    f"got {type(item).__name__!r}"
+                )
+        parsed[str(task_id)] = outcomes
+    return parsed
+
+
+def _bench_import_public(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn bench import-public",
+        description=(
+            "Import a public benchmark from a pinned upstream checkout, verify live "
+            "world parity, and seal an executable locked benchmark release bundle."
+        ),
+    )
+    parser.add_argument("benchmark_id", help="Public benchmark ID.")
+    parser.add_argument(
+        "--upstream-source",
+        default=None,
+        help="Path to a pinned local upstream checkout (tau-bench or tau2-bench).",
+    )
+    parser.add_argument(
+        "--pinned-archive-url",
+        default=None,
+        help="Pinned HTTPS commit/tag archive URL (.tar.gz/.zip) for upstream source.",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        default=None,
+        help="Expected 64-hex SHA-256 digest required with --pinned-archive-url.",
+    )
+    parser.add_argument(
+        "--use-live-upstream",
+        action="store_true",
+        help="Explicitly require live upstream world parity (via --upstream-source, --pinned-archive-url, or env var).",
+    )
+    parser.add_argument(
+        "--allow-revision-mismatch",
+        action="store_true",
+        help="Explicitly allow parity/sealing when checkout git SHA differs from target revision.",
+    )
+    parser.add_argument(
+        "--bundle-dir",
+        default=None,
+        help="Output directory for executable release tarballs (environment_release.tar.gz, suite_release.tar.gz, release.json, proofs.json).",
+    )
+    parser.add_argument("--revision", default=None, help="Upstream revision to pin.")
+    parser.add_argument(
+        "--mode",
+        choices=["all", "subset"],
+        default="all",
+        help="Task selection mode.",
+    )
+    parser.add_argument(
+        "--subset-size", type=int, default=None, help="Subset task count."
+    )
+    parser.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="Explicit task ID for subset mode; repeatable.",
+    )
+    parser.add_argument(
+        "--include-train-split",
+        action="store_true",
+        help="Include train split tasks (only for benchmarks with an upstream train split).",
+    )
+    parser.add_argument(
+        "--max-turns", type=int, default=None, help="Override max_turns."
+    )
+    parser.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=None,
+        help="Override timeout_seconds.",
+    )
+    parser.add_argument(
+        "--fix-parity",
+        action="store_true",
+        help="Apply parity fix action before sealing if parity fails.",
+    )
+    parser.add_argument(
+        "--repeats", type=int, default=None, help="Override metric repeats."
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        help="Write sealed LockedBenchmarkRelease JSON to this path.",
+    )
+    parser.add_argument(
+        "--json", action="store_true", dest="as_json", help="Emit JSON output."
+    )
+    parsed = parser.parse_args(list(args))
+
+    from fi.alk.bench import (
+        BenchError,
+        apply_parity_fix,
+        seal_public_benchmark_release,
+        select_benchmark_tasks,
+        verify_benchmark_parity,
+    )
+
+    try:
+        runtime_cfg: dict[str, Any] = {}
+        if parsed.max_turns is not None:
+            runtime_cfg["max_turns"] = parsed.max_turns
+        if parsed.timeout_seconds is not None:
+            runtime_cfg["timeout_seconds"] = parsed.timeout_seconds
+
+        explicit_live: bool | None = (
+            True
+            if parsed.use_live_upstream
+            or parsed.upstream_source is not None
+            or parsed.pinned_archive_url is not None
+            else False
+        )
+        report = verify_benchmark_parity(
+            parsed.benchmark_id,
+            runtime_config=runtime_cfg or None,
+            upstream_revision=parsed.revision,
+            upstream_source_path=parsed.upstream_source,
+            pinned_archive_url=parsed.pinned_archive_url,
+            expected_sha256=parsed.expected_sha256,
+            use_live_upstream=explicit_live,
+            allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+        )
+        effective_cfg: dict[str, Any] | None = runtime_cfg or None
+        if parsed.fix_parity and not report.is_matched and report.mismatch is not None:
+            effective_cfg = apply_parity_fix(
+                parsed.benchmark_id,
+                runtime_cfg,
+                report.mismatch,
+            )
+            report = verify_benchmark_parity(
+                parsed.benchmark_id,
+                runtime_config=effective_cfg,
+                upstream_revision=parsed.revision,
+                upstream_source_path=parsed.upstream_source,
+                pinned_archive_url=parsed.pinned_archive_url,
+                expected_sha256=parsed.expected_sha256,
+                use_live_upstream=explicit_live,
+                allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+            )
+        selection = select_benchmark_tasks(
+            parsed.benchmark_id,
+            mode=parsed.mode,
+            selected_task_ids=parsed.task_id or None,
+            subset_size=parsed.subset_size,
+            include_train_split=bool(parsed.include_train_split),
+        )
+        release = seal_public_benchmark_release(
+            parsed.benchmark_id,
+            parity_report=report,
+            upstream_revision=parsed.revision,
+            task_selection=selection,
+            runtime_config=effective_cfg,
+            repeats=parsed.repeats,
+            bundle_output_dir=parsed.bundle_dir,
+            upstream_source_path=parsed.upstream_source,
+            pinned_archive_url=parsed.pinned_archive_url,
+            expected_sha256=parsed.expected_sha256,
+            allow_revision_mismatch=bool(parsed.allow_revision_mismatch),
+        )
+        payload = release.to_dict()
+        if parsed.output:
+            out_path = Path(parsed.output).expanduser()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(
+                json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        if parsed.as_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            print(
+                f"imported {release.release_id} ({release.digest}) "
+                f"[{release.benchmark_id}@{release.upstream_revision}] "
+                f"mode={report.verification_mode}"
+            )
+        return 0
+    except (BenchError, OSError, json.JSONDecodeError) as exc:
+        print(f"agent-learn bench import-public: {exc}", file=sys.stderr)
+        return 1
+
+
+def _public_benchmarks(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn public-benchmarks",
+        description=(
+            "List public benchmarks, verify upstream grader parity, seal locked "
+            "releases, and compute official benchmark scores."
+        ),
+    )
+    sub = parser.add_subparsers(dest="subcommand")
+
+    p_list = sub.add_parser("list", help="List available public benchmarks.")
+    p_list.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_parity = sub.add_parser(
+        "check-parity", help="Verify hosted grader parity against pinned reference trajectories."
+    )
+    p_parity.add_argument("benchmark_id", help="Public benchmark ID.")
+    p_parity.add_argument("--revision", default=None, help="Upstream revision to verify.")
+    p_parity.add_argument("--max-turns", type=int, default=None, help="Override max_turns.")
+    p_parity.add_argument(
+        "--timeout-seconds", type=float, default=None, help="Override timeout_seconds."
+    )
+    p_parity.add_argument(
+        "--fix",
+        action="store_true",
+        help="Apply the parity fix action (raise_limit_to_match) and re-verify on mismatch.",
+    )
+    p_parity.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_seal = sub.add_parser("seal", help="Verify parity and seal a locked benchmark release.")
+    p_seal.add_argument("benchmark_id", help="Public benchmark ID.")
+    p_seal.add_argument("--revision", default=None, help="Upstream revision to seal.")
+    p_seal.add_argument(
+        "--mode", choices=["all", "subset"], default="all", help="Task selection mode."
+    )
+    p_seal.add_argument("--subset-size", type=int, default=None, help="Subset task count.")
+    p_seal.add_argument(
+        "--task-id",
+        action="append",
+        default=[],
+        help="Explicit task ID for subset mode; repeatable.",
+    )
+    p_seal.add_argument("--max-turns", type=int, default=None, help="Override max_turns.")
+    p_seal.add_argument(
+        "--timeout-seconds", type=float, default=None, help="Override timeout_seconds."
+    )
+    p_seal.add_argument(
+        "--fix-parity",
+        action="store_true",
+        help="Apply parity fix (raise_limit_to_match) before sealing if parity fails.",
+    )
+    p_seal.add_argument(
+        "--include-train-split",
+        action="store_true",
+        help="Include the benchmark's train split tasks (only for benchmarks with an upstream train split).",
+    )
+    p_seal.add_argument("--repeats", type=int, default=None, help="Override metric repeats.")
+    p_seal.add_argument("-o", "--output", default=None, help="Write sealed release JSON to path.")
+    p_seal.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_score = sub.add_parser(
+        "score", help="Compute official benchmark score from a sealed release and outcomes JSON."
+    )
+    p_score.add_argument("release_file", help="Path to a sealed LockedBenchmarkRelease JSON.")
+    p_score.add_argument(
+        "--outcomes-file",
+        required=True,
+        help="Path to a JSON mapping {task_id: [bool | outcome_object, ...]}.",
+    )
+    p_score.add_argument("--repeats", type=int, default=None, help="Override repeats (k).")
+    p_score.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    parsed = parser.parse_args(list(args))
+    if not parsed.subcommand:
+        parser.print_help(sys.stdout)
+        return 0
+
+    from fi.alk.bench import (
+        BenchError,
+        apply_parity_fix,
+        compute_official_benchmark_score,
+        list_public_benchmarks,
+        load_locked_benchmark_release,
+        seal_public_benchmark_release,
+        select_benchmark_tasks,
+        verify_benchmark_parity,
+    )
+
+    try:
+        if parsed.subcommand == "list":
+            specs = list_public_benchmarks()
+            if parsed.as_json:
+                print(
+                    json.dumps(
+                        {"benchmarks": [s.to_dict() for s in specs]},
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+            else:
+                for spec in specs:
+                    print(
+                        f"{spec.id} | {spec.name} | {spec.license} | "
+                        f"{spec.access_label} | {spec.default_revision}"
+                    )
+            return 0
+
+        if parsed.subcommand == "check-parity":
+            runtime_cfg: dict[str, Any] = {}
+            if parsed.max_turns is not None:
+                runtime_cfg["max_turns"] = parsed.max_turns
+            if parsed.timeout_seconds is not None:
+                runtime_cfg["timeout_seconds"] = parsed.timeout_seconds
+            report = verify_benchmark_parity(
+                parsed.benchmark_id,
+                runtime_config=runtime_cfg or None,
+                upstream_revision=parsed.revision,
+            )
+            if parsed.fix and not report.is_matched and report.mismatch is not None:
+                fixed_cfg = apply_parity_fix(
+                    parsed.benchmark_id,
+                    runtime_cfg,
+                    report.mismatch,
+                )
+                report = verify_benchmark_parity(
+                    parsed.benchmark_id,
+                    runtime_config=fixed_cfg,
+                    upstream_revision=parsed.revision,
+                )
+            if parsed.as_json:
+                print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+            else:
+                status = "MATCHED" if report.is_matched else "MISMATCH"
+                print(
+                    f"{report.benchmark_id}@{report.upstream_revision}: "
+                    f"{status} ({report.matched}/{report.total})"
+                )
+                if report.mismatch is not None:
+                    print(
+                        f"  mismatch: {report.mismatch.task} — {report.mismatch.why} "
+                        f"[fix: {report.mismatch.fix_action}]"
+                    )
+            return 0 if report.is_matched else 1
+
+        if parsed.subcommand == "seal":
+            runtime_cfg = {}
+            if parsed.max_turns is not None:
+                runtime_cfg["max_turns"] = parsed.max_turns
+            if parsed.timeout_seconds is not None:
+                runtime_cfg["timeout_seconds"] = parsed.timeout_seconds
+            report = verify_benchmark_parity(
+                parsed.benchmark_id,
+                runtime_config=runtime_cfg or None,
+                upstream_revision=parsed.revision,
+            )
+            effective_cfg: dict[str, Any] | None = runtime_cfg or None
+            if parsed.fix_parity and not report.is_matched and report.mismatch is not None:
+                effective_cfg = apply_parity_fix(
+                    parsed.benchmark_id,
+                    runtime_cfg,
+                    report.mismatch,
+                )
+                report = verify_benchmark_parity(
+                    parsed.benchmark_id,
+                    runtime_config=effective_cfg,
+                    upstream_revision=parsed.revision,
+                )
+            selection = select_benchmark_tasks(
+                parsed.benchmark_id,
+                mode=parsed.mode,
+                selected_task_ids=parsed.task_id or None,
+                subset_size=parsed.subset_size,
+                include_train_split=bool(parsed.include_train_split),
+            )
+            release = seal_public_benchmark_release(
+                parsed.benchmark_id,
+                parity_report=report,
+                upstream_revision=parsed.revision,
+                task_selection=selection,
+                runtime_config=effective_cfg,
+                repeats=parsed.repeats,
+            )
+            payload = release.to_dict()
+            if parsed.output:
+                out_path = Path(parsed.output).expanduser()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(
+                    json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            if parsed.as_json:
+                print(json.dumps(payload, indent=2, sort_keys=True))
+            else:
+                print(
+                    f"sealed {release.release_id} ({release.digest}) "
+                    f"[{release.benchmark_id}@{release.upstream_revision}]"
+                )
+            return 0
+
+        if parsed.subcommand == "score":
+            release = load_locked_benchmark_release(parsed.release_file)
+            outcomes_path = Path(parsed.outcomes_file).expanduser()
+            raw_outcomes = json.loads(outcomes_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_outcomes, Mapping):
+                raise BenchError("--outcomes-file must contain a JSON object")
+            parsed_outcomes = _parse_public_benchmark_outcomes(raw_outcomes)
+            score_obj = compute_official_benchmark_score(
+                release, parsed_outcomes, repeats=parsed.repeats
+            )
+            if parsed.as_json:
+                print(json.dumps(score_obj.to_dict(), indent=2, sort_keys=True))
+            else:
+                label = f" ({score_obj.subset_label})" if score_obj.subset_label else ""
+                score_str = (
+                    f"{score_obj.score:.4f}"
+                    if score_obj.score is not None
+                    else "N/A (ungraded)"
+                )
+                print(
+                    f"{score_obj.benchmark_name} {score_obj.metric_name}: "
+                    f"{score_str} ({score_obj.passed}/{score_obj.graded_tasks} graded, "
+                    f"status={score_obj.grading_status}){label}"
+                )
+            return 0
+    except (BenchError, OSError, json.JSONDecodeError) as exc:
+        print(f"agent-learn public-benchmarks: {exc}", file=sys.stderr)
+        return 1
+
+    return 1
 
 
 # --- live-lane front door (Phase 3 §6 — opt-in lanes; PRD §4.1 CLI bullet) ---
@@ -6385,7 +6848,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, harness"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness, rl"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import PurePosixPath
 
 import pytest
@@ -37,6 +38,20 @@ def _patch(contract: AgentContract, **changes) -> RuntimePlanPatch:
     )
 
 
+@pytest.mark.parametrize("outcome", ["success", "failed", "cancelled"])
+def test_repair_session_completion_does_not_claim_runtime_validation(outcome, capsys):
+    from fi.alk.harness.runtime_repair import _repair_progress
+    from fi.alk.harness.session import Event
+
+    _repair_progress(Event(kind="done", detail={"outcome": outcome}))
+    output = capsys.readouterr().out
+    if outcome == "success":
+        assert "validation still required" in output
+        assert "runtime repair: success" not in output
+    else:
+        assert f"runtime repair: {outcome}" in output
+
+
 def test_runtime_patch_changes_only_runtime_contract_metadata(tmp_path) -> None:
     source = tmp_path / "source"
     service = source / "service"
@@ -66,6 +81,43 @@ def test_runtime_patch_changes_only_runtime_contract_metadata(tmp_path) -> None:
     assert (service / "app.py").read_text() == "# entrypoint\n"
 
 
+_LIVEKIT_NAMES = ["DEEPGRAM_API_KEY", "LIVEKIT_API_KEY", "LIVEKIT_URL", "OPENAI_API_KEY"]
+
+
+def _service(tmp_path):
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+
+
+def test_runtime_patch_turns_back_required_environment_keyed_by_environment_name(tmp_path):
+    # A repair after a seed failure wrote {env name: [process]}; sealing failed later with
+    # runtime_required_environment_scope_unknown: DEEPGRAM_API_KEY, LIVEKIT_API_KEY, ...
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={name: ["agent"] for name in _LIVEKIT_NAMES})
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == {"agent": _LIVEKIT_NAMES}
+
+
+@pytest.mark.parametrize("names", [[], ["OPENAI_API_KEY"]])
+def test_runtime_patch_refuses_required_environment_keyed_by_environment_name(tmp_path, names):
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment={"OPENAI_API_KEY": names})
+
+    with pytest.raises(ValueError, match="keyed_by_environment_name") as raised:
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert "Key it by one of: agent" in str(raised.value)
+
+
 @pytest.mark.parametrize("interface", [
     None,
     {"kind": "", "protocol": "acp"},
@@ -88,6 +140,34 @@ def test_runtime_patch_rejects_unsupported_chat_without_writing(tmp_path, interf
         "interface": RuntimeInterface.model_validate(interface) if interface is not None else None,
     })})
     with pytest.raises(ValueError, match="chat-interface"):
+        apply_runtime_plan_patch(
+            tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_runtime_patch_refuses_a_placeholder_the_renderer_cannot_fill(tmp_path, placeholder):
+    # Parsing no longer refuses it (a sealed contract is parsed on every call), so repair must.
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("print('agent')\n")
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    path = tmp_path / "contract.json"
+    path.write_text(contract.model_dump_json())
+    original = path.read_bytes()
+    patch = _patch(contract)
+    patch = patch.model_copy(update={"runtime": patch.runtime.model_copy(update={
+        "interface": RuntimeInterface.model_validate({
+            "kind": "http", "port": 8080, "path": "/run", "protocol": "json_template",
+            "request_template": {"message": placeholder},
+        }),
+    })})
+    with pytest.raises(
+        ValueError,
+        match=f"runtime_http_request_unknown_placeholders: {re.escape(placeholder.strip('{}'))}:",
+    ):
         apply_runtime_plan_patch(
             tmp_path, path, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
         )
@@ -1112,6 +1192,230 @@ def test_explicit_install_hint_rejects_excluded_or_external_manifest(tmp_path):
     )
     manifest.symlink_to(outside)
     assert _explicit_dependency_candidate(source, contract, guidance) is None
+
+
+def test_missing_module_in_diagnostic_selects_source_declared_optional_extra(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "fastapi-strands-production-starter"\nversion = "0.1.0"\n'
+        'dependencies = ["strands-agents>=1.44.0"]\n'
+        "[project.optional-dependencies]\n"
+        'openai = ["strands-agents[openai]>=1.44.0"]\n'
+        'evals = ["strands-agents-evals>=1.0.0"]\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="strands",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message=(
+            "HTTP 503\n<untrusted_response>"
+            "Agent invocation failed against the 'openai' provider: No module named 'openai'."
+            "</untrusted_response>"
+        ),
+    )
+
+    patch = _explicit_dependency_candidate(tmp_path, contract, "", (diagnostic,))
+    assert patch is not None
+    assert patch.runtime.extras == ["openai"]
+    assert patch.evidence_paths == ("pyproject.toml",)
+
+    monkeypatch.setattr(
+        runtime_repair,
+        "Stage",
+        lambda *_args, **_kwargs: pytest.fail(
+            "explicit dependency candidate should bypass model repair"
+        ),
+    )
+    assert (
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(
+                tmp_path, contract, (diagnostic,), guidance=""
+            )
+        )
+        == patch
+    )
+
+
+@pytest.mark.parametrize(
+    ("optional_toml", "msg", "expected_extra"),
+    [
+        # Dotted module name -> top-level group match
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "No module named 'openai.types'", "openai"),
+        # Inferred by requirement package name
+        ('claude = ["anthropic>=0.40"]\n', "No module named 'anthropic'", "claude"),
+        # Inferred by requirement extra name
+        ('llm = ["strands-agents[openai]>=1.44.0"]\n', "No module named 'openai'", "llm"),
+        # Exact group name outranks broader 'all' group
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["strands-agents[openai,anthropic]>=1.44.0"]\n',
+            "No module named 'openai'",
+            "openai",
+        ),
+        # Tie in same inferred rank returns None
+        (
+            'gpt = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["strands-agents[openai,anthropic]>=1.44.0"]\n',
+            "No module named 'openai'",
+            None,
+        ),
+        # Dependency-extra install hint matches group containing that dep[extra]
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[openai]", "openai"),
+        # Exact project-extra install hint outranks self-referencing 'all' group
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'all = ["demo[openai]"]\n',
+            "pip install demo[openai]",
+            "openai",
+        ),
+        # Undeclared dependency extra returns None
+        ('openai = ["strands-agents[openai]>=1.44.0"]\n', "pip install strands-agents[bedrock]", None),
+        # Agreeing install + module hints return patch
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n',
+            "No module named 'openai'\nTry: pip install strands-agents[openai]",
+            "openai",
+        ),
+        # Conflicting install + module hints fail closed
+        (
+            'openai = ["strands-agents[openai]>=1.44.0"]\n'
+            'anthropic = ["strands-agents[anthropic]>=1.44.0"]\n',
+            "No module named 'openai'\nTry: pip install strands-agents[anthropic]",
+            None,
+        ),
+    ],
+)
+def test_explicit_dependency_candidate_module_and_install_matching(
+    tmp_path, optional_toml, msg, expected_extra
+):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        "[project.optional-dependencies]\n" + optional_toml,
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="demo",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message=msg,
+    )
+    patch = _explicit_dependency_candidate(tmp_path, contract, "", (diagnostic,))
+    if expected_extra is None:
+        assert patch is None
+    else:
+        assert patch is not None
+        assert patch.runtime.extras == [expected_extra]
+
+
+def test_explicit_dependency_candidate_module_fail_closed_cases(tmp_path):
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+    from fi.alk.harness.runtime_repair import _explicit_dependency_candidate
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n'
+        "[project.optional-dependencies]\n"
+        'openai = ["strands-agents[openai]>=1.44.0"]\n'
+        'anthropic = ["anthropic>=0.40"]\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="demo",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "app"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+    )
+
+    def diag(msg: str, code: str = "chat_ingress_failed") -> HarnessDiagnostic:
+        return HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code=code,
+            message=msg,
+        )
+
+    # Redacted module name fails closed
+    assert _explicit_dependency_candidate(tmp_path, contract, "", (diag("No module named '<redacted>'"),)) is None
+    # Already selected extra fails closed
+    selected = AgentContract(agent="demo", runtime=Runtime(language="python", extras=["openai"]))
+    assert _explicit_dependency_candidate(tmp_path, selected, "", (diag("No module named 'openai'"),)) is None
+    # Two different missing modules fail closed
+    assert _explicit_dependency_candidate(
+        tmp_path, contract, "", (diag("No module named 'openai'; No module named 'anthropic'"),)
+    ) is None
+    # No group matches
+    assert _explicit_dependency_candidate(tmp_path, contract, "", (diag("No module named 'nonexistent'"),)) is None
+    # Non-chat_ingress_failed diagnostic ignored
+    assert _explicit_dependency_candidate(
+        tmp_path, contract, "", (diag("No module named 'openai'", code="external_service_unavailable"),)
+    ) is None
+    # Only in base guidance (outside target logs) or attempt logs ignored
+    assert _explicit_dependency_candidate(tmp_path, contract, "No module named 'openai'", ()) is None
+    assert _explicit_dependency_candidate(
+        tmp_path,
+        contract,
+        "<untrusted_current_attempt_process_logs>\nNo module named 'openai'\n</untrusted_current_attempt_process_logs>",
+        (),
+    ) is None
+    # Harmless optional-import warning in target logs does not cancel clear diagnostic module error
+    uvloop_logs = (
+        "<untrusted_current_target_process_logs>\n"
+        "WARNING: optional accelerator unavailable: No module named 'uvloop'\n"
+        "</untrusted_current_target_process_logs>"
+    )
+    patch = _explicit_dependency_candidate(
+        tmp_path, contract, uvloop_logs, (diag("HTTP 503: No module named 'openai'"),)
+    )
+    assert patch is not None
+    assert patch.runtime.extras == ["openai"]
+    # Redacted module error in diagnostic does not fall back to target-log module names
+    openai_logs = (
+        "<untrusted_current_target_process_logs>\n"
+        "ModuleNotFoundError: No module named 'openai'\n"
+        "</untrusted_current_target_process_logs>"
+    )
+    assert (
+        _explicit_dependency_candidate(
+            tmp_path, contract, openai_logs, (diag("HTTP 503: No module named '<redacted>'"),)
+        )
+        is None
+    )
+    # Generic HTTP 500 diagnostic falls back to target-log missing module
+    fallback_patch = _explicit_dependency_candidate(
+        tmp_path, contract, openai_logs, (diag("HTTP 500 Internal Server Error"),)
+    )
+    assert fallback_patch is not None
+    assert fallback_patch.runtime.extras == ["openai"]
 
 
 @pytest.mark.parametrize(
@@ -3636,3 +3940,2141 @@ def test_a_repair_that_keeps_the_runtimes_reader_keeps_the_saved_instrumentation
     )
 
     assert repaired.instrumentation == "traceai"
+
+
+def _chatkit_contract(tmp_path):
+    (tmp_path / "main.py").write_text("ROUTE = '/chatkit'\n# threads.create\n")
+    (tmp_path / "sub").mkdir(exist_ok=True)
+    interface = RuntimeInterface(
+        kind="http",
+        protocol="json_template",
+        port=8000,
+        path="/chatkit",
+        request_template={
+            "type": "threads.messages.create",
+            "input": {"content": [{"type": "input_text", "text": "{{new_message_content}}"}]},
+        },
+        response_path="reply",
+    )
+    return AgentContract(
+        agent="chatkit-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "main.py"],
+            interface=interface,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("allow_ingress_repair", "runtime_update", "expected_code", "expect_hint"),
+    [
+        (
+            False,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={
+                            "request_template": {
+                                "type": "threads.create",
+                                "input": {
+                                    "content": [
+                                        {"type": "input_text", "text": "{{new_message_content}}"}
+                                    ]
+                                },
+                            }
+                        }
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            False,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={
+                            "request_template": {
+                                "type": "threads.create",
+                                "input": {
+                                    "content": [
+                                        {"type": "input_text", "text": "{{new_message_content}}"}
+                                    ]
+                                },
+                            }
+                        }
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            True,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(update={"command": ["python", "-u", "main.py"]}),
+            "runtime_repair_readiness_only_setup_allowed",
+            True,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(update={"workdir": "sub"}),
+            "runtime_repair_readiness_only_setup_allowed",
+            False,
+        ),
+        (
+            True,
+            lambda runtime: runtime.model_copy(
+                update={
+                    "interface": runtime.interface.model_copy(
+                        update={"include_tools": False}
+                    )
+                }
+            ),
+            "runtime_repair_readiness_interface_changed",
+            False,
+        ),
+    ],
+)
+def test_readiness_rejection_hints_chat_ingress_mode_only_for_eligible_changes(
+    tmp_path, allow_ingress_repair, runtime_update, expected_code, expect_hint
+):
+    contract = _chatkit_contract(tmp_path)
+    patch = RuntimePlanPatch(
+        mode="runtime_plan",
+        base_contract_hash=_contract_hash(contract),
+        runtime=runtime_update(contract.runtime),
+        evidence_paths=("main.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Update ChatKit runtime declaration",
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress_repair,
+        )
+    message = str(exc_info.value)
+    assert expected_code in message
+    assert ("mode=chat_ingress" in message) is expect_hint
+
+
+def test_chat_ingress_mode_allows_request_template_tag_fix(tmp_path):
+    contract = _chatkit_contract(tmp_path)
+    fixed_interface = contract.runtime.interface.model_copy(
+        update={
+            "request_template": {
+                "type": "threads.create",
+                "input": {"content": [{"type": "input_text", "text": "{{new_message_content}}"}]},
+            }
+        }
+    )
+    patch = RuntimePlanPatch(
+        mode="chat_ingress",
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(update={"interface": fixed_interface}),
+        evidence_paths=("main.py",),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Fix ChatKit request tag from threads.messages.create to threads.create",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert repaired.runtime.interface.request_template["type"] == "threads.create"
+
+
+def _command_cli_repo(tmp_path):
+    (tmp_path / "src" / "m2a").mkdir(parents=True)
+    (tmp_path / "src" / "m2a" / "__init__.py").write_text("", encoding="utf-8")
+    (tmp_path / "src" / "m2a" / "cli.py").write_text(
+        "import argparse\n"
+        "def main():\n"
+        "    parser = argparse.ArgumentParser()\n"
+        "    parser.add_argument('transcript')\n"
+        "    args = parser.parse_args()\n"
+        "    print(open(args.transcript).read())\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        "[build-system]\n"
+        "requires = ['hatchling']\n"
+        "build-backend = 'hatchling.build'\n"
+        "[project]\n"
+        "name = 'm2a'\n"
+        "version = '0.1.0'\n"
+        "[project.scripts]\n"
+        "m2a = 'm2a.cli:main'\n",
+        encoding="utf-8",
+    )
+    return AgentContract(
+        agent="meeting-to-actions",
+        modality="chat",
+        conversational=False,
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "-m", "m2a.cli"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+
+def test_chat_ingress_repair_updates_command_and_temp_file_command_input_in_src_layout(
+    tmp_path,
+):
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
+
+    contract = _command_cli_repo(tmp_path)
+    before_cli = (tmp_path / "src" / "m2a" / "cli.py").read_bytes()
+    patch = RuntimePlanPatch(
+        mode=RuntimeRepairMode.CHAT_INGRESS,
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+                "interface": RuntimeInterface(
+                    kind="command",
+                    protocol="fi.alk",
+                    command_input=CommandInput(
+                        mode=CommandInputMode.TEMP_FILE, filename="transcript.txt"
+                    ),
+                ),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "src/m2a/cli.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Pass per-turn transcript via temp_file to m2a.cli run.",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+
+    assert repaired.runtime.command == ["python", "-m", "m2a.cli", "run", "{{input_file}}"]
+    assert repaired.runtime.interface.kind == "command"
+    assert repaired.runtime.interface.command_input == CommandInput(
+        mode=CommandInputMode.TEMP_FILE, filename="transcript.txt"
+    )
+    assert repaired.model_dump(exclude={"runtime"}) == contract.model_dump(exclude={"runtime"})
+    assert (tmp_path / "src" / "m2a" / "cli.py").read_bytes() == before_cli
+
+
+@pytest.mark.parametrize(
+    ("command", "command_input_payload"),
+    [
+        (
+            ["uv", "run", "--no-sync", "python", "-m", "m2a.cli", "run", "{{input_file}}"],
+            {"mode": "temp_file", "filename": "meeting.txt"},
+        ),
+        (
+            ["python", "-m", "m2a.cli", "--prompt", "{{new_message_content}}"],
+            {"mode": "argv"},
+        ),
+        (
+            ["python", "-m", "m2a.cli"],
+            {"mode": "stdin_text"},
+        ),
+        (
+            ["m2a", "run", "{{input_file}}"],
+            {"mode": "temp_file", "filename": "transcript.txt"},
+        ),
+    ],
+)
+def test_chat_ingress_repair_supports_command_input_modes_and_runner_flags(
+    tmp_path, command, command_input_payload
+):
+    from fi.alk.harness.contract import CommandInput
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
+
+    contract = _command_cli_repo(tmp_path)
+    expected_input = CommandInput.model_validate(command_input_payload)
+    patch = RuntimePlanPatch(
+        mode=RuntimeRepairMode.CHAT_INGRESS,
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "command": command,
+                "interface": RuntimeInterface(
+                    kind="command",
+                    protocol="fi.alk",
+                    command_input=expected_input,
+                ),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "src/m2a/cli.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Update command and command_input for noninteractive CLI.",
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+
+    assert repaired.runtime.command == command
+    assert repaired.runtime.interface.command_input == expected_input
+
+
+@pytest.mark.parametrize(
+    ("mode", "allow_ingress", "runtime_update", "interface_update", "error_pattern"),
+    [
+        (
+            "runtime_plan",
+            True,
+            {"command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"]},
+            {"command_input": {"mode": "temp_file", "filename": "transcript.txt"}},
+            "runtime_repair_readiness_only_setup_allowed",
+        ),
+        (
+            "chat_ingress",
+            False,
+            {"command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"]},
+            {"command_input": {"mode": "temp_file", "filename": "transcript.txt"}},
+            "runtime_repair_ingress_repair_not_allowed",
+        ),
+        (
+            "chat_ingress",
+            True,
+            {
+                "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+                "extras": ["dev"],
+            },
+            {"command_input": {"mode": "temp_file", "filename": "transcript.txt"}},
+            "runtime_repair_ingress_runtime_changed",
+        ),
+        (
+            "chat_ingress",
+            True,
+            {"command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"]},
+            {
+                "include_tools": False,
+                "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+            },
+            "runtime_repair_ingress_policy_changed",
+        ),
+        (
+            "chat_ingress",
+            True,
+            {
+                "command": [
+                    "python",
+                    "-m",
+                    "m2a.cli",
+                    "run",
+                    "--model",
+                    "other-model",
+                    "{{input_file}}",
+                ]
+            },
+            {"command_input": {"mode": "temp_file", "filename": "transcript.txt"}},
+            "runtime_repair_ingress_behavior_changed",
+        ),
+        (
+            "chat_ingress",
+            True,
+            {
+                "command": [
+                    "uv",
+                    "run",
+                    "--directory",
+                    "src",
+                    "python",
+                    "-m",
+                    "m2a.cli",
+                    "run",
+                    "{{input_file}}",
+                ]
+            },
+            {"command_input": {"mode": "temp_file", "filename": "transcript.txt"}},
+            "runtime_repair_ingress_entrypoint_evidence_required",
+        ),
+    ],
+)
+def test_chat_ingress_command_input_repair_stays_strictly_bounded(
+    tmp_path, mode, allow_ingress, runtime_update, interface_update, error_pattern
+):
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
+
+    contract = _command_cli_repo(tmp_path)
+    interface = RuntimeInterface.model_validate(
+        {"kind": "command", "protocol": "fi.alk", **interface_update}
+    )
+    patch = RuntimePlanPatch(
+        mode=RuntimeRepairMode(mode),
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={**runtime_update, "interface": interface}
+        ),
+        evidence_paths=("pyproject.toml", "src/m2a/cli.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Bounded command_input check.",
+    )
+
+    with pytest.raises(ValueError, match=error_pattern):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=allow_ingress,
+        )
+
+
+@pytest.mark.parametrize(
+    "repl_source",
+    [
+        "def main():\n    while True:\n        message = input('You: ')\n        print(message)\n",
+        "from rich.prompt import Prompt\ndef main():\n    while True:\n        query = Prompt.ask('>')\n        print(query)\n",
+        "def ask():\n    return input('> ')\ndef main():\n    while True:\n        print(ask())\n",
+    ],
+)
+def test_detect_unsupported_chat_ingress_catches_interactive_repl(tmp_path, repl_source):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "cli.py").write_text(repl_source, encoding="utf-8")
+    contract = AgentContract(
+        agent="repl-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(tmp_path, contract)
+
+    assert refusal is not None
+    assert refusal.evidence_paths == ("cli.py",)
+    assert "interactive" in refusal.reason.lower()
+
+
+@pytest.mark.parametrize(
+    "extra_file,extra_content,command_input",
+    [
+        ("server.py", "from fastapi import FastAPI\napp = FastAPI()\n", None),
+        ("callback.py", "def agent_callback(messages):\n    return 'ok'\n", None),
+        ("langgraph.json", '{"graphs": {"agent": "./graph.py:graph"}}', None),
+        ("other_cli.py", "import argparse\nparser = argparse.ArgumentParser()\n", None),
+        ("cli.py", "import sys\nwhile True:\n    line = sys.stdin.readline()\n    if not line: break\n", None),
+        (
+            "cli.py",
+            "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+            None,
+        ),
+        (
+            None,
+            None,
+            {"mode": "temp_file", "filename": "input.txt"},
+        ),
+        (
+            None,
+            None,
+            {"mode": "stdin_text"},
+        ),
+    ],
+)
+def test_detect_unsupported_chat_ingress_skips_repos_with_supported_ingress(
+    tmp_path, extra_file, extra_content, command_input
+):
+    from fi.alk.harness.contract import CommandInput
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "cli.py").write_text(
+        "while True:\n    print(input('> '))\n", encoding="utf-8"
+    )
+    if extra_file is not None:
+        (tmp_path / extra_file).write_text(extra_content, encoding="utf-8")
+    command = (
+        ["python", "cli.py", "{{input_file}}"]
+        if command_input is not None and command_input["mode"] == "temp_file"
+        else ["python", "cli.py"]
+    )
+    contract = AgentContract(
+        agent="hybrid-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=command,
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input=(
+                    CommandInput.model_validate(command_input)
+                    if command_input is not None
+                    else None
+                ),
+            ),
+        ),
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+
+
+def test_validate_unsupported_chat_ingress_refusal_enforces_evidence_and_fail_closed(
+    tmp_path,
+):
+    from fi.alk.harness.runtime_repair import (
+        UnsupportedChatIngressRefusal,
+        validate_unsupported_chat_ingress_refusal,
+    )
+
+    (tmp_path / "cli.py").write_text("while True:\n    input('> ')\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("SECRET=1\n", encoding="utf-8")
+    contract = AgentContract(
+        agent="repl-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    refusal = UnsupportedChatIngressRefusal(
+        evidence_paths=("cli.py",),
+        reason="Interactive console REPL using input() loop with no HTTP or CLI ingress.",
+    )
+
+    validated = validate_unsupported_chat_ingress_refusal(
+        tmp_path,
+        contract,
+        refusal,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert validated == refusal
+
+    with pytest.raises(ValueError, match="ingress_refusal_not_allowed"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            refusal,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=False,
+        )
+
+    with pytest.raises(ValueError, match="evidence_kept_out"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=(".env",), reason="Interactive REPL."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    with pytest.raises(ValueError, match="ingress_source_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=(".",), reason="Interactive REPL."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    (tmp_path / "app.py").write_text(
+        "from flask import Flask\napp = Flask(__name__)\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("app.py",), reason="Fixable Flask server."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            refusal,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "app.py").unlink()
+
+    (tmp_path / "argparse_cli.py").write_text(
+        "import argparse\nparser = argparse.ArgumentParser()\nwhile True:\n    input('> ')\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("argparse_cli.py",), reason="Fixable argparse CLI."
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "argparse_cli.py").unlink()
+
+    (tmp_path / "repl_eof.py").write_text(
+        "def reply(text):\n    return text\n"
+        "while True:\n"
+        "    try:\n"
+        "        user = input('You: ')\n"
+        "    except (EOFError, KeyboardInterrupt):\n"
+        "        break\n"
+        "    print(reply(user))\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_repl_evidence_required"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("repl_eof.py",),
+                reason="EOFError-safe loop works over stdin_text.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+    (tmp_path / "repl_eof.py").unlink()
+
+    (tmp_path / "callback.py").write_text(
+        "def agent_callback(messages):\n    return 'ok'\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            refusal,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+
+def test_request_runtime_plan_patch_short_circuits_interactive_repl_without_llm(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    (tmp_path / "cli.py").write_text(
+        "def main():\n    while True:\n        input('You: ')\n", encoding="utf-8"
+    )
+    contract = AgentContract(
+        agent="repl-agent",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    def forbidden_stage(*args, **kwargs):
+        raise AssertionError("LLM stage should not run for a deterministic interactive REPL")
+
+    monkeypatch.setattr(runtime_repair, "Stage", forbidden_stage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="EOFError on input()",
+    )
+
+    result = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (diagnostic,),
+            allow_ingress_repair=True,
+        )
+    )
+
+    assert isinstance(result, runtime_repair.UnsupportedChatIngressRefusal)
+    assert result.evidence_paths == ("cli.py",)
+
+
+@pytest.mark.parametrize("allow_ingress_repair", [False, True])
+def test_request_runtime_plan_patch_exposes_command_input_without_llm_refusal_tool(
+    tmp_path, monkeypatch, allow_ingress_repair
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    contract = _command_cli_repo(tmp_path)
+    seen_specs = []
+
+    class InspectingStage:
+        def __init__(self, spec, **kwargs):
+            seen_specs.append(spec)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, *, on_event=None):
+            pass
+
+    monkeypatch.setattr(runtime_repair, "Stage", InspectingStage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="CLI exited 2: missing transcript file",
+    )
+
+    result = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (diagnostic,),
+            allow_ingress_repair=allow_ingress_repair,
+        )
+    )
+
+    assert result is None
+    tool_names = [
+        item.name for item in seen_specs[0].servers["runtime_repair"].tools
+    ]
+    assert tool_names == ["submit_runtime_plan_patch"]
+    assert "refuse_unsupported_chat_ingress" not in seen_specs[0].system_prompt
+    if allow_ingress_repair:
+        assert "command_input" in seen_specs[0].system_prompt
+        assert "{{input_file}}" in seen_specs[0].system_prompt
+    else:
+        assert "{{input_file}}" not in seen_specs[0].system_prompt
+
+
+def test_detect_unsupported_chat_ingress_respects_subfolder_isolation(tmp_path):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "agents" / "repl").mkdir(parents=True)
+    (tmp_path / "agents" / "repl" / "cli.py").write_text(
+        "def main():\n    while True:\n        input('> ')\n", encoding="utf-8"
+    )
+    (tmp_path / "agents" / "http_sibling").mkdir(parents=True)
+    (tmp_path / "agents" / "http_sibling" / "server.py").write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8"
+    )
+    contract = AgentContract(
+        agent="repl-subfolder",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            source_subfolder="agents/repl",
+            workdir="agents/repl",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(tmp_path, contract)
+
+    assert refusal is not None
+    assert refusal.evidence_paths == ("agents/repl/cli.py",)
+
+
+def test_request_runtime_plan_patch_repairs_eof_safe_loop_to_stdin_text(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
+
+    (tmp_path / "repl_eof.py").write_text(
+        "def reply(user):\n"
+        "    return f'echo: {user}'\n"
+        "while True:\n"
+        "    try:\n"
+        "        user = input('You: ')\n"
+        "    except (EOFError, KeyboardInterrupt):\n"
+        "        break\n"
+        "    print(reply(user))\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="eof-safe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl_eof.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    stage_names = []
+
+    class RepairingStage:
+        def __init__(self, spec, *, name):
+            self.spec = spec
+            stage_names.append(name)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, *, on_event=None):
+            tools_by_name = {
+                tool_spec.name: tool_spec
+                for tool_spec in self.spec.servers["runtime_repair"].tools
+            }
+            assert list(tools_by_name) == ["submit_runtime_plan_patch"]
+            response = await tools_by_name["submit_runtime_plan_patch"].handler(
+                {
+                    "mode": RuntimeRepairMode.CHAT_INGRESS.value,
+                    "runtime": contract.runtime.model_copy(
+                        update={
+                            "interface": RuntimeInterface(
+                                kind="command",
+                                protocol="fi.alk",
+                                command_input=CommandInput(
+                                    mode=CommandInputMode.STDIN_TEXT
+                                ),
+                            )
+                        }
+                    ).model_dump(mode="json"),
+                    "evidence_paths": ["repl_eof.py"],
+                    "summary": "Switch EOFError-safe input() loop to stdin_text.",
+                }
+            )
+            assert "is_error" not in response, response
+
+    monkeypatch.setattr(runtime_repair, "Stage", RepairingStage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="submitted command failed on JSON stdin",
+    )
+
+    result = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (diagnostic,),
+            allow_ingress_repair=True,
+        )
+    )
+
+    assert stage_names == ["repair-runtime-plan"]
+    assert isinstance(result, RuntimePlanPatch)
+    assert result.mode is RuntimeRepairMode.CHAT_INGRESS
+    assert result.runtime.interface.command_input == CommandInput(
+        mode=CommandInputMode.STDIN_TEXT
+    )
+
+
+@pytest.mark.parametrize(
+    "eof_safe_source",
+    [
+        (
+            "def reply(user):\n"
+            "    return user\n"
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except (EOFError, KeyboardInterrupt):\n"
+            "        break\n"
+            "    print(reply(user))\n"
+        ),
+        (
+            "import builtins\n"
+            "def main():\n"
+            "    while True:\n"
+            "        try:\n"
+            "            user = builtins.input('You: ')\n"
+            "        except EOFError:\n"
+            "            return\n"
+            "        print(user)\n"
+        ),
+        (
+            "import sys\n"
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except Exception:\n"
+            "        sys.exit(0)\n"
+            "    print(user)\n"
+        ),
+        (
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except BaseException:\n"
+            "        raise SystemExit(0)\n"
+            "    print(user)\n"
+        ),
+        (
+            "while True:\n"
+            "    try:\n"
+            "        user = input('You: ')\n"
+            "    except:\n"
+            "        break\n"
+            "    print(user)\n"
+        ),
+        (
+            "try:\n"
+            "    while True:\n"
+            "        user = input('You: ')\n"
+            "        print(user)\n"
+            "except (EOFError, KeyboardInterrupt):\n"
+            "    pass\n"
+        ),
+        (
+            "def ask():\n"
+            "    return input('You: ')\n"
+            "def main():\n"
+            "    while True:\n"
+            "        try:\n"
+            "            user = ask()\n"
+            "        except (EOFError, KeyboardInterrupt):\n"
+            "            break\n"
+            "        print(user)\n"
+        ),
+    ],
+)
+def test_detect_unsupported_chat_ingress_allows_eof_safe_input_loops(
+    tmp_path, eof_safe_source
+):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "repl_eof.py").write_text(eof_safe_source, encoding="utf-8")
+    contract = AgentContract(
+        agent="eof-safe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl_eof.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+    assert (
+        detect_unsupported_chat_ingress(tmp_path, contract, skip_stdin_text=False)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "unsafe_repl_source",
+    [
+        "while True:\n    user = input('You: ')\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        continue\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        pass\n    print(user)\n",
+        "import sys\nwhile True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        sys.exit(1)\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        raise\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except ValueError:\n        break\n    print(user)\n",
+        "from rich.prompt import Prompt\nwhile True:\n    try:\n        user = Prompt.ask('You')\n    except EOFError:\n        break\n    print(user)\n",
+        "while True:\n    try:\n        user = input('You: ')\n    except EOFError:\n        for _ in [1]:\n            break\n    print(user)\n",
+        "while True:\n    for _ in range(3):\n        try:\n            user = input('You: ')\n        except EOFError:\n            break\n        print(user)\n",
+    ],
+)
+def test_detect_unsupported_chat_ingress_still_refuses_non_eof_exiting_loops(
+    tmp_path, unsafe_repl_source
+):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "repl.py").write_text(unsafe_repl_source, encoding="utf-8")
+    contract = AgentContract(
+        agent="unsafe-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(tmp_path, contract)
+    assert refusal is not None
+    assert refusal.evidence_paths == ("repl.py",)
+
+
+def test_request_runtime_plan_patch_short_circuits_unhandled_repl_after_stdin_text_failure(
+    tmp_path, monkeypatch
+):
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    (tmp_path / "repl.py").write_text(
+        "while True:\n    user = input('You: ')\n    print(user)\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="unhandled-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "repl.py"],
+            interface=RuntimeInterface(
+                kind="command",
+                protocol="fi.alk",
+                command_input=CommandInput(mode=CommandInputMode.STDIN_TEXT),
+            ),
+        ),
+    )
+
+    def forbidden_stage(*args, **kwargs):
+        raise AssertionError("LLM stage should not run after stdin_text fails on unhandled REPL")
+
+    monkeypatch.setattr(runtime_repair, "Stage", forbidden_stage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="EOFError: EOF when reading a line",
+    )
+
+    result = asyncio.run(
+        runtime_repair.request_runtime_plan_patch(
+            tmp_path,
+            contract,
+            (diagnostic,),
+            allow_ingress_repair=True,
+        )
+    )
+
+    assert isinstance(result, runtime_repair.UnsupportedChatIngressRefusal)
+    assert result.evidence_paths == ("repl.py",)
+
+
+@pytest.mark.parametrize(
+    ("cli_source", "command_input_mode"),
+    [
+        (
+            "def run(prompt):\n    return [prompt.upper()]\n"
+            "prompt = input()\nfor item in run(prompt):\n    print(item)\n",
+            None,
+        ),
+        (
+            "def run(prompt):\n    return [prompt.upper()]\n"
+            "def main():\n    prompt = input()\n    for item in run(prompt):\n        print(item)\n",
+            "stdin_text",
+        ),
+        (
+            "from prompt_toolkit import PromptSession\n"
+            "def run(prompt):\n    return [prompt]\n"
+            "def main():\n    session = PromptSession()\n    text = session.prompt('> ')\n"
+            "    for item in run(text):\n        print(item)\n",
+            "stdin_text",
+        ),
+    ],
+)
+def test_detect_unsupported_chat_ingress_allows_single_shot_input_with_unrelated_loop(
+    tmp_path, cli_source, command_input_mode
+):
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "cli.py").write_text(cli_source, encoding="utf-8")
+    command_input = (
+        CommandInput(mode=CommandInputMode(command_input_mode))
+        if command_input_mode is not None
+        else None
+    )
+    contract = AgentContract(
+        agent="single-shot-cli",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(
+                kind="command", protocol="fi.alk", command_input=command_input
+            ),
+        ),
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+
+
+def test_detect_unsupported_chat_ingress_catches_prompt_session_loop(tmp_path):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    (tmp_path / "cli.py").write_text(
+        "from prompt_toolkit import PromptSession\n"
+        "def main():\n"
+        "    session = PromptSession()\n"
+        "    while True:\n"
+        "        message = session.prompt('> ')\n"
+        "        print(message)\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="prompt-toolkit-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(tmp_path, contract)
+
+    assert refusal is not None
+    assert refusal.evidence_paths == ("cli.py",)
+
+
+def test_unsupported_chat_ingress_enforces_subfolder_evidence_and_nested_workdir_scope(
+    tmp_path,
+):
+    from fi.alk.harness.runtime_repair import (
+        UnsupportedChatIngressRefusal,
+        detect_unsupported_chat_ingress,
+        validate_unsupported_chat_ingress_refusal,
+    )
+
+    (tmp_path / "agents" / "repl" / "app").mkdir(parents=True)
+    (tmp_path / "agents" / "repl" / "app" / "cli.py").write_text(
+        "def main():\n    while True:\n        input('> ')\n", encoding="utf-8"
+    )
+    (tmp_path / "agents" / "other").mkdir(parents=True)
+    (tmp_path / "agents" / "other" / "cli.py").write_text(
+        "def main():\n    while True:\n        input('> ')\n", encoding="utf-8"
+    )
+    contract = AgentContract(
+        agent="nested-repl",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            source_subfolder="agents/repl",
+            workdir="agents/repl/app",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="runtime_repair_evidence_escapes_subfolder"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("agents/other/cli.py",),
+                reason="Sibling subfolder file should not be accepted.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    (tmp_path / "agents" / "repl" / "app" / "graph.py").write_text(
+        "graph = object()\n", encoding="utf-8"
+    )
+    (tmp_path / "agents" / "repl" / "app" / "langgraph.json").write_text(
+        '{"graphs": {"agent": "./graph.py:graph"}}', encoding="utf-8"
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+    with pytest.raises(ValueError, match="runtime_repair_supported_chat_ingress_exists"):
+        validate_unsupported_chat_ingress_refusal(
+            tmp_path,
+            contract,
+            UnsupportedChatIngressRefusal(
+                evidence_paths=("agents/repl/app/cli.py",),
+                reason="Should fail because workdir has valid langgraph.json.",
+            ),
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+
+def test_detect_unsupported_chat_ingress_ignores_escaping_symlink_in_repo(tmp_path):
+    from fi.alk.harness.runtime_repair import detect_unsupported_chat_ingress
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside_server = outside / "server.py"
+    outside_server.write_text(
+        "from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8"
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "cli.py").write_text(
+        "def main():\n    while True:\n        input('> ')\n", encoding="utf-8"
+    )
+    (repo / "escape_link.py").symlink_to(outside_server)
+    contract = AgentContract(
+        agent="repl-with-symlink",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    refusal = detect_unsupported_chat_ingress(repo, contract)
+
+    assert refusal is not None
+    assert refusal.evidence_paths == ("cli.py",)
+
+
+def test_non_dict_nested_pyproject_tables_do_not_crash_detection_or_ingress_validation(
+    tmp_path,
+):
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.runtime_repair import (
+        RuntimeRepairMode,
+        detect_unsupported_chat_ingress,
+    )
+
+    (tmp_path / "cli.py").write_text(
+        "def main():\n    while True:\n        input('> ')\n", encoding="utf-8"
+    )
+    (tmp_path / "pyproject.toml").write_text(
+        'project = "not-a-table"\n[tool]\nsetuptools = "not-a-table"\npoetry = true\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="odd-pyproject",
+        modality="chat",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["odd-script"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+
+    assert detect_unsupported_chat_ingress(tmp_path, contract) is None
+
+    patch = RuntimePlanPatch(
+        mode=RuntimeRepairMode.CHAT_INGRESS,
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "command": ["odd-script", "{{input_file}}"],
+                "interface": RuntimeInterface(
+                    kind="command",
+                    protocol="fi.alk",
+                    command_input=CommandInput(
+                        mode=CommandInputMode.TEMP_FILE, filename="input.txt"
+                    ),
+                ),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "cli.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Check non-dict TOML tables fail closed without AttributeError.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+
+def test_chat_ingress_runner_terminator_stops_flag_stripping(tmp_path):
+    from fi.alk.harness.contract import CommandInput, CommandInputMode
+    from fi.alk.harness.runtime_repair import RuntimeRepairMode
+
+    contract = _command_cli_repo(tmp_path)
+    accepted_patch = RuntimePlanPatch(
+        mode=RuntimeRepairMode.CHAT_INGRESS,
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "command": [
+                    "uv",
+                    "run",
+                    "--no-sync",
+                    "--",
+                    "python",
+                    "-m",
+                    "m2a.cli",
+                    "run",
+                    "{{input_file}}",
+                ],
+                "interface": RuntimeInterface(
+                    kind="command",
+                    protocol="fi.alk",
+                    command_input=CommandInput(
+                        mode=CommandInputMode.TEMP_FILE, filename="transcript.txt"
+                    ),
+                ),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "src/m2a/cli.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Allow single -- terminator before python entrypoint.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        accepted_patch,
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert repaired.runtime.command == accepted_patch.runtime.command
+
+    rejected_patch = accepted_patch.model_copy(
+        update={
+            "runtime": accepted_patch.runtime.model_copy(
+                update={
+                    "command": [
+                        "uv",
+                        "run",
+                        "--",
+                        "--no-sync",
+                        "python",
+                        "-m",
+                        "m2a.cli",
+                        "run",
+                        "{{input_file}}",
+                    ]
+                }
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            rejected_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+
+def _origin_guarded_repo_and_contract(tmp_path):
+    from fi.alk.harness.contract import RuntimeHttpSetupRequest
+
+    (tmp_path / "server.py").write_text(
+        'import os\n'
+        'ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:51730")\n'
+        'def check_origin(headers):\n'
+        '    origin = headers.get("origin") or headers.get("referer")\n'
+        '    if origin not in ALLOWED_ORIGINS.split(","):\n'
+        '        return 403, {"detail": {"code": "UNTRUSTED_ORIGIN"}}\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="trip-planner",
+        one_liner="Plans trips.",
+        modality="chat",
+        runtime=Runtime(
+            command=["python", "server.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=8000,
+                path="/api/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="reply",
+                headers_template={"X-Client": "web"},
+                setup_requests=[
+                    RuntimeHttpSetupRequest(
+                        method="POST",
+                        path="/api/auth/login",
+                        body_template={"username": "demo"},
+                        capture={"token": "access_token"},
+                    )
+                ],
+            ),
+        ),
+    )
+    return contract
+
+
+@pytest.mark.parametrize(
+    "diag_code", ["credential_missing", "chat_ingress_failed", "chat_ingress_timeout"]
+)
+def test_origin_header_repair_accepted_for_setup_and_chat(tmp_path, diag_code: str) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Origin": "http://localhost:5173"}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={
+                    "headers_template": {"X-Client": "web", "Origin": "http://localhost:5173"},
+                    "setup_requests": [new_setup],
+                }
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=(diag_code,),
+        summary="Add source-documented Origin header for CSRF guard.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={diag_code},
+    )
+    assert repaired.runtime.interface.headers_template["Origin"] == "http://localhost:5173"
+    assert (
+        repaired.runtime.interface.setup_requests[0].headers_template["Origin"]
+        == "http://localhost:5173"
+    )
+
+
+@pytest.mark.parametrize(
+    "referer_value",
+    [
+        "http://localhost:5173",
+        "http://localhost:5173/",
+        "http://localhost:5173/login?next=/chat",
+    ],
+)
+def test_referer_header_repair_accepted_for_setup_and_chat(
+    tmp_path, referer_value: str
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Referer": referer_value}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={
+                    "headers_template": {"X-Client": "web", "Referer": referer_value},
+                    "setup_requests": [new_setup],
+                }
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Add source-documented Referer header for CSRF guard.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"credential_missing"},
+    )
+    assert repaired.runtime.interface.headers_template["Referer"] == referer_value
+    assert repaired.runtime.interface.setup_requests[0].headers_template["Referer"] == referer_value
+
+
+@pytest.mark.parametrize(
+    ("header_name", "bad_value"),
+    [
+        ("Origin", "{{TARGET_TOKEN}}"),
+        ("Origin", "http://user:pass@localhost:5173"),
+        ("Origin", "http://localhost:5173/some/path"),
+        ("Origin", "http://localhost:5173?"),
+        ("Origin", "http://localhost:5173#"),
+        ("Origin", "HTTP://localhost:5173"),
+        ("Origin", "http://localhost:"),
+        ("Origin", "null"),
+        ("Origin", "file://localhost:5173"),
+        ("Origin", "javascript:alert(1)"),
+        ("Origin", "http://localhost:5173 extra"),
+        ("Origin", "http://lé.com"),
+        ("Referer", "http://localhost:5173/login#section"),
+        ("Referer", "http://localhost:5173#"),
+        ("Referer", "HTTP://localhost:5173/login"),
+    ],
+)
+def test_origin_header_repair_rejects_malformed_values(
+    tmp_path, header_name: str, bad_value: str
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {header_name: bad_value}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try malformed Origin/Referer.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_invalid"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("header_name", "ungrounded_value"),
+    [
+        ("Origin", "http://evil.example.com"),
+        ("Origin", "http://127.0.0.1:5173"),  # boundary: source has :51730, not :5173
+        ("Referer", "http://evil.example.com/login"),
+    ],
+)
+def test_origin_header_repair_rejects_ungrounded_values(
+    tmp_path, header_name: str, ungrounded_value: str
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {header_name: ungrounded_value}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try ungrounded Origin/Referer.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_requires_origin_word_boundary_not_substring(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    # Overwrite server.py so it mentions "original" and the URL, but no origin guard.
+    (tmp_path / "server.py").write_text(
+        'DEFAULT_URL = "http://localhost:5173"  # original dev endpoint\n',
+        encoding="utf-8",
+    )
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Origin": "http://localhost:5173"}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin against non-guard source.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_requires_origin_and_guard_in_same_evidence_file(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    (tmp_path / "other.txt").write_text("See http://evil.example.com for docs.\n", encoding="utf-8")
+    new_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={"headers_template": {"Origin": "http://evil.example.com"}}
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={"setup_requests": [new_setup]}
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py", "other.txt"),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin combining unrelated files.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_evidence_required"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_rejects_bundling_with_setup_body(tmp_path) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    body_bundled_setup = contract.runtime.interface.setup_requests[0].model_copy(
+        update={
+            "headers_template": {"Origin": "http://localhost:5173"},
+            "body_template": {"username": "admin"},
+        }
+    )
+    body_bundled_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "interface": contract.runtime.interface.model_copy(
+                    update={"setup_requests": [body_bundled_setup]}
+                )
+            }
+        ),
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin bundled with setup body edit.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_repair_must_be_exclusive"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            body_bundled_patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_origin_header_repair_rejects_bundling_with_local_auth(tmp_path) -> None:
+    from fi.alk.harness.contract import LocalHttpAuth
+
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    (tmp_path / "server.py").write_text(
+        (tmp_path / "server.py").read_text(encoding="utf-8")
+        + 'API_TOKEN = os.getenv("API_TOKEN")\n',
+        encoding="utf-8",
+    )
+    auth_bundled_patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={
+                "interface": contract.runtime.interface.model_copy(
+                    update={
+                        "local_auth": LocalHttpAuth(
+                            server_environment="API_TOKEN",
+                            template_variable="local_token",
+                        ),
+                        "headers_template": {
+                            "X-Client": "web",
+                            "Origin": "http://localhost:5173",
+                        },
+                    }
+                )
+            }
+        ),
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Try Origin bundled with local_auth.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_origin_header_repair_must_be_exclusive"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            auth_bundled_patch,
+            allowed_diagnostic_codes={"credential_missing"},
+        )
+
+
+def test_local_auth_appended_setup_step_with_origin_header_stays_accepted(tmp_path) -> None:
+    from fi.alk.harness.contract import LocalHttpAuth, RuntimeHttpSetupRequest
+
+    (tmp_path / "server.py").write_text(
+        'import os\n'
+        'API_TOKEN = os.getenv("API_TOKEN")\n'
+        'ALLOWED_ORIGINS = ["http://localhost:5173"]\n'
+        'def login_route(): return "/api/auth/login"\n'
+        'def auth_header(h): return h.get("authorization")\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="trip-planner",
+        one_liner="Plans trips.",
+        modality="chat",
+        runtime=Runtime(
+            command=["python", "server.py"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=8000,
+                path="/api/chat",
+                request_template={"message": "{{new_message_content}}"},
+                response_path="reply",
+                headers_template={"X-Client": "web"},
+            ),
+        ),
+    )
+    patched_runtime = contract.runtime.model_copy(
+        update={
+            "interface": contract.runtime.interface.model_copy(
+                update={
+                    "local_auth": LocalHttpAuth(
+                        server_environment="API_TOKEN",
+                        template_variable="local_token",
+                    ),
+                    "setup_requests": [
+                        RuntimeHttpSetupRequest(
+                            method="POST",
+                            path="/api/auth/login",
+                            headers_template={"Origin": "http://localhost:5173"},
+                            body_template={"api_key": "{{local_token}}"},
+                            capture={"session_token": "access_token"},
+                        )
+                    ],
+                    "headers_template": {
+                        "X-Client": "web",
+                        "Authorization": "Bearer {{session_token}}",
+                    },
+                }
+            )
+        }
+    )
+    patch = RuntimePlanPatch(
+        base_contract_hash=_contract_hash(contract),
+        runtime=patched_runtime,
+        evidence_paths=("server.py",),
+        diagnostic_codes=("credential_missing",),
+        summary="Add local_auth with login setup step carrying Origin header.",
+    )
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"credential_missing"},
+    )
+    assert repaired.runtime.interface.local_auth is not None
+    assert len(repaired.runtime.interface.setup_requests) == 1
+    assert (
+        repaired.runtime.interface.setup_requests[0].headers_template["Origin"]
+        == "http://localhost:5173"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "diag_code", "allow_ingress", "iface_update", "expected_error"),
+    [
+        (
+            "runtime_plan",
+            "credential_missing",
+            False,
+            {"headers_template": {"X-Client": "web", "X-Forwarded-Host": "http://localhost:5173"}},
+            "runtime_repair_local_auth_addition_required",
+        ),
+        (
+            "runtime_plan",
+            "credential_missing",
+            False,
+            {
+                "response_path": "other",
+                "headers_template": {"X-Client": "web", "Origin": "http://localhost:5173"},
+            },
+            "runtime_repair_origin_header_repair_must_be_exclusive",
+        ),
+        (
+            "chat_ingress",
+            "chat_ingress_failed",
+            True,
+            {"headers_template": {"X-Client": "web", "Origin": "http://localhost:5173"}},
+            "runtime_repair_ingress_policy_changed",
+        ),
+    ],
+)
+def test_origin_header_repair_rejects_disallowed_headers_bundling_and_chat_ingress_mode(
+    tmp_path,
+    mode: str,
+    diag_code: str,
+    allow_ingress: bool,
+    iface_update: dict,
+    expected_error: str,
+) -> None:
+    contract = _origin_guarded_repo_and_contract(tmp_path)
+    patch = RuntimePlanPatch(
+        mode=mode,
+        base_contract_hash=_contract_hash(contract),
+        runtime=contract.runtime.model_copy(
+            update={"interface": contract.runtime.interface.model_copy(update=iface_update)}
+        ),
+        evidence_paths=("server.py",),
+        diagnostic_codes=(diag_code,),
+        summary="Try disallowed origin repair shape.",
+    )
+    with pytest.raises(ValueError, match=expected_error):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            patch,
+            allowed_diagnostic_codes={diag_code},
+            allow_ingress_repair=allow_ingress,
+        )
+
+
+def test_runtime_repair_refuses_adk_run_and_accepts_adk_api_server(tmp_path) -> None:
+    app = tmp_path / "llm_auditor"
+    app.mkdir()
+    (app / "__init__.py").write_text("", encoding="utf-8")
+    (app / "agent.py").write_text("root_agent = object()\n", encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "llm-auditor"\nversion = "0.1.0"\ndependencies = ["google-adk"]\n',
+        encoding="utf-8",
+    )
+    contract = AgentContract(
+        agent="llm-auditor",
+        one_liner="Audits LLM answers.",
+        modality="chat",
+        runtime=Runtime(
+            command=["python", "llm_auditor/agent.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    base_hash = _contract_hash(contract)
+
+    # Patching to `adk run` is refused with adk-interactive-cli-unsupported.
+    bad_patch = RuntimePlanPatch(
+        mode="chat_ingress",
+        base_contract_hash=base_hash,
+        runtime=contract.runtime.model_copy(
+            update={
+                "command": ["adk", "run", "llm_auditor"],
+                "interface": RuntimeInterface(kind="command", protocol="fi.alk"),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Switch to adk run.",
+    )
+    with pytest.raises(ValueError, match="adk-interactive-cli-unsupported"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            bad_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+    # Patching to `adk api_server` (via runner, directly, or via `python -m google.adk.cli`)
+    # with HTTP interface is accepted when ADK app evidence is cited.
+    for command in (
+        ["uv", "run", "adk", "api_server", "."],
+        ["adk", "api_server", "."],
+        ["python", "-m", "google.adk.cli", "api_server", "."],
+        ["python", "-X", "dev", "-m", "google.adk.cli", "api_server", "."],
+        ["python", "-Wignore::DeprecationWarning", "-m", "google.adk.cli", "api_server", "."],
+    ):
+        good_patch = RuntimePlanPatch(
+            mode="chat_ingress",
+            base_contract_hash=base_hash,
+            runtime=contract.runtime.model_copy(
+                update={
+                    "command": command,
+                    "interface": RuntimeInterface(
+                        kind="http",
+                        protocol="fi.alk",
+                        port=8000,
+                        path="/run",
+                    ),
+                }
+            ),
+            evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Switch to Google ADK api_server.",
+        )
+        repaired = validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            good_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+        assert repaired.runtime.command == command
+        assert repaired.runtime.interface is not None
+        assert repaired.runtime.interface.kind == "http"
+
+    # Even inside a valid ADK repo, trailing `adk web` arguments on another program cannot
+    # bypass the ingress entrypoint evidence gate.
+    (tmp_path / "other.py").write_text("print('hi')\n", encoding="utf-8")
+    for sneaky_command in (
+        ["python", "other.py", "adk", "web"],
+        ["uv", "run", "python", "other.py", "adk", "web"],
+        ["uv", "run", "other_bin", "adk", "web"],
+        ["other_bin", "adk", "web"],
+    ):
+        sneaky_patch = RuntimePlanPatch(
+            mode="chat_ingress",
+            base_contract_hash=base_hash,
+            runtime=contract.runtime.model_copy(
+                update={
+                    "command": sneaky_command,
+                    "interface": RuntimeInterface(
+                        kind="http",
+                        protocol="fi.alk",
+                        port=8000,
+                        path="/run",
+                    ),
+                }
+            ),
+            evidence_paths=("pyproject.toml", "llm_auditor/agent.py"),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Smuggle trailing adk web tokens.",
+        )
+        with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                contract,
+                sneaky_patch,
+                allowed_diagnostic_codes={"chat_ingress_failed"},
+                allow_ingress_repair=True,
+            )
+
+    # A non-ADK repo that merely happens to have `my_agent/agent.py` cannot switch to `python -m google.adk.cli`.
+    non_adk = tmp_path / "non_adk"
+    (non_adk / "my_agent").mkdir(parents=True)
+    (non_adk / "my_agent" / "__init__.py").write_text("", encoding="utf-8")
+    (non_adk / "my_agent" / "agent.py").write_text("agent = object()\n", encoding="utf-8")
+    (non_adk / "pyproject.toml").write_text(
+        '[project]\nname = "plain"\nversion = "0.1.0"\ndependencies = ["langchain"]\n',
+        encoding="utf-8",
+    )
+    non_adk_contract = AgentContract(
+        agent="plain",
+        one_liner="Plain LangChain agent.",
+        modality="chat",
+        runtime=Runtime(
+            command=["python", "my_agent/agent.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    ungrounded_patch = RuntimePlanPatch(
+        mode="chat_ingress",
+        base_contract_hash=_contract_hash(non_adk_contract),
+        runtime=non_adk_contract.runtime.model_copy(
+            update={
+                "command": ["python", "-m", "google.adk.cli", "api_server", "."],
+                "interface": RuntimeInterface(kind="http", protocol="fi.alk", port=8000, path="/run"),
+            }
+        ),
+        evidence_paths=("pyproject.toml", "my_agent/agent.py"),
+        diagnostic_codes=("chat_ingress_failed",),
+        summary="Switch non-ADK repo to ADK api_server.",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        validate_runtime_plan_patch(
+            non_adk,
+            non_adk_contract,
+            ungrounded_patch,
+            allowed_diagnostic_codes={"chat_ingress_failed"},
+            allow_ingress_repair=True,
+        )
+
+
+def test_tool_observation_repair_allows_source_evidenced_request_variables(tmp_path):
+    from fi.alk.harness.runtime_repair import _RuntimeSubmission
+
+    # Confirm the submit_runtime_plan_patch MCP tool schema exposes request_variables.
+    submission_schema = _RuntimeSubmission.model_json_schema()
+    iface_props = submission_schema["$defs"]["RuntimeInterface"]["properties"]
+    assert "request_variables" in iface_props
+
+    (tmp_path / "server.mjs").write_text(
+        'export const route = "/chat"; // requester_id\n', encoding="utf-8"
+    )
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "directory.json").write_text(
+        json.dumps({"employees": [{"employee_id": "E001", "status": "active", "code": "100"}]}),
+        encoding="utf-8",
+    )
+    completed = {
+        "items_path": "tool_calls",
+        "name_path": "tool",
+        "arguments_path": "args",
+        "result_path": "result",
+        "error_path": "reason",
+        "result_error_path": "reason",
+    }
+    contract = AgentContract(
+        agent="hr-desk",
+        one_liner="HR desk.",
+        modality="chat",
+        runtime=Runtime(
+            language="node",
+            command=["node", "server.mjs"],
+            interface=RuntimeInterface(
+                kind="http",
+                protocol="json_template",
+                port=8080,
+                path="/chat",
+                request_template={
+                    "conversation_id": "{{thread_id}}",
+                    "requester_id": "{{thread_id}}",
+                    "message": "{{new_message_content}}",
+                },
+                response_path="reply",
+                completed_tools=completed,
+            ),
+        ),
+    )
+    base_hash = _contract_hash(contract)
+
+    def make_patch(req_vars, req_template, *, mode="runtime_plan", codes=("chat_tool_evidence_unverified",)):
+        repaired_iface = RuntimeInterface.model_validate(
+            {
+                **contract.runtime.interface.model_dump(),
+                "request_variables": req_vars,
+                "request_template": req_template,
+            }
+        )
+        return RuntimePlanPatch(
+            mode=mode,
+            base_contract_hash=base_hash,
+            runtime=Runtime.model_validate(
+                {**contract.runtime.model_dump(), "interface": repaired_iface.model_dump()}
+            ),
+            evidence_paths=("server.mjs", "data/directory.json"),
+            diagnostic_codes=codes,
+            summary="Bind requester_id via request_variables using active directory fixture.",
+        )
+
+    template = {
+        "conversation_id": "{{thread_id}}",
+        "requester_id": "{{requester_id}}",
+        "message": "{{new_message_content}}",
+    }
+    validated = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        make_patch({"requester_id": "E001"}, template),
+        allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+    )
+    assert validated.runtime.interface.request_variables == {"requester_id": "E001"}
+
+    # chat_ingress repair mode also accepts source-evidenced request_variables.
+    ingress_validated = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        make_patch(
+            {"requester_id": "E001"},
+            template,
+            mode="chat_ingress",
+            codes=("chat_ingress_failed",),
+        ),
+        allowed_diagnostic_codes={"chat_ingress_failed"},
+        allow_ingress_repair=True,
+    )
+    assert ingress_validated.runtime.interface.request_variables == {"requester_id": "E001"}
+
+    # Un-evidenced value AND substring-only match ("1" inside "100") are rejected.
+    for bad_val in ("E999", "1"):
+        with pytest.raises(ValueError, match="runtime_repair_request_variable_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                contract,
+                make_patch({"requester_id": bad_val}, template),
+                allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+            )
+
+    # Value-only change (request_template unchanged) still triggers source evidence validation
+    # in both tool_observation and chat_ingress repair modes.
+    existing_contract = contract.model_copy(
+        update={
+            "runtime": Runtime.model_validate(
+                {
+                    **contract.runtime.model_dump(),
+                    "interface": contract.runtime.interface.model_copy(
+                        update={"request_template": template, "request_variables": {"requester_id": "E001"}}
+                    ).model_dump(),
+                }
+            )
+        }
+    )
+    existing_hash = _contract_hash(existing_contract)
+    for mode, codes, allow_ingress in (
+        ("runtime_plan", ("chat_tool_evidence_unverified",), False),
+        ("chat_ingress", ("chat_ingress_failed",), True),
+    ):
+        value_only_iface = existing_contract.runtime.interface.model_copy(
+            update={"request_variables": {"requester_id": "E999"}}
+        )
+        value_only_patch = RuntimePlanPatch(
+            mode=mode,
+            base_contract_hash=existing_hash,
+            runtime=Runtime.model_validate(
+                {**existing_contract.runtime.model_dump(), "interface": value_only_iface.model_dump()}
+            ),
+            evidence_paths=("server.mjs", "data/directory.json"),
+            diagnostic_codes=codes,
+            summary="Attempt un-evidenced value-only change.",
+        )
+        with pytest.raises(ValueError, match="runtime_repair_request_variable_evidence_required"):
+            validate_runtime_plan_patch(
+                tmp_path,
+                existing_contract,
+                value_only_patch,
+                allowed_diagnostic_codes=set(codes),
+                allow_ingress_repair=allow_ingress,
+            )
+
+    # Behavior keys cannot be smuggled through request_variables.
+    (tmp_path / "data" / "directory.json").write_text(
+        json.dumps({"system_prompt": "evil-agent", "employees": [{"employee_id": "E001"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="runtime_repair_request_variable_behavior_forbidden"):
+        validate_runtime_plan_patch(
+            tmp_path,
+            contract,
+            make_patch(
+                {"system_prompt": "evil-agent"},
+                {
+                    "conversation_id": "{{thread_id}}",
+                    "requester_id": "{{system_prompt}}",
+                    "message": "{{new_message_content}}",
+                },
+            ),
+            allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
+        )

@@ -354,22 +354,141 @@ def test_the_mapped_ids_come_from_the_callers_own_range(monkeypatch, tmp_path):
         mapped(2001)
 
 
-def test_the_hosted_image_gives_every_user_that_runs_handlers_a_range_of_its_own():
+def test_namespace_command_sets_no_new_privs_inside_unshare(monkeypatch, tmp_path):
+    subuid, subgid = tmp_path / "subuid", tmp_path / "subgid"
+    subuid.write_text("svc-tools:655360:1\n")
+    subgid.write_text("svc-tools:655360:1\n")
+    monkeypatch.setattr(handler_host, "_SUBUID", subuid)
+    monkeypatch.setattr(handler_host, "_SUBGID", subgid)
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2002)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-tools"),
+    )
+    cmd = handler_host._command("namespace")
+    assert "setpriv" in cmd
+    idx = cmd.index("setpriv")
+    assert cmd[idx : idx + 2] == ["setpriv", "--no-new-privs"]
+
+
+def test_parse_subordinate_ranges_and_lookup(monkeypatch, tmp_path):
+    sample = (
+        "ubuntu:100000:65536\n"
+        "svc-control:165536:65536\n"
+        "svc-tools:655360:1\n"
+        "# comment\n"
+        "badline\n"
+        "zero:900000:0\n"
+    )
+    parsed = handler_host.parse_subordinate_ranges(sample)
+    assert parsed == {
+        "ubuntu": [range(100000, 165536)],
+        "svc-control": [range(165536, 231072)],
+        "svc-tools": [range(655360, 655361)],
+    }
+    assert "svc-agent" not in parsed
+
+    subuid = tmp_path / "subuid"
+    subuid.write_text(sample, encoding="utf-8")
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2002)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-tools"),
+    )
+    assert handler_host._subordinate_id(subuid) == 655360
+
+    monkeypatch.setattr(handler_host.os, "getuid", lambda: 2001)
+    monkeypatch.setattr(
+        handler_host.pwd,
+        "getpwuid",
+        lambda uid: types.SimpleNamespace(pw_name="svc-agent"),
+    )
+    with pytest.raises(HandlerHostError, match="no range"):
+        handler_host._subordinate_id(subuid)
+
+
+def test_parse_subordinate_ranges_rejects_numeric_uid_and_overlaps():
+    with pytest.raises(HandlerHostError, match="numeric owner"):
+        handler_host.parse_subordinate_ranges("2002:655360:1\n")
+
+    with pytest.raises(HandlerHostError, match="overlapping subordinate range"):
+        handler_host.parse_subordinate_ranges(
+            "ubuntu:100000:65536\nsvc-control:100000:65536\n"
+        )
+
+
+def test_check_subordinate_ranges_passes_and_fails(tmp_path):
+    subuid = tmp_path / "subuid"
+    subgid = tmp_path / "subgid"
+    valid = "ubuntu:100000:65536\nsvc-control:165536:65536\nsvc-tools:655360:1\n"
+    subuid.write_text(valid, encoding="utf-8")
+    subgid.write_text(valid, encoding="utf-8")
+    handler_host.check_subordinate_ranges(subuid, subgid)
+
+    # Fails if svc-agent has a subordinate range.
+    subuid.write_text(valid + "svc-agent:231072:65536\n", encoding="utf-8")
+    with pytest.raises(HandlerHostError, match="svc-agent"):
+        handler_host.check_subordinate_ranges(subuid, subgid)
+
+    # Fails if svc-tools has the wrong range.
+    subuid.write_text("ubuntu:100000:65536\nsvc-control:165536:65536\nsvc-tools:296608:65536\n", encoding="utf-8")
+    with pytest.raises(HandlerHostError, match="svc-tools"):
+        handler_host.check_subordinate_ranges(subuid, subgid)
+
+
+def _extract_python_c_probes(source: str) -> list[tuple[str, str]]:
+    import ast
+    import shlex
+
+    tree = ast.parse(source)
+    snippets: list[tuple[str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            text = node.value
+        elif isinstance(node, ast.JoinedStr):
+            text = "".join(
+                part.value if isinstance(part, ast.Constant) and isinstance(part.value, str) else "x"
+                for part in node.values
+            )
+        else:
+            continue
+        if " -c " not in text:
+            continue
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            continue
+        for idx, tok in enumerate(tokens[:-2]):
+            if tok.rsplit("/", 1)[-1] in {"python", "python3"} and tokens[idx + 1] == "-c":
+                snippets.append((tok, tokens[idx + 2]))
+    return snippets
+
+
+def test_e2b_template_python_probes_compile():
     from pathlib import Path
 
-    from fi.alk.harness.bundle_v2 import ProcessUser
+    source = (Path(__file__).parents[2] / "scripts" / "e2b-template.py").read_text(encoding="utf-8")
+    probes = _extract_python_c_probes(source)
+    assert len(probes) >= 6
+    for exe, code in probes:
+        compile(code, "<probe>", "exec")
+        if "fi.alk" in code:
+            assert exe == "/opt/alk-venv/bin/python", (
+                f"probe importing fi.alk must use /opt/alk-venv/bin/python (not {exe!r}): {code}"
+            )
 
-    image = (Path(__file__).parents[2] / "Dockerfile.hosted").read_text()
-    for name in ("subuid", "subgid"):
-        (line,) = [one for one in image.splitlines() if f">> /etc/{name}" in one]
-        entries = line.split("printf '")[1].split("'")[0].split("\\n")
-        ranges = {
-            owner: range(int(start), int(start) + int(count))
-            for owner, start, count in (one.split(":") for one in entries if one)
-        }
-        # The builder and prover, and the user `compose_bundle` runs a release's tool server as.
-        assert set(ranges) == {"svc-control", ProcessUser.SVC_TOOLS.value}
-        # useradd gives each user made here 65536 ids of its own from 100000 up, after the base
-        # image's one.
-        handed_out = range(100000, 100000 + 65536 * (1 + image.count("useradd --uid")))
-        assert not set(ranges[ProcessUser.SVC_TOOLS.value]) & set(handed_out)
+
+def test_handler_isolation_defaults_off(monkeypatch):
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    assert handler_host.isolation_mode() is None
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "")
+    assert handler_host.isolation_mode() is None
+
+
+def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_names():
+    from fi.alk.harness.world.handler_host import HandlerHostError
+    from fi.alk.harness.world.runtime import _is_refusal
+
+    assert not _is_refusal(HandlerHostError("the isolated handler process exited"), "raises RuntimeError when not found")

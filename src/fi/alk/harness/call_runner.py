@@ -34,8 +34,11 @@ import asyncio
 import bisect
 import contextlib
 import dataclasses
+import functools
 import gc
+import hashlib
 import inspect
+import io
 import itertools
 import json
 import random
@@ -47,18 +50,26 @@ import re
 import stat
 import tempfile
 import threading
+import tokenize
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Iterable, Mapping, Protocol, Sequence
 
 from fi import agentcc, simulate
+from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.definition import retell_web_call_url as _retell_web_call_url
 from fi.simulate.runtime import (
     SimulationSpec,
     new_run_id,
 )
 from fi.simulate.results.futureagi import target_provider_usage
+from fi.simulate.simulation.engines.livekit_text import (
+    ENDINGS as TEXT_REHEARSAL_ENDINGS,
+    REFUSED_BEFORE_DIAL,
+    TEXT_REHEARSAL,
+    asks_text_rehearsal,
+)
 from fi.simulate.runtime.report import SimulationReport
 from fi.simulate.runtime.run import TestCaseStatus
 from fi.simulate.runtime.runner import SimulationRunner
@@ -74,6 +85,17 @@ from fi.simulate.simulation.call_actors import (
 
 from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
 from .actor_meter import ActorMeter
+from .egress_failure import (
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    call_error_texts,
+    clear_runtime_proxy_blocked_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_message,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
+from .failure_reasons import NO_ERROR_GIVEN
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -129,7 +151,8 @@ from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCance
 from .hosted_scheduler import Scenario as HostedScenario
 from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
 from .isolated_process import run_json_worker
-from .outbound import ArtifactKind, format_rfc3339_millis
+from . import user_files
+from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
 from .process_runtime import EnvironmentRuntime, _allowlisted_ambient_env
 from .usage import (
     UsageDenied,
@@ -308,6 +331,303 @@ def _attributed_stall(case: Any) -> tuple[str, str] | None:
     if case.result is None or not case.result.messages:
         return None
     return _stall_attribution(case.result.messages)
+
+
+# Engine failure/stop codes where the target agent may have died silently on join or mid-call.
+_AGENT_FATAL_LOG_FAILURE_CODES = (
+    _SILENT_AGENT_FAILURE_CODES
+    | _CONVERSATION_STALL_FAILURE_CODES
+    | frozenset({"target_disconnected"})
+)
+_AGENT_LOG_MAX_READ_BYTES = 256 * 1024
+_AGENT_FATAL_ERROR_LIMIT = 500
+_TRACEBACK_LOOKAHEAD_LINES = 400
+
+_LOG_NON_ERROR_LEVEL_RE = re.compile(
+    r"(?i)^\s*(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*(?:[-|]\s*)?)?"
+    r"(?:\[\s*)?(?:TRACE|DEBUG|INFO)(?:\s*\])?(?:\s*[:\-|]|\s)"
+)
+_LIVEKIT_UNRECOVERABLE_RE = re.compile(
+    r"AgentSession is closing due to unrecoverable error(?:\s*:\s*(.*))?"
+)
+_API_STATUS_MESSAGE_RE = re.compile(
+    r"""(?:^|[,(\s])message=(?P<lit>'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
+)
+_API_STATUS_CODE_RE = re.compile(r"(?:^|[,(\s])status_code=(\d{1,6})(?=,|\s|\)|$)")
+_RETRYABLE_TRUE_RE = re.compile(r"(?:^|[,(\s])retryable=True(?=,|\s|\)|$)")
+_PERMANENT_AUTH_OR_BILLING_RE = re.compile(
+    r"(?i)insufficient_quota|credit\s+quota|credits?\s+exhausted"
+    r"|out\s+of\s+credits?"
+    r"|billing[_\s]+hard[_\s]+limit|billing\s+limit\s+reached"
+    r"|insufficient\s+(?:balance|credits?|funds)|MaxGatewayCredit"
+    r"|402\s+Payment\s+Required|status_code=402\b"
+    r"|AuthenticationError|PermissionDeniedError|invalid_api_key"
+    r"|invalid\s+api\s+key|incorrect\s+api\s+key"
+    r"|status_code=401\b|401\s+Unauthorized"
+    r"|status_code=403\b|403\s+Forbidden"
+)
+_QUOTA_EXHAUSTED_RE = re.compile(
+    r"(?i)quota\s+exhausted|exceeded\s+your\s+current\s+quota"
+)
+_TRANSIENT_RATE_LIMIT_RE = re.compile(
+    r"(?i)RESOURCE_EXHAUSTED|retryDelay|retry[_\s-]?after|PerMinute|PerSecond"
+    r"|requests\s+per\s+minute|tokens\s+per\s+minute|rate[_\s-]?limit"
+)
+_TRACEBACK_EXC_LINE_RE = re.compile(
+    r"^(?:[A-Za-z_][\w.]*)?(?:Error|Exception|Failure)\s*:\s*.+$"
+)
+_NEW_LOG_RECORD_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"|(?:TRACE|DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)\s*[:\-|]"
+    r"|(?i:\[\s*(?:trace|debug|info|warning|warn|error|critical|fatal)\s*\]))"
+)
+
+
+@dataclass(frozen=True)
+class _AgentSessionError:
+    """An unrecoverable session-death error extracted from the target agent's call-scoped log.
+
+    ``permanent`` is True only for deterministic non-retryable causes (quota/credit/billing
+    exhaustion or auth/permission rejection); transient outages keep retryability while still
+    surfacing ``detail``.
+    """
+
+    detail: str
+    permanent: bool
+
+
+def _agent_log_file(runtime: EnvironmentRuntime) -> Path | None:
+    raw = getattr(runtime, "_agent_log_path", None)
+    return raw if isinstance(raw, Path) else None
+
+
+def _confined_agent_log(
+    runtime: EnvironmentRuntime, *, work_directory: Path
+) -> Path | None:
+    path = _agent_log_file(runtime)
+    if path is None or not path.is_relative_to(work_directory):
+        return None
+    return path
+
+
+def _mark_agent_log(
+    runtime: EnvironmentRuntime, *, work_directory: Path
+) -> user_files.FileMark | None:
+    """Capture the target agent log boundary before a call so only lines written during that call are inspected."""
+    path = _confined_agent_log(runtime, work_directory=work_directory)
+    if path is None:
+        return None
+    try:
+        return user_files.mark_file(path, beneath=work_directory)
+    except Exception as exc:  # noqa: BLE001 - pre-call log mark must fail open
+        logger.debug(
+            "target agent log could not be marked before call: %s", type(exc).__name__
+        )
+        return None
+
+
+def _read_call_agent_log(
+    runtime: EnvironmentRuntime,
+    mark: user_files.FileMark | None,
+    *,
+    work_directory: Path,
+) -> str:
+    if mark is None:
+        return ""
+    path = _confined_agent_log(runtime, work_directory=work_directory)
+    if path is None:
+        return ""
+    try:
+        return user_files.read_appended_text(
+            path,
+            mark,
+            max_bytes=_AGENT_LOG_MAX_READ_BYTES,
+            beneath=work_directory,
+        )
+    except OSError as exc:
+        logger.debug(
+            "target agent log could not be read after call: %s", type(exc).__name__
+        )
+        return ""
+
+
+def _parse_log_record(raw_line: str) -> tuple[str | None, str, str]:
+    """Return ``(level, text, exc_text)`` for a plain or JSON-formatted log line."""
+    stripped = raw_line.strip()
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, dict):
+            raw_msg = parsed.get("message") or parsed.get("msg") or parsed.get("event")
+            if isinstance(raw_msg, str) and raw_msg.strip():
+                raw_level = parsed.get("level")
+                if raw_level is None:
+                    raw_level = parsed.get("levelname")
+                level: str | None = None
+                if isinstance(raw_level, bool):
+                    level = None
+                elif isinstance(raw_level, (int, float)):
+                    # Pino / JS structured loggers: 10=trace, 20=debug, 30=info, 40=warn, 50=error.
+                    level = "INFO" if raw_level <= 30 else ("WARNING" if raw_level < 50 else "ERROR")
+                elif isinstance(raw_level, str) and raw_level.strip():
+                    level = raw_level.strip().upper()
+                raw_exc = (
+                    parsed.get("exc_info")
+                    or parsed.get("exception")
+                    or parsed.get("error")
+                    or ""
+                )
+                exc_text = raw_exc if isinstance(raw_exc, str) else ""
+                return level, raw_msg.strip(), exc_text.strip()
+    return None, stripped, ""
+
+
+def _is_non_error_line(level: str | None, line: str) -> bool:
+    if level in {"TRACE", "DEBUG", "INFO"}:
+        return True
+    return level is None and _LOG_NON_ERROR_LEVEL_RE.match(line) is not None
+
+
+def _format_livekit_error_detail(detail: str) -> str:
+    """Condense LiveKit `APIStatusError` stringification to its human-readable message and HTTP status."""
+    cleaned = detail.strip()
+    match = _API_STATUS_MESSAGE_RE.search(cleaned)
+    if match is not None:
+        try:
+            extracted = ast.literal_eval(match.group("lit"))
+        except (ValueError, SyntaxError):
+            extracted = None
+        if isinstance(extracted, str) and extracted.strip():
+            message = (
+                extracted.strip().encode("utf-8", errors="replace").decode("utf-8")
+            )
+            status_match = _API_STATUS_CODE_RE.search(cleaned)
+            if status_match is not None:
+                status = int(status_match.group(1))
+                if 400 <= status <= 599 and str(status) not in message:
+                    return f"{message} (HTTP {status})"
+            return message
+    return cleaned
+
+
+def _extract_traceback_exception(lines: Sequence[str]) -> str | None:
+    """Return the final outer exception line from a Python traceback block, including chained tracebacks."""
+    terminal: str | None = None
+    for raw in lines[:_TRACEBACK_LOOKAHEAD_LINES]:
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not raw.startswith((" ", "\t")):
+            if _NEW_LOG_RECORD_RE.match(stripped):
+                break
+            if stripped.startswith("{") and stripped.endswith("}"):
+                break
+            if _TRACEBACK_EXC_LINE_RE.match(stripped):
+                terminal = stripped
+    return terminal
+
+
+def _is_permanent_agent_error(raw_detail: str) -> bool:
+    """Whether a session-death error is deterministic across retries (billing/auth/non-transient 4xx)."""
+    status_match = _API_STATUS_CODE_RE.search(raw_detail)
+    if status_match is not None:
+        status = int(status_match.group(1))
+        if 400 <= status < 500 and status not in (408, 429, 499):
+            return True
+    if _RETRYABLE_TRUE_RE.search(raw_detail):
+        return False
+    if _PERMANENT_AUTH_OR_BILLING_RE.search(raw_detail):
+        return True
+    if _QUOTA_EXHAUSTED_RE.search(raw_detail) and not _TRANSIENT_RATE_LIMIT_RE.search(
+        raw_detail
+    ):
+        return True
+    return False
+
+
+def _extract_fatal_agent_error(log_text: str) -> _AgentSessionError | None:
+    """Extract the first proven LiveKit AgentSession death error from call-scoped log text."""
+    if not log_text or not log_text.strip():
+        return None
+    raw_lines = log_text.splitlines()
+    parsed_lines = [_parse_log_record(line) for line in raw_lines]
+
+    for index, (level, text, exc_text) in enumerate(parsed_lines):
+        if not text or _is_non_error_line(level, text):
+            continue
+        match = _LIVEKIT_UNRECOVERABLE_RE.search(text)
+        if match is None:
+            continue
+        detail = (match.group(1) or "").strip()
+        if detail:
+            return _AgentSessionError(
+                detail=_format_livekit_error_detail(detail),
+                permanent=_is_permanent_agent_error(detail),
+            )
+        if exc_text:
+            exc_lines = exc_text.splitlines()
+            exc_line = _extract_traceback_exception(exc_lines) or (
+                exc_lines[-1].strip() if exc_lines else ""
+            )
+            if exc_line:
+                return _AgentSessionError(
+                    detail=_format_livekit_error_detail(exc_line),
+                    permanent=_is_permanent_agent_error(exc_line),
+                )
+        following_exc = _extract_traceback_exception(raw_lines[index + 1 :])
+        if following_exc:
+            return _AgentSessionError(
+                detail=_format_livekit_error_detail(following_exc),
+                permanent=_is_permanent_agent_error(following_exc),
+            )
+        return _AgentSessionError(
+            detail="AgentSession closed due to unrecoverable error",
+            permanent=False,
+        )
+
+    return None
+
+
+def _sanitize_agent_fatal_error(
+    raw: str, secret_values: Mapping[str, str]
+) -> str | None:
+    safe_raw = raw.encode("utf-8", errors="replace").decode("utf-8")
+    cleaned = sanitize_diagnostic(
+        safe_raw, secret_values, limit=max(4096, len(safe_raw))
+    )
+    cleaned = redact_outbound_text(cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _AGENT_FATAL_ERROR_LIMIT:
+        cleaned = cleaned[: _AGENT_FATAL_ERROR_LIMIT - 3].rstrip() + "..."
+    return cleaned
+
+
+def _extract_call_fatal_agent_error(
+    runtime: EnvironmentRuntime,
+    mark: user_files.FileMark | None,
+    *,
+    work_directory: Path,
+    secret_values: Mapping[str, str],
+) -> _AgentSessionError | None:
+    try:
+        log_text = _read_call_agent_log(runtime, mark, work_directory=work_directory)
+        extracted = _extract_fatal_agent_error(log_text)
+        if extracted is None:
+            return None
+        sanitized = _sanitize_agent_fatal_error(extracted.detail, secret_values)
+        if sanitized is None:
+            return None
+        return _AgentSessionError(detail=sanitized, permanent=extracted.permanent)
+    except Exception as exc:  # noqa: BLE001 - diagnostic log extraction must fail open
+        logger.warning(
+            "target agent log inspection failed; continuing without log attribution: %s",
+            type(exc).__name__,
+        )
+        return None
 
 
 def _call_ending_facts(case: Any) -> list[str]:
@@ -946,6 +1266,7 @@ def _build_spec(
         agent_first_silence_seconds=60.0,
         run_seconds=run_seconds,
         agent_definition=provider_agent,
+        text_rehearsal=asks_text_rehearsal(simulator_config),
     )
 
 
@@ -1178,6 +1499,69 @@ def _bundle_binds_requests(bundle_dir: Path) -> bool:
     metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
     spec = metadata.get("provider_import") if isinstance(metadata, dict) else None
     return isinstance(spec, dict) and spec.get("request_binding") is True
+
+
+def _bundle_provisions_target(bundle_dir: Path) -> bool:
+    try:
+        manifest = json.loads((bundle_dir / "manifest.json").read_text())
+    except (OSError, ValueError):
+        return False
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    return isinstance(metadata, dict) and any(
+        isinstance(metadata.get(key), dict)
+        for key in ("provider_import", "provider_lifecycle")
+    )
+
+
+def expects_provider_clone(
+    context: CallRunnerContext, runtime: EnvironmentRuntime
+) -> bool:
+    """Whether this world calls its own copy of the provider agent.
+
+    The job's mode says so for a run that imports or provisions its target; a
+    release bundle declares its import in its manifest whatever the job's mode;
+    and a world that names a provider target was given one by its provisioning.
+    """
+    if context.job.agent.mode in {
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }:
+        return True
+    if any(
+        runtime.metadata.get(key)
+        for key in ("provider_target_id", "provider_import_source_target_id")
+    ):
+        return True
+    return _bundle_provisions_target(context.bundle_dir)
+
+
+def provider_clone_id(context: CallRunnerContext, runtime: EnvironmentRuntime) -> str:
+    """The id of the world's own copy of the provider agent.
+
+    Raises `CallAborted` before any provider call when the world records none, or
+    records the source agent: the agent named in the job's config is the original
+    the copy was made from, and a trial never calls it in the copy's place.
+    """
+    value = runtime.metadata.get("provider_target_id")
+    clone_id = value.strip() if isinstance(value, str) else ""
+    if not clone_id:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records no copy of the provider "
+            "agent, and the source agent is never called in its place"
+        )
+    recorded_source = runtime.metadata.get("provider_import_source_target_id")
+    sources = {
+        str(context.job.agent.config.get(key) or "").strip()
+        for key in ("assistant_id", "agent_id")
+    }
+    if isinstance(recorded_source, str):
+        sources.add(recorded_source.strip())
+    if clone_id in sources - {""}:
+        raise CallAborted(
+            "provider_clone_unavailable: the world records the source agent as "
+            "its copy, and the source agent is never called"
+        )
+    return clone_id
 
 
 def _bind_call(
@@ -1706,10 +2090,22 @@ def trial_state_changes(
             # A call to a host outside the test world, stopped before it left: never a tool call or a change.
             asked = row_arguments(row.get("arguments"))
             asked = asked if isinstance(asked, dict) else {}
-            seen = {key: str(asked[key]) for key in ("host", "method", "tool") if asked.get(key)}
+            # `via` names the environment's browser, when the call went through its proxy and not the agent's.
+            seen = {
+                key: str(asked[key])
+                for key in ("host", "method", "tool", "via")
+                if asked.get(key)
+            }
             blocked = entry.setdefault("blocked", [])
-            place = (seen.get("host"), seen.get("method"))
-            same = next((one for one in blocked if (one.get("host"), one.get("method")) == place), None)
+            place = (seen.get("host"), seen.get("method"), seen.get("via"))
+            same = next(
+                (
+                    one
+                    for one in blocked
+                    if (one.get("host"), one.get("method"), one.get("via")) == place
+                ),
+                None,
+            )
             if same is None:
                 blocked.append({**seen, "count": 1})
             else:
@@ -2434,7 +2830,12 @@ def _names_action(entry: Mapping[str, Any], action: str) -> bool:
 
 
 # Notices that make a trial unmeasured, never passed or failed on what it lacked.
-UNMEASURED_NOTICES = ("fault_not_applied", "fault_unknown_action", "fault_unreadable")
+UNMEASURED_NOTICES = (
+    "fault_not_applied",
+    "fault_unknown_action",
+    "fault_unreadable",
+    "simulator_failed",
+)
 
 
 def world_failure_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
@@ -2455,10 +2856,58 @@ def world_failure_notices(log: Sequence[Mapping[str, Any]] | None) -> list[dict[
     ]
 
 
-def missing_evidence(notices: Sequence[Mapping[str, Any]], records: Mapping[str, Any] | None) -> dict[str, str]:
+NO_RESET_RECORD = "No reset record: whether this trial started from the site's seed could not be read."
+
+
+def simulated_sites_from_bundle(
+    bundle_dir: Path | str | None,
+    metadata: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Simulated site entries declared in `metadata.simulated_sites` or `bundle_dir/manifest.json`."""
+    if isinstance(metadata, Mapping) and isinstance(metadata.get("simulated_sites"), list):
+        return [dict(item) for item in metadata["simulated_sites"] if isinstance(item, Mapping)]
+    if bundle_dir is not None:
+        manifest_path = Path(bundle_dir) / "manifest.json"
+        if manifest_path.is_file():
+            try:
+                raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                raw = None
+            if isinstance(raw, Mapping):
+                bundle_meta = raw.get("metadata")
+                if isinstance(bundle_meta, Mapping) and isinstance(
+                    bundle_meta.get("simulated_sites"), list
+                ):
+                    return [
+                        dict(item)
+                        for item in bundle_meta["simulated_sites"]
+                        if isinstance(item, Mapping)
+                    ]
+    return []
+
+
+def is_site_bundle(
+    bundle_dir: Path | str | None,
+    runtime: Any = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Whether this trial runs against a simulated website (`site` endpoint or `metadata.simulated_sites`)."""
+    endpoints = getattr(runtime, "endpoints", None)
+    if isinstance(endpoints, Mapping) and endpoints.get("site") is not None:
+        return True
+    return bool(simulated_sites_from_bundle(bundle_dir, metadata=metadata))
+
+
+def missing_evidence(
+    notices: Sequence[Mapping[str, Any]],
+    records: Mapping[str, Any] | None,
+    *,
+    require_reset_record: bool = False,
+) -> dict[str, str]:
     """Each kind of evidence a trial is missing or could not read, with why: the action log (`tool_calls`) when it
     could not be read or a call ran without the door recording it, and the records before and after (`world_state`)
-    when they could not be read. A sub-goal that reads one is unmeasured."""
+    when they could not be read (or on simulated-site runs, when the reset record `start` is unknown). A sub-goal
+    that reads one is unmeasured."""
     missing: dict[str, str] = {}
     log_codes = (DUPLICATES_UNREADABLE["code"], EVIDENCE_INCOMPLETE)
     log = [str(one.get("message")) for one in notices if one.get("code") in log_codes]
@@ -2466,6 +2915,10 @@ def missing_evidence(notices: Sequence[Mapping[str, Any]], records: Mapping[str,
         missing["tool_calls"] = " ".join(log)
     if ((records or {}).get("records") or {}).get("unreadable"):
         missing["world_state"] = "The world's records before and after the trial could not be read."
+    elif require_reset_record:
+        start = (records or {}).get("start")
+        if not isinstance(start, Mapping) or start.get("state") == "unknown":
+            missing["world_state"] = NO_RESET_RECORD
     return missing
 
 
@@ -3169,14 +3622,53 @@ def _tool_trace_file(runtime: EnvironmentRuntime) -> Path | None:
 
 # Where this trial's lines start in the agent's tool-call trace, when the trace could not be removed between trials.
 _TRACE_FROM = "tool_trace_from"
+# What the trace held at that point: which file it was, a digest of the text just before it, and whether its last line
+# was unended.
+_TRACE_HELD = "tool_trace_held"
+# How much of the text before that point the digest covers, in characters.
+_TRACE_HELD_CHARS = 4096
+# Set when the trace could be neither removed nor read: where this trial's lines start is then unknown.
+_TRACE_UNKNOWN = "tool_trace_start_unknown"
+
+
+class TraceStartUnknown(OSError):
+    """Where this trial's lines start in the agent's tool-call trace is unknown: what it holds may be an earlier
+    trial's."""
+
+
+class TraceNotText(OSError):
+    """The trace is not UTF-8 text, so where its lines are cannot be read."""
+
+
+def _trace_file_id(info: os.stat_result) -> str:
+    return f"{info.st_dev}:{info.st_ino}"
+
+
+def _trace_digest(text: str, start: int) -> str:
+    """A digest of the text just before ``start``: what it is no longer is what was there when the trial started."""
+    return hashlib.sha256(
+        text[max(0, start - _TRACE_HELD_CHARS) : start].encode("utf-8")
+    ).hexdigest()
+
+
+def _read_trace(path: Path) -> tuple[str, os.stat_result]:
+    """The trace's text and the file at its path. Raises `TraceNotText` when it is not UTF-8: a byte that is not, before
+    the trial's start as after it, so a character a stopped writer left cut fails every later trial in the world."""
+    info = path.stat()
+    try:
+        return path.read_text(encoding="utf-8"), info
+    except UnicodeDecodeError:
+        raise TraceNotText("the tool trace is not UTF-8 text") from None
 
 
 def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
     """Start a trial with no earlier trial's calls. The trace is removed; where it cannot be (under per-user isolation
     the agent's own user owns its world directory, which the harness may pass through but not change), the trial reads
-    only what is written after this point."""
+    only what is written after this point. Where that point cannot be measured either, this trial's trace reads as not
+    captured, never as the whole trace."""
     path = _tool_trace_file(runtime)
-    runtime.metadata.pop(_TRACE_FROM, None)
+    for key in (_TRACE_FROM, _TRACE_HELD, _TRACE_UNKNOWN):
+        runtime.metadata.pop(key, None)
     if path is None:
         return
     try:
@@ -3186,26 +3678,105 @@ def _clear_file_tool_calls(runtime: EnvironmentRuntime) -> None:
         reason = type(exc).__name__
     try:
         # Counted in characters, as the trial's reader reads the text.
-        runtime.metadata[_TRACE_FROM] = len(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        # This trial then reads the whole trace, earlier trials' calls included.
+        text, info = _read_trace(path)
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        runtime.metadata[_TRACE_UNKNOWN] = type(exc).__name__
         logger.warning(
-            "file tool_trace kept between trials could not be read; this trial reads all of it: path=%s error=%s",
+            "file tool_trace kept between trials could not be read; this trial's trace is not read: path=%s error=%s",
             path,
             type(exc).__name__,
         )
         return
+    runtime.metadata[_TRACE_FROM] = len(text)
+    runtime.metadata[_TRACE_HELD] = {
+        "file": _trace_file_id(info),
+        "sha256": _trace_digest(text, len(text)),
+        "unended": bool(text) and not text.endswith("\n"),
+    }
     logger.info("file tool_trace kept between trials; reading this trial's lines only: %s", reason)
 
 
+def _a_record(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except (ValueError, RecursionError):
+        return False
+
+
+def _named(line: str) -> bool:
+    """Whether ``line`` is an object the trace's reader counts as a call: one with a name."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return (
+        isinstance(record, dict)
+        and isinstance(record.get("name"), str)
+        and bool(record["name"])
+    )
+
+
+def _a_call_record(line: str) -> bool:
+    """Whether ``line`` reads as a whole record a writer writes: a call (a name with its arguments or time) or a note
+    of a kind, not an object nested in one."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and (
+        "kind" in record
+        or ("name" in record and ("arguments" in record or "at" in record))
+    )
+
+
+def _after_an_unended_line(text: str, start: int) -> str:
+    """This trial's text when the trace's last line was unended as the trial started. Where the earlier writer ended
+    that line after this point, its end is that trial's and is dropped. Otherwise what follows is this trial's own, its
+    first line included (after a writer that died, cut or run on by its next call: then unreadable, so the capture fails
+    rather than reading as no call). One unended first line that parses but is no whole record (an object nested in a
+    dead writer's line) is dropped, unless it has a name: then it may as well be this trial's own call before its
+    newline, so where the trial starts is unknown."""
+    earlier = text[text.rfind("\n", 0, start) + 1 : start]
+    end = text.find("\n", start)
+    first = text[start:] if end < 0 else text[start : end + 1]
+    ended_earlier = _a_record(earlier + first)
+    nested = not first.endswith("\n") and _a_record(first) and not _a_call_record(first)
+    if nested and not ended_earlier and _named(first):
+        raise TraceStartUnknown(
+            "an unended line in the tool trace may be the end of an earlier trial's or this trial's own call"
+        )
+    return text[start + len(first) :] if ended_earlier or nested else text[start:]
+
+
 def _trial_trace_text(runtime: EnvironmentRuntime, path: Path) -> str:
-    """The trace's text written during this trial. A trace now shorter than where the trial started was replaced, so
-    all of it is this trial's."""
-    text = path.read_text(encoding="utf-8")
+    """The trace's text written during this trial. A trace that was replaced or rewritten since the trial started is
+    all this trial's: another file at its path, the same file now shorter than where the trial started, or the same file
+    whose text just before that point changed (truncated and written past it again, recreated in place). Raises
+    `TraceStartUnknown` when where the trial started is unknown, and `TraceNotText` when the trace is not UTF-8."""
+    if runtime.metadata.get(_TRACE_UNKNOWN) is not None:
+        raise TraceStartUnknown(
+            "where this trial's lines start in the tool trace is unknown"
+        )
+    text, info = _read_trace(path)
     start = runtime.metadata.get(_TRACE_FROM)
-    if isinstance(start, int) and not isinstance(start, bool) and 0 < start <= len(text):
+    if not (
+        isinstance(start, int)
+        and not isinstance(start, bool)
+        and 0 < start <= len(text)
+    ):
+        return text
+    held = runtime.metadata.get(_TRACE_HELD)
+    if not isinstance(held, dict):
         return text[start:]
-    return text
+    if held.get("file") != _trace_file_id(info) or held.get("sha256") != _trace_digest(
+        text, start
+    ):
+        return text
+    if held.get("unended") is True:
+        return _after_an_unended_line(text, start)
+    return text[start:]
 
 
 # Marks lines written by livekit_tool_trace_bootstrap._record. That module is copied into the
@@ -3359,6 +3930,8 @@ def _fold_spans(from_spans: list[Call]) -> tuple[list[Call], dict[tuple[str, str
                 kept_as[span.runtime_ids["event_id"]] = kept.runtime_ids.get("event_id", "")
             pair = (kept.trace_mark, span.trace_mark)
             folds[pair] = folds.get(pair, 0) + 1
+            if _is_its_text(kept, span):
+                kept.result, kept.output_omitted = span.result, False
         if told.get(id(kept)):
             # As the other tracer wrote them, and nothing else of its record.
             kept.arguments, kept.input_omitted = told[id(kept)], False
@@ -3508,6 +4081,10 @@ def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
     return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
 
 
+def _has_real_error(call: Call) -> bool:
+    return bool(call.error and call.error != NO_ERROR_GIVEN)
+
+
 def _stays_on(
     kept: Call,
     told: dict[str, Any] | None,
@@ -3533,10 +4110,11 @@ def _stays_on(
         )
     )
     answer = (
-        not (other.result not in (None, "") if other.ok else other.error)
+        not (other.result not in (None, "") if other.ok else _has_real_error(other))
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
-        or (not kept.ok and (kept.error or other.ok) and no_more)
+        or _is_its_text(kept, other)
+        or (not kept.ok and (_has_real_error(kept) or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
     return bool(arguments and answer and outcome)
@@ -3553,6 +4131,8 @@ def _one_call(span: Call, other: Call, values: Mapping[int, tuple[dict[str, Any]
     (mine, result), (theirs, other_result) = values[id(span)], values[id(other)]
     return not (
         _recorded_differently(span, other, same_result=lambda *_spans: not _unlike(result, other_result))
+        or _is_other_text(span, other)
+        or _is_other_text(other, span)
         or (mine and theirs and mine.keys() == theirs.keys() and _unlike(mine, theirs))
     )
 
@@ -3847,12 +4427,17 @@ def _read_file_tool_calls(
             arguments = _unwrapped_arguments(arguments)
         # Text read as JSON just now may hold what its own text did not.
         arguments, result = _storable(arguments), _storable(result)
+        raw_error = _storable(failed)
+        if not raw_error and is_error:
+            output_text = str(output).strip() if output is not None else ""
+            span_error = str(record.get("error") or "").strip()
+            raw_error = output_text or span_error or NO_ERROR_GIVEN
         call = Call(
             name=name,
             arguments=arguments,
             result=result,
             ok=not is_error,
-            error=_storable(failed) or (str(output) if is_error and output is not None else None),
+            error=raw_error,
             **tool_call_attribution(record),
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",
@@ -4706,6 +5291,10 @@ def _lend_span(span: Call, other: Call) -> None:
             span.parent_span_id,
             span.relationship,
         )
+    # When the kept call failed without real error words and the paired span carries a real error,
+    # adopt the span's words so the merged record never loses the error.
+    if not other.ok and not _has_real_error(other) and not span.ok and _has_real_error(span):
+        other.error = span.error
     # The call's time is not a graded fact: it comes from the source that measured it. A span starts when the call
     # does; another tracer may stamp a call only once it reads its result.
     other.at = span.at or other.at
@@ -4838,6 +5427,65 @@ def _framework_message(result: Any) -> bool:
     )
 
 
+# A message longer than the recorder keeps a value (`simulation_worker_events._PAYLOAD_MAX`) is read each time and
+# not cached: only a line past that bound is this long, and kept for the process's life such texts grow without end.
+_MESSAGE_CACHED_CHARS = 4096
+
+
+@functools.lru_cache(maxsize=1024)
+def _message_text(written: str) -> tuple[bool, Any]:
+    """Whether a framework's message has one whole quoted text, with another field or nothing after it, and that text
+    as a result is read. Python's own tokenizer and literal reader find it; anything else is no text."""
+    content = written.removeprefix("content=")
+    try:
+        first = next(tokenize.generate_tokens(io.StringIO(content).readline))
+        rest = content[len(first.string) :]
+        if first.type != tokenize.STRING or (
+            rest and not re.match(r" [A-Za-z_]+=", rest)
+        ):
+            return False, None
+        text = _structured(ast.literal_eval(first.string))
+        # A text as long as the cut may be one cut off, on either side.
+        whole = isinstance(text, (dict, list)) or (
+            isinstance(text, str) and len(text) < _RESULT_TRUNCATE_CHARS
+        )
+        return whole, text
+    except (SyntaxError, ValueError, RecursionError, tokenize.TokenError):
+        return False, None
+
+
+def _read_message(call: Call) -> tuple[bool, Any]:
+    if not _framework_message(call.result):
+        return False, None
+    written = call.result["output"]
+    if len(written) > _MESSAGE_CACHED_CHARS:
+        return _message_text.__wrapped__(written)
+    return _message_text(written)
+
+
+def _is_its_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is the text of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and message.ok
+        and other.ok
+        and _kept_result(other)
+        and _alike(text, other.result)
+    )
+
+
+def _is_other_text(message: Call, other: Call) -> bool:
+    """Whether what the other recorded, whole, is another text than that of the first one's message."""
+    readable, text = _read_message(message)
+    return bool(
+        readable
+        and _kept_result(other)
+        and type(text) is type(other.result)
+        and not _alike(text, other.result)
+    )
+
+
 def _structured(value: Any) -> Any:
     """A tool result that arrives as the text of a dict or list is read back into one, so checks see one shape."""
     if not isinstance(value, str):
@@ -4905,12 +5553,19 @@ class TrialRecords:
     end against, and whether it started clean. Snapshots are read on a connection that cannot write; one that cannot
     be read is sealed as unreadable, never a failed trial."""
 
-    def __init__(self, sealed_seed: Callable[[], dict[str, str] | None] | None = None) -> None:
+    def __init__(
+        self,
+        sealed_seed: Callable[[], dict[str, str] | None] | None = None,
+        *,
+        require_sealed_seed: bool = False,
+    ) -> None:
         self.seeded: dict[str, str] | None = None
         # What every trial's start is compared against: the seed's digest the build took at seal time (never a
-        # connection to the template every world is reset from); trial 1's start only when none was sealed.
+        # connection to the template every world is reset from); trial 1's start only when none was sealed
+        # (disabled on simulated-site runs, where a missing sealed seed reads `unknown`, never `first_trial`).
         self.seeded_from = ""
         self._sealed_seed = sealed_seed
+        self._require_sealed_seed = require_sealed_seed
         self._seeded_taken = False
         self._starts: dict[Any, tuple[Any, dict[str, Any]]] = {}
         self._read_before_setup: set[Any] = set()
@@ -4941,6 +5596,8 @@ class TrialRecords:
                 sealed = self._sealed_seed() if self._sealed_seed is not None else None
                 if sealed:
                     self.seeded, self.seeded_from = sealed, "sealed_seed"
+                elif self._require_sealed_seed:
+                    self.seeded, self.seeded_from = None, "sealed_seed"
                 else:
                     self.seeded, self.seeded_from = start, "first_trial"
             self._starts[key] = (taken, {**start_state(self.seeded, start), "against": self.seeded_from})
@@ -4958,6 +5615,17 @@ class TrialRecords:
         with self._lock:
             self._starts[key] = (None, state)
             self._read_before_setup.add(key)
+
+    def enable_sealed_seed_requirement(self) -> None:
+        """Require a sealed seed digest (so missing seed reads `unknown`, never `first_trial`)."""
+        with self._lock:
+            self._require_sealed_seed = True
+
+    def peek_start(self, key: Any) -> dict[str, Any] | None:
+        """Read a trial's recorded start without consuming it."""
+        with self._lock:
+            found = self._starts.get(key)
+        return dict(found[1]) if found is not None else None
 
     def start_of(self, key: Any) -> dict[str, Any] | None:
         """Whether a trial started from the seed, as read before its setup, handed on to the process that runs it."""
@@ -4994,6 +5662,29 @@ class TrialRecords:
             return {"records": {"unreadable": True}, "start": start}
         # The end state itself is kept apart (`END_STATE_KEY`): stored as its own artifact, never in the transcript.
         return {"records": diff(before, after), "start": start, END_STATE_KEY: after}
+
+
+async def record_before_setup(
+    records: TrialRecords,
+    reset_ms_by_key: dict[int, int],
+    runtime: EnvironmentRuntime,
+    *,
+    reset_ms: int | None = None,
+) -> dict[str, Any] | None:
+    """Record a trial's pre-setup start state and optional lease reset duration for a runner."""
+    if runtime.endpoints.get("site") is not None:
+        records.enable_sealed_seed_requirement()
+    world_db = runtime.endpoints.get("world_db")
+    dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
+    await asyncio.to_thread(records.before_setup, id(runtime), dsn)
+    if reset_ms is not None:
+        reset_ms_by_key[id(runtime)] = reset_ms
+    else:
+        reset_ms_by_key.pop(id(runtime), None)
+    state = records.peek_start(id(runtime))
+    if state is None:
+        return None
+    return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
 
 
 def sealed_seed(work_directory: Path) -> Callable[[], dict[str, str] | None]:
@@ -5055,11 +5746,12 @@ SEALED_WITHOUT_DOOR = {"recorded": False, "why": "sealed_without_door"}
 def sealed_without_door(
     endpoints: Mapping[str, Any], calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
 ) -> bool:
-    """Whether a trial ran on a seal with no world door and no tool proxy while the agent's calls passed no door: what
-    it changed in the world is unknown."""
+    """Whether a trial ran on a seal with no world door, tool proxy or site server while the agent's calls passed
+    no door: what it changed in the world is unknown."""
     return (
         endpoints.get("world_door") is None
         and endpoints.get("tool_proxy") is None
+        and endpoints.get("site") is None
         and calls_passed_no_door(calls, log)
     )
 
@@ -5094,7 +5786,14 @@ class CallRunnerImpl:
         # A place-call that takes `stop_when`, and the call worker, which gets the stop as a signal, hang up at the
         # next turn boundary on a user stop; the scheduler gives them the seal bound to do so before it cuts the task.
         self.stops_at_turn_boundary = place_call is None or _takes_stop_when(place_call)
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
         simulator_secret_values = _canonical_simulator_secrets(
             context.simulator_provider_secret_values
         )
@@ -5231,11 +5930,23 @@ class CallRunnerImpl:
         self._scenario_room_counts: dict[str, int] = {}
         self._closed = False
 
-    async def before_setup(self, runtime: EnvironmentRuntime) -> None:
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
+        if runtime.endpoints.get("site") is not None:
+            self._records.enable_sealed_seed_requirement()
         world_database = _find_postgres_endpoint(runtime)
         dsn = world_database.address if world_database is not None else None
         await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        if reset_ms is not None:
+            self._reset_ms[id(runtime)] = reset_ms
+        else:
+            self._reset_ms.pop(id(runtime), None)
+        state = self._records.peek_start(id(runtime))
+        if state is None:
+            return None
+        return {**state, **({"reset_ms": reset_ms} if reset_ms is not None else {})}
 
     def _cleanup_credentials(self) -> None:
         if self._adc_path is None:
@@ -5479,23 +6190,15 @@ class CallRunnerImpl:
             connector
         )
         provider_target_id: str | None = None
-        if provider_target_key and self._context.job.agent.mode in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
+        # A phone dial reaches the number, never a provider agent id.
+        dials_phone = bool(self._context.job.agent.config.get("phone_number"))
+        if provider_target_key and expects_provider_clone(self._context, runtime):
+            if not dials_phone:
+                provider_target_id = provider_clone_id(self._context, runtime)
+        elif provider_target_key:
             provider_target_id = str(
                 self._context.job.agent.config.get(provider_target_key) or ""
             ).strip()
-        if provider_target_key and self._context.job.agent.mode not in {
-            None,
-            ProviderExecutionMode.CONNECT_ONLY,
-        }:
-            dynamic_target = runtime.metadata.get("provider_target_id")
-            provider_target_id = (
-                dynamic_target.strip()
-                if isinstance(dynamic_target, str) and dynamic_target.strip()
-                else None
-            )
 
         binding = _bind_call(self._context, runtime, scenario.scenario_key)
         # Off the event loop: choosing the caller's voice may ask Cartesia over HTTP.
@@ -5517,8 +6220,13 @@ class CallRunnerImpl:
             recordings_root=self._context.work_directory / "voice-calls",
         )
 
+        # Every route reads the agent's trace (`collect_seam_calls`), so every trial starts its own part of it.
+        _clear_file_tool_calls(runtime)
+        clear_runtime_proxy_blocked_hosts(runtime)
+        agent_log_mark = await asyncio.to_thread(
+            _mark_agent_log, runtime, work_directory=self._context.work_directory
+        )
         if self._context.evidence_seam is EvidenceSeam.TOOL_TRACE:
-            _clear_file_tool_calls(runtime)
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
                 _clear_tool_trace_calls(endpoint.address)
@@ -5600,6 +6308,10 @@ class CallRunnerImpl:
 
         async def place_with_world_actors() -> SimulationReport:
             # The trial's starting records, after its reset: whether it started from the seed.
+            if self._is_site or is_site_bundle(
+                self._context.bundle_dir, runtime, getattr(self._context.job, "metadata", None)
+            ):
+                self._records.enable_sealed_seed_requirement()
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if actors is None:
                 return await place()
@@ -5665,6 +6377,7 @@ class CallRunnerImpl:
                 notices=deadline_notices,
                 solution=list(doc.get("solution") or []),
                 document=doc,
+                agent_log_mark=agent_log_mark,
             )
         except (CallAborted, WorldUnavailable):
             # `_translate_report`'s own typed control-flow (non-completed status, no test case,
@@ -5744,6 +6457,7 @@ class CallRunnerImpl:
         notices: Sequence[dict[str, Any]] = (),
         solution: Sequence[Any] = (),
         document: Mapping[str, Any] | None = None,
+        agent_log_mark: user_files.FileMark | None = None,
     ) -> CallOutcome:
         case = report.test_cases[0] if report.test_cases else None
         took_part = (
@@ -5838,6 +6552,9 @@ class CallRunnerImpl:
             if case is not None and door_seen
             else {}
         )
+        reset_ms = self._reset_ms.pop(id(runtime), None)
+        if records and reset_ms is not None and isinstance(records.get("start"), dict):
+            records["start"] = {**records["start"], "reset_ms": reset_ms}
         # A worker the world told apart is kept beside the actors, so its refused attempts are never lost.
         workers_acted = any(str(entry.get("who") or "").startswith("worker:") for entry in changes or ())
         if records:
@@ -5865,10 +6582,14 @@ class CallRunnerImpl:
             else:
                 calls = tuple(one_call_per_lost_answer(calls, action_log))
                 # The agent's calls of each tool the door holds in its own process are counted against the log, so a
-                # door down for the rest of the trial is seen, as on a chat trial.
-                trial_notices += evidence_notices(
-                    action_log, calls, in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
+                # door down for the rest of the trial is seen, as on a chat trial. Skip the door-held comparison when
+                # the bundle itself was sealed without a door (no world_door/tool_proxy/site and zero door rows).
+                held_tools = (
+                    {}
+                    if sealed_without_door(runtime.endpoints, calls, action_log)
+                    else in_process_tools(_bundle_contract(self._context.bundle_dir), runtime.endpoints)
                 )
+                trial_notices += evidence_notices(action_log, calls, held_tools)
         trial_notices += (
             repeated_untimed_notices(calls)
             + hand_off_notices(runtime)
@@ -5981,11 +6702,16 @@ class CallRunnerImpl:
                 if said:
                     # A fault that did not take effect is said, never only logged: the trial ran without it.
                     transcript_document["notices"] = said
-                recording_offset_ms = result.metadata.get("recording_offset_ms")
-                if isinstance(recording_offset_ms, (int, float)):
-                    transcript_document["recording_offset_ms"] = int(
-                        recording_offset_ms
-                    )
+                for timing_key in (
+                    "recording_offset_ms",
+                    "media_connected_offset_ms",
+                    "ttfw_ms",
+                ):
+                    timing_value = result.metadata.get(timing_key)
+                    if isinstance(timing_value, (int, float)) and not isinstance(
+                        timing_value, bool
+                    ):
+                        transcript_document[timing_key] = int(timing_value)
                 transcript_payload = json.dumps(
                     transcript_document,
                     sort_keys=True,
@@ -6015,6 +6741,7 @@ class CallRunnerImpl:
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
 
+        text_rehearsal = asks_text_rehearsal(self._context.job.agent.config)
         base = CallOutcome(
             calls=calls,
             tool_capture_failed=capture_failed,
@@ -6038,7 +6765,16 @@ class CallRunnerImpl:
                 and case.result.metadata.get("stop_reason")
                 else None
             ),
-            target_metrics=_target_metrics(case),
+            # A text-rehearsal call sends no speed figure of any kind, the provider's included.
+            target_metrics=None if text_rehearsal else _target_metrics(case),
+            # What the call did: the engine says the mode only when it ran in it.
+            mode=(
+                TEXT_REHEARSAL
+                if case is not None
+                and case.result is not None
+                and case.result.metadata.get("mode") == TEXT_REHEARSAL
+                else None
+            ),
             evidence_collected=collected,
             world_actions=tuple(acted),
             duplicates=tuple(duplicates),
@@ -6046,7 +6782,11 @@ class CallRunnerImpl:
             world_failures=world_failure_reasons(trial_notices),
             missing_evidence=missing_evidence(trial_notices, records),
             actor_briefs={
-                **{str(one["id"]): str(one.get("brief") or "") for one in call_actors if one.get("brief")},
+                **{
+                    str(one["id"]): str(one.get("brief") or "")
+                    for one in call_actors
+                    if one.get("brief")
+                },
                 **(actor_briefs or {}),
             },
             call_actors=_with_world_actors(
@@ -6106,17 +6846,64 @@ class CallRunnerImpl:
         # alternation, so the engine cannot produce that shape). Scoped to zero turns only: a
         # short-but-nonzero conversation on either code still failed the completion bar for a real
         # reason and must stay a CallAborted below.
+        # An intake agent may ask thirty to fifty questions, so a deadline is an ordinary outcome.
+        ran_out_of_time = (
+            case.status is TestCaseStatus.TIMED_OUT
+            and turns >= _GRADEABLE_AFTER_TIMEOUT_TURNS
+        )
+
+        case_stop_reason = (
+            str(case.result.metadata.get("stop_reason") or "")
+            if case.result is not None and case.result.metadata
+            else ""
+        )
+        should_inspect_agent_log = (
+            case.status is not TestCaseStatus.COMPLETED
+            and not ran_out_of_time
+            and case.failure is not None
+            and case.failure.code
+            not in (
+                _VOICE_DISPATCH_UNACKNOWLEDGED,
+                "target_agent_tool_failed",
+                *TEXT_REHEARSAL_ENDINGS,
+            )
+            and (
+                case.failure.code in _AGENT_FATAL_LOG_FAILURE_CODES
+                or case_stop_reason in _AGENT_FATAL_LOG_FAILURE_CODES
+            )
+        )
+        agent_session_error: _AgentSessionError | None = None
+        if should_inspect_agent_log:
+            # Prefix keys by source so overlapping env names across target, simulator, and local
+            # auth maps never overwrite one another before redaction.
+            secret_values = {
+                **{
+                    f"target:{key}": value
+                    for key, value in self._context.target_provider_secret_values.items()
+                },
+                **{
+                    f"simulator:{key}": value
+                    for key, value in self._context.simulator_provider_secret_values.items()
+                },
+                **{
+                    f"local:{key}": value
+                    for key, value in getattr(runtime, "_local_auth_values", {}).items()
+                },
+            }
+            agent_session_error = await asyncio.to_thread(
+                _extract_call_fatal_agent_error,
+                runtime,
+                agent_log_mark,
+                work_directory=self._context.work_directory,
+                secret_values=secret_values,
+            )
+
         is_silent_agent = (
             case.status is TestCaseStatus.FAILED
             and turns == 0
             and case.failure is not None
             and case.failure.code in _SILENT_AGENT_FAILURE_CODES
-        )
-
-        # An intake agent may ask thirty to fifty questions, so a deadline is an ordinary outcome.
-        ran_out_of_time = (
-            case.status is TestCaseStatus.TIMED_OUT
-            and turns >= _GRADEABLE_AFTER_TIMEOUT_TURNS
+            and agent_session_error is None
         )
 
         if (
@@ -6131,10 +6918,21 @@ class CallRunnerImpl:
                 safe_details = {
                     key: value
                     for key, value in (case.failure.details or {}).items()
-                    if key in {
-                        "operation", "exception_type", "provider_code", "http_status",
-                        "sip_status_code", "stop_reason", "turn_count", "minimum_turn_count",
-                        "close_reason", "error_type", "status_code",
+                    if key
+                    in {
+                        "operation",
+                        "exception_type",
+                        "provider_code",
+                        "http_status",
+                        "sip_status_code",
+                        "stop_reason",
+                        "turn_count",
+                        "minimum_turn_count",
+                        "close_reason",
+                        "error_type",
+                        "status_code",
+                        "caller_lines_sent",
+                        "caller_line_errors",
                     }
                 }
                 logger.warning(
@@ -6157,7 +6955,115 @@ class CallRunnerImpl:
             if facts:
                 # Both facts reach the receipt; the precedence that chose the code is unchanged.
                 reason = f"{reason}; " + "; ".join(facts)
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(
+                    reason,
+                    case.failure.message if case.failure is not None else None,
+                    agent_session_error.detail if agent_session_error is not None else None,
+                    *call_error_texts(base.calls),
+                ),
+            )
+            if detection.confirmed_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(
+                        detection.confirmed_hosts, stage=HarnessStage.RUNNING
+                    ),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+
+            def _with_egress_note(message: str) -> str:
+                if not detection.note_hosts:
+                    return message
+                from .job import HarnessStage
+
+                return append_egress_blocked_note(
+                    message,
+                    detection.note_hosts,
+                    stage=HarnessStage.RUNNING,
+                    max_length=2000,
+                )
+
             attributed = _attributed_stall(case)
+            # Never override a stall attributed to the simulator (e.g. caller stopped answering
+            # after the target agent spoke), including when a stall sits under a transcript error.
+            stall_blame = (
+                attributed
+                if attributed is not None
+                else (
+                    _stall_attribution(case.result.messages)
+                    if case.result is not None
+                    and case.result.messages
+                    and case_stop_reason in _CONVERSATION_STALL_FAILURE_CODES
+                    else None
+                )
+            )
+            simulator_blamed = (
+                stall_blame is not None and stall_blame[0] == "simulator_stalled"
+            )
+            direct_agent_stall_code = (
+                case.failure is not None
+                and case.failure.code in _AGENT_FATAL_LOG_FAILURE_CODES
+            )
+            if agent_session_error is not None and not simulator_blamed:
+                if agent_session_error.permanent:
+                    fatal_reason = (
+                        "Target agent failed with unrecoverable error: "
+                        f"{agent_session_error.detail}"
+                    )
+                    if facts:
+                        fatal_reason = f"{fatal_reason}; " + "; ".join(facts)
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code("target_agent_failed"),
+                    )
+                    raise CallAborted(
+                        _with_egress_note(fatal_reason),
+                        partial=base,
+                        code="target_agent_failed",
+                        blocked_egress_notes=detection.note_hosts,
+                    )
+                if direct_agent_stall_code:
+                    transient_reason = (
+                        "Target agent session closed with error: "
+                        f"{agent_session_error.detail}"
+                    )
+                    if facts:
+                        transient_reason = f"{transient_reason}; " + "; ".join(facts)
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code("target_agent_stalled"),
+                    )
+                    raise CallAborted(
+                        _with_egress_note(transient_reason),
+                        partial=base,
+                        code="target_agent_stalled",
+                        blocked_egress_notes=detection.note_hosts,
+                    )
+                # Non-permanent session error under a higher-precedence failure (e.g. transcript
+                # finalization): keep that retryable failure code and attach the session detail.
+                reason = (
+                    f"{reason}; target agent session closed with error: "
+                    f"{agent_session_error.detail}"
+                )
+
+            if agent_session_error is not None and simulator_blamed:
+                facts.append(
+                    "target agent session also closed with error: "
+                    f"{agent_session_error.detail}"
+                )
+
             if attributed is not None:
                 code, reason = attributed
                 if facts:
@@ -6166,7 +7072,12 @@ class CallRunnerImpl:
                     outcome="failed",
                     failure_domain=failure_domain_for_code(code),
                 )
-                raise CallAborted(reason, partial=base, code=code)
+                raise CallAborted(
+                    _with_egress_note(reason),
+                    partial=base,
+                    code=code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
             if (
                 case.failure is not None
                 and case.failure.code == "target_agent_tool_failed"
@@ -6176,19 +7087,66 @@ class CallRunnerImpl:
                     failure_domain=failure_domain_for_code("target_agent_tool_failed"),
                 )
                 raise CallAborted(
-                    case.failure.message,
+                    _with_egress_note(case.failure.message),
                     partial=base,
                     code="target_agent_tool_failed",
+                    blocked_egress_notes=detection.note_hosts,
+                )
+            if case.failure is not None and case.failure.code in TEXT_REHEARSAL_ENDINGS:
+                # Text rehearsal's own endings keep their code; one refused before any dial placed no call.
+                refused = case.failure.code in REFUSED_BEFORE_DIAL
+                if not refused:
+                    await record_voice_usage(
+                        outcome="failed",
+                        failure_domain=failure_domain_for_code(case.failure.code),
+                    )
+                raise CallAborted(
+                    _with_egress_note(case.failure.message),
+                    partial=None if refused else base,
+                    code=case.failure.code,
+                    blocked_egress_notes=detection.note_hosts,
                 )
             await record_voice_usage(
                 outcome="failed",
                 failure_domain=failure_domain_for_code("voice_call_not_completed"),
             )
             raise CallAborted(
-                f"voice_call_not_completed: {case.status.value}: {reason}",
+                _with_egress_note(
+                    f"voice_call_not_completed: {case.status.value}: {reason}"
+                ),
                 partial=base,
                 marker=marker,
+                blocked_egress_notes=detection.note_hosts,
             )
+
+        blocked_egress_notes: tuple[str, ...] = ()
+        if (
+            not self._context.readiness_probe
+            and (bool(base.unmeasured) or bool(base.missing_evidence))
+        ):
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=action_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=call_error_texts(base.calls),
+            )
+            if detection.confirmed_hosts:
+                from .job import HarnessStage
+
+                await record_voice_usage(
+                    outcome="failed",
+                    failure_domain=failure_domain_for_code(EGRESS_BLOCKED),
+                )
+                raise CallAborted(
+                    egress_blocked_message(
+                        detection.confirmed_hosts, stage=HarnessStage.RUNNING
+                    ),
+                    partial=base,
+                    code=EGRESS_BLOCKED,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+            blocked_egress_notes = detection.note_hosts
 
         await record_voice_usage(
             outcome="failed" if is_silent_agent else "completed",
@@ -6208,6 +7166,7 @@ class CallRunnerImpl:
             base,
             calls=calls,
             evidence_collected=base.evidence_collected and not is_silent_agent,
+            blocked_egress_notes=blocked_egress_notes,
         )
 
     def _collect_calls(

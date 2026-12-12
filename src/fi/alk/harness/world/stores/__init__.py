@@ -65,6 +65,8 @@ class Snapshot:
     # What the engine's own definitions were (a digest per kind), where it reports them: a reset that leaves them
     # other than this did not put the world back.
     catalog: dict[str, str] = field(default_factory=dict)
+    # Optional Postgres CoW template database name for O(1) CREATE DATABASE ... WITH TEMPLATE restores/forks.
+    template_db: str | None = None
 
     def counts(self) -> dict[str, int]:
         return {name: len(rows) for name, rows in self.rows.items()}

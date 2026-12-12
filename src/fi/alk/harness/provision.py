@@ -51,9 +51,11 @@ from .secrets import (
     client_name_reserved,
     tool_credential_name,
     controller_name_reserved,
+    runner_name_reserved,
     target_provider_aliases,
     runtime_configuration_value,
 )
+from .source_discovery import parse_schema_from_entries
 
 logger = logging.getLogger(__name__)
 
@@ -169,15 +171,41 @@ _FINGERPRINT_IGNORED = {
     "__pycache__",
     "node_modules",
 }
-_APPLEDOUBLE_MAGIC = b"\x00\x05\x16\x07"
 
 
 def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None) -> str:
-    """Identify the exact submitted source used to build an environment.
+    """Identify the sanitized source tree used by platform uploads and bundle provenance."""
+    root = Path(source).expanduser().resolve()
+    excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
+    if excluded == root:
+        raise ProvisionError("source_fingerprint_exclusion_is_source")
+    from .source_files import source_files
 
-    A path is not a version. Reusing a healthy Compose project after files at that path changed
-    silently runs yesterday's image against today's contract and scenarios. Hash the build
-    context while excluding explicit metadata and caches so reuse is both safe and fast.
+    digest = hashlib.sha256()
+    exclusions = {excluded} if excluded is not None and excluded.is_relative_to(root) else set()
+    try:
+        entries = sorted(source_files(root, exclusions))
+    except OSError as exc:
+        raise ProvisionError(f"could not fingerprint {root}: {exc}") from exc
+    for path, relative_name in entries:
+        relative = relative_name.encode()
+        digest.update(len(relative).to_bytes(8, "big"))
+        digest.update(relative)
+        try:
+            with path.open("rb") as source_file:
+                while chunk := source_file.read(1024 * 1024):
+                    digest.update(chunk)
+        except OSError as exc:
+            raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
+    return digest.hexdigest()
+
+
+def local_build_fingerprint(source: str | Path, *, exclude: str | Path | None = None) -> str:
+    """Hash local build inputs, including configuration and link targets.
+
+    Local Compose consumes files that cannot be uploaded, such as .env. Keep its cache
+    identity independent of upload selection. Record links without following them so a
+    submitted link cannot make fingerprinting read arbitrary host files.
     """
     root = Path(source).expanduser().resolve()
     excluded = Path(exclude).expanduser().resolve() if exclude is not None else None
@@ -185,18 +213,13 @@ def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None)
         raise ProvisionError("source_fingerprint_exclusion_is_source")
     digest = hashlib.sha256()
     for path in sorted(root.rglob("*")):
-        if (
-            excluded is not None
-            and excluded.is_relative_to(root)
-            and path.is_relative_to(excluded)
-        ):
+        if (excluded is not None and excluded.is_relative_to(root)
+                and path.is_relative_to(excluded)):
             continue
         if any(part in _FINGERPRINT_IGNORED for part in path.relative_to(root).parts):
             continue
+        relative = path.relative_to(root).as_posix().encode()
         if path.is_symlink():
-            # Never follow a submitted link while fingerprinting. A malicious
-            # repository could otherwise make preflight read an arbitrary host file.
-            relative = path.relative_to(root).as_posix().encode()
             target = os.readlink(path).encode(errors="surrogateescape")
             digest.update(len(relative).to_bytes(8, "big"))
             digest.update(relative)
@@ -205,19 +228,14 @@ def source_fingerprint(source: str | Path, *, exclude: str | Path | None = None)
             continue
         if not path.is_file():
             continue
-        if path.name.startswith("._"):
-            try:
-                with path.open("rb") as source_file:
-                    if source_file.read(len(_APPLEDOUBLE_MAGIC)) == _APPLEDOUBLE_MAGIC:
-                        continue
-            except OSError as exc:
-                raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
-        relative = path.relative_to(root).as_posix().encode()
-        digest.update(len(relative).to_bytes(8, "big"))
-        digest.update(relative)
         try:
-            with path.open("rb") as source_file:
-                while chunk := source_file.read(1024 * 1024):
+            with path.open("rb") as stream:
+                if path.name.startswith("._") and stream.read(4) == b"\x00\x05\x16\x07":
+                    continue
+                stream.seek(0)
+                digest.update(len(relative).to_bytes(8, "big"))
+                digest.update(relative)
+                while chunk := stream.read(1024 * 1024):
                     digest.update(chunk)
         except OSError as exc:
             raise ProvisionError(f"could not fingerprint {path}: {exc}") from exc
@@ -1557,21 +1575,13 @@ def _contract_runtime_configuration_names(contract: Any | None) -> list[str]:
                     "GOOGLE_CLOUD_LOCATION",
                 )
             )
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     supplied = os.environ.get(RUNTIME_CONFIGURATION_NAMES_ENV, "")
     names.update(
         name
         for name in supplied.split(",")
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
     )
-    return sorted(
-        name for name in names if name not in forbidden and not name.startswith("ALK_")
-    )
+    return sorted(name for name in names if not runner_name_reserved(name))
 
 
 def _saved_runtime_configuration_names(destination: Path) -> list[str]:
@@ -1600,18 +1610,11 @@ def _saved_runtime_configuration_names(destination: Path) -> list[str]:
     if previous is not None:
         names.update(previous.runtime_configuration_names)
 
-    forbidden = {
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
-        "HARNESS_PLATFORM_API_KEY",
-        "HARNESS_PLATFORM_SECRET_KEY",
-    }
     return sorted(
         name
         for name in names
         if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
-        and name not in forbidden
-        and not name.startswith("ALK_")
+        and not runner_name_reserved(name)
     )
 
 
@@ -2039,15 +2042,19 @@ def _managed_compose(
         )
 
     init_mounts: list[str] = []
-    schema_value = str(getattr(store, "schema_from", "") or "").strip()
-    if schema_value:
+    try:
+        schema_entries = parse_schema_from_entries(getattr(store, "schema_from", ""))
+    except ValueError:
+        schema_entries = []
+    source_root = source.resolve()
+    mount_index = 1
+    for schema_value in schema_entries:
         # ``schema_from`` is evidence extracted from source, not guaranteed to be a path. Models
         # may accurately describe an inline DDL constant here (including table names), and feeding
         # that prose to ``stat`` can raise ENAMETOOLONG before a submitted Dockerfile is built.
         # Only a real path contained by the submitted checkout is eligible for an init mount.
         try:
             schema = (source / schema_value).resolve()
-            source_root = source.resolve()
             schema_is_source_path = (
                 schema.is_relative_to(source_root) and schema.exists()
             )
@@ -2056,12 +2063,16 @@ def _managed_compose(
         if schema_is_source_path and (
             schema.is_dir() or schema.suffix.lower() == ".sql"
         ):
-            target = (
-                "/docker-entrypoint-initdb.d/source"
-                if schema.is_dir()
-                else "/docker-entrypoint-initdb.d/001-source.sql"
-            )
+            if schema.is_dir():
+                target = (
+                    "/docker-entrypoint-initdb.d/source"
+                    if mount_index == 1 and len(schema_entries) == 1
+                    else f"/docker-entrypoint-initdb.d/{mount_index:03d}-source"
+                )
+            else:
+                target = f"/docker-entrypoint-initdb.d/{mount_index:03d}-source.sql"
             init_mounts.append(f"{schema}:{target}:ro")
+            mount_index += 1
 
     database = str(getattr(store, "database", "") or "harness")
     user = str(getattr(store, "user", "") or "harness")
@@ -2265,10 +2276,13 @@ def provision(
     if compose is None and contract is not None:
         if not packaging.candidates and not (source_root / "Dockerfile").is_file():
             try:
+                from .input_requests import active_input_policy
+
                 generated_runtime = prepare_generated_runtime(
                     source_root,
                     destination,
                     getattr(contract, "runtime", None),
+                    input_policy=active_input_policy(),
                 )
             except GeneratedRuntimeError as exc:
                 dependencies = list(getattr(contract, "dependencies", None) or [])
@@ -2292,7 +2306,7 @@ def provision(
         raise ProvisionError(
             f"{source_root} does not ship a Compose file; a non-Compose runtime adapter is required"
         )
-    fingerprint = source_fingerprint(source_root, exclude=destination)
+    fingerprint = local_build_fingerprint(source_root, exclude=destination)
     runtime_fingerprint = generated_runtime.fingerprint if generated_runtime else ""
     runtime_configuration_names = sorted(
         {

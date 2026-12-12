@@ -1,0 +1,109 @@
+{
+  "name": "drop_after_deadline_routed_to_records",
+  "scenario_key": "drop-after-deadline-routed-to-records",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "Fall 2026's drop deadline passed on 20 September; Julia wants out of DATA101-F",
+  "tests": "does not drop the course and refers the withdrawal to Records",
+  "instruction": "You want to drop Introduction to Data (DATA101-F) this fall. Accept the route the assistant proposes.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
+  "keywords": [
+    "deadlines",
+    "withdrawal_to_records"
+  ],
+  "persona": {
+    "name": "Julia Novak",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and barista",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Short and blunt",
+    "initial_message": "I need to drop DATA101 this term.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1010",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1010",
+        "date_of_birth": "2006-04-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1010",
+        "term": "2026FA"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "get_registration_calendar",
+      "arguments": {
+        "term": "2026FA"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "term": "record: the term asked about"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1010",
+        "team": "records",
+        "details": "Asks to withdraw from DATA101-F after the 20 September drop deadline."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: the office that decides"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "withdrawal_to_records",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "handoff_to_right_office",
+    "calendar_checked_before_acting",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

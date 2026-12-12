@@ -21,12 +21,13 @@ import asyncio
 import contextlib
 import logging
 import os
+import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..providers.agent import _redact
+from ..providers.agent import _redact_text
 from . import spend
 from .live import Channel, carrying, folded_in
 from .backends import (
@@ -79,6 +80,10 @@ logger = logging.getLogger(__name__)
 
 class StageIdleTimeout(TimeoutError):
     """The provider stream stayed open without producing any observable event."""
+
+
+class StageStalled(RuntimeError):
+    """The model repeats the same rejected operation without making progress."""
 
 
 @dataclass
@@ -160,7 +165,7 @@ _TARGET_KEYS = (
 
 def _why_it_failed(done: StageDone) -> str:
     """What actually went wrong, said in terms somebody can act on."""
-    said = "; ".join(str(error) for error in done.errors)[:400]
+    said = _redact_text("; ".join(str(error) for error in done.errors), [], [])[:400]
     if "invalid_rapt" in said or "invalid_grant" in said:
         return (
             "the provider rejected the credentials. GOOGLE_APPLICATION_CREDENTIALS is probably "
@@ -240,6 +245,12 @@ class Stage:
         self._backend = backend
         # None follows the process-wide setting, read when each message is sent.
         self._idle_retries = idle_retries
+        # Local validation can advance without a provider message. Monotonic, actual work only.
+        self.tool_progress_at: Callable[[], float] | None = None
+        # Optional artifact fingerprint: successful inspection is not build progress.
+        self.validation_progress: Callable[[], object] | None = None
+        # Replaying a turn is unsafe while its local work is still running or unwinding.
+        self.idle_retry_allowed: Callable[[], bool] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
         self._overheard = overheard
         self._session: HarnessSession | None = None
@@ -333,6 +344,9 @@ class Stage:
             raise
 
     async def _pending_events(self) -> AsyncIterator[Event]:
+        from .stalls import ValidationStall
+
+        stall = ValidationStall(self.validation_progress)
         turn = Turn()
         replies = self._session.replies().__aiter__()  # type: ignore[union-attr]
         # A stage may ask for a longer silence than the default, because for some stages silence
@@ -347,11 +361,19 @@ class Stage:
             # each wait: a generator may be stepped by another task than the one that began it.
             task = asyncio.current_task()
             expired = False
+            waiting_since = time.monotonic()
 
-            def expire(task: asyncio.Task[Any] | None = task) -> None:
+            def expire(
+                task: asyncio.Task[Any] | None = task, waiting_since: float = waiting_since
+            ) -> None:
                 nonlocal watcher, expired
                 if _ASKING:
                     watcher = loop.call_later(idle_bound, expire)
+                    return
+                progress = self.tool_progress_at() if self.tool_progress_at else 0.0
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, progress))
+                if remaining > 0:
+                    watcher = loop.call_later(remaining, expire)
                     return
                 expired = True
                 if task is not None:
@@ -387,6 +409,12 @@ class Stage:
                         event.kind, event.text, tool=event.tool, **event.detail
                     )
                 yield event
+                if blocker := stall.observe(event):
+                    await self.interrupt_response()
+                    self._record_interrupted_usage()
+                    turn.outcome, turn.error = "failed", blocker
+                    self.history.append(turn)
+                    raise StageStalled(blocker)
         self.history.append(turn)
 
     def _record_interrupted_usage(self) -> None:
@@ -459,7 +487,7 @@ class Stage:
             events = [
                 Event(
                     RESULT,
-                    text=_shown(_redact(received.text)),
+                    text=_shown(_redact_text(received.text, [], [])),
                     detail={
                         "is_error": received.is_error,
                         "call_id": received.id,
@@ -476,7 +504,10 @@ class Stage:
             # The reported outcome alone is not the outcome. A call that failed upstream can
             # still arrive saying "success", so reporting it verbatim tells somebody their
             # stage worked when nothing happened at all.
-            failed = bool(received.is_error or received.api_error_status)
+            failed = bool(
+                received.is_error or received.api_error_status or received.errors
+                or received.outcome == "failed" or received.outcome.startswith("error")
+            )
             turn.outcome = "failed" if failed else received.outcome
             turn.turns = received.turns
             turn.cost_usd = received.cost_usd
@@ -505,6 +536,7 @@ class Stage:
                     DONE,
                     detail={
                         "outcome": turn.outcome,
+                        "stop_reason": received.outcome,
                         "turns": received.turns,
                         "cost_usd": received.cost_usd,
                         "error": turn.error,
@@ -527,7 +559,9 @@ class Stage:
                         on_event(event)
                 return self.history[-1]
             except StageIdleTimeout:
-                if attempt >= retries:
+                if attempt >= retries or (
+                    self.idle_retry_allowed is not None and not self.idle_retry_allowed()
+                ):
                     raise
                 # A timed-out receive has been cancelled and the provider session may still be
                 # waiting on a dead stream.  Reusing it can only reproduce the dead stream.

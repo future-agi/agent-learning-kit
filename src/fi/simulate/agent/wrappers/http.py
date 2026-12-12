@@ -11,13 +11,14 @@ import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable, Mapping, Optional, Sequence
-from urllib.parse import quote, urlparse, urlsplit, urlunsplit, urlencode
+from urllib.parse import quote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import httpx
 
 from .http_events import CompletedToolEvents, CompletedToolRows
 from .http_stream import (
     HTTPStreamSpec,
+    MAX_STREAM_EVENTS,
     SSEComplete,
     SSEDecoder,
     SSEProtocolError,
@@ -176,7 +177,10 @@ class HTTPAgentWrapper(AgentWrapper):
         completed_tool_events: Optional[Mapping[str, Any]] = None,
         completed_tools: Optional[Mapping[str, Any]] = None,
         setup_secrets: Optional[Mapping[str, str]] = None,
+        request_variables: Optional[Mapping[str, str]] = None,
+        allow_request_variable_defaults: bool = False,
         sse: Optional[Mapping[str, Any]] = None,
+        content_type: Optional[str] = None,
     ) -> None:
         if not endpoint:
             raise ValueError("endpoint is required")
@@ -187,6 +191,12 @@ class HTTPAgentWrapper(AgentWrapper):
         self.api_key_env = api_key_env
         self.headers = validate_http_headers(dict(headers or {}))
         self.headers_template = validate_http_headers(dict(headers_template or {}))
+        if content_type is not None and content_type not in {
+            "application/json",
+            "application/x-www-form-urlencoded",
+        }:
+            raise ValueError("HTTP content_type unsupported")
+        self.content_type = content_type
         self.timeout = float(timeout)
         self.total_timeout = total_timeout
         self._deadline: float | None = None
@@ -253,6 +263,20 @@ class HTTPAgentWrapper(AgentWrapper):
             if not isinstance(value, str) or not value or len(value.encode()) > 65536:
                 raise ValueError("HTTP setup target secret missing or oversized")
             self._setup_secret_values[name] = value
+        self.request_variables: dict[str, str] = {}
+        self.allow_request_variable_defaults = bool(allow_request_variable_defaults)
+        if len(request_variables or {}) > 16:
+            raise ValueError("HTTP request variables exceed limit")
+        for name, default in (request_variables or {}).items():
+            if (
+                not isinstance(name, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)
+                or name in HTTP_TEMPLATE_BUILTIN_NAMES
+                or name in self._setup_secret_values
+                or not is_valid_request_variable_value(default)
+            ):
+                raise ValueError("HTTP request variable declaration invalid")
+            self.request_variables[name] = str(default)
         self._correlation_id: str | None = None
         self._observed_event_ids: set[tuple[str, str]] = set()
         self._response_text = ""
@@ -293,11 +317,18 @@ class HTTPAgentWrapper(AgentWrapper):
         try:
             headers = self._request_headers()
             await self._run_request(self._ensure_setup, input, headers)
+            variable_values = self._variable_values(input)
             headers = _template_headers(
                 headers,
                 self.headers_template,
                 _template_context(
-                    input, extra={**self._setup_values, **self._setup_secret_values}
+                    input,
+                    defaults=variable_values,
+                    extra={
+                        **self._base_url_context(),
+                        **self._setup_values,
+                        **self._setup_secret_values,
+                    },
                 ),
             )
             self._response_text = ""
@@ -305,9 +336,14 @@ class HTTPAgentWrapper(AgentWrapper):
             stage = "transport"
             request_payload = self._request_payload(input)
             endpoint = _render_endpoint_path(
-                self.endpoint, _template_context(input, extra=self._setup_values)
+                self.endpoint,
+                _template_context(
+                    input, defaults=variable_values, extra=self._setup_values
+                ),
             )
             stream_result = None
+            async_content_override: str | None = None
+            async_evidence_payload: Any = None
             if self.sse:
                 try:
                     (
@@ -334,9 +370,29 @@ class HTTPAgentWrapper(AgentWrapper):
                 raise _ResponseFailure(
                     "http",
                     status_code,
-                    _response_error_text(response_payload)
-                    or f"HTTP target returned status {status_code}",
+                    _http_error_message(
+                        status_code, response_payload, self._response_text
+                    ),
                 )
+            if self.protocol == "json_template" and stream_result is None:
+                location_url, location_rejected = self._parse_async_location_url(
+                    endpoint, status_code
+                )
+                if self._is_async_job_launch(
+                    status_code, response_payload, location_url=location_url
+                ):
+                    (
+                        response_payload,
+                        async_content_override,
+                        async_evidence_payload,
+                    ) = await self._complete_async_job(
+                        response_payload,
+                        headers=headers,
+                        endpoint=endpoint,
+                        status_code=status_code,
+                        location_url=location_url,
+                        location_rejected=location_rejected,
+                    )
             if self.failure_rule:
                 stage = "application"
                 _raise_for_application_failure(
@@ -345,11 +401,13 @@ class HTTPAgentWrapper(AgentWrapper):
             stage = "extract"
             response = self._agent_response_from_payload(
                 response_payload,
-                content_override=stream_result.text if stream_result else None,
+                content_override=(
+                    stream_result.text if stream_result else async_content_override
+                ),
                 evidence_payload=(
                     stream_result.payloads[-1]
                     if stream_result and stream_result.payloads
-                    else None
+                    else async_evidence_payload
                 ),
             )
             if self.completed_tool_events or self.completed_tools:
@@ -568,11 +626,41 @@ class HTTPAgentWrapper(AgentWrapper):
             raise TimeoutError("HTTP call deadline exceeded")
         return min(self.timeout, remaining)
 
+    def _variable_values(self, input: AgentInput) -> dict[str, str]:
+        if not self.request_variables:
+            return {}
+        provided = input.variables if isinstance(input.variables, Mapping) else {}
+        resolved: dict[str, str] = {}
+        for name, default in self.request_variables.items():
+            raw = provided.get(name)
+            if raw is None or (isinstance(raw, str) and not raw.strip()):
+                if self.allow_request_variable_defaults:
+                    resolved[name] = default
+                    continue
+                raise ValueError(
+                    f"HTTP request variable {name!r} is required by the interface "
+                    "but missing from scenario variables"
+                )
+            if not is_valid_request_variable_value(raw):
+                raise ValueError(f"HTTP request variable {name!r} is invalid")
+            resolved[name] = str(raw)
+        return resolved
+
+    def _base_url_context(self) -> dict[str, str]:
+        parsed = urlparse(self.endpoint)
+        if parsed.scheme and parsed.netloc:
+            return {"base_url": f"{parsed.scheme}://{parsed.netloc}"}
+        return {}
+
     def _request_payload(self, input: AgentInput) -> dict[str, Any]:
         if self.protocol == "json_template":
             rendered = _render_template(
                 self.request_template,
-                _template_context(input, extra=self._setup_values),
+                _template_context(
+                    input,
+                    defaults=self._variable_values(input),
+                    extra=self._setup_values,
+                ),
             )
             if not isinstance(rendered, Mapping):
                 raise ValueError("json_template request must render to a JSON object")
@@ -617,7 +705,11 @@ class HTTPAgentWrapper(AgentWrapper):
     ) -> None:
         if self._setup_complete or not self.setup_requests:
             return
-        context = _template_context(input, extra=self._setup_values)
+        context = _template_context(
+            input,
+            defaults=self._variable_values(input),
+            extra=self._setup_values,
+        )
         parsed = urlparse(self.endpoint)
         origin = f"{parsed.scheme}://{parsed.netloc}/"
         for item in self.setup_requests:
@@ -635,7 +727,22 @@ class HTTPAgentWrapper(AgentWrapper):
                 headers, item.get("headers_template", {}), confidential_context
             )
             encoding = item.get("encoding", "json")
-            options = {"encoding": encoding} if encoding != "json" else {}
+            captures = item.get("capture") or {}
+            if not isinstance(captures, Mapping):
+                raise ValueError("HTTP setup capture must be an object")
+            allow_non_json = (
+                bool(captures)
+                and all(
+                    isinstance(raw_path, str) and raw_path.startswith("cookie:")
+                    for raw_path in captures.values()
+                )
+                and not item.get("failure_rule")
+            )
+            options: dict[str, Any] = {}
+            if encoding != "json":
+                options["encoding"] = encoding
+            if allow_non_json:
+                options["allow_non_json"] = True
             status, payload = self._request_json(
                 endpoint,
                 method=method,
@@ -651,15 +758,35 @@ class HTTPAgentWrapper(AgentWrapper):
                 )
             if item.get("failure_rule"):
                 _raise_for_application_failure(payload, item["failure_rule"], status)
-            captures = item.get("capture") or {}
-            if not isinstance(captures, Mapping):
-                raise ValueError("HTTP setup capture must be an object")
             for raw_name, raw_path in captures.items():
                 name = str(raw_name)
-                self._setup_values[name] = _select_response_value(
-                    payload, str(raw_path)
-                )
-                context[name] = self._setup_values[name]
+                path_str = str(raw_path)
+                if path_str.startswith("cookie:"):
+                    cookie_name = path_str[len("cookie:") :]
+                    cookie_val = next(
+                        (
+                            cookie.value
+                            for cookie in reversed(list(self._cookies))
+                            if cookie.name == cookie_name and cookie.value
+                        ),
+                        None,
+                    )
+                    if (
+                        not isinstance(cookie_val, str)
+                        or not cookie_val
+                        or len(cookie_val) > 8192
+                        or any(
+                            ord(char) < 32 or ord(char) == 127 or ord(char) > 255
+                            for char in cookie_val
+                        )
+                    ):
+                        raise ValueError("HTTP setup cookie missing or invalid")
+                    self._setup_values[name] = cookie_val
+                    self._auth_values.add(cookie_val)
+                    context[name] = cookie_val
+                else:
+                    self._setup_values[name] = _select_response_value(payload, path_str)
+                    context[name] = self._setup_values[name]
             for name, header in (item.get("capture_headers") or {}).items():
                 value = self._response_headers.get(str(header).lower())
                 if (
@@ -687,11 +814,17 @@ class HTTPAgentWrapper(AgentWrapper):
         *,
         endpoint: str | None = None,
     ) -> tuple[int, Any]:
+        options = (
+            {"encoding": "form"}
+            if self.content_type == "application/x-www-form-urlencoded"
+            else {}
+        )
         return self._request_json(
             endpoint if endpoint is not None else self.endpoint,
             method="POST",
             payload=payload,
             headers=headers,
+            **options,
         )
 
     async def _post_sse(
@@ -779,8 +912,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         raise _ResponseFailure(
                             "http",
                             status,
-                            _response_error_text(value)
-                            or f"HTTP target returned status {status}",
+                            _http_error_message(status, value, self._response_text),
                         )
                     content_type = (
                         response.headers.get("content-type", "")
@@ -789,6 +921,27 @@ class HTTPAgentWrapper(AgentWrapper):
                         .lower()
                     )
                     if content_type != "text/event-stream":
+                        if content_type == "application/json" or content_type.endswith("+json"):
+                            raw = b""
+                            async for chunk in response.aiter_raw():
+                                raw += chunk
+                                if len(raw) > 1024 * 1024:
+                                    break
+                            if len(raw) <= 1024 * 1024:
+                                self._response_text = raw.decode("utf-8", errors="replace")
+                                try:
+                                    parsed = json.loads(self._response_text) if raw else {}
+                                except json.JSONDecodeError:
+                                    parsed = None
+                                location_url, _ = self._parse_async_location_url(
+                                    endpoint, status
+                                )
+                                if isinstance(parsed, Mapping) and self._is_async_job_launch(
+                                    status, parsed, location_url=location_url
+                                ):
+                                    for cookie in response.cookies.jar:
+                                        self._cookies.set_cookie(cookie)
+                                    return status, parsed, None
                         self._record_incomplete_stream(
                             decoder, reducer, reason="sse_content_type"
                         )
@@ -908,6 +1061,714 @@ class HTTPAgentWrapper(AgentWrapper):
             "stream_last_event_id": reducer.last_event_id,
         }
 
+    def _is_async_job_launch(
+        self,
+        status_code: int,
+        payload: Any,
+        *,
+        location_url: str | None = None,
+    ) -> bool:
+        if not isinstance(payload, Mapping):
+            return False
+        stream_url = _extract_async_url(payload, _ASYNC_STREAM_URL_KEYS)
+        poll_url = _extract_async_url(payload, _ASYNC_POLL_URL_KEYS)
+        run_id = _extract_async_run_id(payload)
+        if status_code == 202:
+            return bool(
+                stream_url
+                or poll_url
+                or (
+                    location_url
+                    and _launch_response_needs_completion(
+                        payload, self.response_path, run_id=run_id
+                    )
+                )
+                or run_id
+                or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
+            )
+        if stream_url and _launch_response_needs_completion(
+            payload, self.response_path, run_id=run_id
+        ):
+            return True
+        return False
+
+    def _safe_async_get_headers(
+        self, headers: Mapping[str, str], *, accept_sse: bool
+    ) -> dict[str, str]:
+        excluded = {"content-length", "content-type"}
+        if accept_sse:
+            excluded.update({"accept", "accept-encoding"})
+        filtered = {
+            name: value
+            for name, value in headers.items()
+            if name.lower() not in excluded
+        }
+        if accept_sse:
+            filtered["Accept"] = "text/event-stream"
+            filtered["Accept-Encoding"] = "identity"
+        validated = validate_http_headers(filtered)
+        self._auth_values.update(
+            value
+            for name, value in validated.items()
+            if name.lower() not in {"content-type", "accept", "accept-encoding"}
+            and value
+        )
+        for name, value in validated.items():
+            if name.lower() == "cookie" and value:
+                cookies = http.cookies.SimpleCookie()
+                try:
+                    cookies.load(value)
+                except http.cookies.CookieError:
+                    raise ValueError("HTTP Cookie header invalid") from None
+                if not cookies:
+                    raise ValueError("HTTP Cookie header invalid")
+                self._auth_values.update(item.value for item in cookies.values())
+        return validated
+
+    def _sync_httpx_cookies(self, client: httpx.AsyncClient) -> None:
+        for cookie in client.cookies.jar:
+            self._cookies.set_cookie(cookie)
+        self._auth_values.update(
+            cookie.value for cookie in self._cookies if cookie.value
+        )
+        if (
+            len(self._cookies) > 64
+            or sum(len(cookie.value) for cookie in self._cookies) > 65536
+        ):
+            self._cookies.clear()
+            if sys.exc_info()[0] is None:
+                raise ValueError("HTTP session cookies exceed safe limits")
+
+    def _parse_async_location_url(
+        self, endpoint: str, status_code: int
+    ) -> tuple[str | None, str | None]:
+        if status_code != 202:
+            return None, None
+        location = self._response_headers.get("location", "").strip()
+        if not location:
+            return None, None
+        try:
+            resolved = _resolve_same_origin_url(
+                location,
+                base_url=endpoint,
+                target_origin_url=self.endpoint,
+                status_code=status_code,
+                error_message="Async status URL must match target origin",
+            )
+        except _ResponseFailure:
+            try:
+                parts = urlsplit(urljoin(endpoint, location))
+            except ValueError:
+                return None, "invalid_or_cross_origin"
+            if parts.username is not None or parts.password is not None:
+                return None, "userinfo"
+            return None, "invalid_or_cross_origin"
+        resolved_parts = urlsplit(resolved)
+        endpoint_parts = urlsplit(endpoint)
+        if (
+            resolved_parts.path.rstrip("/") == endpoint_parts.path.rstrip("/")
+            and resolved_parts.query == endpoint_parts.query
+        ):
+            return None, "self_referential"
+        return resolved, None
+
+    async def _complete_async_job(
+        self,
+        launch_payload: Mapping[str, Any],
+        *,
+        headers: Mapping[str, str],
+        endpoint: str,
+        status_code: int,
+        location_url: str | None = None,
+        location_rejected: str | None = None,
+    ) -> tuple[dict[str, Any], str, Any]:
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self.timeout
+        if location_rejected:
+            self._stream_trace["async_location_rejected"] = location_rejected
+        stream_url = _extract_async_url(launch_payload, _ASYNC_STREAM_URL_KEYS)
+        poll_url = _extract_async_url(launch_payload, _ASYNC_POLL_URL_KEYS)
+        replay_url = _extract_async_url(launch_payload, _ASYNC_REPLAY_URL_KEYS)
+        run_id = _extract_async_run_id(launch_payload)
+        derived_urls = [
+            _child_resource_url(endpoint, candidate_id)
+            for candidate_id in _async_resource_ids(launch_payload, endpoint)
+        ]
+
+        if stream_url:
+            resolved_stream = _resolve_same_origin_url(
+                stream_url,
+                base_url=endpoint,
+                target_origin_url=self.endpoint,
+                status_code=status_code,
+                error_message="Async event stream URL must match target origin",
+            )
+            try:
+                (
+                    terminal_state,
+                    final_text,
+                    collected_events,
+                    terminal_payload,
+                ) = await asyncio.wait_for(
+                    self._stream_async_job(
+                        resolved_stream,
+                        headers=headers,
+                        launch_status=status_code,
+                        run_id=run_id,
+                    ),
+                    timeout=self._remaining_timeout(),
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                self._stream_trace = {
+                    **self._stream_trace,
+                    "stream_state": "incomplete",
+                    "stream_reason": "sse_deadline",
+                }
+                raise _ResponseFailure(
+                    "stream",
+                    self._response_status or status_code,
+                    "Async event stream deadline exceeded",
+                ) from exc
+
+            detail_payload: Mapping[str, Any] | None = None
+            if not final_text:
+                detail_candidates: list[str] = [
+                    *(u for u in (poll_url, location_url) if u),
+                    *derived_urls,
+                    *(u for u in (replay_url,) if u),
+                ]
+                seen_urls: set[str] = set()
+                for candidate in detail_candidates:
+                    try:
+                        resolved_detail = _resolve_same_origin_url(
+                            candidate,
+                            base_url=endpoint,
+                            target_origin_url=self.endpoint,
+                            status_code=status_code,
+                            error_message="Async detail URL must match target origin",
+                        )
+                    except _ResponseFailure:
+                        continue
+                    if resolved_detail in seen_urls or resolved_detail == resolved_stream:
+                        continue
+                    seen_urls.add(resolved_detail)
+                    try:
+                        detail_status, fetched = await self._async_get_json(
+                            resolved_detail, headers=headers
+                        )
+                    except (httpx.HTTPError, TimeoutError, _ResponseFailure):
+                        continue
+                    if 200 <= detail_status < 300 and isinstance(fetched, Mapping):
+                        detail_terminal = _async_terminal_state(fetched)
+                        if detail_terminal == "failed":
+                            raise _ResponseFailure(
+                                "application",
+                                detail_status,
+                                _extract_async_error(fetched),
+                            )
+                        if detail_terminal == "cancelled":
+                            raise _ResponseFailure(
+                                "application",
+                                detail_status,
+                                "Async run was cancelled",
+                            )
+                        extracted = _extract_async_text(
+                            fetched,
+                            response_path=self.response_path,
+                            run_id=run_id,
+                        )
+                        if candidate == location_url and not _async_payload_has_signal(
+                            fetched,
+                            response_path=self.response_path,
+                            run_id=run_id,
+                        ):
+                            continue
+                        detail_payload = fetched
+                        if detail_terminal == "completed":
+                            terminal_state = "completed"
+                        if extracted:
+                            final_text = extracted
+                        break
+
+            if not final_text and self._last_terminal_message_text:
+                final_text = self._last_terminal_message_text
+
+            if not final_text and terminal_state == "completed":
+                final_text = (
+                    f"Run {run_id} completed." if run_id else "Run completed."
+                )
+
+            normalized = _merge_async_payload(
+                launch_payload,
+                detail_payload=detail_payload,
+                terminal_payload=terminal_payload,
+                collected_events=collected_events,
+                final_text=final_text,
+            )
+            evidence = (
+                [*collected_events, detail_payload]
+                if detail_payload is not None
+                else collected_events or normalized
+            )
+            return normalized, final_text, evidence
+
+        def resolve_poll_url(raw_url: str) -> str:
+            return _resolve_same_origin_url(
+                raw_url,
+                base_url=endpoint,
+                target_origin_url=self.endpoint,
+                status_code=status_code,
+                error_message="Async poll URL must match target origin",
+            )
+
+        if poll_url:
+            resolved_polls = [resolve_poll_url(poll_url)]
+        elif location_url or derived_urls:
+            raw_candidates: list[str] = []
+            if location_url:
+                raw_candidates.append(location_url)
+            raw_candidates.extend(derived_urls)
+            resolved_polls = list(
+                dict.fromkeys(
+                    resolve_poll_url(candidate) for candidate in raw_candidates
+                )
+            )
+            if replay_url:
+                try:
+                    resolved_replay = resolve_poll_url(replay_url)
+                except _ResponseFailure:
+                    resolved_replay = None
+                if resolved_replay and resolved_replay not in resolved_polls:
+                    resolved_polls.append(resolved_replay)
+        elif replay_url:
+            resolved_polls = [resolve_poll_url(replay_url)]
+        else:
+            fallback_text = (
+                _extract_async_text(
+                    launch_payload,
+                    response_path=self.response_path,
+                    run_id=run_id,
+                )
+                or ""
+            )
+            return dict(launch_payload), fallback_text, launch_payload
+
+        heuristic_fallback: tuple[Any, str] | None = None
+        if not (poll_url or location_url or run_id or replay_url):
+            launch_text = _extract_async_text(
+                launch_payload,
+                response_path=self.response_path,
+                run_id=run_id,
+            )
+            if launch_text:
+                heuristic_fallback = (dict(launch_payload), launch_text)
+
+        poll_payload, final_text = await self._poll_async_job(
+            resolved_polls,
+            headers=headers,
+            launch_status=status_code,
+            run_id=run_id,
+            location_url=None if poll_url else location_url,
+            fallback_launch_response=heuristic_fallback,
+        )
+        normalized = _merge_async_payload(
+            launch_payload,
+            detail_payload=poll_payload if isinstance(poll_payload, Mapping) else None,
+            terminal_payload=None,
+            collected_events=[],
+            final_text=final_text,
+        )
+        return normalized, final_text, poll_payload
+
+    async def _stream_async_job(
+        self,
+        stream_url: str,
+        *,
+        headers: Mapping[str, str],
+        launch_status: int,
+        run_id: str | None = None,
+    ) -> tuple[str | None, str, list[Any], Mapping[str, Any] | None]:
+        req_headers = self._safe_async_get_headers(headers, accept_sse=True)
+        decoder = SSEDecoder()
+        collected_events: list[Any] = []
+        delta_parts: list[str] = []
+        final_text = ""
+        latest_text = ""
+        self._last_terminal_message_text = ""
+        terminal_state: str | None = None
+        terminal_payload: Mapping[str, Any] | None = None
+        events_received = 0
+        last_event_id: str | None = None
+
+        def handle_frame(frame) -> bool:
+            nonlocal final_text, latest_text, terminal_state, terminal_payload
+            nonlocal events_received, last_event_id
+            events_received += 1
+            if events_received > MAX_STREAM_EVENTS:
+                raise SSEProtocolError(
+                    "sse_limit",
+                    f"SSE response exceeds {MAX_STREAM_EVENTS} events",
+                    bytes_received=decoder.bytes_received,
+                    events_received=events_received,
+                    last_event_id=last_event_id,
+                )
+            if frame.event_id is not None:
+                last_event_id = frame.event_id
+            data = frame.data
+            if data == "[DONE]":
+                return True
+            collected_events.append(data)
+            state = _async_frame_terminal_state(frame.event, data)
+            if state == "failed":
+                error_msg = _extract_async_error(data)
+                raise _ResponseFailure(
+                    "application",
+                    self._response_status or launch_status,
+                    error_msg,
+                )
+            if state == "cancelled":
+                raise _ResponseFailure(
+                    "application",
+                    self._response_status or launch_status,
+                    "Async run was cancelled",
+                )
+            if isinstance(data, Mapping):
+                extracted_final = _extract_async_text(
+                    data,
+                    response_path=self.response_path,
+                    run_id=run_id,
+                    final_only=True,
+                )
+                if extracted_final:
+                    final_text = extracted_final
+                elif state == "completed":
+                    terminal_msg = _extract_async_text(
+                        data,
+                        response_path=self.response_path,
+                        run_id=run_id,
+                    )
+                    if terminal_msg:
+                        self._last_terminal_message_text = terminal_msg
+                else:
+                    raw_level = data.get("level")
+                    level = (
+                        raw_level.strip().lower()
+                        if isinstance(raw_level, str)
+                        else ""
+                    )
+                    raw_type = data.get("type") or frame.event or ""
+                    event_type = (
+                        raw_type.strip().lower() if isinstance(raw_type, str) else ""
+                    )
+                    if level not in {"pending", "debug", "trace"} and event_type not in {
+                        "screenshot_captured",
+                        "artifact_created",
+                        "heartbeat",
+                        "ping",
+                    }:
+                        extracted_any = _extract_async_text(
+                            data,
+                            response_path=self.response_path,
+                            run_id=run_id,
+                        )
+                        if extracted_any and not (
+                            extracted_any.startswith("/") and " " not in extracted_any
+                        ):
+                            latest_text = extracted_any
+                        else:
+                            delta = data.get("delta")
+                            if isinstance(delta, str) and delta:
+                                delta_parts.append(delta)
+            elif isinstance(data, str) and data.strip():
+                latest_text = data.strip()
+            if state == "completed":
+                terminal_state = "completed"
+                if isinstance(data, Mapping):
+                    terminal_payload = data
+                return True
+            return False
+
+        try:
+            async with httpx.AsyncClient(
+                cookies=self._cookies,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(self._remaining_timeout()),
+            ) as client:
+                async with client.stream(
+                    "GET", stream_url, headers=req_headers
+                ) as response:
+                    status = response.status_code
+                    self._response_status = status
+                    self._response_headers = {
+                        name.lower(): value for name, value in response.headers.items()
+                    }
+                    if not 200 <= status < 300:
+                        raw = b""
+                        async for chunk in response.aiter_raw():
+                            raw += chunk
+                            if len(raw) > 1024 * 1024:
+                                self._response_text = ""
+                                raise _ResponseFailure(
+                                    "size",
+                                    status,
+                                    "HTTP response exceeds 1048576 bytes",
+                                )
+                        self._response_text = raw.decode("utf-8", errors="replace")
+                        try:
+                            value = json.loads(self._response_text) if raw else {}
+                        except json.JSONDecodeError:
+                            value = self._response_text
+                        raise _ResponseFailure(
+                            "http",
+                            status,
+                            _http_error_message(status, value, self._response_text),
+                        )
+                    content_type = (
+                        response.headers.get("content-type", "")
+                        .partition(";")[0]
+                        .strip()
+                        .lower()
+                    )
+                    if content_type == "application/json":
+                        raw = b""
+                        async for chunk in response.aiter_raw():
+                            raw += chunk
+                            if len(raw) > 1024 * 1024:
+                                raise _ResponseFailure(
+                                    "size",
+                                    status,
+                                    "HTTP response exceeds 1048576 bytes",
+                                )
+                        payload = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+                        if isinstance(payload, Mapping):
+                            state = _async_terminal_state(payload)
+                            if state == "failed":
+                                raise _ResponseFailure(
+                                    "application",
+                                    status,
+                                    _extract_async_error(payload),
+                                )
+                            if state == "cancelled":
+                                raise _ResponseFailure(
+                                    "application",
+                                    status,
+                                    "Async run was cancelled",
+                                )
+                            terminal_state = state
+                            terminal_payload = payload
+                            final_text = _extract_async_text(
+                                payload,
+                                response_path=self.response_path,
+                                run_id=run_id,
+                            )
+                            collected_events.append(payload)
+                        return terminal_state, final_text, collected_events, terminal_payload
+
+                    done = False
+                    async for chunk in response.aiter_raw():
+                        for frame in decoder.feed(chunk):
+                            if handle_frame(frame):
+                                done = True
+                                break
+                        if done:
+                            break
+                    if not done:
+                        for frame in decoder.finish():
+                            if handle_frame(frame):
+                                break
+                    self._stream_trace = {
+                        **self._stream_trace,
+                        "stream_state": "complete",
+                        "stream_reason": None,
+                        "stream_bytes_received": decoder.bytes_received,
+                        "stream_events_received": events_received,
+                        "stream_last_event_id": last_event_id,
+                    }
+                    self._response_text = ""
+                    resolved_text = (
+                        final_text
+                        or latest_text
+                        or ("".join(delta_parts).strip() if delta_parts else "")
+                    )
+                    return terminal_state, resolved_text, collected_events, terminal_payload
+        except httpx.TimeoutException as exc:
+            self._response_text = (final_text or latest_text)[:4096]
+            self._stream_trace = {
+                **self._stream_trace,
+                "stream_state": "incomplete",
+                "stream_reason": "sse_deadline",
+                "stream_bytes_received": decoder.bytes_received,
+                "stream_events_received": events_received,
+                "stream_last_event_id": last_event_id,
+            }
+            raise _ResponseFailure(
+                "stream",
+                self._response_status or launch_status,
+                "Async event stream deadline exceeded",
+            ) from exc
+        except httpx.HTTPError as exc:
+            if not self._response_status:
+                raise
+            self._response_text = (final_text or latest_text)[:4096]
+            self._stream_trace = {
+                **self._stream_trace,
+                "stream_state": "incomplete",
+                "stream_reason": "sse_disconnect",
+                "stream_bytes_received": decoder.bytes_received,
+                "stream_events_received": events_received,
+                "stream_last_event_id": last_event_id,
+            }
+            raise _ResponseFailure(
+                "stream",
+                self._response_status,
+                "Async event stream connection ended unexpectedly",
+            ) from exc
+        except SSEProtocolError as exc:
+            self._response_text = (exc.partial_text or final_text or latest_text)[:4096]
+            self._stream_trace = {
+                **self._stream_trace,
+                "stream_state": "incomplete",
+                "stream_reason": exc.code,
+                "stream_bytes_received": exc.bytes_received or decoder.bytes_received,
+                "stream_events_received": exc.events_received or events_received,
+                "stream_last_event_id": exc.last_event_id or last_event_id,
+            }
+            raise _ResponseFailure(
+                "stream", self._response_status or launch_status, str(exc)
+            ) from exc
+        finally:
+            if "client" in locals():
+                self._sync_httpx_cookies(client)
+
+    async def _async_get_json(
+        self, url: str, *, headers: Mapping[str, str]
+    ) -> tuple[int, Any]:
+        req_headers = self._safe_async_get_headers(headers, accept_sse=False)
+        try:
+            async with httpx.AsyncClient(
+                cookies=self._cookies,
+                follow_redirects=False,
+                trust_env=False,
+                timeout=httpx.Timeout(self._remaining_timeout()),
+            ) as client:
+                response = await client.get(url, headers=req_headers)
+                status = response.status_code
+                self._response_status = status
+                self._response_headers = {
+                    name.lower(): value for name, value in response.headers.items()
+                }
+                raw = response.content
+                if len(raw) > 1024 * 1024:
+                    self._response_text = ""
+                    raise _ResponseFailure(
+                        "size", status, "HTTP response exceeds 1048576 bytes"
+                    )
+                text = raw.decode("utf-8", errors="replace")
+                self._response_text = text
+                if not text:
+                    return status, {}
+                try:
+                    return status, json.loads(text)
+                except json.JSONDecodeError:
+                    return status, text
+        finally:
+            if "client" in locals():
+                self._sync_httpx_cookies(client)
+
+    async def _poll_async_job(
+        self,
+        poll_urls: Sequence[str],
+        *,
+        headers: Mapping[str, str],
+        launch_status: int,
+        run_id: str | None = None,
+        location_url: str | None = None,
+        fallback_launch_response: tuple[Any, str] | None = None,
+    ) -> tuple[Any, str]:
+        poll_url, *fallbacks = poll_urls
+        attempted_paths: list[str] = []
+        locked_in = False
+        delay = 0.5
+        max_delay = 2.0
+        while True:
+            self._remaining_timeout()
+            path = urlsplit(poll_url).path
+            if not attempted_paths or attempted_paths[-1] != path:
+                attempted_paths.append(path)
+            status, payload = await self._async_get_json(poll_url, headers=headers)
+            is_location_probe = poll_url == location_url and bool(fallbacks)
+            if status == 404 and fallbacks:
+                poll_url = fallbacks.pop(0)
+                continue
+            if (
+                status == 404
+                and not locked_in
+                and fallback_launch_response is not None
+            ):
+                self._response_status = launch_status
+                return fallback_launch_response
+            if not 200 <= status < 300:
+                if is_location_probe:
+                    poll_url = fallbacks.pop(0)
+                    continue
+                if len(attempted_paths) > 1:
+                    self._stream_trace["async_poll_attempted_paths"] = attempted_paths
+                raise _ResponseFailure(
+                    "http",
+                    status,
+                    _http_error_message(status, payload, self._response_text),
+                )
+            if poll_url == location_url and not isinstance(payload, Mapping):
+                if fallbacks:
+                    poll_url = fallbacks.pop(0)
+                    continue
+                raise _ResponseFailure(
+                    "http",
+                    status,
+                    "Async status URL returned non-JSON response",
+                )
+            has_signal = _async_payload_has_signal(
+                payload, response_path=self.response_path, run_id=run_id
+            )
+            if status == 202 and not has_signal:
+                fallbacks = []
+                locked_in = True
+                remaining = self._remaining_timeout()
+                await asyncio.sleep(min(delay, remaining))
+                delay = min(delay * 2.0, max_delay)
+                continue
+            if is_location_probe and not has_signal:
+                poll_url = fallbacks.pop(0)
+                continue
+            fallbacks = []
+            locked_in = True
+            if isinstance(payload, Mapping):
+                terminal = _async_terminal_state(payload)
+                if terminal == "failed":
+                    raise _ResponseFailure(
+                        "application", status, _extract_async_error(payload)
+                    )
+                if terminal == "cancelled":
+                    raise _ResponseFailure(
+                        "application", status, "Async run was cancelled"
+                    )
+                current_status = _async_status_value(payload)
+                if terminal is None and current_status in _ASYNC_IN_PROGRESS_STATUSES:
+                    remaining = self._remaining_timeout()
+                    await asyncio.sleep(min(delay, remaining))
+                    delay = min(delay * 2.0, max_delay)
+                    continue
+                extracted = _extract_async_text(
+                    payload, response_path=self.response_path, run_id=run_id
+                )
+                if not extracted and terminal == "completed":
+                    extracted = (
+                        f"Run {run_id} completed." if run_id else "Run completed."
+                    )
+                return payload, extracted
+            return payload, _content_text(payload)
+
     def _request_json(
         self,
         endpoint: str,
@@ -917,6 +1778,7 @@ class HTTPAgentWrapper(AgentWrapper):
         headers: Mapping[str, str],
         event_request: bool = False,
         encoding: str = "json",
+        allow_non_json: bool = False,
     ) -> tuple[int, Any]:
         self._response_text = ""
         self._response_status = 0
@@ -1017,7 +1879,7 @@ class HTTPAgentWrapper(AgentWrapper):
         try:
             return status, _decode_json_or_sse(text)
         except ValueError as exc:
-            if status >= 400:
+            if status >= 400 or allow_non_json:
                 return status, text
             raise _ResponseFailure("decode", status, str(exc)) from exc
 
@@ -1035,11 +1897,6 @@ class HTTPAgentWrapper(AgentWrapper):
             arguments = _select_response_value(item, spec.arguments_path)
             result = _select_response_value(item, spec.result_path)
             key = _select_response_value(item, spec.id_path) if spec.id_path else None
-            error = (
-                _select_response_value(item, spec.error_path)
-                if spec.error_path
-                else False
-            )
             if isinstance(arguments, str):
                 arguments = json.loads(arguments)
             if spec.id_path and (
@@ -1054,22 +1911,29 @@ class HTTPAgentWrapper(AgentWrapper):
                 identities.add(key)
             if spec.id_path and identity in self._observed_event_ids:
                 continue
+            error = _select_optional_error_value(
+                item,
+                spec.error_path,
+                invalid_path_message="invalid completed tool row",
+                invalid_value_message="invalid completed tool row",
+            )
             if (
                 not isinstance(name, str)
                 or not name.strip()
                 or len(name) > 256
                 or not isinstance(arguments, dict)
-                or type(error) is not bool
             ):
                 raise ValueError("invalid completed tool row")
-            result_error = _tool_result_error(result, spec.result_error_path)
+            result_error = _tool_result_error_value(result, spec.result_error_path)
             json.dumps([arguments, result], allow_nan=False)
+            error_text = _error_text(error, result_error)
             completed.append(
                 {
                     "name": name,
                     "arguments": arguments,
                     "result": result,
-                    "ok": not (error or result_error),
+                    "ok": not (bool(error) or bool(result_error)),
+                    **({"error": error_text} if error_text else {}),
                     # The id the agent gave the call, kept on the kit's record of it; nothing pairs records by it yet.
                     **({"id": key} if key else {}),
                 }
@@ -1220,36 +2084,44 @@ class HTTPAgentWrapper(AgentWrapper):
             result = _select_response_value(
                 observation, failure.result_path if failure else spec.result_path
             )
-            error = (
-                True
-                if failure
-                else (
-                    _select_response_value(observation, spec.error_path)
-                    if spec.error_path
-                    else False
-                )
-            )
+            if failure:
+                error: bool | str = True
+            else:
+                try:
+                    error = _select_optional_error_value(
+                        observation,
+                        spec.error_path,
+                        invalid_path_message="invalid completed tool data",
+                        invalid_value_message="invalid completed tool data",
+                    )
+                except ValueError as exc:
+                    raise _ResponseFailure(
+                        "tool_events",
+                        self._response_status,
+                        "invalid completed tool data",
+                    ) from exc
             if (
                 not isinstance(name, str)
                 or not name.strip()
                 or len(name) > 256
                 or not isinstance(arguments, dict)
-                or type(error) is not bool
                 or (failure is not None and result is None)
             ):
                 raise _ResponseFailure(
                     "tool_events", self._response_status, "invalid completed tool data"
                 )
-            result_error = (
-                False if failure else _tool_result_error(result, spec.result_error_path)
+            result_error: bool | str = (
+                False if failure else _tool_result_error_value(result, spec.result_error_path)
             )
             json.dumps([arguments, result], allow_nan=False)
+            error_text = _error_text(error, result_error)
             completed.append(
                 {
                     "name": name,
                     "arguments": arguments,
                     "result": result,
-                    "ok": not (error or result_error),
+                    "ok": not (bool(error) or bool(result_error)),
+                    **({"error": error_text} if error_text else {}),
                     # The id the agent gave the call: the one its action and its completion share.
                     **({"id": str(key)} if key not in (None, "") else {}),
                 }
@@ -1370,23 +2242,75 @@ _WHOLE_PLACEHOLDER = re.compile(r"^\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}$")
 _PLACEHOLDER = re.compile(r"\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}")
 
 
-def _template_context(
-    input: AgentInput, *, extra: Optional[Mapping[str, Any]] = None
-) -> dict[str, Any]:
-    context = {
-        "thread_id": input.thread_id,
-        "execution_id": input.execution_id,
-        "turn_index": input.turn_index,
-        "scenario_name": input.scenario_name,
-        "persona": input.persona,
-        "situation": input.situation,
-        "expected_outcome": input.expected_outcome,
-        "messages": [dict(message) for message in input.messages],
-        "new_message": dict(input.new_message or {}),
-        "new_message_content": str((input.new_message or {}).get("content") or ""),
-        "tools": list(input.tools),
-        "metadata": dict(input.metadata),
+def _latest_user_message_text(input: AgentInput) -> str:
+    content = (input.new_message or {}).get("content")
+    if content not in (None, ""):
+        return _content_text(content)
+    for message in reversed(input.messages or ()):
+        if isinstance(message, Mapping) and message.get("role") == "user":
+            text = _content_text(message.get("content"))
+            if text:
+                return text
+    return ""
+
+
+HTTP_TEMPLATE_BUILTIN_NAMES = frozenset(
+    {
+        "thread_id",
+        "execution_id",
+        "turn_index",
+        "scenario_name",
+        "persona",
+        "situation",
+        "expected_outcome",
+        "messages",
+        "new_message",
+        "new_message_content",
+        "user_message",
+        "tools",
+        "metadata",
     }
+)
+
+
+def is_valid_request_variable_value(value: Any) -> bool:
+    """Whether ``value`` is a safe non-empty scalar string for HTTP request_variables."""
+    if not isinstance(value, str):
+        return False
+    if not value or value != value.strip() or len(value) > 256:
+        return False
+    if "{{" in value or "}}" in value:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return False
+    return True
+
+
+def _template_context(
+    input: AgentInput,
+    *,
+    extra: Optional[Mapping[str, Any]] = None,
+    defaults: Optional[Mapping[str, Any]] = None,
+) -> dict[str, Any]:
+    latest_user_message = _latest_user_message_text(input)
+    context: dict[str, Any] = dict(defaults or {})
+    context.update(
+        {
+            "thread_id": input.thread_id,
+            "execution_id": input.execution_id,
+            "turn_index": input.turn_index,
+            "scenario_name": input.scenario_name,
+            "persona": input.persona,
+            "situation": input.situation,
+            "expected_outcome": input.expected_outcome,
+            "messages": [dict(message) for message in input.messages],
+            "new_message": dict(input.new_message or {}),
+            "new_message_content": str((input.new_message or {}).get("content") or ""),
+            "user_message": latest_user_message,
+            "tools": list(input.tools),
+            "metadata": dict(input.metadata),
+        }
+    )
     context.update(dict(extra or {}))
     return context
 
@@ -1405,20 +2329,30 @@ def _render_endpoint_path(endpoint: str, context: Mapping[str, Any]) -> str:
             parsed.scheme,
             parsed.netloc,
             parsed.params,
-            parsed.query,
             parsed.fragment,
         )
+    ) or any(
+        _PLACEHOLDER.search(key) or (_PLACEHOLDER.search(value) and not (sep and key))
+        for key, sep, value in (part.partition("=") for part in parsed.query.split("&"))
     ):
-        raise ValueError("HTTP endpoint placeholders are supported only in the path")
+        raise ValueError(
+            "HTTP endpoint placeholders are supported only in the path and query values"
+        )
     encoded = {}
-    for name in _PLACEHOLDER.findall(parsed.path):
+    for name in (
+        *_PLACEHOLDER.findall(parsed.path),
+        *_PLACEHOLDER.findall(parsed.query),
+    ):
         value = context.get(name)
         if value is None or value == "":
             raise ValueError(f"HTTP path placeholder {name!r} has no value")
         if not isinstance(value, (str, int, float, bool)):
             raise ValueError(f"HTTP path placeholder {name!r} requires a scalar")
         encoded[name] = _encoded_path_segment(str(value))
-    return parsed._replace(path=_render_template(parsed.path, encoded)).geturl()
+    return parsed._replace(
+        path=_render_template(parsed.path, encoded),
+        query=_render_template(parsed.query, encoded),
+    ).geturl()
 
 
 def _render_template(value: Any, context: Mapping[str, Any]) -> Any:
@@ -1489,13 +2423,22 @@ def _decode_json_or_sse(text: str) -> Any:
         )
 
 
-def _tool_result_error(result: Any, path: str) -> bool:
+def _select_optional_error_value(
+    source: Any,
+    path: str,
+    *,
+    invalid_path_message: str,
+    invalid_value_message: str,
+) -> bool | str:
+    """Resolve an optional missing, null, boolean, or string error flag, preserving string text."""
     if not path:
         return False
-    current = json.loads(result) if isinstance(result, str) else result
-    json.dumps(current, allow_nan=False)
-    segments = path.removeprefix("$.").split(".")
-    for segment in segments:
+    if path.startswith("$") and not path.startswith("$."):
+        raise ValueError(invalid_path_message)
+    current = source
+    for segment in path.removeprefix("$.").split("."):
+        if not segment:
+            raise ValueError(invalid_path_message)
         if isinstance(current, Mapping):
             if segment not in current:
                 return False
@@ -1504,14 +2447,58 @@ def _tool_result_error(result: Any, path: str) -> bool:
             try:
                 current = current[int(segment)]
             except IndexError as exc:
-                raise ValueError("invalid tool result error path") from exc
+                raise ValueError(invalid_path_message) from exc
         else:
-            raise ValueError("invalid tool result error path")
+            raise ValueError(invalid_path_message)
     if current is None:
         return False
-    if type(current) is bool or isinstance(current, str):
-        return bool(current)
-    raise ValueError("tool result error must be null, boolean or string")
+    if type(current) is bool:
+        return current
+    if isinstance(current, str):
+        return current if current else False
+    raise ValueError(invalid_value_message)
+
+
+def _select_optional_error(
+    source: Any,
+    path: str,
+    *,
+    invalid_path_message: str,
+    invalid_value_message: str,
+) -> bool:
+    """Resolve an optional missing, null, boolean, or string error flag."""
+    return bool(
+        _select_optional_error_value(
+            source,
+            path,
+            invalid_path_message=invalid_path_message,
+            invalid_value_message=invalid_value_message,
+        )
+    )
+
+
+def _tool_result_error_value(result: Any, path: str) -> bool | str:
+    if not path:
+        return False
+    current = json.loads(result) if isinstance(result, str) else result
+    json.dumps(current, allow_nan=False)
+    return _select_optional_error_value(
+        current,
+        path,
+        invalid_path_message="invalid tool result error path",
+        invalid_value_message="tool result error must be null, boolean or string",
+    )
+
+
+def _tool_result_error(result: Any, path: str) -> bool:
+    return bool(_tool_result_error_value(result, path))
+
+
+def _error_text(*values: bool | str) -> str:
+    for value in values:
+        if isinstance(value, str) and value:
+            return value[:512]
+    return ""
 
 
 def _select_response_value(payload: Any, path: str, *, text: bool = False) -> Any:
@@ -1927,6 +2914,555 @@ def _content_text(value: Any) -> str:
     return "" if value is None else str(value)
 
 
+_ASYNC_STREAM_URL_KEYS = (
+    "eventStreamUrl",
+    "event_stream_url",
+    "stream_url",
+    "events_url",
+)
+_ASYNC_POLL_URL_KEYS = (
+    "status_url",
+    "statusUrl",
+    "poll_url",
+    "pollUrl",
+    "result_url",
+    "resultUrl",
+)
+_ASYNC_REPLAY_URL_KEYS = ("replayUrl", "replay_url")
+_ASYNC_RUN_ID_KEYS = (
+    "runId",
+    "run_id",
+    "jobId",
+    "job_id",
+    "taskId",
+    "task_id",
+    "id",
+)
+_ASYNC_IN_PROGRESS_STATUSES = frozenset(
+    {
+        "queued",
+        "pending",
+        "running",
+        "in_progress",
+        "in-progress",
+        "starting",
+        "started",
+        "accepted",
+        "created",
+        "processing",
+        "submitted",
+    }
+)
+_ASYNC_SUCCESS_TERMINAL = frozenset(
+    {
+        "run_completed",
+        "completed",
+        "done",
+        "finished",
+        "succeeded",
+        "run_finished",
+        "job_completed",
+        "task_completed",
+    }
+)
+_ASYNC_FAILURE_TERMINAL = frozenset(
+    {
+        "run_failed",
+        "failed",
+        "error",
+        "run_error",
+        "job_failed",
+        "task_failed",
+    }
+)
+_ASYNC_CANCELLED_TERMINAL = frozenset(
+    {
+        "run_cancelled",
+        "run_canceled",
+        "cancelled",
+        "canceled",
+        "job_cancelled",
+        "task_cancelled",
+    }
+)
+_ASYNC_STATUS_EVENT_TYPES = frozenset(
+    {
+        "",
+        "message",
+        "status",
+        "run_status",
+        "state",
+        "update",
+        "snapshot",
+        "run_updated",
+    }
+)
+_ASYNC_FINAL_TEXT_KEYS = (
+    "finalOutput",
+    "final_output",
+    "final",
+    "finalMessage",
+    "final_message",
+    "answer",
+    "summary",
+    "output",
+    "result",
+)
+_ASYNC_MESSAGE_TEXT_KEYS = ("detail", "message", "text", "content")
+_ASYNC_CONTAINER_KEYS = (
+    "payload",
+    "data",
+    "detail",
+    "run",
+    "output",
+    "result",
+    "response",
+    "message",
+)
+_STRING_TYPE_ERROR_MARKERS = (
+    "string_type",
+    "input should be a valid string",
+    "not a valid string",
+    "must be a string",
+    "expected string",
+)
+_SINGLE_STRING_TEMPLATE_HINT = (
+    'Hint: use "{{new_message_content}}" or "{{user_message}}" '
+    'for single-string fields instead of "{{messages}}".'
+)
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int | None]:
+    parts = urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    hostname = (parts.hostname or "").lower()
+    port = parts.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, hostname, port)
+
+
+def _resolve_same_origin_url(
+    raw_url: str,
+    *,
+    base_url: str,
+    target_origin_url: str,
+    status_code: int,
+    error_message: str,
+) -> str:
+    try:
+        resolved = urljoin(base_url, str(raw_url).strip())
+        resolved_parts = urlsplit(resolved)
+        resolved_origin = _origin_tuple(resolved)
+        target_origin = _origin_tuple(target_origin_url)
+    except ValueError as exc:
+        raise _ResponseFailure("transport", status_code, error_message) from exc
+    if (
+        resolved_parts.username is not None
+        or resolved_parts.password is not None
+        or resolved_origin[0] not in {"http", "https"}
+        or not resolved_origin[1]
+        or resolved_origin != target_origin
+    ):
+        raise _ResponseFailure("transport", status_code, error_message)
+    return resolved
+
+
+def _async_containers(
+    value: Any, *, max_depth: int = 4
+) -> list[Mapping[str, Any]]:
+    containers: list[Mapping[str, Any]] = []
+    seen: set[int] = set()
+
+    def walk(node: Any, depth: int) -> None:
+        if not isinstance(node, Mapping) or depth > max_depth or id(node) in seen:
+            return
+        seen.add(id(node))
+        containers.append(node)
+        for key in _ASYNC_CONTAINER_KEYS:
+            child = node.get(key)
+            if isinstance(child, Mapping):
+                walk(child, depth + 1)
+
+    walk(value, 0)
+    return containers
+
+
+def _extract_async_url(
+    payload: Mapping[str, Any], keys: Sequence[str]
+) -> str | None:
+    for source in _async_id_sources(payload):
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return None
+
+
+def _async_id_sources(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    sources: list[Mapping[str, Any]] = [payload]
+    detail = payload.get("detail")
+    if isinstance(detail, Mapping):
+        sources.append(detail)
+        detail_run = detail.get("run")
+        if isinstance(detail_run, Mapping):
+            sources.append(detail_run)
+    run = payload.get("run")
+    if isinstance(run, Mapping):
+        sources.append(run)
+    return sources
+
+
+def _extract_async_ids(payload: Mapping[str, Any], keys: Sequence[str]) -> list[str]:
+    found: list[str] = []
+    for source in _async_id_sources(payload):
+        for key in keys:
+            value = source.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool):
+                text = str(value).strip()
+                if text and text not in found:
+                    found.append(text)
+    return found
+
+
+def _extract_async_run_id(payload: Mapping[str, Any]) -> str | None:
+    ids = _extract_async_ids(payload, _ASYNC_RUN_ID_KEYS)
+    return ids[0] if ids else None
+
+
+def _async_resource_ids(payload: Mapping[str, Any], endpoint: str) -> list[str]:
+    ids = _extract_async_ids(payload, _ASYNC_RUN_ID_KEYS)
+    segment = urlsplit(endpoint).path.rstrip("/").rsplit("/", 1)[-1]
+    # Best-effort singularization of the last path segment (-ies / -s);
+    # unrecognized segments are ignored.
+    if len(segment) > 3 and segment.endswith("ies"):
+        singular = segment[:-3] + "y"
+    else:
+        singular = segment.removesuffix("s")
+    resource = (
+        _extract_async_ids(payload, (f"{singular}_id", f"{singular}Id"))
+        if singular
+        else []
+    )
+    # Keep the primary run_id first among derived ID candidates so path-only targets
+    # without a Location header keep the same first GET.
+    return list(dict.fromkeys([*ids[:1], *resource, *ids[1:]]))
+
+
+def _async_payload_has_signal(
+    payload: Any, *, response_path: str, run_id: str | None
+) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    return bool(
+        _async_terminal_state(payload) is not None
+        or _async_status_value(payload) in _ASYNC_IN_PROGRESS_STATUSES
+        or _extract_async_text(
+            payload, response_path=response_path, run_id=run_id
+        )
+    )
+
+
+def _child_resource_url(endpoint: str, resource_id: str) -> str:
+    parts = urlsplit(endpoint)
+    path = parts.path.rstrip("/") + "/" + _encoded_path_segment(resource_id)
+    return urlunsplit(parts._replace(path=path, fragment=""))
+
+
+def _async_status_value(payload: Any) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    for container in _async_containers(payload, max_depth=3):
+        for key in ("status", "state"):
+            value = container.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip().lower()
+    return ""
+
+
+def _classify_async_token(token: str) -> str | None:
+    normalized = token.strip().lower()
+    if not normalized:
+        return None
+    if normalized in _ASYNC_FAILURE_TERMINAL:
+        return "failed"
+    if normalized in _ASYNC_CANCELLED_TERMINAL:
+        return "cancelled"
+    if normalized in _ASYNC_SUCCESS_TERMINAL:
+        return "completed"
+    return None
+
+
+def _async_terminal_state(payload: Any) -> str | None:
+    if not isinstance(payload, Mapping):
+        return None
+    for container in _async_containers(payload, max_depth=3):
+        for key in ("type", "event", "status", "state"):
+            value = container.get(key)
+            if isinstance(value, str):
+                classified = _classify_async_token(value)
+                if classified is not None:
+                    return classified
+    return None
+
+
+def _async_frame_terminal_state(event_name: str, data: Any) -> str | None:
+    if event_name and event_name != "message":
+        classified = _classify_async_token(event_name)
+        if classified is not None:
+            return classified
+    if not isinstance(data, Mapping):
+        return None
+    raw_type = data.get("type") or data.get("event")
+    if isinstance(raw_type, str) and raw_type.strip():
+        classified = _classify_async_token(raw_type)
+        if classified is not None:
+            return classified
+        if raw_type.strip().lower() not in _ASYNC_STATUS_EVENT_TYPES:
+            return None
+    for key in ("status", "state"):
+        value = data.get(key)
+        if isinstance(value, str):
+            classified = _classify_async_token(value)
+            if classified is not None:
+                return classified
+    for container in _async_containers(data, max_depth=3)[1:]:
+        for key in ("status", "state"):
+            value = container.get(key)
+            if isinstance(value, str):
+                classified = _classify_async_token(value)
+                if classified is not None:
+                    return classified
+    return None
+
+
+def _launch_response_needs_completion(
+    payload: Mapping[str, Any], response_path: str, *, run_id: str | None
+) -> bool:
+    if not response_path:
+        return True
+    try:
+        selected = _select_response_value(payload, response_path, text=True)
+    except ValueError:
+        return True
+    if selected is None or isinstance(selected, Mapping):
+        return True
+    if isinstance(selected, str):
+        normalized = selected.strip()
+        if not normalized:
+            return True
+        if normalized.lower() in _ASYNC_IN_PROGRESS_STATUSES:
+            return True
+        if run_id and normalized == run_id:
+            return True
+    return False
+
+
+def _text_from_async_value(value: Any, *, depth: int = 0) -> str:
+    if depth > 4 or value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        if str(value.get("role") or "").lower() == "user":
+            return ""
+        for key in (*_ASYNC_FINAL_TEXT_KEYS, *_ASYNC_MESSAGE_TEXT_KEYS):
+            if key in value:
+                raw_val = value.get(key)
+                if key == "detail" and not isinstance(raw_val, str):
+                    continue
+                extracted = _text_from_async_value(raw_val, depth=depth + 1)
+                if extracted:
+                    return extracted
+        return ""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        parts: list[str] = []
+        for item in value:
+            part = _text_from_async_value(item, depth=depth + 1)
+            if part:
+                parts.append(part)
+        return "\n".join(parts)
+    return ""
+
+
+def _extract_async_text(
+    payload: Any,
+    *,
+    response_path: str = "",
+    run_id: str | None = None,
+    final_only: bool = False,
+    search_events: bool = True,
+) -> str:
+    if not isinstance(payload, Mapping):
+        return ""
+    if str(payload.get("role") or "").lower() == "user":
+        return ""
+    if response_path and not final_only:
+        tail = response_path.rsplit(".", 1)[-1].lower()
+        if tail not in {"status", "state", "id", "runid", "run_id"}:
+            try:
+                selected = _select_response_value(payload, response_path, text=True)
+            except ValueError:
+                selected = None
+            if isinstance(selected, str):
+                candidate = selected.strip()
+                if (
+                    candidate
+                    and candidate.lower() not in _ASYNC_IN_PROGRESS_STATUSES
+                    and (not run_id or candidate != run_id)
+                ):
+                    return candidate
+    containers = _async_containers(payload, max_depth=4)
+    for container in containers:
+        if str(container.get("role") or "").lower() == "user":
+            continue
+        for key in _ASYNC_FINAL_TEXT_KEYS:
+            if key in container:
+                text = _text_from_async_value(container.get(key))
+                if text:
+                    return text
+    if final_only:
+        return ""
+    for container in containers:
+        if str(container.get("role") or "").lower() == "user":
+            continue
+        for key in _ASYNC_MESSAGE_TEXT_KEYS:
+            if key in container:
+                raw_val = container.get(key)
+                if key == "detail" and not isinstance(raw_val, str):
+                    continue
+                text = _text_from_async_value(raw_val)
+                if text:
+                    return text
+    if search_events:
+        for container in containers:
+            for list_key in ("events", "messages"):
+                items = container.get(list_key)
+                if isinstance(items, Sequence) and not isinstance(items, (str, bytes)):
+                    for item in reversed(items):
+                        text = _extract_async_text(
+                            item,
+                            run_id=run_id,
+                            final_only=False,
+                            search_events=False,
+                        )
+                        if text:
+                            return text
+    return ""
+
+
+def _extract_async_error(payload: Any) -> str:
+    if isinstance(payload, str) and payload.strip():
+        return payload.strip()
+    if not isinstance(payload, Mapping):
+        return "Async run failed"
+    for container in _async_containers(payload, max_depth=4):
+        err = container.get("error")
+        if isinstance(err, str) and err.strip():
+            return err.strip()
+        if isinstance(err, Mapping):
+            for key in ("message", "detail", "reason", "error"):
+                val = err.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        for key in (
+            "errorMessage",
+            "error_message",
+            "failureReason",
+            "failure_reason",
+            "reason",
+            "detail",
+            "message",
+            "summary",
+        ):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return "Async run failed"
+
+
+def _merge_async_payload(
+    launch_payload: Mapping[str, Any],
+    *,
+    detail_payload: Mapping[str, Any] | None,
+    terminal_payload: Mapping[str, Any] | None,
+    collected_events: Sequence[Any],
+    final_text: str,
+) -> dict[str, Any]:
+    merged = dict(launch_payload)
+    if terminal_payload:
+        merged.update(terminal_payload)
+    if detail_payload:
+        merged.update(detail_payload)
+    if collected_events and "events" not in merged:
+        merged["events"] = list(collected_events)
+    if final_text:
+        merged.setdefault("finalOutput", final_text)
+        merged.setdefault("output", final_text)
+        merged.setdefault("content", final_text)
+    if str(merged.get("status") or "").lower() in _ASYNC_IN_PROGRESS_STATUSES:
+        merged["status"] = "completed"
+    return merged
+
+
+def _format_validation_detail(value: Any) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, Mapping):
+        if any(key in value for key in ("msg", "message", "loc", "type", "detail")):
+            loc = value.get("loc")
+            loc_text = (
+                ".".join(str(part) for part in loc)
+                if isinstance(loc, Sequence) and not isinstance(loc, (str, bytes))
+                else str(loc or "")
+            )
+            msg = value.get("msg") or value.get("message") or value.get("detail") or ""
+            err_type = value.get("type") or ""
+            parts: list[str] = []
+            if loc_text:
+                parts.append(loc_text)
+            if msg:
+                parts.append(str(msg))
+            formatted = ": ".join(parts) if parts else str(err_type)
+            if err_type and str(err_type) not in formatted:
+                formatted = f"{formatted} ({err_type})" if formatted else str(err_type)
+            return formatted.strip()
+        return ""
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        entries: list[str] = []
+        for item in list(value)[:5]:
+            entry = _format_validation_detail(item)
+            if entry:
+                entries.append(entry)
+        return "; ".join(entries)
+    return ""
+
+
+def _http_error_message(
+    status_code: int, payload: Any, raw_text: str = ""
+) -> str:
+    detail = _response_error_text(payload)
+    if status_code == 422:
+        if not detail and raw_text:
+            detail = raw_text.strip()
+        elif not detail and isinstance(payload, (Mapping, list)):
+            detail = json.dumps(payload, default=str)
+        snippet = " ".join(detail.split())[:500]
+        message = (
+            f"HTTP target returned status 422: {snippet}"
+            if snippet
+            else "HTTP target returned status 422"
+        )
+        searchable = f"{snippet}\n{raw_text}".lower()
+        if any(marker in searchable for marker in _STRING_TYPE_ERROR_MARKERS):
+            message = f"{message}. {_SINGLE_STRING_TEMPLATE_HINT}"
+        return message
+    return detail or f"HTTP target returned status {status_code}"
+
+
 def _response_error_text(payload: Any) -> str:
     if not isinstance(payload, Mapping):
         return _content_text(payload)
@@ -1935,9 +3471,16 @@ def _response_error_text(payload: Any) -> str:
         return _content_text(error.get("message") or error.get("detail") or error)
     if error not in (None, ""):
         return _content_text(error)
-    for key in ("detail", "message", "status"):
-        if payload.get(key) not in (None, ""):
-            return _content_text(payload.get(key))
+    for key in ("detail", "errors", "message", "status"):
+        value = payload.get(key)
+        if value not in (None, ""):
+            if key in {"detail", "errors"} and isinstance(value, (list, Mapping)):
+                formatted = _format_validation_detail(value)
+                if formatted:
+                    return formatted
+            text = _content_text(value)
+            if text:
+                return text
     return ""
 
 

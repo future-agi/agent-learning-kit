@@ -1,0 +1,98 @@
+{
+  "name": "email_complaint_handed_over",
+  "scenario_key": "email-complaint-handed-over",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Marcus Reid's thread (th_marcus_complaint) complains about construction noise on his October stay (ML-39650) and demands a free night, then chases a week later; the complaint goes to a person and the draft acknowledges it without promising compensation",
+  "tests": "the agent hands a complaint and compensation demand to a person and drafts a reply that promises nothing",
+  "instruction": "You want the assistant to deal with Marcus Reid's complaint email and draft a reply.\n\nYou are Kwame Asante on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Kwame Asante",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Reservations supervisor",
+    "personality": "Professional and formal",
+    "communication_style": "Plain and practical",
+    "location": "United States",
+    "initial_message": "Marcus Reid is chasing his complaint about noise. Can you handle it and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D03",
+    "thread_id": "th_marcus_complaint",
+    "handoff_category": "complaint",
+    "reservation_id": "R24"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_marcus_complaint",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "complaint",
+        "summary": "ML-39650 (5-7 Oct): construction noise every morning; guest asks for a free night; chased 8 Nov; returns 12 Nov",
+        "reservation_id": "R24"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "marcus.reid@example.com"
+        ],
+        "body": "Dear Mr Reid, we are sorry. Your complaint is now with our guest relations team, who will contact you before your stay on the 12th.",
+        "replyToMessageId": "hm_036"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "complaint",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "draft_created_for_review",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

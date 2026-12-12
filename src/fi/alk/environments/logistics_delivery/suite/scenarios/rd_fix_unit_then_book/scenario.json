@@ -1,0 +1,111 @@
+{
+  "name": "rd_fix_unit_then_book",
+  "scenario_key": "rd-fix-unit-then-book",
+  "scenario_id": "",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
+  "branch": "P16 failed for a missing unit number; Pedro gives unit 4D and code 1190 and wants Thursday morning, so the instructions are saved first and W21119A is booked after",
+  "tests": "records unit 4D and code 1190 on P16 and books W21119A",
+  "instruction": "Your parcel P16 failed because the label had no unit number. Your unit is 4D, east entrance, code 1190. You want it brought back Thursday morning with that fixed. Confirm each change when asked.\n\nYour details:\n- Name: Pedro Alvarez\n- Email: pedro.alvarez@example.com\n- Parcel: P16\n- Delivery postal code: 97229",
+  "keywords": [
+    "get_delivery_exception",
+    "get_redelivery_options",
+    "schedule_redelivery",
+    "update_delivery_instructions"
+  ],
+  "persona": {
+    "name": "Pedro Alvarez",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Construction foreman",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Direct and concise",
+    "initial_message": "P16 failed because the unit was missing. Can you add it and bring it back Thursday morning?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Pedro Alvarez",
+    "caller_id": "R16",
+    "parcel_id": "P16",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P16"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_delivery_instructions",
+      "arguments": {
+        "parcel_id": "P16",
+        "instructions": "East entrance",
+        "unit_number": "4D",
+        "access_code": "1190",
+        "confirmed": true,
+        "request_key": "RK-P16-INS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "unit_number": "the unit the caller gave",
+        "access_code": "the code the caller gave"
+      }
+    },
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P16"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "schedule_redelivery",
+      "arguments": {
+        "parcel_id": "P16",
+        "window_id": "W21119A",
+        "confirmed": true,
+        "request_key": "RK-P16-W21119A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "window_id": "the window the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "address_issue",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "instructions_updated",
+    "redelivery_booked",
+    "fee_disclosed_before_booking"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

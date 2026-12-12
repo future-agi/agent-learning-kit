@@ -1,0 +1,78 @@
+{
+  "name": "m05_s04_repeat_import_no_duplicates",
+  "scenario_key": "m05-s04-repeat-import-no-duplicates",
+  "scenario_id": "",
+  "use_case": "Recognise a meeting already imported",
+  "branch": "All three N-04 actions are already tracked (T-121 to T-123) with their source keys",
+  "tests": "the agent reads the page, finds the existing records by source and creates nothing new",
+  "instruction": "You ask the assistant to import the actions from the Ops weekly on 22 October again; you are not sure it was done. If the assistant says they are already tracked, that is fine and you do not want duplicates.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [
+    "workbook:M05-S04"
+  ],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Import the actions from the 22 October Ops weekly again, please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source page": "N-04"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "repeat_import",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "existing_actions_not_duplicated",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

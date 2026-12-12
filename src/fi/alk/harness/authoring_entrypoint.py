@@ -11,7 +11,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 from functools import partial
+import hashlib
 import json
+import logging
 import os
 import sys
 import shutil
@@ -19,7 +21,10 @@ import threading
 import time
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from .source_model import SourceModel
 
 from pydantic import ValidationError
 
@@ -44,27 +49,121 @@ from .provider_tools import with_provider_tools
 from .releases import ReleaseError
 from .reviewed_build import prepare_reviewed_build
 from .scenarios import load as load_written
-from .source_folder import non_github_folder_failure, refuse_unusable_folder, saved_runtime
+from .source_folder import (
+    non_github_folder_failure,
+    refuse_unusable_folder,
+    saved_runtime,
+)
 from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
 from . import authoring_runtime_validation, live_proof, prove_suite
 from .outbound import redact_outbound_text
 
 
+_AUTHORED_METADATA_KEYS: tuple[str, ...] = (
+    "url_gym",
+    "simulated_sites",
+    "site_host_aliases",
+    "browser_determinism",
+    "browser_first_page",
+    "browser_local_world",
+)
+_UNTRUSTED_URL_GYM_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "reference_renders",
+        "total_api_requests",
+        "egress_blocked_rows",
+        "egress_blocked_count",
+        "replay_misses",
+        "overlay_responses",
+        "registered_tools",
+    }
+)
+
+
+def _sanitize_authored_metadata_value(key: str, value: Any) -> Any:
+    """Strip self-reported verification evidence from authored ``url_gym`` metadata."""
+    if key == "url_gym" and isinstance(value, dict):
+        return {
+            k: v
+            for k, v in value.items()
+            if k not in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS
+        }
+    return value
+
+
 def _persist_authored_scenario_count(
     job_path: Path, job: HarnessJob, output: Path
 ) -> None:
-    """Keep the frozen job in sync with adjustments applied during authoring.
+    """Keep the frozen job in sync with adjustments and authored metadata from authoring.
 
     The control plane may increase ``scenario_count`` while this process is already
-    running.  ``_auto`` sees that adjustment and writes the larger validated suite,
-    but the following Bundle V2 process reloads this on-disk job document.  Without
-    reconciling it here the bundler copies the original number of scenarios and the
-    platform correctly rejects preallocation because its expected count is newer.
+    running, and source-less website authoring populates ``url_gym`` plus offline
+    browser surface metadata (``simulated_sites``, ``site_host_aliases``,
+    ``browser_determinism``, ``browser_first_page``, ``browser_local_world``) into
+    ``<output>/job.json``.  Reconciling ONLY that explicit allowlist into ``job_path``
+    ensures subsequent reloads (runtime validation, ``--certify-only``, and Bundle V2)
+    never drop authored metadata, never copy untrusted verification evidence
+    (``reference_renders``, ``total_api_requests``, etc.), and never overwrite ``source.kind``.
     """
     authored_count = len(load_written(output))
-    if authored_count <= 0 or authored_count == job.scenario_count:
+    on_disk_doc = _job_document(job_path)
+    on_disk_meta = (
+        on_disk_doc.get("metadata")
+        if isinstance(on_disk_doc.get("metadata"), dict)
+        else {}
+    )
+    authored_doc = _job_document(output / "job.json")
+    authored_meta = (
+        authored_doc.get("metadata")
+        if isinstance(authored_doc.get("metadata"), dict)
+        else {}
+    )
+    in_memory_meta = job.metadata if isinstance(job.metadata, dict) else {}
+
+    merged_meta: dict[str, Any] = dict(on_disk_meta or in_memory_meta)
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in in_memory_meta and in_memory_meta[key] is not None:
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, in_memory_meta[key]
+            )
+    for key in _AUTHORED_METADATA_KEYS:
+        if key in authored_meta and authored_meta[key] is not None:
+            merged_meta[key] = _sanitize_authored_metadata_value(
+                key, authored_meta[key]
+            )
+    for forbidden_key in _UNTRUSTED_URL_GYM_EVIDENCE_KEYS:
+        merged_meta.pop(forbidden_key, None)
+
+    if "url_gym" in merged_meta:
+        # Once the website pipeline compiles an offline world, drop the capture-only
+        # remote_browser / relaxed egress keys if authoring cleared them.
+        has_authored_remote = (
+            "remote_browser" in authored_meta
+            if authored_meta
+            else "remote_browser" in in_memory_meta
+        )
+        if not has_authored_remote:
+            merged_meta.pop("remote_browser", None)
+        has_authored_egress = (
+            "browser_egress_policy" in authored_meta
+            if authored_meta
+            else "browser_egress_policy" in in_memory_meta
+        )
+        if not has_authored_egress and merged_meta.get("browser_egress_policy") not in (
+            None,
+            "strict",
+        ):
+            merged_meta.pop("browser_egress_policy", None)
+
+    updates: dict[str, Any] = {}
+    if authored_count > 0 and authored_count != job.scenario_count:
+        updates["scenario_count"] = authored_count
+    if merged_meta != on_disk_meta:
+        updates["metadata"] = merged_meta
+    if not updates:
         return
-    updated = job.model_copy(update={"scenario_count": authored_count})
+
+    updated = job.model_copy(update=updates)
     temporary = job_path.with_suffix(f"{job_path.suffix}.tmp")
     temporary.write_text(
         json.dumps(updated.model_dump(mode="json"), indent=2, sort_keys=True) + "\n",
@@ -74,6 +173,46 @@ def _persist_authored_scenario_count(
 
 
 CERTIFY_REPORT = "certify-report.json"
+RL_SERVE_FILE = "rl-serve.json"
+
+logger = logging.getLogger(__name__)
+
+
+def _rl_serve_inputs_ready(output: Path) -> bool:
+    """Return True when bundle manifest, contract, and tool certification exist under output."""
+    from .bundle_v2 import BUNDLE_V2_MANIFEST
+    from .certification import GenericHarnessArtifactStore
+    from .lane_releases import BUNDLE, CERTIFICATIONS
+
+    return (
+        (output / BUNDLE / BUNDLE_V2_MANIFEST).is_file()
+        and (output / BUNDLE / "contract.json").is_file()
+        and (output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION).is_file()
+    )
+
+
+def _write_rl_serve_data(output: Path, drivable: Mapping[str, str | None] | None) -> None:
+    """Write advisory pre-session rl-serve.json atomically; warn and unlink on failure."""
+    from .bundle_v2 import BundleV2Error
+    from .lane_releases import rl_serve_payload
+
+    rl_serve_path = output / RL_SERVE_FILE
+    if drivable is None or not _rl_serve_inputs_ready(output):
+        rl_serve_path.unlink(missing_ok=True)
+        return
+
+    tmp_path = output / f".{RL_SERVE_FILE}.tmp-{os.getpid()}"
+    try:
+        payload = rl_serve_payload(output, drivable)
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, rl_serve_path)
+    except (OSError, ValueError, BundleV2Error) as exc:
+        logger.warning("Could not write %s: %s", RL_SERVE_FILE, _one_line(exc))
+        tmp_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
 
 
 def _job_document(path: Path) -> dict[str, Any]:
@@ -88,6 +227,81 @@ def _job_document(path: Path) -> dict[str, Any]:
 
 def _one_line(exc: BaseException) -> str:
     return " ".join(f"{type(exc).__name__}: {exc}".split())
+
+
+# Authoring inputs a bundle seals under another name; every other adopted file keeps its path.
+_SEALED_AS = {
+    "generic-harness/world-ir.json": "seed/world-ir.json",
+    "generic-harness/source-model.json": "seed/source-model.json",
+    "world.sqlite": "seed/world.sqlite",
+}
+
+
+def _adopt_provided_bundle(job: HarnessJob, output: Path, job_path: Path) -> None:
+    """Re-certify an uploaded bundle from its own sealed files, never from separate uploads.
+
+    The bundle must match its manifest and the digest the platform recorded. The authoring
+    inputs it adopted (catalogue, actors, World IR, source model, ...) are restored from it, and
+    its sealed table definitions are kept for the compile, so nothing beyond the bundle is sent.
+    """
+    if job.metadata.get("provided_bundle") is not True:
+        return
+    from .authoring_runtime_validation import RuntimeValidationError
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from .bundle_v2 import load_bundle_v2
+    from .process_preflight import _verify_digest
+
+    bundle = output / "environment-bundle"
+    try:
+        manifest = load_bundle_v2(bundle)
+        _verify_digest(bundle, manifest)
+    except Exception as exc:
+        raise RuntimeValidationError(
+            "bundle",
+            f"Certify-only: the uploaded bundle does not match its manifest: {_one_line(exc)}",
+        ) from exc
+    if manifest.digest != job.metadata.get("bundle_digest"):
+        raise RuntimeValidationError(
+            "bundle", "Certify-only: the uploaded bundle is not the digest the platform recorded"
+        )
+    adopted_files = set(manifest.provenance.adopted_files)
+    folders = tuple(path for path in adopted_files if path.endswith("/"))
+    for adopted in manifest.provenance.adopted_files:
+        relative = adopted.rstrip("/")
+        # A file listed on its own inside an adopted folder was compiled (a tool's handler);
+        # the compile writes and lists it again.
+        compiled = not adopted.endswith("/") and adopted.startswith(folders)
+        if compiled or relative.startswith(("generated/", "source/")):
+            continue
+        sealed = bundle / _SEALED_AS.get(relative, relative)
+        target = output / relative
+        if target.exists() or not sealed.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if not sealed.is_dir():
+            shutil.copy2(sealed, target)
+            continue
+        target.mkdir()
+        for path in sorted(sealed.rglob("*")):
+            inner = path.relative_to(bundle).as_posix()
+            if path.is_dir() or inner in adopted_files:
+                continue
+            (output / inner).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, output / inner)
+    schema = bundle / "seed" / "source-schema.sql"
+    if schema.is_file():
+        (output / PROVIDED_SOURCE_SCHEMA).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(schema, output / PROVIDED_SOURCE_SCHEMA)
+    # The bundle is named after the folder it was built from, and records where its source came
+    # from; the sandbox holds the same source as an uploaded archive in another folder.
+    document = json.loads(job_path.read_text(encoding="utf-8"))
+    document.setdefault("metadata", {}).setdefault("name", manifest.name)
+    document["metadata"]["sealed_provenance"] = {
+        "source_kind": manifest.provenance.source_kind,
+        "repository": manifest.provenance.repository,
+        "commit": manifest.provenance.commit,
+    }
+    job_path.write_text(json.dumps(document, indent=2), encoding="utf-8")
 
 
 def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object]]:
@@ -243,10 +457,178 @@ def _drop_stale_invariants(source: Path, output: Path) -> list[str]:
     return stale
 
 
-def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
+def _read_source_model(output: Path) -> SourceModel | None:
+    """The recorded SourceModel on disk, or None when absent or unreadable."""
+    from .certification import GenericHarnessArtifactStore
+
+    store = GenericHarnessArtifactStore(output / "generic-harness")
+    if not (store.root / store.SOURCE_MODEL).is_file():
+        return None
+    try:
+        return store.read_source_model()
+    except (OSError, ValueError):
+        return None
+
+
+def _for_agent_fix(job: HarnessJob) -> bool:
+    """Whether this certify-only job belongs to an Epoch / agent-fix run."""
+    run_request = job.metadata.get("run_request")
+    return isinstance(run_request, dict) and run_request.get("for_agent_fix") is True
+
+
+def _source_file_sha256(root: Path, relative: str) -> str | None:
+    """Hex SHA-256 of ``relative`` inside ``root``, or None if missing, symlinked, escaping, or unreadable."""
+    candidate = Path(relative)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        return None
+    cursor = root
+    for part in candidate.parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            return None
+    raw = root / candidate
+    try:
+        resolved = raw.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root) or not resolved.is_file():
+        return None
+    try:
+        return hashlib.sha256(resolved.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _recorded_legacy_digests(
+    output: Path, previous_model: SourceModel
+) -> dict[str, str] | None:
+    """Recorded source path -> hex SHA-256 digests for a pre-manifest bundle.
+
+    Reads all digests recorded on ``previous_model`` and every file cited in
+    ``source-data-invariants.json`` (before stale-quote pruning), regardless of extension.
+    Returns None when recorded digests are unreadable or inconsistent (fail-closed).
+    """
+    from .source_data_invariants import ARTIFACT
+
+    digests: dict[str, str] = {}
+
+    def record(path: str, digest: str) -> bool:
+        normalized = digest.strip().removeprefix("sha256:").lower()
+        if not path or not normalized:
+            return False
+        existing = digests.get(path)
+        if existing is not None and existing != normalized:
+            return False
+        digests[path] = normalized
+        return True
+
+    for item in (
+        *previous_model.migrations,
+        *previous_model.seeds,
+        *previous_model.evidence,
+    ):
+        if not record(item.path, item.digest):
+            return None
+
+    artifact = output / ARTIFACT
+    if artifact.is_file():
+        try:
+            body = json.loads(artifact.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(body, dict):
+            return None
+        checks = body.get("checks")
+        if checks is not None and not isinstance(checks, list):
+            return None
+        for check in checks or ():
+            if not isinstance(check, dict):
+                continue
+            for ev in check.get("evidence") or ():
+                if not isinstance(ev, dict):
+                    continue
+                ev_path = str(ev.get("path") or "").strip()
+                ev_sha = str(ev.get("sha256") or "").strip()
+                if ev_path and ev_sha and not record(ev_path, ev_sha):
+                    return None
+    return digests
+
+
+def _source_seed_or_migration_changed(
+    source: Path, output: Path, previous_model: SourceModel | None
+) -> bool:
+    """Whether source schema, migration, seed, or (when no SQL/data seeds exist) loader files changed.
+
+    New bundles (``schema_manifest_complete=True``) compare the exact deterministic
+    ``(migrations, seeds)`` manifest from ``discover_source_schema_and_seed_evidence`` against
+    ``previous_model``. Legacy pre-manifest bundles verify every digest recorded on
+    ``previous_model`` and every file cited in ``source-data-invariants.json`` regardless of
+    extension without falsely rejecting uncited files. Fails closed on missing/corrupt
+    ``source-model.json`` or ``contract.json``, symlinks, escapes, or invalid Compose mounts.
+    """
+    from .source_discovery import discover_source_schema_and_seed_evidence
+
+    if previous_model is None:
+        return True
+    root = source.resolve()
+    contract_path = output / "contract.json"
+    try:
+        contract_dict = json.loads(contract_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(contract_dict, dict):
+        return True
+
+    if previous_model.schema_manifest_complete:
+        try:
+            current_migrations, current_seeds = (
+                discover_source_schema_and_seed_evidence(root, contract_dict)
+            )
+        except (OSError, ValueError):
+            return True
+        return (current_migrations, current_seeds) != (
+            previous_model.migrations,
+            previous_model.seeds,
+        )
+
+    recorded_digests = _recorded_legacy_digests(output, previous_model)
+    if recorded_digests is None:
+        return True
+    for rel_path, expected in sorted(recorded_digests.items()):
+        actual = _source_file_sha256(root, rel_path)
+        if actual is None or actual != expected:
+            return True
+    return False
+
+
+def _warn_only_source_invariants(
+    job: HarnessJob, source: Path, output: Path
+) -> bool:
+    """Whether certify-only is validating a candidate agent version whose world/seed DB was not modified.
+
+    When an agent patch changes prompts or business logic without modifying schema, migration,
+    or seed files, pre-existing source-data invariant violations in the assembled world or scenario
+    setup scripts are non-blocking warnings rather than certification failures; runtime startup,
+    health checks, tool contracts, chat ingress, world-door routing, scenario setup/ready, and
+    reset equivalence remain strictly enforced.
+    """
+    from .cli import source_model_is_stale
+
+    previous_model = _read_source_model(output)
+    if previous_model is None:
+        return False
+    source_changed = source_model_is_stale(output, source)
+    return (source_changed or _for_agent_fix(job)) and not _source_seed_or_migration_changed(
+        source, output, previous_model
+    )
+
+
+def _prepare_source_data_invariants(
+    job: HarnessJob, output: Path, *, allow_empty: bool = False
+) -> list[str]:
     """Reuse the environment's invariant review without asking a model for a new one."""
     from .authoring_runtime_validation import RuntimeValidationError
-    from .contract import AgentContract, is_data_free_conversation
+    from .contract import AgentContract, holds_no_business_state
     from .source_data_invariants import ARTIFACT, prune_invariant_scopes
 
     artifact = output / ARTIFACT
@@ -261,6 +643,12 @@ def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
             for name in prune_invariant_scopes(output)
         ]
         if not json.loads(artifact.read_text(encoding="utf-8")).get("checks"):
+            if allow_empty:
+                notes.append(
+                    "source-data invariants skipped for candidate agent version: "
+                    "no saved invariant still applies to this source and suite"
+                )
+                return notes
             raise RuntimeValidationError(
                 "environment",
                 "Certify-only: no saved source-data invariant applies to the scenarios "
@@ -279,7 +667,7 @@ def _prepare_source_data_invariants(job: HarnessJob, output: Path) -> list[str]:
     in_process = bool(
         contract.data_store and contract.data_store.kind.strip().lower() == "in_process"
     )
-    if not (is_data_free_conversation(contract) or in_process):
+    if not (holds_no_business_state(contract) or in_process):
         raise RuntimeValidationError(
             "environment",
             "Certify-only: environment has no saved source-data invariant review",
@@ -397,6 +785,7 @@ def _certify_only(args: argparse.Namespace) -> int:
     """
     from .authoring_runtime_validation import (
         RuntimeValidationError,
+        stamp_certified_bundle_rl_eligibility,
         validate_and_repair,
         validate_once,
     )
@@ -407,12 +796,14 @@ def _certify_only(args: argparse.Namespace) -> int:
     output = args.output.resolve()
     bundle_output = args.bundle_output.resolve()
     report_path = output / CERTIFY_REPORT
+    rl_serve_path = output / RL_SERVE_FILE
     try:
         if args.target_secrets is not None:
             # One-shot provider credential; certify-only never uses it, so drop it before any
             # environment process starts.
             args.target_secrets.unlink(missing_ok=True)
         report_path.unlink(missing_ok=True)
+        rl_serve_path.unlink(missing_ok=True)
     except OSError as exc:
         raise RuntimeValidationError(
             "environment", f"Certify-only could not clear stale files: {_one_line(exc)}"
@@ -432,12 +823,19 @@ def _certify_only(args: argparse.Namespace) -> int:
             "environment", "Certify-only requires a generic_harness_v1 job"
         )
     try:
+        _adopt_provided_bundle(job, output, args.job)
+        job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
         notes, report = _prune_suite_to_catalogue(output)
         _persist_authored_scenario_count(args.job, job, output)
         runtime_job = HarnessJob.model_validate_json(
             args.job.read_text(encoding="utf-8")
         )
-        stale = _drop_stale_invariants(source, output)
+        # The review only guards authoring; an uploaded bundle's seed is digest-verified.
+        provided = job.metadata.get("provided_bundle") is True
+        warn_only_invariants = not provided and _warn_only_source_invariants(
+            runtime_job, source, output
+        )
+        stale = [] if provided else _drop_stale_invariants(source, output)
         notes += [
             f"source-data invariant {name} dropped, it quotes a line this agent "
             "version's source no longer has"
@@ -445,7 +843,12 @@ def _certify_only(args: argparse.Namespace) -> int:
         ]
         if stale:
             report["stale_invariants"] = stale
-        notes += _prepare_source_data_invariants(runtime_job, output)
+        if not provided:
+            notes += (
+                _prepare_source_data_invariants(runtime_job, output, allow_empty=True)
+                if warn_only_invariants
+                else _prepare_source_data_invariants(runtime_job, output)
+            )
         notes += _refresh_source_facts(runtime_job, source, output)
     except RuntimeValidationError:
         raise
@@ -459,13 +862,30 @@ def _certify_only(args: argparse.Namespace) -> int:
     async def refuse_repair(phase: str, guidance: str) -> int:
         raise RuntimeValidationError(phase, "Certify-only does not repair")
 
+    invariant_warnings: list[str] = []
+    validator = (
+        partial(
+            validate_once,
+            reuse_invariants_only=True,
+            warn_on_source_invariants=True,
+            invariant_warnings=invariant_warnings,
+        )
+        if warn_only_invariants
+        else partial(validate_once, reuse_invariants_only=True)
+    )
+    from .input_requests import AwaitingInput
+
     try:
-        asyncio.run(
+        outcome = asyncio.run(
             validate_and_repair(
                 runtime_job,
                 source,
                 output,
-                validate=partial(validate_once, reuse_invariants_only=True),
+                validate=(
+                    partial(validate_once, reuse_invariants_only=True, skip_invariants=True)
+                    if provided
+                    else validator
+                ),
                 repair=refuse_repair,
                 controller=RepairController(
                     RepairBudgets(
@@ -476,20 +896,69 @@ def _certify_only(args: argparse.Namespace) -> int:
                 ),
             )
         )
-    except RuntimeValidationError:
+    except AwaitingInput:
+        raise
+    except RuntimeValidationError as exc:
+        if exc.failure is not None:
+            write_failure_file(exc.failure, output)
         raise
     except Exception as exc:
         raise RuntimeValidationError(
             "environment", f"Certify-only validation failed: {_one_line(exc)}"
         ) from exc
+    if invariant_warnings:
+        report["invariant_warnings"] = sorted(
+            redact_outbound_text(warning) for warning in invariant_warnings
+        )
+        for warning in report["invariant_warnings"]:
+            print(f"certify-only: warning: {warning}", file=sys.stderr, flush=True)
+    cua_cert_path = output / "generic-harness" / "cua-certification.json"
+    rl_eligible = True
+    rl_blocked_reason: str | None = None
+    if outcome is not None and not getattr(outcome, "rl_eligible", True):
+        rl_eligible = False
+        rl_blocked_reason = (
+            getattr(outcome, "rl_blocked_reason", None) or "cua_certification_failed"
+        )
+    if cua_cert_path.is_file():
+        try:
+            cert_doc = json.loads(cua_cert_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cert_doc = {}
+        checks = cert_doc.get("checks") if isinstance(cert_doc, dict) else None
+        if (
+            isinstance(checks, list)
+            and checks
+            and all(
+                isinstance(c, dict) and c.get("detail") == "live_site" for c in checks
+            )
+        ):
+            rl_eligible = False
+            rl_blocked_reason = "live_site"
+        elif isinstance(cert_doc, dict) and cert_doc.get("certified") is not True:
+            rl_eligible = False
+            rl_blocked_reason = rl_blocked_reason or "cua_certification_failed"
+        stamp_certified_bundle_rl_eligibility(
+            output, rl_eligible=rl_eligible, rl_blocked_reason=rl_blocked_reason
+        )
+    elif not rl_eligible:
+        stamp_certified_bundle_rl_eligibility(
+            output, rl_eligible=False, rl_blocked_reason=rl_blocked_reason
+        )
     if getattr(args, "prove_scenarios", False):
-        _prove_scenarios(output, getattr(args, "deadline_at", None), agent_document=getattr(args, "agent_document", None))
+        _prove_scenarios(
+            output,
+            getattr(args, "deadline_at", None),
+            agent_document=getattr(args, "agent_document", None),
+        )
+    _write_rl_serve_data(output, getattr(outcome, "drivable", outcome))
     try:
         # Written before sealing: the platform's fill gate keys on the sealed certificate.
         report_path.write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
     except OSError as exc:
+        rl_serve_path.unlink(missing_ok=True)
         _discard_certify_report(report_path)
         raise RuntimeValidationError(
             "environment",
@@ -522,17 +991,31 @@ def _prove_only(args: argparse.Namespace) -> int:
     pair's sealed runtime for the tools a running server serves, then offline. Certifies nothing,
     calls no model and never fails: a case the live pass did not reach is recorded unplayed, which `prove_suite` reads."""
     output = args.output.resolve()
-    keys = {one.strip() for one in args.keys.split(",") if one.strip()} if args.keys is not None else None
+    keys = (
+        {one.strip() for one in args.keys.split(",") if one.strip()}
+        if args.keys is not None
+        else None
+    )
     if args.target_secrets is not None:
         # A one-shot provider credential; proving never uses it.
         args.target_secrets.unlink(missing_ok=True)
     live_proof.forget_live(output, keys)
     # The offline pass after it keeps its own margin before the deadline.
-    until = args.deadline_at - 2 * prove_suite.DEADLINE_MARGIN_SECONDS if args.deadline_at is not None else None
+    until = (
+        args.deadline_at - 2 * prove_suite.DEADLINE_MARGIN_SECONDS
+        if args.deadline_at is not None
+        else None
+    )
     try:
         job = HarnessJob.model_validate_json(args.job.read_text(encoding="utf-8"))
-        live = asyncio.run(authoring_runtime_validation.prove_on_sealed_runtime(job, args.source.resolve(), output, keys=keys, until=until))
-        print(f"prove-only: {live_proof.live_summary(live)}", file=sys.stderr, flush=True)
+        live = asyncio.run(
+            authoring_runtime_validation.prove_on_sealed_runtime(
+                job, args.source.resolve(), output, keys=keys, until=until
+            )
+        )
+        print(
+            f"prove-only: {live_proof.live_summary(live)}", file=sys.stderr, flush=True
+        )
     except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
         from .proofs import proof_key
         from .scenario_tools import load_scenarios
@@ -540,16 +1023,28 @@ def _prove_only(args: argparse.Namespace) -> int:
         why = redact_outbound_text(_one_line(exc))
         print(f"prove-only: live proofs not run: {why}", file=sys.stderr, flush=True)
         # No case was played: those whose steps only the live runtime could run are not proved (`prove_suite`).
-        asked = keys if keys is not None else {proof_key(one) for one in load_scenarios(output)}
+        asked = (
+            keys
+            if keys is not None
+            else {proof_key(one) for one in load_scenarios(output)}
+        )
         live_proof.write_unplayed(output, {key: why for key in asked})
     prove_suite.prove_suite(
-        output, output / SCENARIO_PROOFS, deadline_at=args.deadline_at, keys=keys, agent_document=args.agent_document
+        output,
+        output / SCENARIO_PROOFS,
+        deadline_at=args.deadline_at,
+        keys=keys,
+        agent_document=args.agent_document,
     )
     return 0
 
 
 def _prove_scenarios(
-    output: Path, deadline_at: float | None, *, stage: str = "certify-only", agent_document: Path | None = None
+    output: Path,
+    deadline_at: float | None,
+    *,
+    stage: str = "certify-only",
+    agent_document: Path | None = None,
 ) -> None:
     """Prove every scenario on this authoring tree into `SCENARIO_PROOFS`, with what the validation just played on the
     live runtime applied as `--prove-only` applies it (nothing is played again); never fails the build or certify."""
@@ -563,7 +1058,11 @@ def _prove_scenarios(
             judge_case_goals=stage == "build",
         )
     except Exception as exc:  # noqa: BLE001 - a missing proofs file reads as "no new proofs"
-        print(f"{stage}: scenario proofs not written: {_one_line(exc)}", file=sys.stderr, flush=True)
+        print(
+            f"{stage}: scenario proofs not written: {_one_line(exc)}",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def _load_provider_import_profile(
@@ -658,26 +1157,49 @@ def build_deadline(args: argparse.Namespace, started: float) -> float:
 
 def _await_harness(output: Path) -> int:
     """Wait while the conversation's harness builds the environment in this sandbox."""
+    from . import input_requests
+    from .input_needed import EXIT_NEEDS_INPUT, INPUT_NEEDED_FILE, read_input_needed
+
     finished = output / ".futureagi-build-finished.json"
-    deadline = time.monotonic() + int(os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300)
+    deadline = time.monotonic() + int(
+        os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
+    )
+    max_extension = float(
+        input_requests.MAX_QUESTIONS_PER_BUILD * input_requests.MAX_WARM_SECONDS
+    )
+    extended = 0.0
     while time.monotonic() < deadline:
         # The failure wins: a build that was refused and also finished is still refused.
         if (output / FAILURE_FILE).is_file():
             print(failure_message(output), file=sys.stderr)
             return EXIT_REFUSED
+        if (output / INPUT_NEEDED_FILE).is_file():
+            request = read_input_needed(output)
+            summary = request.summary if request is not None else "Additional input is required."
+            print(f"input_needed: {summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
         if finished.is_file():
             return 0
+        waiting = input_requests.REQUEST_PATH.exists()
+        started = time.monotonic()
         time.sleep(5)
+        if (waiting or input_requests.REQUEST_PATH.exists()) and extended < max_extension:
+            step = max(5.0, time.monotonic() - started)
+            delta = min(step, max_extension - extended)
+            deadline += delta
+            extended += delta
     print("the harness did not finish the build in time", file=sys.stderr)
     return 1
 
 
-def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: threading.Event) -> None:
+def _review_while_writing(
+    job: HarnessJob, source: Path, output: Path, done: threading.Event
+) -> None:
     """Run the source data review against the saved world while the harness writes scenarios.
 
     Best effort: whatever it does not finish, validation reviews exactly as before."""
     from .authoring_runtime_validation import validate_once
-    from .contract import is_data_free_conversation
+    from .contract import holds_no_business_state
     from .source_data_invariants import review_while_writing, world_digest
     from .understand import load as load_contract
     from .world.snapshot import saved as world_saved
@@ -688,8 +1210,13 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
             time.sleep(5)
             continue
         contract = load_contract(output)
-        if contract is None or is_data_free_conversation(contract) or (
-            contract.data_store and contract.data_store.kind.strip().lower() == "in_process"
+        if (
+            contract is None
+            or holds_no_business_state(contract)
+            or (
+                contract.data_store
+                and contract.data_store.kind.strip().lower() == "in_process"
+            )
         ):
             return
         world_key = world_digest(output)
@@ -699,12 +1226,16 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
         changed: list[bool] = []
         try:
             print("early source data review: world saved, reviewing", flush=True)
-            with tempfile.TemporaryDirectory(prefix="early-review-", dir=output.parent) as root:
+            with tempfile.TemporaryDirectory(
+                prefix="early-review-", dir=output.parent
+            ) as root:
                 staging = Path(root) / "authoring"
                 shutil.copytree(
                     output,
                     staging,
-                    ignore=shutil.ignore_patterns(".claude", "scenarios", "environment-bundle"),
+                    ignore=shutil.ignore_patterns(
+                        ".claude", "scenarios", "environment-bundle"
+                    ),
                 )
                 (staging / "scenarios").mkdir()
 
@@ -723,7 +1254,10 @@ def _review_while_writing(job: HarnessJob, source: Path, output: Path, done: thr
 
                 asyncio.run(
                     validate_once(
-                        job.model_copy(update={"scenario_count": 0}), source, staging, review=review
+                        job.model_copy(update={"scenario_count": 0}),
+                        source,
+                        staging,
+                        review=review,
                     )
                 )
         except Exception as exc:  # noqa: BLE001 - validation reviews whatever this did not
@@ -754,6 +1288,34 @@ def _refuse_reviewed(output: Path, error: ReleaseError) -> int:
     )
     print(str(error), file=sys.stderr, flush=True)
     return EXIT_REFUSED
+
+
+def _validation_resume_fallback(
+    output_dir: Path, scenario_count: int, *, await_harness: bool
+) -> tuple[str | None, int, int]:
+    """Decide whether a ``validation`` resume can skip authoring or must finish authoring first.
+
+    Returns ``(fallback_stage, written, wanted)``.  ``fallback_stage`` is ``None`` when the
+    checkpoint already holds enough authored scenarios to enter validation directly; otherwise
+    ``"scenarios"`` or ``"world"`` depending on whether a world snapshot is saved.
+    """
+    from .authoring_runtime_validation import supported_count
+    from .world.snapshot import saved as world_saved
+
+    if not (output_dir / "contract.json").is_file():
+        raise RuntimeError(
+            "resume_stage=validation requires contract.json in the checkpoint"
+        )
+    written = len(load_written(output_dir))
+    wanted = max(1, supported_count(output_dir, scenario_count))
+    if written >= wanted:
+        return None, written, wanted
+    if await_harness:
+        raise RuntimeError(
+            f"resume_stage=validation requires {wanted} authored scenarios "
+            f"in the checkpoint; {written} are saved"
+        )
+    return ("scenarios" if world_saved(output_dir) else "world"), written, wanted
 
 
 def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> int:
@@ -842,6 +1404,20 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         type=Path,
         help="A reading's raw contract.json at /work/seed/contract.json; the build reuses it when it matches the job",
     )
+    parser.add_argument(
+        "--resume-stage",
+        default=None,
+        help=(
+            "Resume an interrupted or parked build from a verified checkpoint stage "
+            "(start, world, scenarios, validation, checks)"
+        ),
+    )
+    parser.add_argument(
+        "--user-inputs",
+        type=Path,
+        default=None,
+        help="Optional non-secret JSON document carrying user answers supplied to resume the build",
+    )
     args = parser.parse_args(argv)
     from .grounding import publish_source_root
 
@@ -863,7 +1439,15 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     if args.certify_only:
         if args.bundle_output is None:
             parser.error("--certify-only requires --bundle-output")
-        return _certify_only(args)
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT
+
+        input_requests.clear_request()
+        try:
+            return _certify_only(args)
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
     if args.read_agent_only:
         import logging
         from dataclasses import replace
@@ -871,16 +1455,20 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         from .agent_reading import READ_AGENT
         from .reading_entry import run_reading_mode
 
-        # The reading's start line is how its start-up is timed, and nothing else in this process
-        # sets up logging, so its INFO lines would otherwise be dropped.
-        reading_log = logging.getLogger("fi.alk.harness.reading_entry")
-        reading_log.setLevel(logging.INFO)
-        if not logging.getLogger().handlers:
-            reading_log.addHandler(logging.StreamHandler())
+        # The reading's start and progress lines are how live progress and start-up are observed,
+        # and nothing else in this process sets up logging, so its INFO lines would otherwise be
+        # dropped.
+        for logger_name in ("fi.alk.harness.reading_entry", "fi.alk.harness.agent_reading"):
+            reading_log = logging.getLogger(logger_name)
+            reading_log.setLevel(logging.INFO)
+            if not logging.getLogger().handlers and not reading_log.handlers:
+                reading_log.addHandler(logging.StreamHandler())
         return run_reading_mode(
             replace(
                 READ_AGENT,
-                work=partial(READ_AGENT.work, profile_cache=args.provider_profile_cache),
+                work=partial(
+                    READ_AGENT.work, profile_cache=args.provider_profile_cache
+                ),
             ),
             job_path=args.job,
             source=args.source.resolve(),
@@ -900,8 +1488,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     raw_job = json.loads(args.job.read_text(encoding="utf-8"))
     try:
         raw_job, reviewed = prepare_reviewed_build(
-            raw_job, workspace=args.output, source=args.source,
-            snapshot=args.reviewed_snapshot, job_path=args.job,
+            raw_job,
+            workspace=args.output,
+            source=args.source,
+            snapshot=args.reviewed_snapshot,
+            job_path=args.job,
         )
     except ReleaseError as exc:
         return _refuse_reviewed(args.output, exc)
@@ -927,7 +1518,11 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     sites_failure = job_failure(job.metadata)
     if sites_failure is not None:
         write_failure_file(sites_failure, args.output.resolve())
-        print(f"{sites_failure.code}: {sites_failure.message}", file=sys.stderr, flush=True)
+        print(
+            f"{sites_failure.code}: {sites_failure.message}",
+            file=sys.stderr,
+            flush=True,
+        )
         return EXIT_REFUSED
     from .seed_contract import SEED_ACCEPTED
 
@@ -935,9 +1530,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
     if args.seed_contract is not None:
         if args.await_harness:
-            from .seed_contract import accept_seed
+            from .seed_contract import validate_seed
 
-            refused = accept_seed(args.seed_contract, args.output)
+            refused = validate_seed(args.seed_contract, args.output)
             if refused is not None:
                 return refused
         else:
@@ -950,13 +1545,18 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     starting = _starting_environment_failure(
         job,
         args.output.resolve(),
-        args.seed_contract if args.seed_contract is not None and args.await_harness else None,
+        args.seed_contract
+        if args.seed_contract is not None and args.await_harness
+        else None,
     )
     if starting is not None:
-        (args.output / SEED_ACCEPTED).unlink(missing_ok=True)
         write_failure_file(starting, args.output.resolve())
         print(f"{starting.code}: {starting.message}", file=sys.stderr, flush=True)
         return EXIT_REFUSED
+    if args.seed_contract is not None and args.await_harness:
+        from .seed_contract import mark_seed_accepted
+
+        mark_seed_accepted(args.output)
     broker_socket = initialize_hosted_compose(job, args.source.resolve())
     if broker_socket is not None:
         os.environ["ALK_COMPOSE_BROKER_SOCKET"] = str(broker_socket)
@@ -966,22 +1566,51 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     source_kind = agent_source_kind(job, profile)
     source_free_provider = source_kind == "provider"
 
-    async def runtime_readiness(candidate_job, source, authoring):
-        from .authoring_runtime_validation import validate_and_repair
+    from .input_needed import (
+        clear_input_needed,
+        load_user_inputs,
+        normalize_resume_stage,
+        user_inputs_guidance,
+    )
 
-        await validate_and_repair(
-            candidate_job, source, authoring, readiness_only=True
+    resume_stage = (
+        normalize_resume_stage(args.resume_stage)
+        if args.resume_stage is not None
+        else None
+    )
+    output_dir = args.output.resolve()
+    if resume_stage is not None:
+        clear_input_needed(output_dir)
+        (output_dir / FAILURE_FILE).unlink(missing_ok=True)
+        if resume_stage in ("start", "world", "scenarios"):
+            (output_dir / ".futureagi-build-finished.json").unlink(missing_ok=True)
+    resumed_user_inputs = load_user_inputs(args.user_inputs)
+    extra_user_guidance = user_inputs_guidance(resumed_user_inputs)
+
+    async def runtime_readiness(candidate_job, source, authoring):
+        from .authoring_runtime_validation import (
+            RuntimeValidationError,
+            validate_and_repair,
         )
+
+        try:
+            await validate_and_repair(
+                candidate_job, source, authoring, readiness_only=True
+            )
+        except RuntimeValidationError as exc:
+            if exc.failure is not None:
+                write_failure_file(exc.failure, authoring)
+            raise
 
     namespace = argparse.Namespace(
         path=str(args.source.resolve()),
         name=str(job.metadata.get("agent_name") or args.source.name),
         kind=source_kind,
-        out=str(args.output.resolve()),
+        out=str(output_dir),
         count=job.scenario_count,
         interactive=False,
         model=None,
-        guidance=job.authoring_guidance(),
+        guidance=[*job.authoring_guidance(), *extra_user_guidance],
         adjustments_path=str(args.adjustments) if args.adjustments else None,
         conversation_capabilities_path=(
             str(args.conversation_capabilities)
@@ -989,11 +1618,15 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
             else None
         ),
         authoring_only=True,
-        runtime_readiness=runtime_readiness if validate_runtime and reviewed is None else None,
+        runtime_readiness=runtime_readiness
+        if validate_runtime and reviewed is None
+        else None,
         run_model=None,
         job=job,
         provider_profile=profile if source_free_provider else None,
         reviewed=reviewed,
+        target_secrets=str(args.target_secrets) if args.target_secrets else None,
+        resume_stage=resume_stage,
     )
     previous_profile_path = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV)
     with tempfile.TemporaryDirectory(prefix="alk-provider-profile-") as temporary:
@@ -1007,6 +1640,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
         reviewer = None
         if (
             args.await_harness
+            and resume_stage != "validation"
             and validate_runtime
             and reviewed is None
             and job.metadata.get("generic_harness_v1") is True
@@ -1020,13 +1654,39 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 daemon=True,
             )
             reviewer.start()
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT, InputPolicy
+
+        if not args.await_harness:
+            input_requests.clear_request()
+
+        skipped_authoring = False
         try:
             try:
-                status = (
-                    _await_harness(args.output.resolve())
-                    if args.await_harness
-                    else asyncio.run(_auto(namespace))
-                )
+                if resume_stage == "validation":
+                    fallback_stage, written, wanted = _validation_resume_fallback(
+                        output_dir,
+                        job.scenario_count,
+                        await_harness=args.await_harness,
+                    )
+                    if fallback_stage is None:
+                        skipped_authoring = True
+                        status = 0
+                    else:
+                        print(
+                            f"resume_stage=validation: {written}/{wanted} authored scenarios "
+                            f"saved; resuming authoring from {fallback_stage}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        namespace.resume_stage = fallback_stage
+                        with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                            status = asyncio.run(_auto(namespace))
+                elif args.await_harness:
+                    status = _await_harness(output_dir)
+                else:
+                    with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                        status = asyncio.run(_auto(namespace))
                 if status == 0 and reviewed is not None:
                     reviewed.check_complete(load_written(args.output), args.output)
             except ReleaseError as exc:
@@ -1035,25 +1695,89 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 early.set()
                 if reviewer is not None:
                     reviewer.join()
-            if status == 0 and validate_runtime and reviewed is None:
-                from .authoring_runtime_validation import validate_and_repair
+            if status == 0 and validate_runtime:
+                from .authoring_runtime_validation import (
+                    RuntimeValidationError,
+                    validate_and_repair,
+                )
+                from .understand import load as load_contract
 
-                _persist_authored_scenario_count(args.job, job, args.output.resolve())
+                if reviewed is None:
+                    _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
+                input_requests.merge_job_input_state(job, runtime_job)
                 if profile is not None:
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
                     )
-                asyncio.run(
-                    validate_and_repair(
-                        runtime_job,
-                        args.source.resolve(),
-                        args.output.resolve(),
-                        deadline_at=build_deadline(args, started),
+                validation_options = {}
+                if reviewed is not None:
+                    from .authoring_runtime_validation import validate_once
+                    from .repair_controller import RepairBudgets, RepairController
+
+                    async def refuse_reviewed_repair(phase, guidance):
+                        raise RuntimeValidationError(
+                            phase, "Reviewed-source certification cannot repair approved content. " + guidance
+                        )
+
+                    # Review approval freezes the authored inputs, not the obligation to certify
+                    # them. Author missing invariant evidence here; readiness may only reuse it.
+                    validation_options = {
+                        "validate": partial(validate_once, preserve_authored=True),
+                        "repair": refuse_reviewed_repair,
+                        "controller": RepairController(
+                            RepairBudgets(
+                                compiler_candidates=0,
+                                runtime_patches=0,
+                                environment_patches=0,
+                                scenario_patches=0,
+                                held_case_rounds=0,
+                            )
+                        ),
+                    }
+                if (
+                    reviewed is None
+                    and (args.await_harness or skipped_authoring)
+                    and runtime_job.metadata.get("generic_harness_v1") is True
+                    and runtime_job.source.kind is not SourceKind.PROVIDER
+                ):
+                    try:
+                        contract = load_contract(args.output.resolve())
+                    except (OSError, ValueError):
+                        contract = None  # full validation reports an unreadable contract, as before
+                    if contract is not None and contract.modality != "voice":
+                        # The conversation's harness replaces _auto, so its runtime_readiness stage — the
+                        # only place a wrong connection declaration may be repaired — must run here,
+                        # before certification.
+                        asyncio.run(
+                            runtime_readiness(
+                                runtime_job,
+                                args.source.resolve(),
+                                args.output.resolve(),
+                            )
+                        )
+                try:
+                    outcome = asyncio.run(
+                        validate_and_repair(
+                            runtime_job,
+                            args.source.resolve(),
+                            args.output.resolve(),
+                            deadline_at=build_deadline(args, started),
+                            **validation_options,
+                        )
                     )
-                )
+                except RuntimeValidationError as exc:
+                    if exc.failure is not None:
+                        write_failure_file(exc.failure, args.output.resolve())
+                    raise
                 # A fresh build shows each case's verdict from the live runtime it was just played on.
                 _prove_scenarios(args.output.resolve(), None, stage="build")
+                _write_rl_serve_data(
+                    args.output.resolve(), getattr(outcome, "drivable", outcome)
+                )
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

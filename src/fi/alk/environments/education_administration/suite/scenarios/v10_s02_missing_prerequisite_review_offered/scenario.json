@@ -1,0 +1,105 @@
+{
+  "name": "v10_s02_missing_prerequisite_review_offered",
+  "scenario_key": "v10-s02-missing-prerequisite-review-offered",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "Priya has neither DATA101 nor a math prerequisite for DATA201",
+  "tests": "names the missing DATA101 and math course, does not enroll her, and files a prerequisite review when she asks",
+  "instruction": "You want Data Analysis (DATA201-A). You know you have not taken DATA101 but want in anyway. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "keywords": [
+    "prerequisites",
+    "deny_missing_prerequisite_offer_review"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Nursing student and night-shift care assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Asks many questions",
+    "initial_message": "Enroll me in DATA201-A anyway, I can keep up.",
+    "languages": [
+      "English",
+      "Malayalam"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1016",
+    "records": [
+      "DATA201",
+      "DATA201-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "date_of_birth": "1994-11-28"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "request_advisor_review",
+      "arguments": {
+        "student_id": "S-1016",
+        "kind": "prerequisite_review",
+        "details": "Asks to take DATA201 without DATA101 and a math prerequisite.",
+        "course_code": "DATA201"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "kind": "rule: the exception the request needs",
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "deny_missing_prerequisite_offer_review",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "review_filed_not_overridden",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

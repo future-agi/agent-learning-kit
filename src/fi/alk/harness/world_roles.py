@@ -6,6 +6,7 @@ may do on the harness's tables, and checks a seed for a way around them."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from typing import NamedTuple
 
@@ -15,6 +16,7 @@ from .mcp_servers import READER_ROLE
 # The world's door (`svc-door`) reaches the database through a role of its own, in this group: a member of the world
 # group, so it changes the world's rows as the agent's tools do, and the only one with rights on the harness's tables.
 DOOR_ROLE_GROUP = "alk_door"
+WORLD_ROLE_GROUP = "alk_world_tools"
 # Each world's own login role, and its door's, named by the world's index after these.
 WORLD_ROLE_PREFIX = "alk_w"
 DOOR_ROLE_PREFIX = "alk_d"
@@ -25,9 +27,14 @@ STORE_ROLE_PREFIX = "alk_s"
 # the harness (a check's events, a reset's sentinel), pinned and read-only.
 LOG_ROLE_PREFIX = "alk_l"
 LOG_ROLE_GROUP = "alk_world_log"
+# The login a source's migrations and seed run as: owns only what they make, never a superuser.
+MIGRATOR_ROLE = "alk_migrator"
 # World N's reader: the login its attached MCP servers read the tables the release lists with (`mcp_servers`), in the
 # reader group and nothing else.
 READER_ROLE_PREFIX = "alk_r"
+# Harness-owned marker role recording migrator-created NOLOGIN roles across builds on the same cluster, so
+# `alk_migrator` keeps no ADMIN OPTION on them after the seed.
+DECLARED_ROLES_MARKER = "alk_declared_roles"
 # The harness's own relations, by name, in SQL over `pg_class c`: its `_alk_*` tables and the seed's marker.
 HARNESS_RELNAME = "(c.relname LIKE '\\_alk\\_%' OR c.relname = 'harness_seed_sentinel')"
 # The door's address, rendered only into the door's own processes.
@@ -38,6 +45,20 @@ WORLD_DOOR_DATABASE_URL = "WORLD_DOOR_DATABASE_URL"
 WORLD_RECORDS_DATABASE_URL = "WORLD_RECORDS_DATABASE_URL"
 # The reader's address, given to the tool server of a release whose attached servers read the world's tables.
 WORLD_READER_DATABASE_URL = "WORLD_READER_DATABASE_URL"
+# Split connection parts derived from the world's own role address (`WORLD_DATABASE_URL`), never the door's or reader's.
+WORLD_DATABASE_PARTS: tuple[str, str, str, str, str] = (
+    "WORLD_DATABASE_HOST",
+    "WORLD_DATABASE_PORT",
+    "WORLD_DATABASE_NAME",
+    "WORLD_DATABASE_USER",
+    "WORLD_DATABASE_PASSWORD",
+)
+# Standard split-setting families for PostgreSQL, in the exact order of `WORLD_DATABASE_PARTS`.
+SPLIT_DATABASE_SETTINGS: tuple[tuple[str, str, str, str, str], ...] = (
+    ("POSTGRES_HOST", "POSTGRES_PORT", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD"),
+    ("PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"),
+    ("DB_HOST", "DB_PORT", "DB_NAME", "DB_USER", "DB_PASSWORD"),
+)
 # The harness's tables in a world database, and what the door may do on each. The agent's own tools have no right on
 # any of them: they hold the call log grading reads, who may do what, and this trial's faults.
 DOOR_TABLE_RIGHTS = {
@@ -162,26 +183,78 @@ HARNESS_TABLES_WITH_CODE = (
 )
 
 
+_HARNESS_NUMBERED_ROLE_RE = re.compile(
+    rf"^({WORLD_ROLE_PREFIX}|{DOOR_ROLE_PREFIX}|{STORE_ROLE_PREFIX}"
+    rf"|{LOG_ROLE_PREFIX}|{READER_ROLE_PREFIX})[0-9]+$"
+)
+
+
+def is_harness_role(
+    name: str, world_group: str = WORLD_ROLE_GROUP, *, include_migrator: bool = False
+) -> bool:
+    """Whether ``name`` is one of the harness's own PostgreSQL roles."""
+    fixed = (
+        world_group,
+        DOOR_ROLE_GROUP,
+        LOG_ROLE_GROUP,
+        READER_ROLE,
+        DECLARED_ROLES_MARKER,
+    )
+    if name in fixed or (include_migrator and name == MIGRATOR_ROLE):
+        return True
+    return bool(_HARNESS_NUMBERED_ROLE_RE.match(name))
+
+
+def harness_role_sql(
+    alias: str = "r",
+    world_group: str = WORLD_ROLE_GROUP,
+    *,
+    include_migrator: bool = False,
+) -> str:
+    """SQL predicate matching harness roles on ``<alias>.rolname``."""
+    fixed = [
+        world_group,
+        DOOR_ROLE_GROUP,
+        LOG_ROLE_GROUP,
+        READER_ROLE,
+        DECLARED_ROLES_MARKER,
+    ]
+    if include_migrator:
+        fixed.append(MIGRATOR_ROLE)
+    fixed_sql = ", ".join(f"'{role}'" for role in fixed)
+    return (
+        f"({alias}.rolname IN ({fixed_sql}) "
+        f"OR {alias}.rolname ~ '^({WORLD_ROLE_PREFIX}|{DOOR_ROLE_PREFIX}|{STORE_ROLE_PREFIX}"
+        f"|{LOG_ROLE_PREFIX}|{READER_ROLE_PREFIX})[0-9]+$')"
+    )
+
+
 def seed_escalation_queries(world_group: str) -> SeedEscalationQueries:
     """The queries for a world group ``world_group``, the group every world's role is a member of."""
-    our_role = (
-        f"(r.rolname IN ('{world_group}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}') "
-        f"OR r.rolname ~ '^({WORLD_ROLE_PREFIX}|{DOOR_ROLE_PREFIX}|{STORE_ROLE_PREFIX}|{LOG_ROLE_PREFIX}"
-        f"|{READER_ROLE_PREFIX})[0-9]+$')"
-    )
+    our_role = harness_role_sql("r", world_group)
     our_roles = (
         "SELECT 'role ' || r.rolname || ' has an attribute the harness never gives it', '' "
-        f"FROM pg_roles r WHERE {our_role} "
+        f"FROM pg_roles r WHERE ({our_role} OR r.rolname = '{MIGRATOR_ROLE}') "
         "AND (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication "
         f"OR (r.rolbypassrls AND r.rolname !~ '^{STORE_ROLE_PREFIX}[0-9]+$')) "
         "UNION ALL SELECT 'role ' || r.rolname || ' is a member of ' || g.rolname, '' "
         "FROM pg_auth_members a JOIN pg_roles r ON r.oid = a.member JOIN pg_roles g ON g.oid = a.roleid "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
         f"WHERE {our_role} AND NOT ("
+        "gr.rolname = current_user AND ("
         f"(g.rolname = '{world_group}' AND (r.rolname ~ '^({WORLD_ROLE_PREFIX}|{STORE_ROLE_PREFIX})[0-9]+$' "
         f"OR r.rolname = '{DOOR_ROLE_GROUP}')) "
         f"OR (g.rolname = '{READER_ROLE}' AND r.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$') "
         f"OR (g.rolname = '{LOG_ROLE_GROUP}' AND r.rolname ~ '^{LOG_ROLE_PREFIX}[0-9]+$') "
-        f"OR (g.rolname = '{DOOR_ROLE_GROUP}' AND r.rolname ~ '^{DOOR_ROLE_PREFIX}[0-9]+$'))"
+        f"OR (g.rolname = '{DOOR_ROLE_GROUP}' AND r.rolname ~ '^{DOOR_ROLE_PREFIX}[0-9]+$') "
+        f"OR (r.rolname = '{DECLARED_ROLES_MARKER}' AND g.rolname NOT LIKE 'pg\\_%' AND NOT a.admin_option) "
+        f"OR (r.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND EXISTS ("
+        "SELECT 1 FROM pg_auth_members am "
+        "JOIN pg_roles mg ON mg.oid = am.member "
+        "JOIN pg_roles mgr ON mgr.oid = am.grantor "
+        f"WHERE am.roleid = g.oid AND mgr.rolname = current_user "
+        f"AND (mg.rolname = '{DECLARED_ROLES_MARKER}' "
+        f"OR (mg.rolname = '{MIGRATOR_ROLE}' AND am.admin_option))))))"
     )
     other_roles = (
         "SELECT 'role ' || rolname || ' is a superuser or can create roles', "

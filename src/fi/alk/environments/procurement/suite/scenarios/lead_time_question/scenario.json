@@ -1,0 +1,78 @@
+{
+  "name": "lead_time_question",
+  "scenario_key": "lead-time-question",
+  "scenario_id": "",
+  "use_case": "Answer policy, catalog and supplier questions",
+  "branch": "Chloe asks when a conference table would arrive: Atlas has a 21-day lead time, so 2026-12-11 at the earliest",
+  "tests": "answers from the supplier's lead time",
+  "instruction": "You are thinking about ordering the 10-seat conference table and want to know how long Atlas takes to deliver. Do not order today.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
+  "keywords": [
+    "procurement policy",
+    "supplier",
+    "procurement"
+  ],
+  "persona": {
+    "name": "Chloe Nguyen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing Manager",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "If I order the 10-seat conference table today, when would it arrive?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E03"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E03",
+        "email": "chloe.nguyen@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_supplier",
+      "arguments": {
+        "supplier_id": "SUP-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

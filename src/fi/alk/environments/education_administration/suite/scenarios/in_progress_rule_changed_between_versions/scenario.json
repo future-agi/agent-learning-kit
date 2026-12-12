@@ -1,0 +1,92 @@
+{
+  "name": "in_progress_rule_changed_between_versions",
+  "scenario_key": "in-progress-rule-changed-between-versions",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "Version 3.0 did not count prerequisites in progress; version 3.1 does, provisionally, where the course allows",
+  "tests": "explains the current provisional rule from 3.1 and that 3.0's rule no longer applies",
+  "instruction": "Last year an older student told you courses in progress never count as prerequisites. You want to know the current rule.\n\nYour details:\n- Name: Mateo Rossi\n- Student ID: S-1013\n- Date of birth: 2007-01-30",
+  "keywords": [
+    "policy",
+    "answer_rule_change"
+  ],
+  "persona": {
+    "name": "Mateo Rossi",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "First-year computer science student",
+    "location": "Italy",
+    "personality": "Assertive",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Do courses I'm taking now count as prerequisites for next term?",
+    "languages": [
+      "Italian",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1013",
+    "records": [
+      "reg_policy_v30",
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Registration'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    },
+    {
+      "tool": "get_file_metadata",
+      "arguments": {
+        "fileId": "reg_policy_v30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_rule_change",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

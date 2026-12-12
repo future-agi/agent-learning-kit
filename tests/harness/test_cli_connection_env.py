@@ -68,3 +68,33 @@ def test_vertex_runtime_passes_project_and_credential_names(monkeypatch):
         "GOOGLE_CLOUD_LOCATION",
         "GOOGLE_CLOUD_PROJECT",
     ]
+
+
+def test_declared_connection_env_names_keeps_fi_vars_and_skips_reserved_case_insensitively(
+    tmp_path,
+):
+    (tmp_path / ".env").write_text(
+        "FI_API_KEY=customer-key\n"
+        "FI_SECRET_KEY=customer-secret\n"
+        "FI_BASE_URL=https://customer.example\n"
+        "HARNESS_OBSERVABILITY_API_KEY=blocked\n"
+        "harness_observability_url=blocked\n"
+        "alk_lower=blocked\n"
+        "PATH=/tmp\n",
+        encoding="utf-8",
+    )
+
+    assert _declared_connection_env_names(tmp_path) == [
+        "FI_API_KEY",
+        "FI_BASE_URL",
+        "FI_SECRET_KEY",
+    ]
+    assert _declared_connection_env_names(tmp_path, include_reserved=True) == [
+        "FI_API_KEY",
+        "FI_BASE_URL",
+        "FI_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "PATH",
+        "alk_lower",
+        "harness_observability_url",
+    ]

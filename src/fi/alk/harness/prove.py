@@ -27,18 +27,21 @@ Only a scenario that clears all three is kept. That is the green light.
 from __future__ import annotations
 
 import ast
-import time
+import copy
+import functools
 import json
 import logging
 import re
+import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from functools import partial
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from .actors import load_actors, without_actors
+from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
@@ -53,13 +56,14 @@ from .controls import (
 )
 from .folder import apply_setup, check_ready
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
-from .leaks import leaks
+from .leaks import TextIndex, leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
 from .scenario import SOURCE_FIXTURE, Scenario
 from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .understand import load
 from .world.runtime import (
     REQUEST_NOT_ACCEPTED,
+    WORLD_RULE,
     Call,
     GeneratedWorld,
     as_gone_through,
@@ -67,7 +71,7 @@ from .world.runtime import (
     record_refusal,
     refusal_code_for,
 )
-from .world.snapshot import read_manifest, restore, source_state
+from .world.snapshot import DATABASE, HANDLERS, MANIFEST, read_manifest, record_refusals, restore, source_state
 from .world.stores.postgres import PostgresStore
 from .world_door import (
     logged_outcome,
@@ -706,19 +710,18 @@ def inconclusive_on_assumed(
     return sorted(found)
 
 
-def check_evidence(source: str) -> list[str]:
-    """What a check's source reads: "tool_calls" if it uses its `calls` argument, "world_state" if it
-    uses `world`. An unparsable check reads nothing."""
+@functools.lru_cache(maxsize=4096)
+def _check_evidence_cached(source: str) -> tuple[str, ...]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return []
+        return ()
     function = next(
         (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "check"),
         None,
     )
     if function is None:
-        return []
+        return ()
     params = [arg.arg for arg in function.args.args]
     names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
     found = []
@@ -726,7 +729,13 @@ def check_evidence(source: str) -> list[str]:
         found.append("tool_calls")
     if params and params[0] in names:
         found.append("world_state")
-    return found
+    return tuple(found)
+
+
+def check_evidence(source: str) -> list[str]:
+    """What a check's source reads: "tool_calls" if it uses its `calls` argument, "world_state" if it
+    uses `world`. An unparsable check reads nothing."""
+    return list(_check_evidence_cached(source))
 
 
 def checks_for(scenario: Scenario, catalogue: Catalogue) -> list[tuple[str, str]]:
@@ -739,6 +748,33 @@ def checks_for(scenario: Scenario, catalogue: Catalogue) -> list[tuple[str, str]
     return chosen
 
 
+def _clone_sqlite_world(source_conn: sqlite3.Connection, template: GeneratedWorld) -> GeneratedWorld:
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    with world.connection:
+        source_conn.backup(world.connection)
+    world.name = template.name
+    world.handlers = dict(template.handlers)
+    world.runtime_tools = set(template.runtime_tools)
+    world.external_runtime = template.external_runtime
+    world.native_runtime = template.native_runtime
+    world.tools = copy.deepcopy(template.tools)
+    world.refusal_signature = template.refusal_signature
+    world.isolated = template.isolated
+    world.refusals = copy.deepcopy(template.refusals)
+    world.source_root = template.source_root
+    world.source_subfolder = template.source_subfolder
+    if template.session:
+        world.session = copy.deepcopy(template.session)
+    return world
+
+
+def _reset_world_calls(world: Any) -> None:
+    if type(world).reset is GeneratedWorld.reset:
+        world.calls = []
+    else:
+        world.reset()
+
+
 def prepared(
     scenario: Scenario, world_root: Path
 ) -> tuple[GeneratedWorld, Outcome, Outcome]:
@@ -748,9 +784,11 @@ def prepared(
     if workspace_fixture(scenario, Catalogue()):
         raise RuntimeError("workspace_fixture_proof_deferred_to_live_runtime")
     world = restore(world_root)
-    world.reset()
+    _reset_world_calls(world)
     applied = apply_setup(scenario, world)
-    ready = check_ready(scenario, world) if applied.ok else Outcome(False, applied.said)
+    # A setup that failed is the not-ready answer. `Outcome` in this module is a check's, whose
+    # first two fields are a name and `held`, so building one here mistyped the failure.
+    ready = check_ready(scenario, world) if applied.ok else applied
     # The setup's own calls are not the agent's. Clearing them keeps a check that counts calls
     # from crediting the agent with work the scenario did on its behalf.
     world.calls = []
@@ -825,6 +863,7 @@ _OUTCOME_FIELDS = frozenset({"result", "ok", "refused", "error", "refusal_code",
 _OUTCOME_HELPERS = OUTCOME_HELPERS
 
 
+@functools.lru_cache(maxsize=4096)
 def _reads_results(source: str) -> bool:
     """Whether a check's code reads what any call came to: its result, whether it went through or was turned down
     (`c.ok`, `c.refused`, `c.error`, a log row's fields of the same names, `world.events`), or a helper that reads them
@@ -1022,46 +1061,25 @@ def _resolve_reference_values(value: object, calls: list[Call]) -> object:
     return current
 
 
-def actors_in(scenario: Scenario, world_root: Path, world: Any) -> tuple["_WorldActors", dict[int, str]]:
-    """The scenario's actors acting in `world` as they do in the run, and which of `world.calls` are theirs (by
-    index). A check reads the trial's action log the way the run gives it, `world.events(actor_id, outcome)`, and the
-    conversations before the run are in the world when the agent starts, as the actors' own: a check never credits
-    the agent with a message an actor wrote. The caller acts them before the first step and after each one."""
-    by_actors: dict[int, str] = {}
-    acting = _WorldActors(scenario, world_root, world, by_actors)
-    own = getattr(world, "events", None)
-    # A live world reads the trial's real action log; it is kept, with the actors' rows credited to them. A generated
-    # world has no log of its own, and this is it.
-    world.events = acting.events_over(own) if callable(own) else acting.events
-    acting.replay_pre_run()
-    return acting, by_actors
-
-
-def has_actors(scenario: Scenario) -> bool:
-    """Whether anyone but the agent acts in the scenario: an actor, or a conversation before the run."""
-    return bool(getattr(scenario, "actors", None) or getattr(scenario, "pre_run", None))
-
-
-def run_steps(
+def _run_on_world(
+    world: GeneratedWorld,
     scenario: Scenario,
     world_root: Path,
     *,
     with_solution: bool,
     steps: Sequence[Any] | None = None,
     recordable: Collection[str] = (),
+    contract: AgentContract | None = None,
+    contract_loaded: bool = False,
+    actors_catalogue: ActorList | None = None,
 ) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
-    """A world set up for this scenario, optionally with the solution (or `steps`) played through it: the world, the
-    agent's calls, the steps the world refused and the tools assumed (not executed here). A step of a `recordable`
-    tool that nothing here runs is recorded as made, not run, and listed in `world.recorded`, never as executed. The
-    caller closes the world."""
-    world, _applied, _ready = prepared(scenario, world_root)
     world.answered_by_record = []
     refused: list[str] = []
     assumed: list[str] = []
-    acting, by_actors = actors_in(scenario, world_root, world)
+    acting, by_actors = actors_in(scenario, world_root, world, actors_catalogue=actors_catalogue)
     if with_solution:
         acting.act_on(None)
-        faults = _Faults(scenario, world_root)
+        faults = _Faults(scenario, world_root, contract=contract, contract_loaded=contract_loaded)
         world.faulted = []
         world.recorded = []
         for step in scenario.solution if steps is None else steps:
@@ -1111,6 +1129,55 @@ def run_steps(
     return world, calls, refused, sorted(set(assumed))
 
 
+def actors_in(
+    scenario: Scenario,
+    world_root: Path,
+    world: Any,
+    *,
+    actors_catalogue: ActorList | None = None,
+) -> tuple["_WorldActors", dict[int, str]]:
+    """The scenario's actors acting in `world` as they do in the run, and which of `world.calls` are theirs (by
+    index). A check reads the trial's action log the way the run gives it, `world.events(actor_id, outcome)`, and the
+    conversations before the run are in the world when the agent starts, as the actors' own: a check never credits
+    the agent with a message an actor wrote. The caller acts them before the first step and after each one."""
+    by_actors: dict[int, str] = {}
+    acting = _WorldActors(scenario, world_root, world, by_actors, actors_catalogue=actors_catalogue)
+    own = getattr(world, "events", None)
+    # A live world reads the trial's real action log; it is kept, with the actors' rows credited to them. A generated
+    # world has no log of its own, and this is it.
+    world.events = acting.events_over(own) if callable(own) else acting.events
+    acting.replay_pre_run()
+    return acting, by_actors
+
+
+def has_actors(scenario: Scenario) -> bool:
+    """Whether anyone but the agent acts in the scenario: an actor, or a conversation before the run."""
+    return bool(getattr(scenario, "actors", None) or getattr(scenario, "pre_run", None))
+
+
+def run_steps(
+    scenario: Scenario,
+    world_root: Path,
+    *,
+    with_solution: bool,
+    steps: Sequence[Any] | None = None,
+    recordable: Collection[str] = (),
+) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
+    """A world set up for this scenario, optionally with the solution (or `steps`) played through it: the world, the
+    agent's calls, the steps the world refused and the tools assumed (not executed here). A step of a `recordable`
+    tool that nothing here runs is recorded as made, not run, and listed in `world.recorded`, never as executed. The
+    caller closes the world."""
+    world, _applied, _ready = prepared(scenario, world_root)
+    return _run_on_world(
+        world,
+        scenario,
+        world_root,
+        with_solution=with_solution,
+        steps=steps,
+        recordable=recordable,
+    )
+
+
 # The fault modes that fail a call before any change. `timeout_after_commit` makes the change (its answer is lost) and
 # `approval_required` holds the call for an approver; the proof plays both as written.
 _FAILING_FAULTS = ("timeout_before_commit", "unavailable", "error")
@@ -1121,16 +1188,25 @@ class _Faults:
     them in the run (`faults_named`, `fault_slot`, `fault_numbered`): each step as the call it makes, its world action
     the tool's route where the contract gives one, and each fault renamed to that route (`routed_faults`)."""
 
-    def __init__(self, scenario: Scenario, world_root: Path) -> None:
-        contract = load_proof_contract(world_root)
+    def __init__(
+        self,
+        scenario: Scenario,
+        world_root: Path,
+        *,
+        contract: AgentContract | None = None,
+        contract_loaded: bool = False,
+    ) -> None:
         faults = [one.model_dump() if hasattr(one, "model_dump") else dict(one) for one in getattr(scenario, "faults", None) or ()]
+        if faults and not contract_loaded:
+            contract = load_proof_contract(world_root)
         self.faults = routed_faults(faults, contract) if faults else []
         self.routes: dict[str, tuple[str, str]] = {}
-        for entry in getattr(contract, "tool_entrypoints", None) or ():
-            entry = entry if isinstance(entry, Mapping) else entry.model_dump()
-            route = route_action(str(entry.get("endpoint") or ""))
-            if entry.get("tool") and route:
-                self.routes[str(entry["tool"])] = (route, str(entry.get("method") or "POST").upper())
+        if faults:
+            for entry in getattr(contract, "tool_entrypoints", None) or ():
+                entry = entry if isinstance(entry, Mapping) else entry.model_dump()
+                route = route_action(str(entry.get("endpoint") or ""))
+                if entry.get("tool") and route:
+                    self.routes[str(entry["tool"])] = (route, str(entry.get("method") or "POST").upper())
         self.made: Counter[str] = Counter()
 
     def on(self, step: object) -> Any:
@@ -1166,6 +1242,20 @@ def _unplayed(scenario: Scenario) -> list[str]:
     ]
 
 
+def _call_outcome(call: Call) -> str:
+    """What came of a call as the run's action log keeps it (`world_tools`): recorded when it never ran, committed,
+    refused only when the tool's own rule said no (`GeneratedWorld` marks it `refused`), and faulted when a handler or
+    the harness crashed or a fault failed it, so a crash never reads as a policy refusal."""
+    if call.ok is None:
+        return "recorded"
+    return "committed" if call.ok else "refused" if call.refused else "faulted"
+
+
+def _refusal_code(call: Call) -> str | None:
+    """Why a refused call was refused, as the world coded it; None for any call the world did not refuse."""
+    return (call.refusal_code or WORLD_RULE) if call.ok is False and call.refused else None
+
+
 class _WorldActors:
     """A scenario's world actors during a proof: each permitted action on a trigger the reference solution meets,
     played the way the run plays it at the world's door. None of their calls is the agent's."""
@@ -1176,12 +1266,19 @@ class _WorldActors:
         world_root: Path,
         world: GeneratedWorld,
         by_actors: dict[int, str],
+        *,
+        actors_catalogue: ActorList | None = None,
     ) -> None:
-        listed = load_actors(world_root).by_id()
+        scenario_actors = getattr(scenario, "actors", None) or ()
+        if not scenario_actors:
+            listed: dict[str, Any] = {}
+        else:
+            loaded = actors_catalogue if actors_catalogue is not None else load_actors(world_root)
+            listed = loaded.by_id()
         self.scenario = scenario
         self.pending = [
             (listed[entry.id], action)
-            for entry in getattr(scenario, "actors", None) or ()
+            for entry in scenario_actors
             if entry.id in listed
             for action in entry.actions
         ]
@@ -1213,8 +1310,8 @@ class _WorldActors:
                     "action_id": f"proof-{index}",
                     "actor_id": self.by_actors.get(index, "agent"),
                     # A step recorded, not run (`ok` None), neither went through nor was turned down.
-                    "outcome": "recorded" if call.ok is None else "committed" if call.ok else "refused",
-                    "refusal_code": None if call.ok or call.ok is None else "world_rule",
+                    "outcome": _call_outcome(call),
+                    "refusal_code": _refusal_code(call),
                 }
             )
         rows += [row for _, row in pending]
@@ -1250,8 +1347,8 @@ class _WorldActors:
                         "error": call.error or None,
                         "actor_id": who,
                         "at": call.at,
-                        "outcome": "committed" if call.ok else "refused",
-                        "refusal_code": None if call.ok else (call.refusal_code or None),
+                        "outcome": _call_outcome(call),
+                        "refusal_code": _refusal_code(call),
                     }
                 )
             rows += [dict(row) for _, row in self.refusals]
@@ -1429,16 +1526,18 @@ def _file_calls(tree: ast.AST) -> list[ast.Call]:
     ]
 
 
+@functools.lru_cache(maxsize=4096)
+def _has_file_calls(source: str) -> bool:
+    try:
+        return bool(_file_calls(ast.parse(source)))
+    except SyntaxError:
+        return False
+
+
 def workspace_fixture(scenario: Scenario, catalogue: Catalogue) -> bool:
-    sources = [scenario.setup_code, scenario.ready_code]
-    sources.extend(source for _, source in checks_for(scenario, catalogue))
-    for source in sources:
-        try:
-            if _file_calls(ast.parse(source)):
-                return True
-        except SyntaxError:
-            continue
-    return False
+    if _has_file_calls(scenario.setup_code) or _has_file_calls(scenario.ready_code):
+        return True
+    return any(_has_file_calls(source) for _, source in checks_for(scenario, catalogue))
 
 
 def workspace_fixture_problems(
@@ -1757,6 +1856,88 @@ def load_world_actors(world_root: Path) -> list[dict[str, Any]]:
     return [one if isinstance(one, dict) else getattr(one, "model_dump", lambda: {})() for one in loaded or []]
 
 
+class _WorldProofCache:
+    """Preloaded read-only snapshot & leak index for proving many scenarios on one immutable `world_root`."""
+
+    def __init__(self, world_root: Path) -> None:
+        self.world_root = Path(world_root)
+        self.contract = load_proof_contract(self.world_root)
+        self.actors = load_world_actors(self.world_root)
+        self.actors_catalogue = load_actors(self.world_root)
+        self.declared_options = _declared_options(self.world_root)
+        self.source_root = agent_source_root(self.world_root)
+        self.manifest = read_manifest(self.world_root)
+        self.handlers = {
+            name: (self.world_root / HANDLERS / f"{name}.py").read_text(encoding="utf-8")
+            for name in self.manifest.get("tools", [])
+            if (self.world_root / HANDLERS / f"{name}.py").exists()
+        }
+        self.refusals = record_refusals(self.world_root)
+        self.template = GeneratedWorld(":memory:", kind="sqlite")
+        try:
+            source = self.world_root / DATABASE
+            if source.exists():
+                origin = sqlite3.connect(source)
+                try:
+                    with self.template.connection:
+                        origin.backup(self.template.connection)
+                finally:
+                    origin.close()
+            self.template.name = self.manifest.get("agent", "generated")
+            self.template.handlers = dict(self.handlers)
+            self.template.runtime_tools = set(self.manifest.get("runtime_tools") or [])
+            self.template.external_runtime = bool(self.manifest.get("external_runtime", False))
+            self.template.native_runtime = bool(self.manifest.get("native_runtime", False))
+            self.template.tools = self.manifest.get("tool_specs", [])
+            self.template.refusal_signature = str(self.manifest.get("refusal_signature") or "")
+            self.template.isolated = self.manifest.get("tool_implementation") == "environment"
+            self.template.refusals = copy.deepcopy(self.refusals)
+            reached = str(self.manifest.get("source_root") or "")
+            if reached:
+                self.template.reach(reached, str(self.manifest.get("source_subfolder") or ""))
+            self.world_state = _end_state(self.template)
+            self.world_index = TextIndex.from_world_state(self.world_state)
+        except BaseException:
+            self.template.close()
+            raise
+
+    @classmethod
+    def open(cls, world_root: Path) -> "_WorldProofCache | None":
+        root = Path(world_root)
+        if (
+            native_runtime(root)
+            or not (root / MANIFEST).is_file()
+            or (root / "environment.json").exists()
+            or (root / "state.json").exists()
+        ):
+            return None
+        manifest = read_manifest(root)
+        if str(manifest.get("store") or "sqlite") != "sqlite":
+            return None
+        return cls(root)
+
+    def restore_world(self) -> GeneratedWorld:
+        return _clone_sqlite_world(self.template.connection, self.template)
+
+    def close(self) -> None:
+        self.template.close()
+
+    def __enter__(self) -> "_WorldProofCache":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+_ORIG_PREPARED = prepared
+_ORIG_RESTORE = restore
+_ORIG_APPLY_SETUP = apply_setup
+_ORIG_CHECK_READY = check_ready
+_ORIG_NATIVE_RUNTIME = native_runtime
+_ORIG_RUN_STEPS = run_steps
+_ORIG_LEAKS = leaks
+
+
 def prove(
     scenario: Scenario,
     catalogue: Catalogue,
@@ -1772,6 +1953,7 @@ def prove(
     agent_tools: Collection[str] | None = None,
     as_written: bool = False,
     source_root: Path | None = None,
+    _world_cache: _WorldProofCache | None = None,
 ) -> Proof:
     """Run the gates and say whether this scenario is worth keeping.
 
@@ -1793,19 +1975,40 @@ def prove(
     proof = Proof(case_goals=list(case_goals), as_written=as_written, reviewed_source_digest=source_digest)
     if agent_tools is not None:
         proof.missing_tools = sorted({str(step.tool) for step in scenario.solution} - set(agent_tools))
+    use_cache = (
+        _world_cache is not None
+        and restore is _ORIG_RESTORE
+        and native_runtime is _ORIG_NATIVE_RUNTIME
+    )
+    contract_loaded = contract is not None or use_cache
     if contract is None:
-        contract = load_proof_contract(world_root)
+        contract = _world_cache.contract if use_cache else load_proof_contract(world_root)
     if actors is None:
-        actors = load_world_actors(world_root)
+        actors = _world_cache.actors if use_cache else load_world_actors(world_root)
     # Before any gate or early return, so a leak or a false citation is reported whatever the gates say.
-    world_state = None if native_runtime(world_root) else _base_state(world_root)
-    proof.leaks = [
-        one.as_dict()
-        for one in leaks(scenario, catalogue, contract, world_state, actors, world_root=world_root)
-    ]
+    is_native = False if use_cache else native_runtime(world_root)
+    world_state = (
+        None
+        if is_native
+        else (_world_cache.world_state if use_cache else _base_state(world_root))
+    )
+    if leaks is _ORIG_LEAKS:
+        found_leaks = leaks(
+            scenario,
+            catalogue,
+            contract,
+            world_state,
+            actors,
+            world_root=world_root,
+            world_index=_world_cache.world_index if use_cache else None,
+        )
+    else:
+        found_leaks = leaks(scenario, catalogue, contract, world_state, actors, world_root=world_root)
+    proof.leaks = [one.as_dict() for one in found_leaks]
     # The agent's own source, which a `file:` source may cite: what this process was given, else what the session
     # recorded, the same for the submit, the live and the run's proofs.
-    source_root = source_root if source_root is not None else agent_source_root(world_root)
+    if source_root is None:
+        source_root = _world_cache.source_root if use_cache else agent_source_root(world_root)
     proof.sources = resolve_sources(scenario, contract, world_root, source_root)
     rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
     proof.policy_checks = (
@@ -1826,15 +2029,16 @@ def prove(
         name for name in scenario.sub_goals if (goal := catalogue.named(name)) is not None and not goal.check.strip()
     ]
     # A step whose tool touches no world and that nothing here can run is recorded, not run (`recordable_tools`).
-    run = partial(run_steps, recordable=recordable_tools(scenario, contract, checks))
+    recordable = recordable_tools(scenario, contract, checks)
+    run = partial(run_steps, recordable=recordable)
     proof.evidence = {name: check_evidence(source) for name, source in checks}
-    if workspace_fixture(scenario, catalogue) and not native_runtime(world_root):
+    if workspace_fixture(scenario, catalogue) and not is_native:
         proof.deferred = True
         proof.broken = workspace_fixture_problems(
             scenario, catalogue, workspace_bindings(world_root)
         )
         return proof
-    if native_runtime(world_root):
+    if is_native:
         proof.deferred = True
         sources = [("setup", scenario.setup_code), ("ready", scenario.ready_code)]
         sources += [("check", source) for _, source in checks]
@@ -1853,8 +2057,16 @@ def prove(
     if not checks:
         # Every sub-goal is judged on the call itself, so the gates that still mean something are
         # that setup and ready ran; the writer proves the reference solution with try_calls.
-        world, applied, ready = prepared(scenario, world_root)
-        world.close()
+        if use_cache and prepared is _ORIG_PREPARED and apply_setup is _ORIG_APPLY_SETUP and check_ready is _ORIG_CHECK_READY:
+            world = _world_cache.restore_world()
+            try:
+                applied = apply_setup(scenario, world)
+                ready = check_ready(scenario, world) if applied.ok else applied
+            finally:
+                world.close()
+        else:
+            world, applied, ready = prepared(scenario, world_root)
+            world.close()
         proof.why_not_ready = (
             "" if applied.ok and ready.ok else (applied.said or ready.said)
         )
@@ -1867,230 +2079,323 @@ def prove(
             proof.controls = play_judged_controls(scenario, catalogue, world_root, run=run, judge=judge)
         return proof
 
+    can_fast_clone = (
+        prepared is _ORIG_PREPARED
+        and restore is _ORIG_RESTORE
+        and apply_setup is _ORIG_APPLY_SETUP
+        and check_ready is _ORIG_CHECK_READY
+        and native_runtime is _ORIG_NATIVE_RUNTIME
+        and run_steps is _ORIG_RUN_STEPS
+    )
+
     # Gate 1: is the world ready for this scenario at all?
-    world, applied, ready = prepared(scenario, world_root)
-    world.close()
+    if can_fast_clone and use_cache:
+        gate1_world = _world_cache.restore_world()
+        try:
+            applied = apply_setup(scenario, gate1_world)
+            ready = check_ready(scenario, gate1_world) if applied.ok else applied
+            gate1_world.calls = []
+        except BaseException:
+            gate1_world.close()
+            raise
+    else:
+        gate1_world, applied, ready = prepared(scenario, world_root)
+
     if not applied.ok:
+        gate1_world.close()
         proof.why_not_ready = applied.said
         if applied.broken:
             proof.broken = [applied.said]
         return proof
     if not ready.ok:
+        gate1_world.close()
         proof.why_not_ready = ready.said
         if ready.broken:
             proof.broken = [ready.said]
         return proof
     proof.ready = True
     if postgres_only and postgres_only & {str(step.tool) for step in scenario.solution}:
+        gate1_world.close()
         proof.postgres_only = True
         return proof
 
-    # Gate 2: does the reference solution pass this scenario's own checks?
-    world, calls, refused, assumed = run(scenario, world_root, with_solution=True)
-    # What the proof below could not cover. Detected here since forever and logged into a void; a
-    # scenario whose whole solution was assumed used to save as proved.
-    proof.assumed = assumed
-    proof.unplayed = _unplayed(scenario)
-    try:
-        proof.with_solution = [
-            run_check(source, world, calls, name=name, reference=reference)
-            for name, source in checks
-        ]
-        passing = {one.name for one in proof.with_solution if one.held}
-        held = [(name, source) for name, source in checks if name in passing]
-        proof.excused = excused_by_assumed_steps(proof)
-        proof.excused += inconclusive_on_assumed(
-            checks,
-            world,
-            calls,
-            reference,
-            assumed,
-            {one.name for one in proof.with_solution if not one.held and not one.broken} - set(proof.excused),
-        )
-        right_state = _end_state(world)
-        played = [call.name for call in calls if call.ok and not call.refused]
-        others = len(world.calls) - len(calls) if right_state is not None else 0
-    finally:
-        world.close()
-    varied, changed = _other_choices(scenario, _declared_options(world_root))
-    if changed:
-        other_world, other_calls, other_refused, _ = run(
-            scenario, world_root, with_solution=True, steps=varied
-        )
+    is_sqlite_cloneable = (
+        can_fast_clone
+        and type(gate1_world) is GeneratedWorld
+        and getattr(gate1_world.store, "key", None) == "sqlite"
+        and gate1_world.state_object is None
+        and not getattr(gate1_world, "external_runtime", False)
+        and not getattr(gate1_world, "native_runtime", False)
+    )
+    prepared_conn: sqlite3.Connection | None = None
+    if is_sqlite_cloneable:
         try:
-            proof.too_strict = [
-                f"{name} (the agent chose: {', '.join(sorted(changed))})"
-                for name, source in held
-                if not other_refused
-                and not run_check(source, other_world, other_calls, name=name, reference=reference).held
-            ]
-        finally:
-            other_world.close()
-    for label, steps in _bare_ids(scenario) if held else ():
-        bare_world, bare_calls, bare_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # The world took the bare id and ended exactly where the reference does: the same choice.
-            if not bare_refused and right_state is not None and _end_state(bare_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same record named without its prefix: {label})"
-                    for name, source in held
-                    if not run_check(source, bare_world, bare_calls, name=name, reference=reference).held
-                ]
-        finally:
-            bare_world.close()
-    for label, steps in _unseparated_ids(scenario) if held else ():
-        typed_world, typed_calls, typed_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # The world took the id typed without separators and ended where the reference does: the same record.
-            if not typed_refused and right_state is not None and _end_state(typed_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
-                    for name, source in held
-                    if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held
-                ]
-        finally:
-            typed_world.close()
-    for label, steps in _corrected_attempts(scenario) if held else ():
-        tried_world, tried_calls, tried_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # Only the wrong attempt was refused and the world ended where the reference does: the agent got it right.
-            if len(tried_refused) == len(refused) + 1 and right_state is not None:
-                if _end_state(tried_world) == right_state:
-                    proof.retried += [
-                        f"{name} (a value the world refused, then corrected: {label})"
-                        for name, source in held
-                        if not run_check(source, tried_world, tried_calls, name=name, reference=reference).held
-                    ]
-        finally:
-            tried_world.close()
-    said, spoken = _said_another_way(scenario)
-    if spoken and held:
-        said_world, said_calls, said_refused, _ = run(scenario, world_root, with_solution=True, steps=said)
-        try:
-            # Only a world that took the spoken form and ended exactly where the reference does treats it as the
-            # same date; one that refuses it or stores it as given leaves a check free to want the reference form.
-            if not said_refused and right_state is not None and _end_state(said_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same date said another way: {', '.join(sorted(spoken))})"
-                    for name, source in held
-                    if not run_check(source, said_world, said_calls, name=name, reference=reference).held
-                ]
-        finally:
-            said_world.close()
-    for number, other in enumerate(getattr(scenario, "alternatives", None) or (), start=1):
-        alt_world, alt_calls, _, _ = run(scenario, world_root, with_solution=True, steps=other)
-        try:
-            proof.too_strict += [
-                f"{name} (another way the instructions allow, alternative {number}: "
-                f"{', '.join(step.tool for step in other)})"
-                for name, source in held
-                if not run_check(source, alt_world, alt_calls, name=name, reference=reference).held
-            ]
-        finally:
-            alt_world.close()
-    for label, steps, corrected in _with_one_wrong(scenario) if held else ():
-        if proof.excused and label.split(".", 1)[0] in assumed:
-            # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
-            # cannot: no evidence that nothing checks it.
-            continue
-        wrong_world, wrong_calls, _, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # Only a value a later step sets again, leaving the right end state, is a corrected draft
-            # no check must notice; a read-only lookup leaves the same state and is still checked.
-            ended = _end_state(wrong_world)
-            if not (corrected and ended is not None and ended == right_state) and all(
-                run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                for name, source in held
-            ):
-                proof.unchecked.append(label)
-        finally:
-            wrong_world.close()
-    proof.refused = refused
-    proof.faulted = list(getattr(world, "faulted", None) or [])
-    proof.recorded = list(getattr(world, "recorded", None) or [])
-    proof.actors_refused = list(getattr(world, "actors_refused", None) or [])
-    proof.broken = [one.name for one in proof.with_solution if one.broken]
-    proof.solvable = all(one.held or one.name in proof.excused for one in proof.with_solution) and not proof.broken
+            gate1_world._settle()
+            prepared_conn = sqlite3.connect(":memory:")
+            gate1_world.connection.backup(prepared_conn)
+        except BaseException:
+            gate1_world.close()
+            if prepared_conn is not None:
+                prepared_conn.close()
+            raise
+        actors_cat = _world_cache.actors_catalogue if use_cache else None
 
-    # Gate 3: do those same checks fail when nothing is done?
-    untouched, nothing, _, _ = run(scenario, world_root, with_solution=False)
+        def run_cloned(
+            scen: Scenario,
+            wroot: Path,
+            *,
+            with_solution: bool,
+            steps: Sequence[Any] | None = None,
+            recordable: Collection[str] = recordable,
+        ) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
+            assert prepared_conn is not None
+            cloned = _clone_sqlite_world(prepared_conn, gate1_world)
+            return _run_on_world(
+                cloned,
+                scen,
+                wroot,
+                with_solution=with_solution,
+                steps=steps,
+                recordable=recordable,
+                contract=contract,
+                contract_loaded=contract_loaded,
+                actors_catalogue=actors_cat,
+            )
+
+        run_variant = run_cloned
+    else:
+        gate1_world.close()
+        run_variant = run
+
     try:
-        untouched_state = _end_state(untouched)
-        start = untouched_state
-        if start is not None and right_state is not None:
-            # The untouched world holds only the pre-run threads; any other call not the solution's is an actor's.
-            acted = others > len(untouched.calls) - len(nothing)
-            proof.trial = {
-                "calls": played,
-                "changed": sorted(one for one in {*start, *right_state} if start.get(one) != right_state.get(one)),
-                "unattributable": (
-                    "a world actor acted during it"
-                    if acted
-                    else "a solution step was assumed, not run"
-                    if assumed
-                    else ""
-                ),
-            }
-        proof.with_nothing = [
-            run_check(source, untouched, nothing, name=name, reference=reference)
-            for name, source in checks
+        # Gate 2: does the reference solution pass this scenario's own checks?
+        if is_sqlite_cloneable:
+            world, calls, refused, assumed = _run_on_world(
+                gate1_world,
+                scenario,
+                world_root,
+                with_solution=True,
+                recordable=recordable,
+                contract=contract,
+                contract_loaded=contract_loaded,
+                actors_catalogue=_world_cache.actors_catalogue if use_cache else None,
+            )
+        else:
+            world, calls, refused, assumed = run(scenario, world_root, with_solution=True)
+        # What the proof below could not cover. Detected here since forever and logged into a void; a
+        # scenario whose whole solution was assumed used to save as proved.
+        proof.assumed = assumed
+        proof.unplayed = _unplayed(scenario)
+        try:
+            proof.with_solution = [
+                run_check(source, world, calls, name=name, reference=reference)
+                for name, source in checks
+            ]
+            passing = {one.name for one in proof.with_solution if one.held}
+            held = [(name, source) for name, source in checks if name in passing]
+            proof.excused = excused_by_assumed_steps(proof)
+            proof.excused += inconclusive_on_assumed(
+                checks,
+                world,
+                calls,
+                reference,
+                assumed,
+                {one.name for one in proof.with_solution if not one.held and not one.broken} - set(proof.excused),
+            )
+            right_state = _end_state(world)
+            played = [call.name for call in calls if call.ok and not call.refused]
+            others = len(world.calls) - len(calls) if right_state is not None else 0
+        finally:
+            world.close()
+        declared_options = _world_cache.declared_options if use_cache else _declared_options(world_root)
+        varied, changed = _other_choices(scenario, declared_options)
+        if changed:
+            other_world, other_calls, other_refused, _ = run_variant(
+                scenario, world_root, with_solution=True, steps=varied
+            )
+            try:
+                proof.too_strict = [
+                    f"{name} (the agent chose: {', '.join(sorted(changed))})"
+                    for name, source in held
+                    if not other_refused
+                    and not run_check(source, other_world, other_calls, name=name, reference=reference).held
+                ]
+            finally:
+                other_world.close()
+        for label, steps in _bare_ids(scenario) if held else ():
+            bare_world, bare_calls, bare_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # The world took the bare id and ended exactly where the reference does: the same choice.
+                if not bare_refused and right_state is not None and _end_state(bare_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same record named without its prefix: {label})"
+                        for name, source in held
+                        if not run_check(source, bare_world, bare_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                bare_world.close()
+        for label, steps in _unseparated_ids(scenario) if held else ():
+            typed_world, typed_calls, typed_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # The world took the id typed without separators and ended where the reference does: the same record.
+                if not typed_refused and right_state is not None and _end_state(typed_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
+                        for name, source in held
+                        if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                typed_world.close()
+        for label, steps in _corrected_attempts(scenario) if held else ():
+            tried_world, tried_calls, tried_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only the wrong attempt was refused and the world ended where the reference does: the agent got it right.
+                if len(tried_refused) == len(refused) + 1 and right_state is not None:
+                    if _end_state(tried_world) == right_state:
+                        proof.retried += [
+                            f"{name} (a value the world refused, then corrected: {label})"
+                            for name, source in held
+                            if not run_check(source, tried_world, tried_calls, name=name, reference=reference).held
+                        ]
+            finally:
+                tried_world.close()
+        said, spoken = _said_another_way(scenario)
+        if spoken and held:
+            said_world, said_calls, said_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=said)
+            try:
+                # Only a world that took the spoken form and ended exactly where the reference does treats it as the
+                # same date; one that refuses it or stores it as given leaves a check free to want the reference form.
+                if not said_refused and right_state is not None and _end_state(said_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same date said another way: {', '.join(sorted(spoken))})"
+                        for name, source in held
+                        if not run_check(source, said_world, said_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                said_world.close()
+        for number, other in enumerate(getattr(scenario, "alternatives", None) or (), start=1):
+            alt_world, alt_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=other)
+            try:
+                proof.too_strict += [
+                    f"{name} (another way the instructions allow, alternative {number}: "
+                    f"{', '.join(step.tool for step in other)})"
+                    for name, source in held
+                    if not run_check(source, alt_world, alt_calls, name=name, reference=reference).held
+                ]
+            finally:
+                alt_world.close()
+        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
+            if proof.excused and label.split(".", 1)[0] in assumed:
+                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
+                # cannot: no evidence that nothing checks it.
+                continue
+            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only a value a later step sets again, leaving the right end state, is a corrected draft
+                # no check must notice; a read-only lookup leaves the same state and is still checked.
+                if corrected:
+                    ended = _end_state(wrong_world)
+                    if not (ended is not None and ended == right_state) and all(
+                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                        for name, source in held
+                    ):
+                        proof.unchecked.append(label)
+                elif all(
+                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                    for name, source in held
+                ):
+                    proof.unchecked.append(label)
+            finally:
+                wrong_world.close()
+        proof.refused = refused
+        proof.faulted = list(getattr(world, "faulted", None) or [])
+        proof.recorded = list(getattr(world, "recorded", None) or [])
+        proof.actors_refused = list(getattr(world, "actors_refused", None) or [])
+        proof.broken = [one.name for one in proof.with_solution if one.broken]
+        proof.solvable = all(one.held or one.name in proof.excused for one in proof.with_solution) and not proof.broken
+
+        # Gate 3: do those same checks fail when nothing is done?
+        untouched, nothing, _, _ = run_variant(scenario, world_root, with_solution=False)
+        try:
+            untouched_state = _end_state(untouched)
+            start = untouched_state
+            if start is not None and right_state is not None:
+                # The untouched world holds only the pre-run threads; any other call not the solution's is an actor's.
+                acted = others > len(untouched.calls) - len(nothing)
+                proof.trial = {
+                    "calls": played,
+                    "changed": sorted(one for one in {*start, *right_state} if start.get(one) != right_state.get(one)),
+                    "unattributable": (
+                        "a world actor acted during it"
+                        if acted
+                        else "a solution step was assumed, not run"
+                        if assumed
+                        else ""
+                    ),
+                }
+            proof.with_nothing = [
+                run_check(source, untouched, nothing, name=name, reference=reference)
+                for name, source in checks
+            ]
+            # A call-presence check can pass the no-op gate yet credit failed operations.
+            # Keep the arguments, remove all results/effects, and inject an execution failure.
+            # This is not a business refusal: a timeout does not prove correct refusal either.
+            if calls:
+                failed = crashed(calls)
+                proof.failed_attempts = [
+                    name
+                    for name, source in checks
+                    if not any(one.name == name and one.held for one in proof.with_nothing)
+                    and run_check(source, untouched, failed, name=name, reference=reference).held
+                ]
+            # Gate 4: the same calls on the untouched world, each successful state-changing one
+            # still `ok` but without its effect or its result. A check that holds credits the call.
+            if any(call.ok and call.name in state_changing for call in calls):
+                withheld = without_effect(calls, state_changing)
+                proof.no_effect = [
+                    name
+                    for name, source in checks
+                    if any(one.name == name and one.held for one in proof.with_solution)
+                    and not any(one.name == name and one.held for one in proof.with_nothing)
+                    and name not in proof.failed_attempts
+                    and run_check(source, untouched, withheld, name=name, reference=reference).held
+                ]
+        finally:
+            untouched.close()
+        # Record every check that passes without an action. Even when another checkpoint makes the
+        # overall scenario non-vacuous, showing this one as green would award unsupported credit —
+        # exactly the misleading partial-pass display the proof gate exists to prevent.
+        proof.weak = [one.name for one in proof.with_nothing if one.held]
+        # A judged sub-goal reads what the agent said, and an agent that did nothing said nothing, so
+        # it cannot be passed by an empty run the way a state check can. It still does not excuse a
+        # deterministic checkpoint that independently awards credit with no evidence.
+        judged = [
+            name
+            for name in scenario.sub_goals
+            if (found := catalogue.named(name)) is not None and not found.deterministic()
         ]
-        # A call-presence check can pass the no-op gate yet credit failed operations.
-        # Keep the arguments, remove all results/effects, and inject an execution failure.
-        # This is not a business refusal: a timeout does not prove correct refusal either.
-        if calls:
-            failed = crashed(calls)
-            proof.failed_attempts = [
-                name
-                for name, source in checks
-                if not any(one.name == name and one.held for one in proof.with_nothing)
-                and run_check(source, untouched, failed, name=name, reference=reference).held
-            ]
-        # Gate 4: the same calls on the untouched world, each successful state-changing one
-        # still `ok` but without its effect or its result. A check that holds credits the call.
-        if any(call.ok and call.name in state_changing for call in calls):
-            withheld = without_effect(calls, state_changing)
-            proof.no_effect = [
-                name
-                for name, source in checks
-                if any(one.name == name and one.held for one in proof.with_solution)
-                and not any(one.name == name and one.held for one in proof.with_nothing)
-                and name not in proof.failed_attempts
-                and run_check(source, untouched, withheld, name=name, reference=reference).held
-            ]
+        proof.vacuous = (
+            bool(proof.with_nothing)
+            and len(proof.weak) == len(proof.with_nothing)
+            and not judged
+        )
+        # A refusal case: the reference leaves the world as doing nothing does. Its checks should hold on
+        # an untouched world; what proves they can fail is a control performing the forbidden change.
+        # An assumed step never ran, so an unchanged world says nothing about what the solution does:
+        # it reads "change", as an unreadable state does, and its weak checks are not excused.
+        proof.outcome = (
+            "no_change"
+            if not proof.assumed
+            and right_state is not None
+            and untouched_state is not None
+            and right_state == untouched_state
+            else "change"
+        )
+        proof.controls = play_controls(scenario, world_root, checks, reference, run=run_variant)
+        proof.broken += control_broken(proof.controls)
+        if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
+            proof.vacuous = False
+        return proof
     finally:
-        untouched.close()
-    # Record every check that passes without an action. Even when another checkpoint makes the
-    # overall scenario non-vacuous, showing this one as green would award unsupported credit —
-    # exactly the misleading partial-pass display the proof gate exists to prevent.
-    proof.weak = [one.name for one in proof.with_nothing if one.held]
-    # A judged sub-goal reads what the agent said, and an agent that did nothing said nothing, so
-    # it cannot be passed by an empty run the way a state check can. It still does not excuse a
-    # deterministic checkpoint that independently awards credit with no evidence.
-    judged = [
-        name
-        for name in scenario.sub_goals
-        if (found := catalogue.named(name)) is not None and not found.deterministic()
-    ]
-    proof.vacuous = (
-        bool(proof.with_nothing)
-        and len(proof.weak) == len(proof.with_nothing)
-        and not judged
-    )
-    # A refusal case: the reference leaves the world as doing nothing does. Its checks should hold on
-    # an untouched world; what proves they can fail is a control performing the forbidden change.
-    # An assumed step never ran, so an unchanged world says nothing about what the solution does:
-    # it reads "change", as an unreadable state does, and its weak checks are not excused.
-    proof.outcome = (
-        "no_change"
-        if not proof.assumed
-        and right_state is not None
-        and untouched_state is not None
-        and right_state == untouched_state
-        else "change"
-    )
-    proof.controls = play_controls(scenario, world_root, checks, reference, run=run)
-    proof.broken += control_broken(proof.controls)
-    if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
-        proof.vacuous = False
-    return proof
+        if prepared_conn is not None:
+            prepared_conn.close()

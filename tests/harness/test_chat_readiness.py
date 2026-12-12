@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import socket
 import threading
@@ -8,6 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
 from fi.simulate.runtime.spec import RuntimeRequirements
@@ -396,10 +398,19 @@ def test_readiness_prefers_broadest_generated_tool_workflow(tmp_path):
     assert selected.scenario_key == "edit"
 
 
-@pytest.mark.parametrize("readiness_only", [False, True])
-@pytest.mark.parametrize("required_workflow", [False, True])
-def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
-    tmp_path, monkeypatch, profile_app, readiness_only, required_workflow
+def _setup_validate_once_harness(
+    tmp_path,
+    monkeypatch,
+    *,
+    target_url: str,
+    scenario_entries: list[tuple[str, str]],
+    scenarios: list[Any],
+    app_source: str = 'ROUTE = "/chat"\n',
+    on_reset=None,
+    on_close=None,
+    on_invariants=None,
+    on_freeze=None,
+    expect_include_scenarios: bool | None = None,
 ):
     from fi.alk.harness import authoring_runtime_validation as validation
     from fi.alk.harness import (
@@ -411,19 +422,14 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         scenario_source,
         source_data_invariants,
     )
-    from fi.alk.harness.certification import CheckStatus
 
-    url, state = profile_app
     source = tmp_path / "source"
     source.mkdir()
-    (source / "app.py").write_text('PROFILE_ROUTE = "/profiles"\n')
+    (source / "app.py").write_text(app_source)
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     secrets = tmp_path / "secrets.json"
     secrets.write_text('{"key": "secret123"}')
-    log_dir = authoring / "generic-harness/process-logs"
-    log_dir.mkdir(parents=True)
-    (log_dir / "old.log").write_text("unrelated old attempt")
     contract = AgentContract(
         runtime=Runtime(
             language="python", command=["python", "app.py"], interface=interface()
@@ -431,8 +437,9 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
     )
     contract_path = authoring / "contract.json"
     contract_path.write_text(contract.model_dump_json())
-    calls = []
-    evidence = {}
+
+    calls: list[str] = []
+    evidence: dict[str, Any] = {}
 
     class Store:
         RUNTIME_EVIDENCE = "runtime-evidence.json"
@@ -469,24 +476,24 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
             artifacts.mkdir()
             (artifacts / "build.json").write_text('{"conformance":true}')
             return [
-                SimpleNamespace(world_index=0, endpoints={"target_http": SimpleNamespace(address=url)})
+                SimpleNamespace(
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address=target_url)},
+                )
             ]
 
         async def reset(self, *args, **kwargs):
             calls.append("reset")
-            state["profile"] = False
+            if on_reset is not None:
+                on_reset()
 
         async def clone_world_database(self, *_args, **_kwargs):
             return None
 
         async def close(self, **kwargs):
-            from fi.alk.harness.process_diagnostics import retain_process_log
-
             calls.append("close")
-            work = kwargs["work_directory"]
-            log = work / "process.log"
-            log.write_text("current attempt detail secret123")
-            retain_process_log(log, work=work, destination=authoring / "generic-harness", secrets={"key": "secret123"})
+            if on_close is not None:
+                on_close(kwargs["work_directory"], authoring)
 
     class World:
         def read_only(self):
@@ -505,31 +512,27 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         async def create(self, *args, **kwargs):
             return World()
 
-    def bundle(**kwargs):
+    def make_bundle(**kwargs):
         target = kwargs["output"]
-        assert kwargs["include_scenarios"] is not readiness_only
+        if expect_include_scenarios is not None:
+            assert kwargs["include_scenarios"] is expect_include_scenarios
         target.mkdir(parents=True)
         (target / "contract.json").write_text(contract_path.read_text())
-        if not readiness_only:
-            keys = (
-                [("00-refusal", "refusal"), ("01-one", "one")]
-                if required_workflow
-                else [("one", "one")]
-            )
-            for folder, key in keys:
-                scenario = target / f"scenarios/{folder}"
-                scenario.mkdir(parents=True)
-                (scenario / "scenario.json").write_text(
-                    json.dumps({"scenario_key": key})
-                )
+        for folder, key in scenario_entries:
+            scenario_dir = target / f"scenarios/{folder}"
+            scenario_dir.mkdir(parents=True)
+            (scenario_dir / "scenario.json").write_text(json.dumps({"scenario_key": key}))
         return SimpleNamespace(
-            digest="bundle", provenance=SimpleNamespace(source_digest="source"),
-            runtime=BundleRuntimeV2(kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL),
+            digest="bundle",
+            provenance=SimpleNamespace(source_digest="source"),
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS, evidence_seam=EvidenceSeam.HTTP_TOOL
+            ),
         )
 
     async def invariants(*args, **kwargs):
-        calls.append("invariants")
-        assert state["profile"] is False
+        if on_invariants is not None:
+            on_invariants(calls)
         return []
 
     async def check(*args, **kwargs):
@@ -537,33 +540,115 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
 
     def freeze(*args):
         calls.append("freeze")
-        assert state["profile"] is False
-        assert evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+        if on_freeze is not None:
+            on_freeze(evidence)
 
     monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
-    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", bundle)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", make_bundle)
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
-    monkeypatch.setattr(
-        scenario_source,
-        "load_scenarios",
-        lambda *a: ([SimpleNamespace(
-            scenario_key="refusal", scenario_id="refusal-id", requires_tool_evidence=False,
-            setup=lambda w: calls.append("refusal-setup"), ready=lambda w: True,
-        )] if required_workflow else []) + [
-            SimpleNamespace(
-                scenario_key="one",
-                scenario_id="scenario-id",
-                requires_tool_evidence=required_workflow,
-                setup=lambda w: calls.append("setup"),
-                ready=lambda w: True,
-            )
-        ],
-    )
+    monkeypatch.setattr(scenario_source, "load_scenarios", lambda *a, **k: scenarios)
     monkeypatch.setattr(source_data_invariants, "author_invariants", invariants)
     monkeypatch.setattr(source_data_invariants, "check_invariants", check)
     monkeypatch.setattr(validation, "_freeze_certified_bundle", freeze)
+
+    return SimpleNamespace(
+        source=source,
+        authoring=authoring,
+        secrets=secrets,
+        contract=contract,
+        contract_path=contract_path,
+        calls=calls,
+        evidence=evidence,
+    )
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+@pytest.mark.parametrize("required_workflow", [False, True])
+def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
+    tmp_path, monkeypatch, profile_app, readiness_only, required_workflow
+):
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.certification import CheckStatus
+    from fi.alk.harness.process_diagnostics import retain_process_log
+
+    url, state = profile_app
+    scenario_entries = (
+        []
+        if readiness_only
+        else (
+            [("00-refusal", "refusal"), ("01-one", "one")]
+            if required_workflow
+            else [("one", "one")]
+        )
+    )
+
+    def on_close(work, authoring_dir):
+        log = work / "process.log"
+        log.write_text("current attempt detail secret123")
+        retain_process_log(
+            log,
+            work=work,
+            destination=authoring_dir / "generic-harness",
+            secrets={"key": "secret123"},
+        )
+
+    def on_invariants(recorded_calls):
+        recorded_calls.append("invariants")
+        assert state["profile"] is False
+
+    def on_freeze(recorded_evidence):
+        assert state["profile"] is False
+        assert recorded_evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+
+    scenarios: list[Any] = []
+    harness = _setup_validate_once_harness(
+        tmp_path,
+        monkeypatch,
+        target_url=url,
+        app_source='PROFILE_ROUTE = "/profiles"\n',
+        scenario_entries=scenario_entries,
+        scenarios=scenarios,
+        on_reset=lambda: state.__setitem__("profile", False),
+        on_close=on_close,
+        on_invariants=on_invariants,
+        on_freeze=on_freeze,
+        expect_include_scenarios=not readiness_only,
+    )
+    source = harness.source
+    authoring = harness.authoring
+    secrets = harness.secrets
+    contract = harness.contract
+    contract_path = harness.contract_path
+    calls = harness.calls
+    evidence = harness.evidence
+
+    if required_workflow:
+        scenarios.append(
+            SimpleNamespace(
+                scenario_key="refusal",
+                scenario_id="refusal-id",
+                requires_tool_evidence=False,
+                setup=lambda w: calls.append("refusal-setup"),
+                ready=lambda w: True,
+            )
+        )
+    scenarios.append(
+        SimpleNamespace(
+            scenario_key="one",
+            scenario_id="scenario-id",
+            requires_tool_evidence=required_workflow,
+            setup=lambda w: calls.append("setup"),
+            ready=lambda w: True,
+        )
+    )
+
+    log_dir = authoring / "generic-harness/process-logs"
+    log_dir.mkdir(parents=True)
+    (log_dir / "old.log").write_text("unrelated old attempt")
+
     workflow_selections = []
 
     async def workflow(**kwargs):
@@ -571,11 +656,12 @@ def test_validation_rejects_healthy_unprovisioned_chat_before_invariants(
         assert kwargs["scenario"].requires_tool_evidence
         current = AgentContract.model_validate_json(contract_path.read_text())
         await probe(
-            authoring, url, interface=current.runtime.interface,
+            authoring,
+            url,
+            interface=current.runtime.interface,
             scenario_key=kwargs["scenario"].scenario_key,
         )
 
-    from fi.alk.harness import chat_readiness
     monkeypatch.setattr(chat_readiness, "probe_chat_workflow", workflow)
     job = SimpleNamespace(
         source=SimpleNamespace(kind=None),
@@ -860,6 +946,38 @@ def test_ingress_classifies_timeout_type_not_message(
             },
             "chat_ingress_failed",
         ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 502,
+                "error": "ModuleNotFoundError: No module named 'anthropic'",
+            },
+            "chat_ingress_failed",
+        ),
+        (
+            {
+                "failure_stage": "http",
+                "status_code": 503,
+                "response_excerpt": "upstream temporarily unavailable",
+            },
+            "external_service_unavailable",
+        ),
+        (
+            {
+                "failure_stage": "tool_events",
+                "status_code": 503,
+                "response_excerpt": "Agent invocation failed: No module named 'openai'",
+            },
+            "external_service_unavailable",
+        ),
     ],
 )
 def test_ingress_classifies_stream_transport_failures(trace, code):
@@ -880,12 +998,17 @@ def test_internal_readiness_initializes_real_chat_and_requires_reset(tmp_path, p
         interface=interface(setup_requests=[{"path": "/profiles"}]),
     ))
 
+    trace_ticks = itertools.count(1)
+
     class World:
         def read_only(self):
             return self
 
         def state(self):
-            return {"profiles": [{"present": state["profile"]}]}
+            return {
+                "profiles": [{"present": state["profile"]}],
+                "_alk_tool_trace": [{"at": next(trace_ticks)}],
+            }
 
     class Factory:
         async def create(self, *args, **kwargs):
@@ -918,6 +1041,63 @@ def test_internal_readiness_initializes_real_chat_and_requires_reset(tmp_path, p
     assert receipt["status"] == ("passed" if reset_mode == "restore" else "failed")
     assert not (authoring / "scenarios").exists()
     assert not (authoring / "runtime-validation.json").exists()
+
+
+@pytest.mark.parametrize("reset_mode", ["error", "leave_mutated"])
+def test_internal_readiness_preserves_probe_error_when_cleanup_reset_fails(
+    tmp_path, monkeypatch, reset_mode
+):
+    from fi.alk.harness import chat_readiness
+    from fi.alk.harness.authoring_runtime_validation import _probe_runtime_readiness
+
+    source = tmp_path / "source"
+    source.mkdir()
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(runtime=Runtime(
+        language="python", command=["python", "app.py"],
+        interface=interface(),
+    ))
+    mutated = False
+    reset_calls = 0
+
+    async def fail_probe(**kwargs):
+        nonlocal mutated
+        mutated = True
+        raise RuntimeValidationError("runtime", "probe boom")
+
+    monkeypatch.setattr(chat_readiness, "probe_chat_ingress", fail_probe)
+
+    class World:
+        def read_only(self):
+            return self
+
+        def state(self):
+            return {"profiles": [{"mutated": mutated}]}
+
+    class Factory:
+        async def create(self, *args, **kwargs):
+            return World()
+
+    class Provider:
+        async def reset(self, *args, **kwargs):
+            nonlocal reset_calls
+            reset_calls += 1
+            if reset_mode == "error":
+                raise RuntimeError("cleanup reset failed")
+
+    with pytest.raises(RuntimeValidationError, match="probe boom"):
+        asyncio.run(_probe_runtime_readiness(
+            job=SimpleNamespace(seed=0), source=source, authoring=authoring,
+            manifest=SimpleNamespace(digest="bundle"), contract=contract,
+            provider=Provider(), runtime=SimpleNamespace(
+                endpoints={"target_http": SimpleNamespace(address="http://127.0.0.1:9")}
+            ), factory=Factory(), work=tmp_path, values={}, redactions={},
+        ))
+    assert reset_calls == 1
+    receipt = json.loads((authoring / "generic-harness/runtime-readiness.json").read_text())
+    assert receipt["status"] == "failed"
+    assert receipt["reset"] == "failed"
 
 
 def test_internal_readiness_keeps_the_cause_of_an_agent_that_crashes_on_reset(
@@ -1130,6 +1310,7 @@ def test_private_workflow_checks_executed_tools_after_clarification(
         with pytest.raises(RuntimeValidationError) as failure:
             asyncio.run(workflow_probe(tmp_path, url))
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert failure.value.retryable_probe_candidate is True
         assert "Which account?" in str(failure.value)
         assert "secret123" not in str(failure.value)
     assert [request[1]["new_message"]["content"] for request in state["calls"]] == [
@@ -1226,6 +1407,355 @@ def test_private_workflow_requires_evidence_for_executable_contract_tools(
             job=SimpleNamespace(metadata={}, require_tool_workflow=False),
         ))
     assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert failure.value.retryable_probe_candidate is True
+
+
+def test_private_workflow_simulator_failed_raises_retryable_infra_not_unverified(
+    tmp_path, profile_app, monkeypatch
+):
+    from platform_failure_rules import assert_platform_reads
+
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_file import write_failure_file
+    from fi.alk.harness.job import FailureDomain, HarnessStage
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Transcript
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "The account is active"})
+    bare_secret = "bare-provider-val-xyz999"
+
+    async def conversation(_target, *_args):
+        return Transcript(
+            exchanges=[],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": (
+                        "The simulated customer's model failed (simulator model did not answer: "
+                        f"the model call failed (502): {bare_secret}), "
+                        "so this trial cannot be graded."
+                    ),
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(tmp_path, url, secret_values={"provider": bare_secret})
+        )
+
+    err = exc_info.value
+    assert len(err.diagnostics) == 1
+    diag = err.diagnostics[0]
+    assert diag.code == "simulator_failed"
+    assert diag.domain is FailureDomain.INFRASTRUCTURE
+    assert diag.owner is RepairOwner.INFRASTRUCTURE
+    assert diag.retryable is True
+    assert err.retryable_probe_candidate is False
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert err.failure.stage is HarnessStage.VALIDATING_ENVIRONMENT
+    assert err.failure.code == "simulator_failed"
+    assert err.failure.retryable is True
+    written_path = write_failure_file(err.failure, tmp_path / "failure-out")
+    assert_platform_reads(json.loads(written_path.read_text(encoding="utf-8")))
+    assert "Required tool evidence was not captured" not in str(err)
+    assert "target noncompliance" not in str(err).lower()
+    assert "simulated customer" in str(err).lower()
+    assert "502" in str(err)
+    assert bare_secret not in str(err)
+    assert bare_secret not in err.failure.message
+    assert "<untrusted_transcript>" not in str(err)
+    assert "<untrusted_transcript>" not in err.failure.message
+    receipt_path, receipt = workflow_receipt(tmp_path)
+    assert receipt["status"] == "failed"
+    assert receipt["turns"] == 0
+    assert receipt["tool_call_count"] == 0
+    assert receipt["diagnostic"]["code"] == "simulator_failed"
+    assert all(
+        bare_secret not in path.read_text()
+        for path in receipt_path.parent.iterdir()
+        if path.is_file()
+    )
+
+
+def test_private_workflow_simulator_failed_truncates_oversized_message_for_platform(
+    tmp_path, profile_app, monkeypatch
+):
+    from platform_failure_rules import assert_platform_reads
+
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.failure_file import write_failure_file
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Transcript
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Hello"})
+
+    async def conversation(_target, *_args):
+        return Transcript(
+            exchanges=[],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[{"code": "simulator_failed", "message": "502 " + ("x" * 2400) + "   "}],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(workflow_probe(tmp_path, url))
+
+    err = exc_info.value
+    assert err.failure is not None
+    assert len(err.failure.message) == 2000
+    assert err.failure.message == err.failure.message.strip()
+    written_path = write_failure_file(err.failure, tmp_path / "failure-out")
+    assert_platform_reads(json.loads(written_path.read_text(encoding="utf-8")))
+
+
+def test_private_workflow_simulator_failed_fails_even_without_tool_requirement(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Transcript
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Hello"})
+
+    async def conversation(_target, *_args):
+        return Transcript(exchanges=[], calls=[], ended=SIMULATOR_FAILED, notices=[])
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.diagnostics[0].code == "simulator_failed"
+    assert err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert err.diagnostics[0].retryable is True
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    _, receipt = workflow_receipt(tmp_path)
+    assert receipt["status"] == "failed"
+
+
+def test_private_workflow_mid_conversation_simulator_failed_without_tools_raises_infra(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Exchange, Transcript
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Which account ID should I check?"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Check my account")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check my account"),
+                Exchange("agent", answer),
+            ],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": "The simulated customer's model failed (502) on turn 1.",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(workflow_probe(tmp_path, url))
+
+    err = exc_info.value
+    assert err.diagnostics[0].code == "simulator_failed"
+    assert err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert err.diagnostics[0].retryable is True
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert "Required tool evidence was not captured" not in str(err)
+    _, receipt = workflow_receipt(tmp_path)
+    assert receipt["status"] == "failed"
+    assert receipt["turns"] == 2
+    assert receipt["tool_call_count"] == 0
+
+
+def test_private_workflow_mid_conversation_simulator_failed_passes_without_tool_requirement(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Exchange, Transcript
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Which account ID should I check?"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Check my account")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check my account"),
+                Exchange("agent", answer),
+            ],
+            calls=[],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": "The simulated customer's model failed (502) on turn 1.",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    asyncio.run(
+        workflow_probe(
+            tmp_path,
+            url,
+            job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+        )
+    )
+    _, receipt = workflow_receipt(tmp_path)
+    assert receipt["status"] == "passed"
+    assert receipt["turns"] == 2
+    assert receipt["tool_evidence_status"] == "not_observed"
+
+
+def test_private_workflow_simulator_failed_after_captured_tool_evidence_passes(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED, Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Account A-1 is active."})
+
+    async def conversation(_target, *_args):
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Look up account A-1"),
+                Exchange("agent", "Account A-1 is active."),
+            ],
+            calls=[Call(name="lookup_account", arguments={"id": "A-1"}, ok=True)],
+            ended=SIMULATOR_FAILED,
+            notices=[
+                {
+                    "code": "simulator_failed",
+                    "message": "The simulated customer's model failed (502) on turn 2.",
+                }
+            ],
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    asyncio.run(workflow_probe(tmp_path, url))
+    _, receipt = workflow_receipt(tmp_path)
+    assert receipt["status"] == "passed"
+    assert receipt["tool_call_count"] == 1
+    assert receipt["turns"] == 2
+
+
+def test_private_workflow_real_converse_actor_model_failed_raises_simulator_failed(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run import conversation as conversation_mod
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Hello"})
+
+    class FailingCustomer:
+        spent_usd = 0.0
+        simulator_tokens = (0, 0)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+        async def say(self, _prompt: str):
+            raise ActorModelFailed(
+                "simulator model did not answer: the model call failed (502): no detail given"
+            )
+
+    monkeypatch.setattr(
+        conversation_mod, "customer_stage", lambda *args, **kwargs: FailingCustomer()
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(workflow_probe(tmp_path, url))
+
+    err = exc_info.value
+    assert err.diagnostics[0].code == "simulator_failed"
+    assert err.diagnostics[0].domain is FailureDomain.INFRASTRUCTURE
+    assert err.diagnostics[0].owner is RepairOwner.INFRASTRUCTURE
+    assert err.diagnostics[0].retryable is True
+    assert err.failure is not None
+    assert err.failure.domain is FailureDomain.INFRASTRUCTURE
+    assert "502" in err.failure.message
+    assert "Required tool evidence was not captured" not in str(err)
+
+
+def test_private_workflow_genuine_noncompliance_still_raises_tool_evidence_unverified(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.job import FailureDomain
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+
+    url, state = profile_app
+    state.update(
+        profile=True,
+        body={"content": "I checked without tools (simulator_failed simulator-failed)."},
+    )
+
+    async def conversation(target, *_args):
+        answer = await target.say("Look up account A-1")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Look up account A-1"),
+                Exchange("agent", answer),
+            ],
+            calls=[],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(workflow_probe(tmp_path, url))
+
+    err = exc_info.value
+    assert err.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert err.diagnostics[0].domain is FailureDomain.AGENT
+    assert err.diagnostics[0].owner is RepairOwner.SOURCE
+    assert err.retryable_probe_candidate is True
+    assert "Required tool evidence was not captured" in str(err)
 
 
 def test_private_workflow_allows_unobserved_construct_only_tools(
@@ -1479,6 +2009,8 @@ def test_native_http_200_failure_rule_unlocks_existing_setup_repair(tmp_path, pr
         # Every call stopped before the world: an unknown tool, and a tool that broke on our side.
         ([dict(ok=False, refused=True, refusal_code="unknown_tool"),
           dict(ok=False, error="TypeError: handle() missing 1 required positional argument")], False),
+        # Bare failed call with no error or refusal code must not degrade to bare "failed".
+        ([dict(ok=False)], False),
         # Refused by the door because the agent may not take that action: nothing ran either.
         ([dict(ok=False, refused=True, refusal_code="not_permitted")], False),
         # The world's own rule said no: the tool ran, so the binding works.
@@ -1528,9 +2060,267 @@ def test_private_workflow_fails_when_no_tool_call_reached_the_world(
         with pytest.raises(RuntimeValidationError) as failure:
             asyncio.run(probe)
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert failure.value.retryable_probe_candidate is False
+        assert failure.value.cause is None
         assert "stopped before the world ran it" in str(failure.value)
+        if calls == [dict(ok=False)]:
+            assert "lookup_account: no error given" in str(failure.value)
+            assert ": failed" not in str(failure.value)
     _, receipt = workflow_receipt(tmp_path)
     assert receipt["status"] == ("passed" if passed else "failed")
+
+
+def test_private_workflow_names_factory_created_tool_and_sets_typed_reason(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import ReasonCode, reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.tool_binding import Binding, ToolBinding
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "src" / "tools.ts"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", handler: async () => ({ ok: false }) }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "I could not verify your identity"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Check my leave balance")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check my leave balance"),
+                Exchange("agent", answer),
+            ],
+            calls=[
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="verify_requester")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="import",
+                module="src/tools.ts",
+                callable="createTools",
+            )
+        ],
+        runtime=Runtime(
+            language="node",
+            command=["node", "dist/index.js"],
+            interface=interface(),
+        ),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is FailureCause.TOOL_NOT_BOUND
+    assert err.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert "stopped before the world ran it" in str(err)
+    assert "verify_requester: factory-created" in str(err)
+    assert "src/tools.ts:3" in str(err)
+    assert "Node/TypeScript" in str(err)
+
+    typed = reason_of(err)
+    assert typed is not None
+    assert typed.code is ReasonCode.TOOL_NOT_BOUND
+    assert typed.tools == (
+        ToolBinding(
+            tool="verify_requester",
+            code=Binding.FACTORY_CREATED,
+            path="src/tools.ts",
+            line=3,
+        ),
+    )
+    assert typed.candidates == ("src/tools.ts",)
+
+
+def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "agent" / "tools.py"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text("def lookup_account(account_id: str):\n    return {}\n", encoding="utf-8")
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Sorry, failed"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Look up A-1")
+        return Transcript(
+            exchanges=[Exchange("customer", "Look up A-1"), Exchange("agent", answer)],
+            calls=[
+                Call(
+                    name="lookup_account",
+                    arguments={"account_id": "A-1"},
+                    ok=False,
+                    error="connection refused by backend",
+                )
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="lookup_account")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_account",
+                mode="import",
+                module="agent.tools",
+                callable="lookup_account",
+            )
+        ],
+        runtime=Runtime(language="python", command=["python", "app.py"], interface=interface()),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is None
+    assert "lookup_account: connection refused by backend" in str(err)
+    assert reason_of(err) is None
+
+
+def test_tool_not_bound_failure_strips_platform_unsafe_monorepo_and_long_paths(
+    tmp_path,
+):
+    import re
+
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import (
+        Binding,
+        ReasonCode,
+        ToolBinding,
+        build_failure_cause_payload,
+    )
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    scoped_rel = "packages/@acme/hr/src/tools.ts"
+    paren_rel = "src/app/(agents)/tools.ts"
+    long_rel = f"packages/{'a' * 126}/tools.ts"  # 144 chars
+    assert len(long_rel) == 144
+
+    for rel, tool_name in (
+        (scoped_rel, "verify_requester"),
+        (paren_rel, "get_leave_balance"),
+        (long_rel, "submit_payroll"),
+    ):
+        target = source / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            f'export function createTools(ctx) {{ return [defineTool({{ name: "{tool_name}" }})]; }}\n',
+            encoding="utf-8",
+        )
+
+    contract = AgentContract(
+        runtime=Runtime(language="node", command=["node", "dist/index.js"]),
+        tools=[
+            ToolSpec(name="verify_requester"),
+            ToolSpec(name="get_leave_balance"),
+            ToolSpec(name="submit_payroll"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="unreachable",
+                module=scoped_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="get_leave_balance",
+                mode="unreachable",
+                module=paren_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="submit_payroll",
+                mode="unreachable",
+                module=long_rel,
+                callable="createTools",
+            ),
+        ],
+    )
+    calls = [
+        Call(name="verify_requester", arguments={}, ok=False),
+        Call(name="get_leave_balance", arguments={}, ok=False),
+        Call(name="submit_payroll", arguments={}, ok=False),
+    ]
+
+    _message, reason = _tool_not_bound_failure(contract, calls, source)
+
+    assert reason.code is ReasonCode.TOOL_NOT_BOUND
+    assert reason.candidates == ()
+    assert reason.evidence == ()
+    assert reason.tools == (
+        ToolBinding(tool="verify_requester", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="get_leave_balance", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="submit_payroll", code=Binding.FACTORY_CREATED),
+    )
+
+    payload = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value, reason, kit_version="0.1.0"
+    )
+    platform_safe_path = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+    assert payload["reason"]["code"] == "tool_not_bound"
+    assert payload["tools"] == [
+        {"name": "verify_requester", "binding": "factory_created"},
+        {"name": "get_leave_balance", "binding": "factory_created"},
+        {"name": "submit_payroll", "binding": "factory_created"},
+    ]
+    for cand in payload["reason"]["candidates"]:
+        assert platform_safe_path.fullmatch(cand)
+    for ev in payload["evidence"]:
+        assert platform_safe_path.fullmatch(ev["path"])
+    for item in payload["tools"]:
+        if "path" in item:
+            assert platform_safe_path.fullmatch(item["path"])
 
 
 def test_an_aborted_readiness_call_counts_its_tool_calls_not_its_hand_offs(
@@ -1697,3 +2487,502 @@ def test_a_traced_unreachable_tool_that_is_called_is_graded_and_observed(tmp_pat
     assert receipt["status"] == "passed"
     assert receipt["tool_call_count"] == 1
     assert "tool_evidence_status" not in receipt
+
+
+def test_private_workflow_tool_events_abort_is_not_retryable_probe_candidate(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.hosted_scheduler import CallAborted
+    from fi.alk.harness.outbound import ArtifactKind
+
+    url, _state = profile_app
+
+    async def fake_run(self, _scenario, _runtime):
+        await self._adapter.upload_artifact(
+            json.dumps({"failure_stage": "tool_events", "status_code": 400}).encode("utf-8"),
+            kind=ArtifactKind.TRACE,
+        )
+        raise CallAborted("tool events endpoint rejected request")
+
+    monkeypatch.setattr(chat_call_runner.HostedChatCallRunner, "run", fake_run)
+    with pytest.raises(RuntimeValidationError) as failure:
+        asyncio.run(workflow_probe(tmp_path, url))
+    assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert failure.value.retryable_probe_candidate is False
+
+
+@pytest.mark.parametrize(
+    ("script", "expected_probes", "expected_error_code", "expected_error_key", "expect_freeze"),
+    [
+        (
+            {"a": ("chat_tool_evidence_unverified", True), "b": None},
+            ["a", "b"],
+            None,
+            None,
+            True,
+        ),
+        (
+            {
+                "a": ("chat_tool_evidence_unverified", True),
+                "b": ("chat_tool_evidence_unverified", True),
+                "d": ("chat_tool_evidence_unverified", True),
+            },
+            ["a", "b", "d"],
+            "chat_tool_evidence_unverified",
+            "d",
+            False,
+        ),
+        (
+            {"a": ("chat_tool_evidence_unverified", False), "b": None},
+            ["a"],
+            "chat_tool_evidence_unverified",
+            "a",
+            False,
+        ),
+        (
+            {
+                "a": ("chat_tool_evidence_unverified", True),
+                "b": ("chat_tool_evidence_unverified", False),
+                "d": ("chat_tool_evidence_unverified", True),
+            },
+            ["a", "b"],
+            "chat_tool_evidence_unverified",
+            "b",
+            False,
+        ),
+        (
+            {"a": ("chat_ingress_configuration_invalid", False), "b": None},
+            ["a"],
+            "chat_ingress_configuration_invalid",
+            "a",
+            False,
+        ),
+    ],
+    ids=[
+        "skip_then_pass",
+        "all_skip",
+        "binding_failure_stops",
+        "skip_then_binding_failure_stops",
+        "non_retry_stops",
+    ],
+)
+def test_seal_workflow_probe_falls_through_candidates_on_missing_tool_evidence(
+    tmp_path,
+    monkeypatch,
+    script,
+    expected_probes,
+    expected_error_code,
+    expected_error_key,
+    expect_freeze,
+):
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness import chat_readiness, tool_routing
+    from fi.alk.harness.certification import CheckStatus
+    from fi.alk.harness.diagnostics import HarnessDiagnostic, HarnessStage
+
+    probes: list[str] = []
+    scenarios: list[Any] = []
+    harness = _setup_validate_once_harness(
+        tmp_path,
+        monkeypatch,
+        target_url="http://127.0.0.1:9999",
+        scenario_entries=[(key, key) for key in ("a", "b", "c", "d")],
+        scenarios=scenarios,
+    )
+    calls = harness.calls
+    scenarios.extend(
+        SimpleNamespace(
+            scenario_key=key,
+            scenario_id=f"{key}-id",
+            requires_tool_evidence=True,
+            setup=lambda w, _k=key: calls.append(f"setup:{_k}"),
+            ready=lambda w: True,
+        )
+        for key in ("a", "b", "c", "d")
+    )
+
+    async def noop_uncovered(*args, **kwargs):
+        return None
+
+    async def fake_workflow(**kwargs):
+        key = kwargs["scenario"].scenario_key
+        probes.append(key)
+        calls.append(f"probe:{key}")
+        outcome = script.get(key)
+        if outcome is not None:
+            code, retryable_probe_candidate = outcome
+            raise validation.RuntimeValidationError(
+                "environment",
+                f"probe failed on {key}: {code}",
+                diagnostics=(
+                    HarnessDiagnostic.create(
+                        stage=HarnessStage.CONNECTING_AGENT,
+                        component="chat_ingress",
+                        code=code,
+                        message=f"failed on {key}",
+                    ),
+                ),
+                retryable_probe_candidate=retryable_probe_candidate,
+            )
+
+    monkeypatch.setattr(chat_readiness, "probe_chat_workflow", fake_workflow)
+    monkeypatch.setattr(tool_routing, "request_uncovered_tools", noop_uncovered)
+
+    job = SimpleNamespace(
+        source=SimpleNamespace(kind=None),
+        agent=SimpleNamespace(secret_refs={}),
+        metadata={"generic_harness_v1": True},
+        scenario_count=4,
+        runtime=RuntimeRequirements(),
+        seed=0,
+    )
+
+    if expected_error_code is None:
+        asyncio.run(
+            validation.validate_once(
+                job,
+                harness.source,
+                harness.authoring,
+                secrets_path=harness.secrets,
+                local_runtime=True,
+            )
+        )
+        assert harness.evidence["value"].checks.chat_ingress is CheckStatus.PASSED
+    else:
+        with pytest.raises(validation.RuntimeValidationError) as exc_info:
+            asyncio.run(
+                validation.validate_once(
+                    job,
+                    harness.source,
+                    harness.authoring,
+                    secrets_path=harness.secrets,
+                    local_runtime=True,
+                )
+            )
+        assert exc_info.value.diagnostics[0].code == expected_error_code
+        assert f"failed on {expected_error_key}" in str(exc_info.value)
+
+    assert probes == expected_probes
+    assert ("freeze" in calls) is expect_freeze
+    probe_indices = [calls.index(f"probe:{key}") for key in expected_probes]
+    for first, second in zip(probe_indices, probe_indices[1:]):
+        assert "reset" in calls[first:second]
+    if expected_error_code is not None:
+        assert "reset" not in calls[probe_indices[-1] :]
+
+
+def test_chat_workflow_sends_scenario_request_variables_and_surfaces_tool_error(tmp_path, monkeypatch):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+
+    received = []
+    valid_employees = {"E001", "E004"}
+
+    class DeskHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            received.append(payload)
+            req_id = str(payload.get("requester_id") or "")
+            if req_id in valid_employees:
+                body = {
+                    "reply": f"Verified {req_id}; you have 12 annual leave days left.",
+                    "tool_calls": [
+                        {
+                            "tool": "verify_requester",
+                            "args": {"employee_id": req_id},
+                            "ok": True,
+                            "result": {"ok": True, "employee_id": req_id},
+                        }
+                    ],
+                }
+            else:
+                body = {
+                    "reply": "I could not verify your employee id.",
+                    "tool_calls": [
+                        {
+                            "tool": "verify_requester",
+                            "args": {"employee_id": req_id},
+                            "ok": False,
+                            "reason": "Directory verification refused",
+                            "result": {"ok": False, "code": "E_NOT_FOUND"},
+                        }
+                    ],
+                }
+            encoded = json.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DeskHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        async def conversation(target, *_args):
+            answer = await target.say("What is my leave balance?")
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", "What is my leave balance?"),
+                    Exchange("agent", answer),
+                ],
+                calls=list(target.world.calls),
+                ended="finished",
+            )
+
+        monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+
+        completed = {
+            "items_path": "tool_calls",
+            "name_path": "tool",
+            "arguments_path": "args",
+            "result_path": "result",
+            "error_path": "reason",
+            "result_error_path": "",
+        }
+        # 1. Misbound thread_id surfaces row['error'] (distinct from result) with chat_tool_evidence_unverified.
+        bad_dir = tmp_path / "bad"
+        bad_dir.mkdir()
+        bad_contract = AgentContract(
+            tools=[ToolSpec(name="verify_requester")],
+            tool_entrypoints=[
+                ToolEntry(
+                    tool="verify_requester",
+                    mode="import",
+                    module="hr_backend",
+                    callable="verifyRequester",
+                )
+            ],
+            runtime=Runtime(
+                language="node",
+                command=["node", "server.mjs"],
+                interface=RuntimeInterface(
+                    kind="http",
+                    protocol="json_template",
+                    port=8080,
+                    path="/chat",
+                    request_template={
+                        "conversation_id": "{{thread_id}}",
+                        "requester_id": "{{thread_id}}",
+                        "message": "{{new_message_content}}",
+                    },
+                    response_path="reply",
+                    completed_tools=completed,
+                ),
+            ),
+        )
+        with pytest.raises(RuntimeValidationError) as exc_info:
+            asyncio.run(workflow_probe(bad_dir, url, contract=bad_contract))
+        assert exc_info.value.diagnostics[0].code == "chat_tool_evidence_unverified"
+        assert "Directory verification refused" in str(exc_info.value)
+
+        # 2. Declared request_variables + scenario variables passes E004 and clears validation.
+        good_dir = tmp_path / "good"
+        good_dir.mkdir()
+        good_contract = AgentContract(
+            tools=[ToolSpec(name="verify_requester")],
+            tool_entrypoints=[
+                ToolEntry(
+                    tool="verify_requester",
+                    mode="import",
+                    module="hr_backend",
+                    callable="verifyRequester",
+                )
+            ],
+            runtime=Runtime(
+                language="node",
+                command=["node", "server.mjs"],
+                interface=RuntimeInterface(
+                    kind="http",
+                    protocol="json_template",
+                    port=8080,
+                    path="/chat",
+                    request_variables={"requester_id": "E001"},
+                    request_template={
+                        "conversation_id": "{{thread_id}}",
+                        "requester_id": "{{requester_id}}",
+                        "message": "{{new_message_content}}",
+                    },
+                    response_path="reply",
+                    completed_tools=completed,
+                ),
+            ),
+        )
+        bundle = good_dir / "bundle"
+        scenario_dir = bundle / "scenarios" / "private"
+        scenario_dir.mkdir(parents=True, exist_ok=True)
+        (bundle / "contract.json").write_text(good_contract.model_dump_json())
+        (scenario_dir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "HIDDEN_SIMULATOR_SCRIPT_DO_NOT_LEAK",
+                    "persona": {"name": "Tomasz Reyes"},
+                    "variables": {"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+                }
+            )
+        )
+        from fi.alk.harness.chat_readiness import probe_chat_workflow
+
+        asyncio.run(
+            probe_chat_workflow(
+                job=SimpleNamespace(metadata={}, require_tool_workflow=True),
+                source=good_dir,
+                bundle=bundle,
+                authoring=good_dir,
+                work_directory=good_dir,
+                runtime=SimpleNamespace(
+                    metadata={"observation_mode": "native"},
+                    world_index=0,
+                    endpoints={"target_http": SimpleNamespace(address=url, protocol="http")},
+                ),
+                scenario=SimpleNamespace(scenario_key="private", scenario_id="private-id"),
+                candidate_hash="candidate",
+                bundle_digest="bundle",
+                secret_values={},
+                redaction_values={},
+                timeout=2,
+            )
+        )
+        assert received[-1]["requester_id"] == "E004"
+        assert "HIDDEN_SIMULATOR_SCRIPT_DO_NOT_LEAK" not in json.dumps(received)
+        assert "SECRET_SLOT" not in json.dumps(received)
+        _, receipt = workflow_receipt(good_dir)
+        assert receipt["status"] == "passed"
+        assert receipt["tool_call_count"] == 1
+
+        # 2b. HostedChatTarget never forwards simulator persona/instruction or undeclared variables.
+        alk_seen = []
+
+        class AlkCaptureWrapper:
+            async def call(self, inp):
+                alk_seen.append(inp)
+                from fi.simulate.agent.wrapper import AgentResponse
+
+                return AgentResponse(content="ok", metadata={"external_agent": {"success": True}})
+
+        from fi.alk.harness.chat_call_runner import HostedChatTarget
+
+        target = HostedChatTarget(
+            wrapper=AlkCaptureWrapper(),
+            contract=good_contract,
+            world=SimpleNamespace(calls=[]),
+            scenario_key="private",
+            scenario_id="private-id",
+            scenario_variables={"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+        )
+        asyncio.run(target.say("Hi"))
+        assert alk_seen[-1].persona is None
+        assert alk_seen[-1].situation is None
+        assert alk_seen[-1].variables == {"requester_id": "E004"}
+
+        # 2c. RepositoryChatTarget filters scenario_variables to declared request_variables only.
+        from fi.alk.harness.run.targets import RepositoryChatTarget
+
+        repo_target = RepositoryChatTarget(
+            good_contract,
+            SimpleNamespace(calls=[]),
+            world_root=good_dir,
+            scenario_name="private",
+            scenario_variables={"requester_id": "E004", "simulator_only_slot": "SECRET_SLOT"},
+        )
+        assert repo_target._scenario_variables == {"requester_id": "E004"}
+
+        # 3. Pre-scenario ingress probe (document=None) falls back to the contract default (E001).
+        asyncio.run(
+            probe(
+                good_dir,
+                url,
+                interface=good_contract.runtime.interface,
+                document=None,
+                opening_message="Hi",
+            )
+        )
+        assert received[-1]["requester_id"] == "E001"
+
+        # 3b. Scenario-bound ingress probe (document provided) fails closed when missing requester_id
+        # and never sends the default E001 over the wire.
+        before_missing_probe = len(received)
+        with pytest.raises(RuntimeValidationError, match="requester_id"):
+            asyncio.run(
+                probe(
+                    good_dir,
+                    url,
+                    interface=good_contract.runtime.interface,
+                    document={"scenario_key": "missing-vars", "variables": {}},
+                    opening_message="Hi",
+                )
+            )
+        assert len(received) == before_missing_probe
+
+        # 4. Validation gate catches scenarios missing required request_variables and routes to phase=scenarios.
+        from fi.alk.harness.authoring_runtime_validation import _require_scenario_request_variables
+
+        missing_bundle = good_dir / "missing_bundle"
+        missing_sdir = missing_bundle / "scenarios" / "private"
+        missing_sdir.mkdir(parents=True, exist_ok=True)
+        (missing_sdir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "Check leave balance",
+                    "variables": {},
+                }
+            )
+        )
+        with pytest.raises(RuntimeValidationError) as missing_exc:
+            _require_scenario_request_variables(
+                [SimpleNamespace(scenario_key="private")],
+                missing_bundle,
+                SimpleNamespace(metadata={}),
+                good_contract.runtime.interface,
+            )
+        assert missing_exc.value.phase == "scenarios"
+        assert "requester_id" in str(missing_exc.value)
+        assert "private" in str(missing_exc.value)
+
+        # Confirm phase=scenarios routes to RepairAction.PATCH_SCENARIOS and passes after repair.
+        from fi.alk.harness.authoring_runtime_validation import _fallback_diagnostic
+        from fi.alk.harness.repair_controller import (
+            CandidateObservation,
+            RepairAction,
+            RepairController,
+            RepairPhase,
+        )
+
+        decision = RepairController().decide(
+            CandidateObservation(
+                candidate_hash="cand-1",
+                phase=RepairPhase.SCENARIOS,
+                diagnostics=(_fallback_diagnostic(missing_exc.value, authoring=good_dir),),
+            )
+        )
+        assert decision.action is RepairAction.PATCH_SCENARIOS
+
+        (missing_sdir / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "private",
+                    "name": "private",
+                    "instruction": "Check leave balance",
+                    "variables": {"requester_id": "E004"},
+                }
+            )
+        )
+        _require_scenario_request_variables(
+            [SimpleNamespace(scenario_key="private")],
+            missing_bundle,
+            SimpleNamespace(metadata={}),
+            good_contract.runtime.interface,
+        )
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()

@@ -39,6 +39,7 @@ import time
 import types
 import venv
 from dataclasses import replace as dc_replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -770,6 +771,20 @@ def test_spawn_source_process_keeps_what_an_endpoint_s_own_variable_adds(
     captured = _spawned_environment(process, tmp_path, {"CACHE_URL": "redis://saved"})
 
     assert captured["CACHE_URL"] == "redis://localhost:16379/2"
+
+
+@pytest.mark.parametrize("name, template", [("PORT", "{{PORT_svc}}"), ("HOST", "{{HOST_svc}}")])
+def test_spawn_source_process_keeps_its_allocated_port_over_a_saved_value(
+    tmp_path: Path, name: str, template: str
+) -> None:
+    # A saved agent environment (PORT=8080 from a pasted .env) used to replace the allocated port, so
+    # the process bound 8080 while its readiness probe dialed the allocated one.
+    process = _source_process(secret_purposes=["target_provider"], environment={name: template})
+
+    captured = _spawned_environment(process, tmp_path, {name: "8080"})
+
+    expected = str(_solo_port_plan("svc").port_for("svc", 0)) if name == "PORT" else "localhost"
+    assert captured[name] == expected
 
 
 @pytest.mark.parametrize("value", ["", "plain", "{{WORLD_INDEX}}", "{{WORLD_DIR}}"])
@@ -2288,10 +2303,10 @@ def test_spawn_managed_process_bootstraps_postgres_once_via_sync_run(
         sync_run=fake_sync_run,
     )
     assert len(bootstrap_calls) == 1
-    assert bootstrap_calls[0][0] == "initdb"
+    assert Path(bootstrap_calls[0][0]).name == "initdb"
     assert "--encoding=UTF8" in bootstrap_calls[0]
     assert "--locale=C" in bootstrap_calls[0]
-    assert run_calls[0][0] == "postgres"
+    assert Path(run_calls[0][0]).name == "postgres"
     # No pwfile left behind after bootstrap.
     assert not any(p.name.endswith(".pwfile") for p in data_dir.parent.glob(".*"))
 
@@ -2851,10 +2866,11 @@ def test_spawn_world_spawns_in_dependency_order_and_waits_between(
     result = pr.spawn_world(manifest, world_index=0, context=context)
     assert set(result.handles) == {"postgres", "tools-api", "agent"}
     # postgres has no dependency; tools-api depends on postgres; agent depends on both.
-    assert spawn_order.index("postgres") < spawn_order.index(
+    spawn_names = [Path(cmd).name for cmd in spawn_order]
+    assert spawn_names.index("postgres") < spawn_names.index(
         "node"
     )  # tools-api's run_command[0]
-    assert spawn_order.index("node") < spawn_order.index(
+    assert spawn_names.index("node") < spawn_names.index(
         "python3"
     )  # agent's run_command[0]
 
@@ -3401,6 +3417,236 @@ def test_probe_http_reports_not_ready_when_nothing_listens() -> None:
         )
         is False
     )
+
+
+def test_probe_http_without_path_falls_back_to_tcp_for_post_only_server() -> None:
+    """An HTTP server with no GET readiness path (e.g. a POST-only chat server returning 501
+    on GET) cannot pass GET /health, so path=None/'' falls back to TCP listen readiness while
+    an explicit path (including '/') continues to require an HTTP 2xx/3xx response."""
+    import http.server
+    import threading
+
+    class PostOnlyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802 - stdlib method name
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"reply":"ok"}')
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("localhost", 0), PostOnlyHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/health",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="/",
+            )
+            is False
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="localhost",
+                port=port,
+                path="",
+            )
+            is True
+        )
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+
+
+def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> None:
+    assert (
+        pr.default_capability_prober(
+            protocol=CapabilityProtocol.HTTP, host="localhost", port=1, path=None
+        )
+        is False
+    )
+
+
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
+    tmp_path: Path,
+) -> None:
+    release = tmp_path / "release"
+    serving = tmp_path / "serving"
+    script = (
+        "import http.server, sys, time\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
+        "print(server.server_address[1], flush=True)\n"
+        "release, serving = sys.argv[1], sys.argv[2]\n"
+        "deadline = time.monotonic() + 10\n"
+        "while time.monotonic() < deadline:\n"
+        "    try:\n"
+        "        open(release).close()\n"
+        "        break\n"
+        "    except OSError:\n"
+        "        time.sleep(0.05)\n"
+        "open(serving, 'w').close()\n"
+        "server.serve_forever()\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(release), str(serving)],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        port = int(process.stdout.readline())
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path=None,
+            )
+            is True
+        )
+        assert not serving.exists()
+        release.touch()
+        deadline = time.monotonic() + 10
+        while not serving.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert serving.exists()
+        assert (
+            pr.default_capability_prober(
+                protocol=CapabilityProtocol.HTTP,
+                host="127.0.0.1",
+                port=port,
+                path="/health",
+            )
+            is True
+        )
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(
+    tmp_path: Path,
+) -> None:
+    """End-to-end regression for TH-14692: a real POST-only HTTP server that answers 501 to
+    GET /health must pass readiness and healthy() when its readiness probe has path=None."""
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "server.py").write_text(
+        "import http.server, os\n"
+        "class Handler(http.server.BaseHTTPRequestHandler):\n"
+        "    def do_POST(self):\n"
+        "        self.send_response(200)\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(b'{\"reply\":\"ok\"}')\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "http.server.HTTPServer(('127.0.0.1', int(os.environ['PORT'])), Handler).serve_forever()\n",
+        encoding="utf-8",
+    )
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    work_dir = tmp_path / "work"
+    manifest = EnvironmentBundleV2.model_validate(
+        {
+            "schema_version": "futureagi.environment-bundle.v2",
+            "digest": "sha256:" + "a" * 64,
+            "name": "post-only-agent",
+            "runtime": {
+                "kind": "process",
+                "control_service": "agent",
+                "evidence_seam": "tool_trace",
+            },
+            "processes": [
+                {
+                    "name": "agent",
+                    "kind": "source",
+                    "working_directory": ".",
+                    "run_command": [sys.executable, "server.py"],
+                    "environment": {"PORT": "{{PORT_agent}}"},
+                    "user": "svc-agent",
+                }
+            ],
+            "capabilities": {
+                "target_http": {
+                    "protocol": "http",
+                    "service": "agent",
+                    "container_port": 8080,
+                    "configuration_name": "TARGET_HTTP_URL",
+                }
+            },
+            "readiness": [
+                {
+                    "capability": "target_http",
+                    "path": None,
+                    "timeout_seconds": 10.0,
+                    "interval_seconds": 0.05,
+                }
+            ],
+            "provenance": {
+                "source_kind": "repository",
+                "repository": "example/post-only-agent",
+                "source_digest": "b" * 64,
+            },
+        }
+    )
+    provider = pr.ProcessRuntimeProvider(
+        secrets_path=tmp_path / "secrets.json",
+        user_resolver=lambda _: None,
+        cpu_observer=lambda: 64,
+        mem_observer=lambda: 64,
+    )
+
+    async def exercise() -> None:
+        try:
+            runtimes = await provider.provision(
+                manifest,
+                source=source,
+                bundle_dir=bundle_dir,
+                work_directory=work_dir,
+                instances=1,
+                require_declared_user=False,
+            )
+            assert len(runtimes) == 1
+            assert await provider.healthy(runtimes[0], work_directory=work_dir) is True
+        finally:
+            await provider.close(work_directory=work_dir)
+
+    asyncio.run(exercise())
 
 
 # =================================================================================================
@@ -5190,6 +5436,7 @@ def test_world_clone_template_database_issues_terminate_drop_create_template(
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
         "WHERE datname = 'w0' AND pid <> pg_backend_pid()",
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "alk_baseline_postgres"',
     ]
 
@@ -6102,6 +6349,47 @@ def test_environment_backed_provider_is_created_exposed_and_destroyed(
     assert lifecycle_calls == ["provision", "destroy"]
 
 
+def test_without_provider_targets_a_provider_backed_world_starts_with_no_provider_lifecycle(
+    tmp_path: Path,
+) -> None:
+    """Path A: the trainer is the agent, so no provider target is created, nor a public URL asked for, nor one destroyed."""
+    lifecycle: list[list[str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if "provider.py" in argv:
+            lifecycle.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": ["VAPI_API_KEY"],
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    provider = _sql_spy_provider(secrets_path=tmp_path / "secrets.json", sync_run=lifecycle_run, provider_targets=False)
+
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest, source=source, bundle_dir=bundle_dir, work_directory=tmp_path, instances=1, require_declared_user=False
+        )
+    )
+    assert runtimes[0].state is pr.RuntimeState.READY and "provider_target_id" not in runtimes[0].metadata
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert lifecycle == []
+
+
 def _vapi_receipt(context: dict[str, Any]) -> str:
     return json.dumps(
         {
@@ -6120,7 +6408,10 @@ def _vapi_receipt(context: dict[str, Any]) -> str:
 
 
 def _lifecycle_provider(
-    tmp_path: Path, lifecycle_run: Callable[..., subprocess.CompletedProcess], output: str
+    tmp_path: Path,
+    lifecycle_run: Callable[..., subprocess.CompletedProcess],
+    output: str,
+    **overrides: Any,
 ) -> tuple[Any, Any, Path, Path]:
     manifest = _manifest(
         lambda body: {
@@ -6144,10 +6435,13 @@ def _lifecycle_provider(
     secrets_path = tmp_path / "secrets.json"
     secrets_path.write_text(json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8")
     provider = _sql_spy_provider(
-        secrets_path=secrets_path,
-        secret_purpose_map={"VAPI_API_KEY": "target_provider"},
-        sync_run=lifecycle_run,
-        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+        **{
+            "secrets_path": secrets_path,
+            "secret_purpose_map": {"VAPI_API_KEY": "target_provider"},
+            "sync_run": lifecycle_run,
+            "public_url_resolver": lambda port, _ttl: f"https://signed.example/{port}",
+            **overrides,
+        }
     )
     return provider, manifest, source, bundle_dir
 
@@ -6388,6 +6682,203 @@ def test_provider_provision_failure_surfaces_redacted_provider_output(
     assert "test-secret-value" not in message
 
 
+def _policy_lifecycle_setup(
+    tmp_path: Path,
+    *,
+    required_secrets: list[str],
+    secrets: dict[str, str],
+    secret_purpose_map: dict[str, str],
+    policy_endpoint_meta: dict[str, Any] | None,
+    lifecycle_run: Callable[..., subprocess.CompletedProcess],
+) -> tuple[Any, Any, Path, Path]:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_lifecycle": {
+                    "type": "vapi",
+                    "scope": "world",
+                    "process": "agent",
+                    "public_capability": "tools",
+                    "provision": {"command": ["python", "provider.py", "provision"]},
+                    "destroy": {"command": ["python", "provider.py", "destroy"]},
+                    "required_secrets": required_secrets,
+                    "output": "provider-target.json",
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    (source / "provider.py").write_text("# lifecycle", encoding="utf-8")
+    if policy_endpoint_meta is not None:
+        (tmp_path / "job.json").write_text(
+            json.dumps({"metadata": {"policy_endpoint": policy_endpoint_meta}}),
+            encoding="utf-8",
+        )
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(json.dumps(secrets), encoding="utf-8")
+    provider = _sql_spy_provider(
+        secrets_path=secrets_path,
+        secret_purpose_map=secret_purpose_map,
+        sync_run=lifecycle_run,
+        public_url_resolver=lambda port, _ttl: f"https://signed.example/{port}",
+    )
+    return provider, manifest, source, bundle_dir
+
+
+def test_provider_lifecycle_uses_policy_relay_for_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+    captured_envs: list[tuple[str, dict[str, str]]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append((argv[-1], dict(kwargs["env"])))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-real-key",
+            "OPENAI_API_KEY": "sk-real-openai-key",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "OPENAI_API_KEY": "target_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    runtimes = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtimes[0].metadata["provider_target_id"] == "asst-test"
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert [cmd for cmd, _ in captured_envs] == ["provision", "destroy"]
+    for _, env in captured_envs:
+        assert env["OPENAI_API_KEY"]
+        assert env["OPENAI_API_KEY"] != "sk-real-openai-key"
+        assert env["OPENAI_API_KEY"] != "sk-trainer-real-key"
+        assert env["OPENAI_BASE_URL"].startswith("http://127.0.0.1:")
+
+
+def test_provider_lifecycle_still_requires_non_model_secrets_on_path_b(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(pr, "isolation_mode", lambda: pr.IsolationMode.PER_USER)
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    provider, manifest, source, bundle_dir = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY"],
+        secrets={"FI_POLICY_API_KEY": "sk-trainer-real-key"},
+        secret_purpose_map={"FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lifecycle_run,
+    )
+
+    with pytest.raises(
+        pr.ProcessRuntimeError, match="provider_required_secrets_missing: VAPI_API_KEY"
+    ):
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+
+def test_provider_lifecycle_without_policy_endpoint_uses_declared_model_secret(
+    tmp_path: Path,
+) -> None:
+    captured_envs: list[dict[str, str]] = []
+
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] in {"provision", "destroy"}:
+            captured_envs.append(dict(kwargs["env"]))
+        if argv[-1] == "provision":
+            context = json.loads(Path(kwargs["env"]["ALK_PROVIDER_CONTEXT"]).read_text())
+            Path(kwargs["env"]["ALK_PROVIDER_OUTPUT"]).write_text(_vapi_receipt(context))
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    missing_dir = tmp_path / "missing"
+    missing_dir.mkdir()
+    provider_missing, manifest_missing, source_missing, bundle_missing = (
+        _policy_lifecycle_setup(
+            missing_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={},
+            secret_purpose_map={},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    with pytest.raises(
+        pr.ProcessRuntimeError,
+        match="provider_required_secrets_missing: OPENAI_API_KEY",
+    ):
+        _provision_one(
+            provider_missing, manifest_missing, source_missing, bundle_missing, missing_dir
+        )
+
+    present_dir = tmp_path / "present"
+    present_dir.mkdir()
+    provider_present, manifest_present, source_present, bundle_present = (
+        _policy_lifecycle_setup(
+            present_dir,
+            required_secrets=["OPENAI_API_KEY"],
+            secrets={"OPENAI_API_KEY": "sk-real-openai-key"},
+            secret_purpose_map={"OPENAI_API_KEY": "target_provider"},
+            policy_endpoint_meta=None,
+            lifecycle_run=lifecycle_run,
+        )
+    )
+    _provision_one(
+        provider_present, manifest_present, source_present, bundle_present, present_dir
+    )
+    asyncio.run(provider_present.close(work_directory=present_dir))
+
+    assert captured_envs[0]["OPENAI_API_KEY"] == "sk-real-openai-key"
+    assert "OPENAI_BASE_URL" not in captured_envs[0]
+
+
+def test_lifecycle_target_secret_values_excludes_harness_secrets_and_preserves_missing_keys(
+    tmp_path: Path,
+) -> None:
+    provider, _, _, _ = _policy_lifecycle_setup(
+        tmp_path,
+        required_secrets=["OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"],
+        secrets={
+            "FI_POLICY_API_KEY": "sk-trainer-key",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        secret_purpose_map={
+            "FI_POLICY_API_KEY": "policy_endpoint",
+            "BROWSERBASE_API_KEY": "browser_provider",
+        },
+        policy_endpoint_meta={"base_url": "https://trainer.example/v1"},
+        lifecycle_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    provider._context = types.SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-key")
+    )
+    filtered = provider._lifecycle_target_secret_values(
+        {
+            "OPENAI_API_KEY": "proxy-policy-key",
+            "VAPI_API_KEY": "",
+            "BROWSERBASE_API_KEY": "bb-harness-only-secret",
+        },
+        ("OPENAI_API_KEY", "VAPI_API_KEY", "BROWSERBASE_API_KEY"),
+    )
+    assert filtered == {
+        "OPENAI_API_KEY": "proxy-policy-key",
+        "VAPI_API_KEY": "",
+        "BROWSERBASE_API_KEY": "",
+    }
+
+
 def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -6409,7 +6900,7 @@ def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
             cleanup=ProviderCleanupReceipt(idempotency_key=context.idempotency_key),
         )
 
-    def destroy(spec, *, receipt, api_key):
+    def destroy(spec, *, receipt, api_key, **_kwargs):
         assert api_key == "test-secret"
         calls.append(("destroy", receipt.target.id))
 
@@ -6459,6 +6950,662 @@ def test_provider_import_is_cloned_after_readiness_and_destroyed_from_receipt(
         ("clone", "source-assistant"),
         ("destroy", "cloned-assistant"),
     ]
+
+
+def _import_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    calls: list[tuple[str, Any]],
+    *,
+    target_id: str = "cloned-assistant",
+    also_owned: tuple[str, ...] = (),
+    **overrides: Any,
+) -> tuple[Any, Any, Path, Path]:
+    """A request-bound world importing `source-assistant`. The fake clone records
+    `target_id` and `also_owned` as owned; the fake cleanup records the ids it is
+    given to delete."""
+
+    def clone(spec, *, context, api_key):
+        calls.append(("clone", spec.source_target_id))
+        return ProviderProvisionReceipt(
+            schema_version="1",
+            provider="vapi",
+            attempt_id=context.attempt_id,
+            world_id=context.world_id,
+            target=ProviderTarget(kind="assistant", id=target_id),
+            resources=[
+                ProviderResource(kind="assistant", id=one, owned=True)
+                for one in (target_id, *also_owned)
+            ],
+            cleanup=ProviderCleanupReceipt(idempotency_key=context.idempotency_key),
+        )
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        calls.append(("destroy", [resource.id for resource in receipt.resources]))
+
+    monkeypatch.setattr(pr, "clone_provider_target", clone)
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "metadata": {
+                "provider_import": {
+                    "type": "vapi",
+                    "source_target_id": "source-assistant",
+                    "public_capability": "tools",
+                    "request_binding": True,
+                    "admission": "per_tool",
+                }
+            },
+        }
+    )
+    source, bundle_dir = _provision_dirs(tmp_path)
+    secrets_path = tmp_path / "secrets.json"
+    secrets_path.write_text(
+        json.dumps({"VAPI_API_KEY": "test-secret"}), encoding="utf-8"
+    )
+    provider = _sql_spy_provider(
+        **{
+            "secrets_path": secrets_path,
+            "secret_purpose_map": {"VAPI_API_KEY": "target_provider"},
+            "public_url_resolver": lambda port, _ttl: f"https://signed.example/{port}",
+            **overrides,
+        }
+    )
+    return provider, manifest, source, bundle_dir
+
+
+def test_a_world_rebuilt_mid_run_keeps_calling_its_recorded_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    secret_key = pr.request_binding.SECRET_METADATA_KEY
+    secret = runtime.metadata[secret_key]
+    first_runtime_id = runtime.runtime_id
+    runtime.state = pr.RuntimeState.UNHEALTHY
+
+    (rebuilt,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    # The rebuild replaced the world's metadata; the clone is read back from the
+    # receipt, never made again and never swapped for the source agent.
+    assert rebuilt is runtime
+    assert rebuilt.runtime_id != first_runtime_id
+    assert rebuilt.metadata["provider_target_id"] == "cloned-assistant"
+    assert rebuilt.metadata["provider_target_kind"] == "assistant"
+    assert rebuilt.metadata["provider_import_source_target_id"] == "source-assistant"
+    assert rebuilt.metadata[secret_key] == secret
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls[-1] == ("destroy", ["cloned-assistant"])
+
+
+_PROVIDER_KEYS = (
+    "provider_target_id",
+    "provider_target_kind",
+    "provider_import_source_target_id",
+    pr.request_binding.SECRET_METADATA_KEY,
+)
+
+
+def test_a_world_brought_back_by_reset_keeps_calling_its_recorded_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    secret_key = pr.request_binding.SECRET_METADATA_KEY
+    secret = runtime.metadata[secret_key]
+    first_runtime_id = runtime.runtime_id
+    runtime.state = pr.RuntimeState.UNHEALTHY
+    # The rebuild's readiness poll times out, so provision() leaves the world
+    # unhealthy with fresh metadata and does not put the clone back on it.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert runtime.runtime_id != first_runtime_id
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert runtime.metadata["provider_target_kind"] == "assistant"
+    assert runtime.metadata["provider_import_source_target_id"] == "source-assistant"
+    assert runtime.metadata[secret_key] == secret
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls[-1] == ("destroy", ["cloned-assistant"])
+
+
+def test_reset_keeps_a_world_without_a_clone_out_of_the_pool_until_provision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    # The first readiness poll times out: the world is unhealthy and no clone is made.
+    with monkeypatch.context() as patch:
+        patch.setattr(pr, "_poll_runtime_health", lambda *a, **k: False)
+        (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert calls == []
+
+    asyncio.run(provider.reset(runtime, work_directory=tmp_path))
+
+    # Healthy again, but with no clone it never comes back READY.
+    assert runtime.state is pr.RuntimeState.UNHEALTHY
+    assert not any(key in runtime.metadata for key in _PROVIDER_KEYS)
+    assert calls == []
+    assert "world 0 left unhealthy after reset" in caplog.text
+
+    (rebuilt,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert rebuilt is runtime
+    assert runtime.state is pr.RuntimeState.READY
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    assert calls == [("clone", "source-assistant")]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_the_clone_receipt_is_stored_before_the_world_first_uses_the_clone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    publish = provider._publish_provider_target
+    seen: list[tuple[str, Any, Any]] = []
+
+    def publish_after_reading_the_store(world_index, runtime):
+        receipt = provider._provider_receipts[world_index]
+        seen.append(
+            (
+                receipt.target.id,
+                receipt.metadata["source_target_id"],
+                runtime.metadata.get("provider_target_id"),
+            )
+        )
+        publish(world_index, runtime)
+
+    monkeypatch.setattr(
+        provider, "_publish_provider_target", publish_after_reading_the_store
+    )
+
+    (runtime,) = _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    # Stored with its source while the world did not yet name any provider target.
+    assert seen == [("cloned-assistant", "source-assistant", None)]
+    assert runtime.metadata["provider_target_id"] == "cloned-assistant"
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_cleanup_deletes_only_the_clones_the_receipt_records_never_the_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("source-assistant", "cloned-tool")
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert calls == [
+        ("clone", "source-assistant"),
+        ("destroy", ["cloned-assistant", "cloned-tool"]),
+    ]
+
+
+def test_a_clone_that_is_the_source_agent_fails_and_is_never_deleted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, target_id="source-assistant"
+    )
+
+    with pytest.raises(pr.ProcessRuntimeError, match="provider_clone_unavailable"):
+        _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert "provider_target_id" not in provider._runtimes[0].metadata
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert calls == [("clone", "source-assistant")]
+
+
+def test_cleanup_without_a_recorded_clone_deletes_nothing_and_says_so(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    provider._provider_receipts.clear()
+
+    provider._teardown_world(0)
+
+    assert calls == [("clone", "source-assistant")]
+    assert "provider cleanup skipped for world 0: no recorded clone" in caplog.text
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_cleanup_of_a_receipt_from_another_world_deletes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    receipt = provider._provider_receipts[0]
+    provider._provider_receipts[0] = receipt.model_copy(update={"world_id": "7"})
+
+    provider._teardown_world(0)
+
+    assert calls == [("clone", "source-assistant")]
+    assert "records no clone made by this run" in caplog.text
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_what_a_clone_cleanup_leaves_is_tried_again_and_never_reused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        assert api_key == "test-secret"
+        attempts.append([resource.id for resource in receipt.resources])
+        if len(attempts) == 1:
+            # The error also names the source agent: cleanup must never keep that one.
+            left = [
+                *(r for r in receipt.resources if r.id == "cloned-assistant"),
+                ProviderResource(kind="assistant", id="source-assistant", owned=True),
+            ]
+            raise pr.ProviderCleanupIncomplete(
+                "provider_cleanup_incomplete: assistant cloned-assistant (HTTP 500)", left
+            )
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+
+    provider._teardown_world(0)
+
+    assert attempts == [["cloned-assistant", "cloned-tool"]]
+    # Not put back as the world's clone: a rebuilt world never calls a half-deleted one.
+    assert provider._provider_receipts == {}
+    assert "provider import cleanup failed for world 0" in caplog.text
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts == [["cloned-assistant", "cloned-tool"], ["cloned-assistant"]]
+
+
+def test_close_names_the_clone_resources_it_could_not_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    assert left == ["w0 assistant cloned-tool"]
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert "w0 assistant cloned-tool" in caplog.text
+    assert "provider_cleanup_incomplete" in caplog.text
+
+
+def _another_clone(receipt: ProviderProvisionReceipt, clone_id: str) -> ProviderProvisionReceipt:
+    return receipt.model_copy(
+        update={
+            "target": ProviderTarget(kind="assistant", id=clone_id),
+            "resources": [ProviderResource(kind="assistant", id=clone_id, owned=True)],
+        }
+    )
+
+
+def test_a_dropped_connection_during_cleanup_never_loses_a_clone_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    receipt, context = provider._provider_receipts[0], provider._provider_contexts[0]
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        attempts.append([resource.id for resource in receipt.resources])
+        if len(attempts) == 1:
+            left = [r for r in receipt.resources if r.id == "cloned-tool"]
+            raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+        raise ConnectionResetError(54, "Connection reset by peer")
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant cloned-tool"]
+    # The world is rebuilt with a clone of its own, then the connection drops on every delete.
+    provider._provider_receipts[0] = _another_clone(receipt, "second-clone")
+    provider._provider_contexts[0] = context
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    # The new clone and what the earlier pass left are both still owed a delete.
+    assert attempts[1:] == [["second-clone"], ["cloned-tool"]]
+    assert left == ["w0 assistant second-clone", "w0 assistant cloned-tool"]
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts[3:] == [["second-clone"], ["cloned-tool"]]
+    assert provider._runtimes == {}
+
+
+def test_leftovers_are_deleted_with_the_import_spec_that_made_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    seen: list[tuple[str, list[str]]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        seen.append((spec.type.value, [resource.id for resource in receipt.resources]))
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.destroy_provider_targets())
+    # A later bundle names another provider: the Vapi leftovers still go to Vapi.
+    provider._manifest.metadata["provider_import"] = {
+        "type": "retell",
+        "source_target_id": "source-agent",
+        "public_capability": "tools",
+    }
+
+    asyncio.run(provider.destroy_provider_targets())
+
+    assert seen == [
+        ("vapi", ["cloned-assistant", "cloned-tool"]),
+        ("vapi", ["cloned-tool"]),
+    ]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_close_forgets_what_it_could_not_delete_once_it_has_named_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    attempts: list[list[str]] = []
+
+    def destroy(spec, *, receipt, api_key, **_kwargs):
+        attempts.append([resource.id for resource in receipt.resources])
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert "w0 assistant cloned-tool" in caplog.text
+    caplog.clear()
+
+    # A second close, or the same provider reused for a new job, never retries or names them.
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert attempts == [["cloned-assistant", "cloned-tool"]]
+    assert "cloned-tool" not in caplog.text
+
+
+def test_a_cleanup_pass_hands_one_deadline_to_every_delete_and_retries_leftovers_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls, also_owned=("cloned-tool",)
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    handed: list[tuple[float, bool]] = []
+
+    def destroy(spec, *, receipt, api_key, deadline, retry=True, **_kwargs):
+        handed.append((deadline - time.monotonic(), retry))
+        left = [r for r in receipt.resources if r.id == "cloned-tool"]
+        raise pr.ProviderCleanupIncomplete("provider_cleanup_incomplete: HTTP 503", left)
+
+    monkeypatch.setattr(pr, "destroy_imported_target", destroy)
+    asyncio.run(provider.destroy_provider_targets())
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    ((first_left, first_retry), (second_left, second_retry)) = handed
+    assert 0 < first_left <= pr._PROVIDER_CLEANUP_PASS_SECONDS
+    assert 0 < second_left <= pr._PROVIDER_CLEANUP_RETRY_SECONDS
+    # The world's clone gets the retries; what is left was already retried, so is tried once.
+    assert (first_retry, second_retry) == (True, False)
+
+
+def test_close_still_stops_the_worlds_when_provider_cleanup_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path, monkeypatch, calls
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    def fail() -> list[str]:
+        raise RuntimeError("cleanup broke")
+
+    monkeypatch.setattr(provider, "_destroy_provider_targets_sync", fail)
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert provider._runtimes == {}
+    assert provider._world_handles == {}
+    assert provider._manifest is None
+    assert "provider target cleanup failed; continuing" in caplog.text
+
+
+def test_a_lifecycle_target_its_destroy_command_failed_to_delete_is_named(
+    tmp_path: Path,
+) -> None:
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] == "destroy":
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="")
+        return _nested_receipt_run(argv, **kwargs)
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, lifecycle_run, "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    assert left == ["w0 assistant asst-test"]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_imported_clone_urls_are_asked_to_last_the_rest_of_the_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=5)
+    requested: list[tuple[int, float]] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append((ttl, time.time()))
+        return f"https://signed.example/{port}"
+
+    calls: list[tuple[str, Any]] = []
+    provider, manifest, source, bundle_dir = _import_provider(
+        tmp_path,
+        monkeypatch,
+        calls,
+        public_url_resolver=resolver,
+        provider_expires_at=expires_at,
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    ((ttl, asked_at),) = requested
+    # The clone keeps this URL for the whole run: a fixed 2 h would end mid-attempt.
+    assert ttl != 7200
+    assert ttl >= expires_at.timestamp() - asked_at
+    assert ttl <= 5 * 3600 + 1
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_lifecycle_urls_last_the_attempt_up_to_a_day(tmp_path: Path) -> None:
+    requested: list[int] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append(ttl)
+        return f"https://signed.example/{port}"
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path,
+        _nested_receipt_run,
+        "provider-target.json",
+        public_url_resolver=resolver,
+        provider_expires_at=datetime.now(timezone.utc) + timedelta(hours=30),
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert requested == [86400]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+def test_urls_keep_the_two_hour_lifetime_when_the_attempt_end_is_unknown(
+    tmp_path: Path,
+) -> None:
+    requested: list[int] = []
+
+    def resolver(port: int, ttl: int) -> str:
+        requested.append(ttl)
+        return f"https://signed.example/{port}"
+
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _nested_receipt_run, "provider-target.json", public_url_resolver=resolver
+    )
+
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    assert requested == [7200]
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+
+@pytest.mark.parametrize(
+    "from_now",
+    [timedelta(hours=-1), timedelta(minutes=30), timedelta(hours=2) - timedelta(seconds=1)],
+    ids=["already-past", "half-an-hour-left", "just-under-two-hours-left"],
+)
+def test_urls_are_never_asked_for_less_than_two_hours(from_now: timedelta) -> None:
+    provider = _sql_spy_provider(provider_expires_at=datetime.now(timezone.utc) + from_now)
+
+    assert provider._public_url_ttl_seconds() == 7200
+
+
+def _counting_lifecycle_run(
+    destroys: list[list[str]], *, exit_code: int = 0
+) -> Callable[..., subprocess.CompletedProcess]:
+    def lifecycle_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        if argv[-1] == "destroy":
+            destroys.append(list(argv))
+            return subprocess.CompletedProcess(argv, exit_code, stdout="", stderr="")
+        return _nested_receipt_run(argv, **kwargs)
+
+    return lifecycle_run
+
+
+def test_a_lifecycle_destroy_is_not_started_past_the_pass_deadline_and_kept_for_the_next(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+    pass_seconds = pr._PROVIDER_CLEANUP_PASS_SECONDS
+    # A pass whose deadline has already passed when it reaches the world.
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", -1.0)
+
+    left = asyncio.run(provider.destroy_provider_targets())
+
+    # The repository's destroy command runs to its own timeout once started, so it is not.
+    assert destroys == []
+    assert left == ["w0 assistant asst-test"]
+    assert 0 in provider._provider_receipts
+
+    monkeypatch.setattr(pr, "_PROVIDER_CLEANUP_PASS_SECONDS", pass_seconds)
+    caplog.clear()
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    # The next pass destroys it, once, and it is no longer named as left over.
+    assert len(destroys) == 1
+    assert "provider_cleanup_incomplete" not in caplog.text
+
+
+def test_a_lifecycle_target_a_world_rebuild_failed_to_destroy_is_named_by_the_next_pass(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    destroys: list[list[str]] = []
+    provider, manifest, source, bundle_dir = _lifecycle_provider(
+        tmp_path, _counting_lifecycle_run(destroys, exit_code=1), "provider-target.json"
+    )
+    _provision_one(provider, manifest, source, bundle_dir, tmp_path)
+
+    provider._teardown_world(0)  # as a mid-run rebuild of the world does
+
+    assert len(destroys) == 1
+    assert provider._provider_receipts == {}
+    # Named, not destroyed again: a rebuilt world's provision reuses the folder its destroy reads.
+    assert asyncio.run(provider.destroy_provider_targets()) == ["w0 assistant asst-test"]
+    assert len(destroys) == 1
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+
+    assert len(destroys) == 1
+    assert "w0 assistant asst-test" in caplog.text
+    assert "provider_cleanup_incomplete" in caplog.text
 
 
 def test_provision_fixed_port_at_w1_records_no_degrade(tmp_path: Path) -> None:
@@ -11321,6 +12468,7 @@ def test_clone_world_database_points_a_copy_at_a_fresh_baseline_clone():
     assert runtime.endpoints["db"].address.endswith("/w0")
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "lane3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "lane3" TEMPLATE "baseline_t"',
     ]
 
@@ -11338,6 +12486,24 @@ def test_clone_world_database_declines_every_other_world_shape(strategies, share
 
     assert asyncio.run(provider.clone_world_database(runtime, "lane0")) is None
     assert statements == []
+
+
+def test_can_snapshot_world_database_matches_single_job_shared_template_postgres():
+    provider, runtime, _ = _clone_provider([pr.BaselineStrategy.TEMPLATE_DATABASE], shared=True)
+    assert provider.can_snapshot_world_database(runtime) is True
+    # Also enabled under per-user isolation (unlike authoring lanes, judge clones preserve store_role).
+    provider._context.require_declared_user = True
+    assert provider.can_snapshot_world_database(runtime) is True
+
+    for strategies, shared in (
+        ([pr.BaselineStrategy.DATADIR_COPY], True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE] * 2, True),
+        ([pr.BaselineStrategy.TEMPLATE_DATABASE], False),
+    ):
+        other_provider, other_runtime, _ = _clone_provider(strategies, shared=shared)
+        assert other_provider.can_snapshot_world_database(other_runtime) is False
+
+
 def test_build_failure_retains_redacted_output_and_late_error(tmp_path: Path) -> None:
     (tmp_path / "source" / "svc").mkdir(parents=True)
     retained = []
@@ -11520,6 +12686,267 @@ print('configured')
         assert spawned.handle.captured_output() == "configured\n"
     assert not (build / "settings").exists()
     assert (build / "owned.txt").read_text() == "source"
+
+
+def test_native_config_literal_yields_to_user_supplied_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'MODE': 'testing',
+    'MODEL': 'openai/gemini-3.7-flash',
+    'OPENAI_API_KEY': 'agentcc-secret',
+}
+assert os.environ['MODEL'] == 'openai/gemini-3.7-flash'
+assert os.environ['MODE'] == 'testing'
+assert os.environ['OPENAI_API_KEY'] == 'agentcc-secret'
+print('user-model-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"MODEL": "openai/gpt-4o-mini", "MODE": "testing"},
+                "secret_aliases": {"OPENAI_API_KEY": "OPENAI_API_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "MODEL": "openai/gemini-3.7-flash",
+            "OPENAI_API_KEY": "agentcc-secret",
+        },
+        secret_purposes={
+            "MODEL": "target_provider",
+            "OPENAI_API_KEY": "target_provider",
+        },
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "user-model-won\n"
+
+
+def test_native_config_explicit_alias_reads_its_source_not_same_name_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {'API_KEY': 'private'}
+assert os.environ['API_KEY'] == 'private'
+print('alias-won')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "secret_aliases": {"API_KEY": "SUPPLIED_KEY"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={"API_KEY": "other", "SUPPLIED_KEY": "private"},
+        secret_purposes={"API_KEY": "target_provider", "SUPPLIED_KEY": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "alias-won\n"
+
+
+def test_materialize_config_resources_empty_secret_keeps_literal_and_address_wins(tmp_path):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    env = materialize_config_resources(
+        tmp_path,
+        {
+            ".env": RuntimeConfigFile(
+                values={
+                    "MODEL": "openai/gpt-4o-mini",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                }
+            )
+        },
+        [],
+        {"MODEL": "", "DATABASE_URL": "postgresql://customer-host/db"},
+        {"DATABASE_URL": "postgresql://world-host/db"},
+    )
+    assert env == {
+        "MODEL": "openai/gpt-4o-mini",
+        "DATABASE_URL": "postgresql://world-host/db",
+    }
+    parsed = {
+        k: json.loads(v)
+        for k, v in (
+            line.split("=", 1) for line in (tmp_path / ".env").read_text().splitlines()
+        )
+    }
+    assert parsed == env
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    ["line1\nline2", "null\x00byte", "${OTHER_SECRET}", "x" * 70000],
+)
+def test_materialize_config_resources_rejects_invalid_supplied_override(tmp_path, bad_value):
+    from fi.alk.harness.contract import RuntimeConfigFile
+    from fi.alk.harness.runtime_files import materialize_config_resources
+
+    with pytest.raises(OSError):
+        materialize_config_resources(
+            tmp_path,
+            {".env": RuntimeConfigFile(values={"MODEL": "openai/gpt-4o-mini"})},
+            [],
+            {"MODEL": bad_value},
+            {},
+        )
+    assert not (tmp_path / ".env").exists()
+
+
+def test_native_config_provisioner_endpoint_not_overwritten_by_user_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://127.0.0.1:18787'
+print('endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        environment={"TOOLS_API_URL": "{{TOOLS_API_URL}}"},
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "endpoint-safe\n"
+
+
+def test_native_config_configuration_address_not_overwritten_when_undeclared_in_env(
+    tmp_path,
+):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, os, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values['TOOLS_API_URL'] == 'http://fallback:9000'
+assert 'harness:8787' not in pathlib.Path('.env').read_text()
+assert os.environ['TOOLS_API_URL'] == 'http://fallback:9000'
+print('undeclared-endpoint-safe')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {"TOOLS_API_URL": "http://fallback:9000"},
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={"TOOLS_API_URL": "http://127.0.0.1:18787"},
+        secret_values={"TOOLS_API_URL": "http://harness:8787"},
+        secret_purposes={"TOOLS_API_URL": "target_provider"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "undeclared-endpoint-safe\n"
+
+
+def test_native_config_literal_ignores_observability_export_secret(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    script = """
+import json, pathlib
+values = {
+    k: json.loads(v)
+    for k, v in (line.split('=', 1) for line in pathlib.Path('.env').read_text().splitlines())
+}
+assert values == {
+    'FI_API_KEY': 'placeholder',
+    'MODEL': 'openai/gemini-3.7-flash',
+}
+assert 'platform-export-secret' not in pathlib.Path('.env').read_text()
+print('obs-secret-excluded')
+"""
+    process = _source_process(
+        run_command=["python3", "-c", script],
+        secret_purposes=["target_provider"],
+        config_files={
+            ".env": {
+                "values": {
+                    "FI_API_KEY": "placeholder",
+                    "MODEL": "openai/gpt-4o-mini",
+                }
+            }
+        },
+    )
+    spawned = pr.spawn_source_process(
+        process,
+        build_dir=build,
+        world_dir=tmp_path / "world-0",
+        world_index=0,
+        port_plan=_solo_port_plan("svc"),
+        configuration_addresses={},
+        secret_values={
+            "FI_API_KEY": "platform-export-secret",
+            "MODEL": "openai/gemini-3.7-flash",
+        },
+        secret_purposes={
+            "FI_API_KEY": "observability_export",
+            "MODEL": "target_provider",
+        },
+        customer_code_environment={"FI_SIMULATION_EXPORT": "1"},
+    )
+    _reap(spawned.handle)
+    assert spawned.handle.captured_output() == "obs-secret-excluded\n"
 
 
 @pytest.mark.parametrize(
@@ -11850,3 +13277,906 @@ def test_a_span_source_note_from_an_earlier_start_is_removed_before_the_process_
 
     assert captured["env"]["HARNESS_TOOL_TRACE"] + ".observing" == str(stale)
     assert not stale.exists()
+
+
+@pytest.mark.parametrize("engine,binary,package", [
+    ("postgres", "postgres", "postgresql"),
+    ("postgres", "initdb", "postgresql"),
+    ("redis", "redis-server", "redis"),
+    ("rabbitmq", "rabbitmq-server", "rabbitmq"),
+])
+def test_missing_managed_engine_binary_fails_before_provision(tmp_path, monkeypatch, engine, binary, package):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pr.shutil, "which", lambda name: None if name == binary else "/usr/bin/" + name)
+    # A host PostgreSQL install outside PATH would otherwise satisfy the check.
+    monkeypatch.setattr(pr, "_resolve_postgres_binary", lambda name: name)
+    process = pr.ManagedProcess(name="store", kind="managed", user="svc-data", engine=engine, version="16" if engine == "postgres" else "7" if engine == "redis" else "3.13")
+    provider = pr.ProcessRuntimeProvider(check_host_engine_binaries=True)
+    with pytest.raises(pr.ProcessRuntimeError) as caught:
+        _provision_one(provider, SimpleNamespace(processes=[process]), tmp_path, tmp_path, tmp_path)
+    error = caught.value
+    assert error.code == "host_engine_binary_missing"
+    assert binary in str(error)
+    assert "brew install " + package in str(error)
+    assert "PATH" in str(error)
+    diagnostic, = error.diagnostics
+    assert diagnostic.code == error.code
+    assert diagnostic.domain is FailureDomain.INFRASTRUCTURE
+    assert not diagnostic.retryable
+
+
+def test_the_sealed_harness_interpreter_falls_back_to_this_process_only_where_missing(
+    tmp_path, monkeypatch
+) -> None:
+    import sys
+
+    from fi.alk.harness import process_runtime as runtime
+
+    command = [runtime.HARNESS_PYTHON, "server.py"]
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(tmp_path / "missing" / "python"))
+    assert runtime.harness_interpreter([runtime.HARNESS_PYTHON, "server.py"]) == [
+        sys.executable,
+        "server.py",
+    ]
+    present = tmp_path / "python"
+    present.write_text("", encoding="utf-8")
+    monkeypatch.setattr(runtime, "HARNESS_PYTHON", str(present))
+    assert runtime.harness_interpreter([str(present), "server.py"]) == [str(present), "server.py"]
+    # Any other command is left exactly as sealed.
+    assert runtime.harness_interpreter(command[1:]) == ["server.py"]
+    assert runtime.harness_interpreter(["node", "x.js"]) == ["node", "x.js"]
+
+
+def test_a_path_b_world_points_only_its_agent_at_the_relay_and_no_process_gets_the_trainers_key(
+    tmp_path: Path,
+) -> None:
+    """RL path B: the agent's model settings name its world's relay and a local token, over the agent's own; the
+    world's other processes are untouched, and the trainer's key reaches none of them."""
+    manifest = _manifest(lambda body: {**body, "readiness": []})
+    plan = pr.plan_ports(manifest, instances=1)
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
+    envs: dict[str, dict[str, str]] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        envs[argv[0]] = dict(env)
+        return FakeHandle()
+
+    context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(manifest, world_index=0, context=context)
+        relay = context.policy_relays[0]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+    agent = envs["python3"]
+    assert agent["OPENAI_BASE_URL"] == agent["OPENAI_API_BASE"] == relay.url
+    assert agent["OPENAI_API_KEY"] == relay.environment()["OPENAI_API_KEY"] != "customer-key"
+    assert "OPENAI_BASE_URL" not in envs["node"]
+    assert all("sk-trainer-7d1" not in json.dumps(env) for env in envs.values())
+
+
+def test_policy_environment_forwards_url_mode_path_from_endpoint(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    context = SimpleNamespace(
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1", "path"),
+        policy_relays={},
+        work_directory=tmp_path,
+    )
+    try:
+        env = pr._policy_environment(context, 0)
+        relay = context.policy_relays[0]
+        assert relay._url_mode == "path"
+        assert env["OPENAI_BASE_URL"] == relay.url
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+
+def test_a_path_b_world_overrides_agent_owned_model_service_and_fails_fast_on_non_openai_sdk(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {
+                    **body["processes"][1],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {
+                        "GATEWAY_BASE_URL": "https://tool-model.example",
+                    },
+                },
+                {
+                    **body["processes"][2],
+                    "secret_purposes": ["target_provider"],
+                    "environment": {
+                        **body["processes"][2]["environment"],
+                        "GATEWAY_BASE_URL": "https://old-agent.example",
+                    },
+                },
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+    for name in ("tools-api", "agent"):
+        pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
+    envs: dict[str, dict[str, str]] = {}
+
+    def fake_runner(argv, *, cwd, env, log_path, user=None, group=None):
+        envs[argv[1]] = dict(env)
+        return FakeHandle()
+
+    context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"OPENAI_API_KEY": "customer-key", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"OPENAI_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(manifest, world_index=0, context=context)
+        relay = context.policy_relays[0]
+    finally:
+        for one in context.policy_relays.values():
+            one.close()
+
+    # SVC_TOOLS must NEVER be routed to PolicyRelay or have its model creds stripped.
+    assert envs["server.js"]["GATEWAY_BASE_URL"] == "https://tool-model.example"
+    assert envs["server.js"]["OPENAI_API_KEY"] == "customer-key"
+    assert "OPENAI_BASE_URL" not in envs["server.js"]
+    # SVC_AGENT IS routed to PolicyRelay and its gateway/model vars are overridden.
+    assert envs["agent.py"]["OPENAI_BASE_URL"] == relay.url
+    assert envs["agent.py"]["GATEWAY_BASE_URL"] == relay.url
+    assert envs["agent.py"]["OPENAI_API_KEY"] != "customer-key"
+
+    # Non-OpenAI SDK secret owned by SVC_TOOLS only (SVC_AGENT does not claim target_provider)
+    # must NOT fail the Path B run.
+    tools_only_manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [],
+            "processes": [
+                body["processes"][0],
+                {**body["processes"][1], "secret_purposes": ["target_provider"]},
+                {**body["processes"][2], "secret_purposes": []},
+            ],
+        }
+    )
+    tools_only_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(tools_only_manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        pr.spawn_world(tools_only_manifest, world_index=0, context=tools_only_context)
+    finally:
+        for one in tools_only_context.policy_relays.values():
+            one.close()
+
+    # Non-OpenAI SDK secret claimed by SVC_AGENT fails fast with policy_unsupported_sdk.
+    bad_context = pr.SpawnContext(
+        work_directory=tmp_path,
+        port_plan=plan,
+        credentials=pr.generate_engine_credentials(manifest, token=lambda: "PW"),
+        secret_values={"ANTHROPIC_API_KEY": "sk-ant-123", "FI_POLICY_API_KEY": "sk-trainer-7d1"},
+        secret_purposes={"ANTHROPIC_API_KEY": "target_provider", "FI_POLICY_API_KEY": "policy_endpoint"},
+        policy_endpoint=("https://trainer.example/v1", "sk-trainer-7d1"),
+        runner=fake_runner,
+        sync_run=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0),
+    )
+    try:
+        with pytest.raises(pr.ProcessRuntimeError) as exc_info:
+            pr.spawn_world(manifest, world_index=0, context=bad_context)
+        assert exc_info.value.code == "policy_unsupported_sdk"
+    finally:
+        for one in bad_context.policy_relays.values():
+            one.close()
+
+
+def test_policy_endpoint_wires_model_from_job_metadata(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "job.json").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "policy_endpoint": {
+                        "base_url": "https://trainer.example/v1",
+                        "url_mode": "path",
+                        "model": "Qwen/Qwen2.5-3B-Instruct",
+                        "rl_attempt": 2,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert pr._read_policy_model(tmp_path) == "Qwen/Qwen2.5-3B-Instruct"
+
+    for dropped_field, value in (
+        ("episode_path_routing", True),
+        ("attempt_id", "infra-42"),
+        ("platform_attempt", 1),
+    ):
+        (tmp_path / "job.json").write_text(
+            json.dumps(
+                {
+                    "metadata": {
+                        "policy_endpoint": {
+                            "base_url": "https://trainer.example/v1",
+                            dropped_field: value,
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(pr.ProcessRuntimeError):
+            pr._read_policy_endpoint_config(tmp_path)
+
+
+def test_the_runner_reads_the_door_mark_where_the_routed_agent_writes_it(
+    tmp_path: Path,
+) -> None:
+    """Under route mode the runner waits for the door's mark at the path the agent's
+    process is given, rendered the same way; a mark left by an earlier start is
+    removed before the process starts."""
+    from types import SimpleNamespace
+
+    mark = "{{WORLD_DIR}}/world-door.installed"
+    agent = SimpleNamespace(
+        name="svc",
+        environment={"ALK_WORLD_DOOR_ROUTE": "mcp", "ALK_WORLD_DOOR_MARK": mark},
+    )
+    provider = object.__new__(pr.ProcessRuntimeProvider)
+    provider._manifest = SimpleNamespace(
+        processes=[agent], runtime=SimpleNamespace(control_service="svc")
+    )
+    provider._context = SimpleNamespace(
+        work_directory=tmp_path, dispatch_id="", job_id="job-1"
+    )
+    metadata = provider._control_metadata(0)
+    assert metadata["world_door_route"] == "mcp"
+
+    world_dir = tmp_path / "worlds" / "w0" / "svc"
+    world_dir.mkdir(parents=True)
+    stale = world_dir / "world-door.installed"
+    stale.write_text("1\n", encoding="utf-8")
+    captured = _spawn(
+        tmp_path, _source_process(environment={"ALK_WORLD_DOOR_MARK": mark})
+    )
+
+    assert captured["env"]["ALK_WORLD_DOOR_MARK"] == metadata["world_door_mark"]
+    assert metadata["world_door_mark"] == str(stale)
+    assert not stale.exists()
+
+
+@pytest.mark.parametrize("content", [b"fixture-file-token\n", b"", b"\x00\xffbinary"])
+def test_spawn_source_process_rematerializes_generic_credential_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes
+) -> None:
+    from types import SimpleNamespace
+
+    mounted = tmp_path / "controller-only-token"
+    mounted.write_bytes(content)
+    mounted.chmod(0o600)
+    original_open = os.open
+
+    def open_mounted(path, *args, **kwargs):
+        if str(path) == "/run/futureagi/credential-TOKEN_FILE":
+            path = mounted
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_mounted)
+    user = SimpleNamespace(pw_uid=12345, pw_gid=12346)
+    owners = []
+    world = tmp_path / "world"
+    world.mkdir()
+    process = _source_process(secret_purposes=["target_provider"])
+    for _ in range(2):  # Reset rematerializes, including empty and binary files.
+        result = pr._materialize_process_secret_files(
+            process, injected={"TOKEN_FILE": "/run/futureagi/credential-TOKEN_FILE"},
+            world_dir=world, resolved_user=user,
+            chown=lambda path, uid, gid: owners.append((Path(path), uid, gid)),
+        )
+        copied = Path(result["TOKEN_FILE"])
+        assert copied.is_relative_to(world)
+        assert copied.read_bytes() == content
+        assert copied.stat().st_mode & 0o777 == 0o600
+        assert copied.parent.stat().st_mode & 0o777 == 0o700
+        assert (copied, 12345, 12346) in owners
+        assert (copied.parent, 12345, 12346) in owners
+
+
+def test_generic_credential_materializer_does_not_read_arbitrary_paths(tmp_path: Path) -> None:
+    process = _source_process(secret_purposes=["target_provider"])
+    values = {"TOKEN_FILE": "/run/futureagi/simulator-secrets.json"}
+    assert pr._materialize_process_secret_files(
+        process, injected=values, world_dir=tmp_path, resolved_user=None,
+        chown=lambda *args: None,
+    ) == values
+
+
+def test_provision_reset_and_close_expose_and_clear_private_agent_log_path(
+    tmp_path: Path,
+) -> None:
+    def add_dispatch_env(body: dict[str, Any]) -> dict[str, Any]:
+        for process in body["processes"]:
+            if process["name"] == "agent":
+                process["environment"]["LIVEKIT_AGENT_NAME"] = "agent-w{{WORLD_INDEX}}"
+        return body
+
+    manifest = _manifest(add_dispatch_env)
+    source, bundle_dir = _provision_dirs(tmp_path)
+    seen_log_paths: list[Path] = []
+
+    class _RecordingHandle(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    def recording_runner(argv, *, cwd, env, log_path, **kwargs):
+        seen_log_paths.append(log_path)
+        return _RecordingHandle(log_path)
+
+    provider = _sql_spy_provider(
+        secrets_path=tmp_path / "secrets.json",
+        runner=recording_runner,
+    )
+    runtimes = asyncio.run(
+        provider.provision(
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path,
+            instances=2,
+            require_declared_user=False,
+        )
+    )
+
+    # Public metadata stays clean while private _agent_log_path carries the exact spawner log_path.
+    assert [runtime.metadata for runtime in runtimes] == [
+        {"livekit_agent_name": "agent-w0"},
+        {"livekit_agent_name": "agent-w1"},
+    ]
+    assert runtimes[0]._agent_log_path in seen_log_paths
+    assert runtimes[1]._agent_log_path in seen_log_paths
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+    assert runtimes[1]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 1, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.reset(runtimes[0], work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path == (
+        pr.world_scratch_dir(tmp_path, 0, "agent") / "process.log"
+    )
+
+    asyncio.run(provider.close(work_directory=tmp_path))
+    assert runtimes[0]._agent_log_path is None
+    assert runtimes[1]._agent_log_path is None
+
+
+def test_agent_log_path_for_prefers_unique_dispatch_handle_then_control_service(
+    tmp_path: Path,
+) -> None:
+    manifest = _manifest()
+    provider = pr.ProcessRuntimeProvider()
+    provider._manifest = manifest
+
+    class _WithLog(FakeHandle):
+        def __init__(self, log_path: Path) -> None:
+            super().__init__()
+            self.log_path = log_path
+
+    voice_log = tmp_path / "voice.log"
+    control_log = tmp_path / "agent.log"
+    handles = {
+        "agent": pr.SpawnedWorldProcess(
+            process_name="agent",
+            handle=_WithLog(control_log),
+            port=8001,
+            world_index=0,
+            dispatch_agent_name=None,
+        ),
+        "voice-worker": pr.SpawnedWorldProcess(
+            process_name="voice-worker",
+            handle=_WithLog(voice_log),
+            port=8002,
+            world_index=0,
+            dispatch_agent_name="voice-w0",
+        ),
+    }
+
+    assert provider._agent_log_path_for(0, handles) == voice_log
+
+    # Without a dispatched worker, falls back to control_service.
+    handles["voice-worker"].dispatch_agent_name = None
+    assert provider._agent_log_path_for(0, handles) == control_log
+
+
+def test_customer_subprocess_gets_customer_fi_secrets_and_never_controller_harness_env(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", "https://platform-obs.example")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-run-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-run-secret")
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform-run.example")
+    monkeypatch.setenv("FI_API_KEY", "ambient-controller-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-controller-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://ambient-controller.invalid")
+
+    without_customer = _spawn(tmp_path / "no-customer-fi", _source_process(name="agent"))
+    for name in (
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+    ):
+        assert name not in without_customer["env"]
+
+    selected = pr.select_process_secrets(
+        _source_process(name="agent", secret_purposes=[SecretPurpose.TARGET_PROVIDER]),
+        secret_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-key",
+        },
+        secret_purposes={
+            "FI_API_KEY": "target_provider",
+            "FI_SECRET_KEY": "target_provider",
+            "FI_BASE_URL": "target_provider",
+            "HARNESS_OBSERVABILITY_API_KEY": "simulator_provider",
+        },
+    )
+    assert selected == {
+        "FI_API_KEY": "customer-fi-key",
+        "FI_SECRET_KEY": "customer-fi-secret",
+        "FI_BASE_URL": "https://customer-fi.example",
+    }
+
+    with_customer = _spawn(
+        tmp_path / "with-customer-fi",
+        _source_process(name="agent", environment=selected),
+    )
+    assert with_customer["env"]["FI_API_KEY"] == "customer-fi-key"
+    assert with_customer["env"]["FI_SECRET_KEY"] == "customer-fi-secret"
+    assert with_customer["env"]["FI_BASE_URL"] == "https://customer-fi.example"
+    assert "HARNESS_OBSERVABILITY_API_KEY" not in with_customer["env"]
+    assert "HARNESS_PLATFORM_API_KEY" not in with_customer["env"]
+
+
+def test_build_cache_oserror_maps_to_infrastructure_build_cache_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness import runtime_files
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    source = tmp_path / "src"
+    source.mkdir()
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def boom(_build_dir: Path) -> dict[str, str]:
+        raise PermissionError("cache dir read-only")
+
+    monkeypatch.setattr(runtime_files, "prepare_runtime_environment", boom)
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.build_process_tree(
+            _source_process(working_directory="."),
+            source_root=source,
+            build_root=build_root,
+            require_declared_user=False,
+        )
+
+    assert excinfo.value.stage == "build"
+    assert excinfo.value.code == "build_failed"
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_depends_on_timeout_splits_exited_dependency_source_vs_slow_running_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(_control("agent"))
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Slow-but-running dependency -> INFRASTRUCTURE / depends_on_timeout.
+    running_handle = FakeHandle("still starting...\n")
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", running_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 2. Exited dependency during readiness wait -> SOURCE / compose_dependency_exited.
+    exited_handle = FakeHandle("fatal: bad config\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as early_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert early_exc.value.domain is pr.FailureDomain.AGENT
+    assert early_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 3. Dependency exits with an observed exit code right at the probe timeout boundary.
+    class _ExitOnTimeoutHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("exited at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitOnTimeoutHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert timeout_exit_exc.value.code == "depends_on_timeout"
+    assert timeout_exit_exc.value.domain is pr.FailureDomain.AGENT
+    assert timeout_exit_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_wait_for_store_ready_stays_infrastructure_for_running_and_exited_handle(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                *body["readiness"],
+                {
+                    "capability": "database",
+                    "timeout_seconds": 0.05,
+                    "interval_seconds": 0.01,
+                },
+            ],
+        }
+    )
+    postgres = next(
+        proc for proc in manifest.processes if isinstance(proc, pr.ManagedProcess)
+    )
+    ctx = _spawn_context(
+        manifest,
+        bundle_dir=tmp_path,
+        prober=lambda **kwargs: False,
+        work_directory=tmp_path,
+    )
+
+    # Running but slow -> INFRASTRUCTURE / depends_on_timeout.
+    running = FakeHandle()
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=running,
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited kit-managed store -> still INFRASTRUCTURE / depends_on_timeout (never blames user).
+    class _ExitedStoreHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("FATAL: invalid config\n")
+            self.terminated = True
+
+        def exit_code(self) -> int | None:
+            return 1
+
+    ticks2 = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr._wait_for_store_ready(
+            manifest,
+            postgres,
+            port=15000,
+            context=ctx,
+            handle=_ExitedStoreHandle(),
+            clock=lambda: ticks2["t"],
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+
+def test_started_check_timeout_splits_exited_dependency_vs_slow_running() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    body["processes"][2],
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # Slow-but-running -> INFRASTRUCTURE / depends_on_timeout.
+    ticks = {"t": 0.0}
+    with pytest.raises(pr.ProcessRuntimeError) as slow_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", FakeHandle("booting\n"), 15001, 0),
+            clock=lambda: ticks["t"],
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert slow_exc.value.code == "depends_on_timeout"
+    assert slow_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert slow_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # Exited with observed exit code at timeout -> SOURCE / compose_dependency_exited.
+    class _ExitAtDeadlineHandle(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("booting\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_deadline = _ExitAtDeadlineHandle()
+    ticks2 = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks2["t"] >= 1.0:
+            at_deadline.returncode = 2
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as exited_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "tools-api",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("tools-api", at_deadline, 15001, 0),
+            clock=_clock,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert exited_exc.value.code == "depends_on_timeout"
+    assert exited_exc.value.domain is pr.FailureDomain.AGENT
+    assert exited_exc.value.reason == FailureReason(
+        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+        owner=RepairOwner.SOURCE,
+    )
+
+
+def test_build_process_tree_classifies_npm_lockfile_and_python_version_failures(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    from fi.alk.harness.diagnostics import DiagnosticLocation, RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    # 1. npm ci EUSAGE out-of-sync lockfile -> NPM_LOCKFILE_OUT_OF_SYNC.
+    node_src = tmp_path / "node_src"
+    node_src.mkdir()
+    (node_src / "package.json").write_text('{"name":"demo"}\n', encoding="utf-8")
+    build_root = tmp_path / "build"
+    build_root.mkdir()
+
+    def fake_npm_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr=(
+                "npm error code EUSAGE\n"
+                "npm error `npm ci` can only install packages when your package.json and "
+                "package-lock.json are in sync.\n"
+            ),
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as npm_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["npm", "ci"]],
+            ),
+            source_root=node_src,
+            build_root=build_root,
+            run=fake_npm_fail,
+            require_declared_user=False,
+        )
+    assert npm_exc.value.code == "build_failed"
+    assert npm_exc.value.reason == FailureReason(
+        code=ReasonCode.NPM_LOCKFILE_OUT_OF_SYNC,
+        owner=RepairOwner.SOURCE,
+    )
+
+    # 2. Incompatible requires-python in pyproject.toml -> PYTHON_VERSION_UNSUPPORTED with line.
+    py_src = tmp_path / "py_src"
+    py_src.mkdir()
+    (py_src / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nrequires-python = ">=3.9,<3.11"\n',
+        encoding="utf-8",
+    )
+
+    def fake_uv_fail(step, **kwargs):
+        return subprocess.CompletedProcess(
+            step,
+            1,
+            stdout="",
+            stderr="error: No interpreter found for Python >=3.9,<3.11\n",
+        )
+
+    with pytest.raises(pr.ProcessRuntimeError) as py_exc:
+        pr.build_process_tree(
+            _source_process(
+                working_directory=".",
+                build_commands=[["uv", "sync"]],
+            ),
+            source_root=py_src,
+            build_root=tmp_path / "build2",
+            run=fake_uv_fail,
+            require_declared_user=False,
+        )
+    assert py_exc.value.code == "build_failed"
+    assert py_exc.value.reason == FailureReason(
+        code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
+        owner=RepairOwner.SOURCE,
+        evidence=(DiagnosticLocation(source_path="pyproject.toml", line=3),),
+    )
+
+
+def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: {
+            **body,
+            "readiness": [
+                {
+                    "capability": "database",
+                    "timeout_seconds": 1,
+                    "interval_seconds": 0.5,
+                }
+            ],
+        }
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    class _ManagedExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__()
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    handle = _ManagedExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 1.0:
+            handle.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.wait_for_dependency(
+            manifest,
+            "postgres",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("postgres", handle, 15000, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert excinfo.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert excinfo.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )

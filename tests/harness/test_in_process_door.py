@@ -419,6 +419,9 @@ def test_a_script_started_by_its_path_is_started_as_a_module_so_the_door_reaches
     assert run_bound_script_as_module(["sh", "-c", "PORT=$PORT_x exec python agent.py"], bound) == [
         "sh", "-c", "PORT=$PORT_x exec python -m agent",
     ]
+    assert run_bound_script_as_module(["bash", "-lc", "python agent.py"], bound) == [
+        "bash", "-lc", "python -m agent",
+    ]
     # Nothing bound in the script, a script in a folder, or a server that imports the module: left as they are.
     assert run_bound_script_as_module(["python", "server.py"], bound) == ["python", "server.py"]
     assert run_bound_script_as_module(["python", "src/agent.py"], bound) == ["python", "src/agent.py"]
@@ -526,6 +529,15 @@ def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_de
         (["python", "src/agent.py"], "src.agent", True),
         (["sh", "-c", "exec python ./test.py --port $PORT"], "test", True),
         (["python", "server.py"], "agent", False),
+        # The shell's arguments after its command string are what `"$@"` runs.
+        (["sh", "-c", 'exec "$@"', "--", "python", "./agent.py"], "agent", True),
+        # The harness's own wrapper for a process started in a folder below its root.
+        (
+            ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process", "a"]
+            + ["python", "./agent.py"],
+            "agent",
+            True,
+        ),
     ],
 )
 def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(command, module, unreached):
@@ -559,6 +571,384 @@ def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool()
 
     contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
     assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+
+
+_ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
+_FOLDER_WRAPPER = ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python", "-m", "app"],
+        [".venv/bin/python3.12", "-u", "-m", "app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "python", "-m", "app"],
+        ["python", "server.py"],
+        ["python", "-X", "dev", "./server.py"],
+        ["sh", "-c", "exec python -m app --port $PORT"],
+        ["bash", "-lc", "PORT=8000 python -m app"],
+        ["env", "PORT=8000", "python", "-m", "app"],
+        ["uvicorn", "app:app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "gunicorn", "app:app"],
+        ["fastapi", "run", "app.py"],
+        ["fastapi", "dev", "app.py"],
+        ["python", "-m", "fastapi", "run", "app.py"],
+        ["python", "-m", "uvicorn", "app:app"],
+        [*_FOLDER_WRAPPER, "a", "python", "-m", "app"],
+    ],
+)
+def test_a_start_compose_reads_to_the_end_is_accepted_under_route_mode(command):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert route_start_refusal(command, _ROUTE_BOUND) == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (["bash", "-l", "-c", "python app.py"], "shell"),
+        (["bash", "--login", "-c", "python app.py"], "shell"),
+        (["bash", "-o", "pipefail", "-c", "python app.py"], "shell"),
+        (["bash", "-euoc", "pipefail", "python ./app.py"], "shell"),
+        (["sh", "-c", 'exec "$@"', "--", "python", "./app.py"], "shell"),
+        (["bash", "start.sh"], "shell"),
+        (["zsh", "-c", "python -m app"], "zsh"),
+        (["./start.sh"], "start.sh"),
+        (["sh", "-c", "python -m app; echo done"], "more than one"),
+        (["sh", "-c", "python -m app & wait"], "more than one"),
+        (["sh", "-c", "python -m app | tee log"], "more than one"),
+        (["sh", "-c", "python -m $(echo app)"], "more than one"),
+        (["sh", "-c", "python -m `echo app`"], "more than one"),
+        (["sh", "-c", "python -m app\npython app.py"], "more than one"),
+        (["sh", "-c", "cd src && python app.py"], "more than one"),
+        (["python", "-c", "import runpy; runpy.run_path('app.py')"], "-c"),
+        (["python", "-m", "runpy", "app.py"], "runpy"),
+        (["python", "-m", "cProfile", "app.py"], "cProfile"),
+        (["python", "app.py"], "from its file"),
+        (["python", "./src/app.py"], "from its file"),
+        (["python", "/srv/app.py"], "map to a module"),
+        (["python", "../app.py"], "map to a module"),
+        (["python", "-E", "-m", "app"], "-E"),
+        (["python", "-I", "server.py"], "-I"),
+        (["python", "-S", "-m", "app"], "-S"),
+        (["python"], "without a module"),
+        (["sh", "-c", "PYTHONPATH=src python -m app"], "PYTHONPATH"),
+        (["env", "PYTHONPATH=src", "python", "-m", "app"], "PYTHONPATH"),
+        (["env", "ALK_WORLD_DOOR_URL=", "python", "-m", "app"], "ALK_WORLD_DOOR_URL"),
+        (["env", "-i", "python", "-m", "app"], "-i"),
+        (["uv", "run", "--env-file", ".env", "python", "-m", "app"], "--env-file"),
+        (["uvicorn", "app.py"], "module name"),
+        (["fastapi", "run", "src/app.py"], "start folder"),
+        (["fastapi", "run", "__init__.py"], "package"),
+        (["flask", "--app", "app.py", "run"], "flask"),
+        ([*_FOLDER_WRAPPER, "a", "python", "./app.py"], "from its file"),
+        # A module form is refused as the command it stands for is.
+        (["python", "-m", "uv", "run", "python", "-E", "-m", "app"], "python -m uv"),
+        (["python", "-m", "poetry", "run", "python", "-m", "app"], "python -m poetry"),
+        (["python", "-m", "dotenv", "run", "--", "python", "-m", "app"], "dotenv"),
+        (["python", "-m", "flask", "--app", "app", "run"], "python -m flask"),
+        (["python", "-m", "google.adk.cli", "web"], "python -m google.adk.cli"),
+        (["python", "-m", "fastapi", "run"], "no file"),
+        (["python", "-m", "fastapi", "run", "src/main.py"], "start folder"),
+    ],
+)
+def test_a_start_compose_cannot_read_to_the_end_is_refused_under_route_mode(
+    command, reason
+):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert reason in route_start_refusal(command, _ROUTE_BOUND)
+
+
+def test_the_folder_wrapper_the_harness_adds_is_read_through_under_route_mode(tmp_path):
+    """A process started in a folder below its build root runs behind the harness's
+    own `sh -c` wrapper: the command it starts is what compose reads."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _python_component_command,
+        _python_process,
+        route_start_refusal,
+    )
+
+    (tmp_path / "agents" / "a").mkdir(parents=True)
+
+    def started(entry):
+        process = _python_process(
+            name="agent",
+            working_directory=".",
+            entry=entry,
+            control=True,
+            needs_secrets=False,
+        )
+        return _python_component_command(
+            source=tmp_path, component=tmp_path / "agents" / "a", process=process
+        ).run_command
+
+    by_path = started("./app.py")
+    assert by_path[:5] == [*_FOLDER_WRAPPER, "agents/a"]
+    assert "from its file" in route_start_refusal(by_path, _ROUTE_BOUND)
+    # A module named from the build root is the same file.
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    assert "from its file" in route_start_refusal(by_path, from_root)
+    assert route_start_refusal(started("server.py"), _ROUTE_BOUND) == ""
+
+
+def test_a_shell_start_behind_the_folder_wrapper_is_started_as_a_module_too():
+    """`bash -lc "python app.py"` below the build root is rewritten as it is at the
+    root, so the same start is composed in either layout."""
+    from fi.alk.harness.bundle_author_v2 import (
+        route_start_refusal,
+        run_bound_script_as_module,
+    )
+
+    wrapped = [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python app.py"]
+    rewritten = run_bound_script_as_module(wrapped, _ROUTE_BOUND)
+    assert rewritten == [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python -m app"]
+    assert route_start_refusal(rewritten, _ROUTE_BOUND) == ""
+
+
+def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, compose compares files as well as dotted names: a
+    bound module named from a folder above the start folder, or imported from that
+    folder under another name, is refused, started directly, behind the harness's
+    folder wrapper or by the kit's command adapter."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _subprocess_adapter_source,
+        route_start_refusal,
+    )
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    folder = tmp_path / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "app.py").write_text(tool)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text(tool)
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    in_src = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound, environment=None, working_directory="."):
+        return route_start_refusal(
+            command,
+            bound,
+            environment,
+            source=tmp_path,
+            working_directory=working_directory,
+        )
+
+    # Started in its own folder, by its file or as a module under its name there.
+    assert "above" in refusal(["python", "app.py"], from_root, None, "agents/a")
+    assert "above" in refusal(["python", "-m", "app"], from_root, None, "agents/a")
+    wrapped = [*_FOLDER_WRAPPER, "agents/a"]
+    assert "above" in refusal([*wrapped, "python", "-m", "app"], from_root)
+    assert "above" in refusal([*wrapped, "uvicorn", "app:app"], from_root)
+    # Bound by its name from the start folder, the same starts are composed.
+    assert refusal([*wrapped, "python", "-m", "app"], _ROUTE_BOUND) == ""
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, None, "agents/a") == ""
+    # The kit's command adapter starts its command in the wrapper's folder.
+    adapter = [*wrapped, ".venv/bin/python", "-c", _subprocess_adapter_source()]
+    child = {"ALK_SUBPROCESS_COMMAND": json.dumps([".venv/bin/python", "./app.py"])}
+    assert "from its file" in route_start_refusal(adapter, from_root, child)
+    assert "above" in refusal(adapter, from_root, child)
+    # The adapter at the source root: the command it starts is read in the source.
+    at_root = [".venv/bin/python", "-c", _subprocess_adapter_source()]
+    as_src = {"ALK_SUBPROCESS_COMMAND": json.dumps(["python", "-m", "src.tools"])}
+    assert "as src.tools" in refusal(at_root, in_src, as_src)
+    # A module found under `src` but imported as `src.tools`.
+    assert "as src.tools" in refusal(["python", "-m", "src.tools"], in_src)
+    assert "as src.tools" in refusal(["uvicorn", "src.tools:app"], in_src)
+    assert "as src.tools" in refusal(
+        ["python", "-m", "hypercorn", "src.tools:app"], in_src
+    )
+    assert refusal(["python", "-m", "app"], in_src) == ""
+    # A module that is not a server: its `module:app` arguments are read from the
+    # start folder.
+    assert "as src.tools" in refusal(
+        ["python", "-m", "daphne", "src.tools:app"], in_src
+    )
+    (tmp_path / "serve.py").symlink_to(tmp_path / "src" / "tools.py")
+    assert "as serve" in refusal(["python", "-m", "daphne", "serve:app"], in_src)
+
+
+def test_a_src_module_beside_a_root_bound_module_of_its_name_is_composed(tmp_path):
+    """A bound module's file is the first one found from the start folder and then
+    the folders the source check reads, as the door's hook looks it up: with the
+    bound `tools.py` at the source root, a different `src/tools.py` is imported as
+    `src.tools` under its own name, and the start is composed."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "tools.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text("import tools\n\napp = object()\n")
+    at_root = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command):
+        return route_start_refusal(command, at_root, source=tmp_path)
+
+    for command in (
+        ["uvicorn", "src.tools:app"],
+        ["python", "-m", "src.tools"],
+        ["python", "-m", "hypercorn", "src.tools:app"],
+        ["python", "-m", "daphne", "src.tools:app"],
+    ):
+        assert refusal(command) == "", command
+    # The root file is still the bound module's own.
+    assert "from its file" in refusal(["python", "tools.py"])
+
+
+def test_a_bound_module_s_file_started_by_another_path_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, a script that is a bound module's file is refused
+    though its path does not spell the module's name: a package's `__init__.py`, or
+    a link to the module's file. Without the source only names are compared."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "__init__.py").write_text(tool)
+    (tmp_path / "app.py").write_text(tool)
+    (tmp_path / "run.py").symlink_to(tmp_path / "app.py")
+    (tmp_path / "server.py").write_text("import tools\n")
+    in_package = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    assert "from its file" in refusal(["python", "tools/__init__.py"], in_package)
+    assert "from its file" in refusal(["python", "run.py"], _ROUTE_BOUND)
+    assert route_start_refusal(["python", "tools/__init__.py"], in_package) == ""
+    assert route_start_refusal(["python", "run.py"], _ROUTE_BOUND) == ""
+    # A script that only imports the bound module is composed.
+    assert refusal(["python", "server.py"], in_package) == ""
+
+
+def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_path):
+    """gunicorn --chdir and --pythonpath, and uvicorn --app-dir, move the folder the
+    server imports `module:app` from. Given the agent's source, compose reads the
+    module from each such folder: a bound module's file imported there under a
+    shorter name is refused, and so is a folder compose can't place."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    # An unrelated file that spells the bound name from the moved folder: the door's
+    # hook names the bound module from the folder the server starts in, before it
+    # moves, so the bound file is still the root one.
+    (tmp_path / "app" / "app").mkdir()
+    (tmp_path / "app" / "app" / "main.py").write_text("app = None\n")
+    from_root = [{**_ROUTE_BOUND[0], "module": "app.main"}]
+    in_folder = [{**_ROUTE_BOUND[0], "module": "main"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["gunicorn", "--chdir=app", "main:app"],
+        ["gunicorn", "--pythonpath", "lib,app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir=app"],
+        ["python", "-m", "gunicorn", "--chdir", "app", "main:app"],
+    ):
+        refused = refusal(command, from_root)
+        assert "of bound module app.main as main" in refused, command
+        # Bound by its name from that folder, the same start is composed.
+        assert refusal(command, in_folder) == "", command
+    for command in (
+        ["gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["gunicorn", "--chdir", "../app", "main:app"],
+        ["uvicorn", "main:app", "--app-dir"],
+        ["python", "-m", "gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir", ".."],
+        ["python", "-m", "hypercorn", "--chdir", "/srv/app", "main:app"],
+    ):
+        assert "can't place" in refusal(command, from_root), command
+    # Imported from the start folder by its own name, the module is composed.
+    assert refusal(["gunicorn", "app.main:app"], from_root) == ""
+    assert refusal(["uvicorn", "--app-dir", ".", "app.main:app"], from_root) == ""
+    # Bound by its name from the moved folder, which the hook reads on `sys.path`,
+    # the module's file imported there under another name is refused.
+    (tmp_path / "app" / "alias.py").symlink_to(tmp_path / "app" / "main.py")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # With a file of the bound name in the start folder too, the moved folder's own
+    # file is still read there, and the same imports are refused.
+    (tmp_path / "main.py").write_text("app = None\n")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # Both names bound: the moved folder's file is app.main's too, so importing it
+    # as main still leaves app.main's tools without the door.
+    both = from_root + in_folder
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+    ):
+        refused = refusal(command, both)
+        assert "of bound module app.main as main" in refused, command
+    # A module that is not a server: the same option names are its own arguments.
+    (tmp_path / "myagent.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    own = [{**_ROUTE_BOUND[0], "module": "myagent"}]
+    for command in (
+        ["python", "-m", "myagent", "--chdir", "/srv/data"],
+        ["python", "-m", "myagent", "--app-dir", ".."],
+        ["python", "-m", "myagent", "--pythonpath=/opt/lib"],
+        ["python", "-m", "myagent", "--chdir"],
+    ):
+        assert refusal(command, own) == "", command
+
+
+def test_a_module_named_from_the_job_s_agent_folder_is_read_from_that_folder(
+    tmp_path,
+):
+    """With a job's agent subfolder the source check names a tool's module from that
+    folder first. A start in a folder below it, where Python imports the module's
+    file under a shorter name, is refused as one below the source root is."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "agents" / "a" / "server").mkdir(parents=True)
+    (tmp_path / "agents" / "a" / "app.py").write_text(tool)
+    (tmp_path / "agents" / "a" / "server" / "app.py").write_text(tool)
+    from_agents = [{**_ROUTE_BOUND[0], "module": "a.app"}]
+    from_agent = [{**_ROUTE_BOUND[0], "module": "server.app"}]
+
+    def refusal(command, bound, working_directory, subfolder=None):
+        return route_start_refusal(
+            command,
+            bound,
+            source=tmp_path,
+            working_directory=working_directory,
+            subfolder=subfolder,
+        )
+
+    for command in (
+        ["python", "app.py"],
+        ["python", "-m", "app"],
+        ["uvicorn", "app:app"],
+    ):
+        refused = refusal(command, from_agents, "agents/a", "agents")
+        assert "above" in refused, command
+        refused = refusal(command, from_agent, "agents/a/server", "agents/a")
+        assert "above" in refused, command
+        # Without the subfolder no folder compose reads names either module.
+        assert refusal(command, from_agents, "agents/a") == "", command
+    # Named from the start folder itself, the start is composed.
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, "agents/a", "agents") == ""
 
 
 def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):
@@ -997,3 +1387,479 @@ def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annot
 
     built = build_function_declaration(func=held, ignore_params=["tool_context"])
     assert built.name == "memorize" and "tool_context" not in str(built)
+
+
+def _minimal_in_process_plan():
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        ManagedProcess,
+        SourceProcess,
+        StartedCheck,
+    )
+    from fi.alk.harness.bundle_v2 import ManagedEngine, ProcessUser
+
+    return EnvironmentPlanV2(
+        packaging="source",
+        processes=(
+            ManagedProcess(
+                name="world-db",
+                engine=ManagedEngine.POSTGRES,
+                version="16",
+                user=ProcessUser.SVC_DATA,
+            ),
+            SourceProcess(
+                name="agent",
+                working_directory=".",
+                run_command=["python3", "agent.py"],
+                environment={
+                    "ALK_TOOL_TRACE_BINDINGS": json.dumps(
+                        [{"module": "aci", "symbol": "click", "tool": "click"}]
+                    )
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=60),
+                user=ProcessUser.SVC_AGENT,
+                depends_on=["world-db"],
+            ),
+        ),
+        control_service="agent",
+        capabilities={},
+        readiness=(),
+    )
+
+
+def test_desktop_plan_skips_world_door_and_keeps_trace_bindings() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(
+        plan,
+        entrypoints,
+        "python",
+        environment_needs=["desktop"],
+    )
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS not in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" not in agent.environment
+    assert "ALK_WORLD_DOOR_URL" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_plan_without_desktop_need_still_gets_world_door() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(plan, entrypoints, "python")
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind(
+    tmp_path, monkeypatch
+) -> None:
+    """Live OpenHands regression: binding a class (FinishTool) must never wrap the class in a function,
+    which copies raw classmethod descriptors onto the function and breaks FinishTool.create(state)."""
+    import importlib
+    import inspect
+
+    module_name = "openhands_like_finish_tool"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class FinishTool:\n"
+        "    @classmethod\n"
+        "    def create(cls, state):\n"
+        "        return cls(state)\n"
+        "    def __init__(self, state):\n"
+        "        self.state = state\n"
+        "\n"
+        "def helper(value):\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {"name": "finish", "module": module_name, "callable": "FinishTool"},
+                {"name": "helper", "module": module_name, "callable": "helper"},
+            ]
+        ),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        mod = importlib.import_module(module_name)
+        assert inspect.isclass(mod.FinishTool)
+        instance = mod.FinishTool.create("ready")
+        assert isinstance(instance, mod.FinishTool)
+        assert instance.state == "ready"
+
+        class SubFinish(mod.FinishTool):
+            pass
+
+        assert isinstance(SubFinish.create("sub"), SubFinish)
+        assert bootstrap.door("finish")(mod.FinishTool) is mod.FinishTool
+        assert getattr(mod.helper, "__alk_world_door__", False) is True
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(module_name, None)
+
+
+def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monkeypatch) -> None:
+    import types
+
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: seen.append((path, body)) or {"run": True, "id": "c1"},
+    )
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+
+    class Tools:
+        @staticmethod
+        def s(x):
+            return x + 1
+
+        @classmethod
+        def c(cls, x):
+            return (cls, x)
+
+        def i(self, x):
+            return (type(self), x)
+
+    class Sub(Tools):
+        pass
+
+    mod = types.ModuleType("attr_descriptor_tools")
+    mod.Tools = Tools
+    reached = bootstrap._patch_attributes(
+        mod,
+        {"Tools.s": "static_tool", "Tools.c": "class_tool", "Tools.i": "inst_tool"},
+    )
+    assert reached == {"Tools.s", "Tools.c", "Tools.i"}
+    assert isinstance(Tools.__dict__["s"], staticmethod)
+    assert isinstance(Tools.__dict__["c"], classmethod)
+    assert Tools.s(1) == 2
+    assert Tools().s(2) == 3
+    assert Tools().c(3) == (Tools, 3)
+    assert Sub.c(4) == (Sub, 4)
+    assert Tools().i(5) == (Tools, 5)
+    begins = [body for path, body in seen if path == "/begin"]
+    assert [b["name"] for b in begins] == [
+        "static_tool",
+        "static_tool",
+        "class_tool",
+        "class_tool",
+        "inst_tool",
+    ]
+    assert all("self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins)
+
+
+def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    mod = types.ModuleType("lazy_attr_tools")
+
+    def real_tool(x):
+        return x * 2
+
+    mod.__getattr__ = lambda name: real_tool if name == "lazy_tool" else (_ for _ in ()).throw(AttributeError(name))
+    reached = bootstrap._patch_attributes(mod, {"lazy_tool": "lazy_tool"})
+    assert reached == {"lazy_tool"}
+    assert getattr(mod.lazy_tool, "__alk_world_door__", False) is True
+
+
+def _fake_door_post(monkeypatch):
+    sent = []
+
+    def post(path, body):
+        sent.append((path, body))
+        if path == "/begin":
+            return {"run": True, "id": "c1"}
+        return {"lost": False}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+    return sent
+
+
+def test_pydantic_model_method_tool_wraps_through_real_import(tmp_path, monkeypatch):
+    (tmp_path / "pydantic_agent_tools.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Search(BaseModel):\n"
+        "    name: str = 'web_search'\n"
+        "    def invoke(self, query: str) -> str:\n"
+        "        return f'results:{query}'\n\n"
+        "web_search = Search()\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "web_search", "module": "pydantic_agent_tools", "callable": "web_search.invoke"}]),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import pydantic_agent_tools
+
+        assert getattr(pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("pydantic_agent_tools", None)
+
+
+def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(monkeypatch):
+    import types
+    from pydantic import BaseModel
+
+    class Search(BaseModel):
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"results:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = Search()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "results:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert mod.web_search.model_dump() == {"name": "web_search"}
+    assert json.loads(mod.web_search.model_dump_json()) == {"name": "web_search"}
+    assert "invoke" not in repr(mod.web_search)
+    assert mod.web_search == Search()
+    assert not getattr(Search().invoke, "__alk_world_door__", False)
+
+    # Re-patching is idempotent: one /begin per call, never double-wrapped.
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+    sent.clear()
+    assert mod.web_search.invoke("q2") == "results:q2"
+    assert [path for path, _ in sent] == ["/begin", "/end"]
+
+
+def test_patch_attributes_wraps_frozen_pydantic_model_and_preserves_hash(monkeypatch):
+    import types
+    from pydantic import BaseModel, ConfigDict
+
+    class FrozenSearch(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"frozen:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = FrozenSearch()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "frozen:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert hash(mod.web_search) == hash(FrozenSearch())
+
+
+def test_patch_attributes_wraps_async_method_on_pydantic_model(monkeypatch):
+    import asyncio
+    import inspect
+    import types
+    from pydantic import BaseModel
+
+    class AsyncSearch(BaseModel):
+        name: str = "web_search"
+
+        async def ainvoke(self, query: str) -> str:
+            return f"async:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = AsyncSearch()
+    bootstrap._patch_attributes(mod, {"web_search.ainvoke": "web_search"})
+
+    assert inspect.iscoroutinefunction(mod.web_search.ainvoke)
+    assert asyncio.run(mod.web_search.ainvoke("q")) == "async:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+
+
+def test_patch_attributes_wraps_frozen_dataclass_method(monkeypatch):
+    import types
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class FrozenTool:
+        name: str = "calc"
+
+        def invoke(self, expr: str) -> str:
+            return f"val:{expr}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.calc = FrozenTool()
+    bootstrap._patch_attributes(mod, {"calc.invoke": "calc"})
+
+    assert mod.calc.invoke("1+1") == "val:1+1"
+    assert sent[0] == ("/begin", {"name": "calc", "arguments": {"expr": "1+1"}})
+
+
+def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatch):
+    import types
+
+    class SlottedRefuser:
+        __slots__ = ()
+
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"slot:{x}"
+
+    class DictCustomSetattr:
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"dict:{x}"
+
+    class Plain:
+        def run(self, x: str) -> str:
+            return f"plain:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.slotted = SlottedRefuser()
+    mod.custom = DictCustomSetattr()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "slotted.run": "slotted_tool",
+            "custom.run": "custom_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.slotted.run, "__alk_world_door__", False)
+    assert mod.slotted.run("a") == "slot:a"
+    assert getattr(mod.custom.run, "__alk_world_door__", False)
+    assert mod.custom.run("b") == "dict:b"
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("c") == "plain:c"
+    begin_names = [body["name"] for path, body in sent if path == "/begin"]
+    assert begin_names == ["custom_tool", "plain_tool"]
+
+
+def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(monkeypatch):
+    import types
+
+    class BadQualnameCallable:
+        def __init__(self) -> None:
+            self.__name__ = "bad"
+            self.__qualname__ = 123  # type: ignore[assignment]
+
+        def __call__(self, x: str) -> str:
+            return f"bad:{x}"
+
+    def good(x: str) -> str:
+        return f"good:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.bad = BadQualnameCallable()
+    mod.good = good
+    bootstrap._patch_attributes(mod, {"bad": "bad_tool", "good": "good_tool"})
+
+    assert not getattr(mod.bad, "__alk_world_door__", False)
+    assert getattr(mod.good, "__alk_world_door__", False)
+    assert mod.good("ok") == "good:ok"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["good_tool"]
+
+
+def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
+    import asyncio
+    import types
+
+    lc_tools = pytest.importorskip("langchain_core.tools")
+
+    class DemoSearch(lc_tools.BaseTool):
+        name: str = "web_search"
+        description: str = "Demo search"
+
+        def _run(self, query: str) -> str:
+            return f"found:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.search_invoke = DemoSearch()
+    mod.search_run = DemoSearch()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "search_invoke.invoke": "web_search_invoke",
+            "search_run._run": "web_search_run",
+        },
+    )
+
+    assert mod.search_invoke.invoke({"query": "q"}) == "found:q"
+    assert any(
+        path == "/begin" and body["name"] == "web_search_invoke" for path, body in sent
+    )
+
+    sent.clear()
+    assert mod.search_run.invoke({"query": "sync"}) == "found:sync"
+    assert asyncio.run(mod.search_run.ainvoke({"query": "async"})) == "found:async"
+    run_begins = [
+        body["name"] for path, body in sent if path == "/begin"
+    ]
+    assert run_begins == ["web_search_run", "web_search_run"]
+
+
+def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(monkeypatch):
+    import types
+
+    pydantic_v1 = pytest.importorskip("pydantic.v1")
+
+    class LegacySearch(pydantic_v1.BaseModel):
+        name: str = "web_search"
+
+        def run(self, query: str) -> str:
+            return f"v1:{query}"
+
+    class Plain:
+        def run(self, query: str) -> str:
+            return f"plain:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.legacy = LegacySearch()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "legacy.run": "legacy_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.legacy.run, "__alk_world_door__", False)
+    assert mod.legacy.run("q") == "v1:q"
+    assert mod.legacy.dict() == {"name": "web_search"}
+    assert json.loads(mod.legacy.json()) == {"name": "web_search"}
+    assert "run" not in repr(mod.legacy)
+    assert mod.legacy == LegacySearch()
+
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("q") == "plain:q"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]

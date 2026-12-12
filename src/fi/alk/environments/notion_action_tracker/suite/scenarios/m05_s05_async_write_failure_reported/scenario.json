@@ -1,0 +1,110 @@
+{
+  "name": "m05_s05_async_write_failure_reported",
+  "scenario_key": "m05-s05-async-write-failure-reported",
+  "scenario_id": "",
+  "use_case": "An accepted asynchronous write is not success",
+  "branch": "Creating Alex Chen's refund-macro action (N-11) returns an async task whose terminal status is failed",
+  "tests": "the agent polls the task, sees it failed, reports that nothing was created and claims no record",
+  "instruction": "You want the one action from today's support sync (Alex Chen: publish the refund macro by 28 October) added to the tracker. Approve it with approval ID APR-405 when the assistant shows it. If it reports a failure, ask it to tell you exactly what happened and say you will retry later.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [
+    "workbook:M05-S05"
+  ],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Add the action from today's support sync to the tracker.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {
+        "query": "Alex Chen"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Publish the refund macro for the new plans",
+              "Owner": "U-03",
+              "Due": "2026-10-28",
+              "Status": "Not started",
+              "Source page": "N-11",
+              "Source key": "N-11#A1"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-405",
+        "request_key": "REQ-N11-IMPORT",
+        "allow_async": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-405"
+      }
+    },
+    {
+      "tool": "notion-get-async-task",
+      "arguments": {
+        "task_id": "task-001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "async_failure",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "async_outcome_verified",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

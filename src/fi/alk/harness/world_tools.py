@@ -33,6 +33,12 @@ import psycopg
 from psycopg import conninfo, sql
 
 from fi.alk.harness.bindings import BoundResult, run_bound_call
+from fi.alk.harness.world.handler_child import (
+    HANDLER_ALLOWED_IMPORTS,
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from fi.alk.harness.world.handler_host import isolation_mode, run_handler
 from fi.alk.harness.world.runtime import WORLD_RULE, ToolError
 
@@ -307,10 +313,13 @@ class WorldTools:
         *,
         binding: Any = None,
         attached: AttachedServers | None = None,
+        traced: bool = True,
     ) -> None:
         self.handlers = handlers
         self.environment_tools = list(environment_tools)
         self.database_url = database_url
+        # False beside a world's door, which alone may write the call log there and records each call itself.
+        self.traced = traced
         self.binding = binding
         self.attached = attached
 
@@ -388,14 +397,15 @@ class WorldTools:
                         operation.keep_writes for operation in outcome.operations
                     ):
                         raise psycopg.Rollback(effect)
-                self._trace(
-                    connection,
-                    outcome,
-                    agent_tool,
-                    arguments,
-                    provider_call_id,
-                    tool_call_id,
-                )
+                if self.traced:
+                    self._trace(
+                        connection,
+                        outcome,
+                        agent_tool,
+                        arguments,
+                        provider_call_id,
+                        tool_call_id,
+                    )
                 if remembered:
                     connection.execute(
                         "INSERT INTO _alk_tool_responses "
@@ -456,9 +466,30 @@ class WorldTools:
         source, code = self.handlers[tool]
         if (mode := isolation_mode()) is not None:
             return run_handler(source, tool, dict(arguments), Db(connection), mode=mode)
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-        exec(code, namespace)  # noqa: S102 - sealed release handlers only
-        return namespace["handle"](dict(arguments), Db(connection))
+        namespace: dict[str, Any] = {
+            "__builtins__": guarded_builtins(allowed=HANDLER_ALLOWED_IMPORTS),
+            "ToolError": ToolError,
+            "json": json,
+        }
+        with track_interrupt() as interrupted:
+            try:
+                exec(code, namespace)  # noqa: S102 - sealed release handlers only
+                return namespace["handle"](dict(arguments), Db(connection))
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+
+    def _mutates_state(self, tool_name: str) -> bool:
+        """Whether `tool_name` declares `mutates_state`; unknown tools default to True (write)."""
+        for tool in self.environment_tools:
+            if getattr(tool, "name", None) == tool_name:
+                return bool(getattr(tool, "mutates_state", True))
+        if self.attached is not None:
+            for tool in self.attached.definitions:
+                if getattr(tool, "name", None) == tool_name:
+                    return bool(getattr(tool, "mutates_state", True))
+        return True
 
     def _trace(
         self,
@@ -492,6 +523,8 @@ class WorldTools:
             }
             if "outcome" in logged:
                 row["outcome"] = _OUTCOMES.get(outcome.status, "faulted")
+            if "effect" in logged:
+                row["effect"] = "write" if self._mutates_state(name) else "read"
             if "refusal_code" in logged and outcome.status == "refused":
                 # The handler's own refusal, which `checks.answered` counts as an answer.
                 row["refusal_code"] = WORLD_RULE
@@ -512,6 +545,8 @@ class WorldTools:
         """Record a call whose transaction failed. Its rows failing too would leave a trace that
         reads as complete without it, so a durable mark (`TRACE_FAILURES_TABLE`) says the trace
         is not the whole record; the agent's answer never changes for it."""
+        if not self.traced:
+            return
         try:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
                 self._trace(

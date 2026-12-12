@@ -1,0 +1,851 @@
+{
+  "alembic_batch_enum": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": true,
+        "relative_path": "alembic/versions/001_init.py",
+        "sha256": "9c4703d5de8a0632edb8e9f5a7903a9b6e8ab7d7be074f0194f9bd750f78817c"
+      },
+      {
+        "is_postgres_ddl": true,
+        "relative_path": "alembic/versions/002_batch_enum.py",
+        "sha256": "7269ab415a4c60192fe59e365a32db920f9170350d232a3de2076213b42bfb16"
+      }
+    ]
+  },
+  "alembic_simple": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": true,
+        "relative_path": "alembic/versions/001_init.py",
+        "sha256": "9143bceecfc5d83925c487dc98447b835b52d0684b34e245edc4869d646eeb0e"
+      }
+    ]
+  },
+  "alembic_unsupported_typedecorator": {
+    "refusal": "source_schema_alembic_unsupported"
+  },
+  "bun_locked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; binary=shutil.which('bun'); binary or sys.exit('runtime_bun_toolchain_missing: provision pinned Bun in the certified image'); actual=subprocess.check_output([binary,'--version'],text=True).strip(); print('Bun toolchain '+actual,flush=True); actual==sys.argv[1] or sys.exit('runtime_bun_toolchain_version_mismatch: '+actual)",
+            "1.1.38"
+          ],
+          [
+            "bun",
+            "install",
+            "--frozen-lockfile"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "bun",
+          "run",
+          "index.ts"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "generic_postgres_schema_required": {
+    "refusal": "generic_pipeline_source_schema_required"
+  },
+  "generic_postgres_world_ir": {
+    "processes": {
+      "agent": [
+        [
+          "python3.12",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--requirement",
+          "requirements.txt"
+        ],
+        [
+          "sh",
+          "-c",
+          "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+          "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+        ]
+      ]
+    },
+    "seed_files": {
+      "seed/source-schema.sql": "7bf7136f3a1be771cbca384edd9e59384468025d3962031fedf22495d9748513",
+      "seed/world-ir.json": "d69c21f3c8be7173409186db69dbc25dc98b82b744591f7f7b08e91c4c76cbea"
+    },
+    "stores": {
+      "world_db": "sha256:1dde4659f61d1aaa5f74a1e00cff1d6d7b0e8a96823da3d664f12abaccffb75a"
+    }
+  },
+  "hosted_bundle_v2_chat_authoring": {
+    "processes": {
+      "api": [
+        [
+          "python3.12",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--requirement",
+          "requirements.txt"
+        ],
+        [
+          "sh",
+          "-c",
+          "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+          "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+        ]
+      ]
+    },
+    "seed_files": {
+      "seed/world.sql": "8f5fbe600627e046ec107a5c03b44349f96d136e27d4a3519e2f33a1aa0a5740"
+    },
+    "stores": {
+      "world_db": "sha256:fa558895f9c9f59080cb6f669af66afb868c264c2443068011f58a3ced1493bd"
+    }
+  },
+  "langgraph_pg_checkpointer": {
+    "processes": {
+      "agent": [
+        [
+          "python3.12",
+          "-m",
+          "venv",
+          ".venv"
+        ],
+        [
+          ".venv/bin/python",
+          "-m",
+          "pip",
+          "install",
+          "--requirement",
+          "requirements.txt"
+        ],
+        [
+          "sh",
+          "-c",
+          "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+          "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+        ]
+      ]
+    },
+    "seed_files": {
+      "seed/world.sql": "c4efaf3ebc807ec472ef37b55c01827a7d6fbfad372ba3df5a2efab965e477e1"
+    },
+    "stores": {
+      "world_db": "sha256:f91e9dd6ac76158adc71f6d437e4405e0b26a9af8d4d804ffa3e03ed4a535427"
+    }
+  },
+  "npm_locked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "corepack",
+            "npm",
+            "ci",
+            "--ignore-scripts"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "npm_two_locks": {
+    "refusal": "runtime_node_lock_required"
+  },
+  "npm_unlocked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "corepack",
+            "npm",
+            "install",
+            "--ignore-scripts",
+            "--no-audit",
+            "--no-fund",
+            "--no-package-lock"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "npm_workspace_ts": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "corepack",
+            "npm",
+            "ci",
+            "--ignore-scripts"
+          ],
+          [
+            "sh",
+            "-c",
+            "cd \"./$1\" && shift && exec \"$@\"",
+            "alk-source-process",
+            "packages/shared",
+            "sh",
+            "-c",
+            "r=\"$1\"; b=\"$2\"; shift 2; if [ -x \"./node_modules/.bin/$b\" ]; then exec \"./node_modules/.bin/$b\" \"$@\"; fi; exec \"$r/node_modules/.bin/$b\" \"$@\"",
+            "alk-node-bin",
+            "../..",
+            "tsc"
+          ],
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import pathlib, sys\nroot = pathlib.Path.cwd().resolve()\ndef ok(rel):\n    p = pathlib.Path(rel)\n    cands = (\n        [p]\n        if p.suffix\n        else [\n            p,\n            pathlib.Path(rel + '.js'),\n            pathlib.Path(rel + '.mjs'),\n            pathlib.Path(rel + '.cjs'),\n            p / 'index.js',\n        ]\n    )\n    return any(c.is_file() and c.resolve().is_relative_to(root) for c in cands)\nmissing = [p for p in sys.argv[1:] if not ok(p)]\nif missing:\n    sys.exit('workspace dist missing after compile: ' + ', '.join(missing))\n",
+            "packages/shared/dist/index.js"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "sh",
+          "-c",
+          "cd \"./$1\" && shift && exec \"$@\"",
+          "alk-source-process",
+          "packages/agent",
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "pnpm_locked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "corepack",
+            "pnpm",
+            "install",
+            "--frozen-lockfile",
+            "--ignore-scripts",
+            "--ignore-pnpmfile"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "poetry_project_table": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ \"$@\" 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'the resolution failed for other Python versions' -e 'includes Python versions that are not supported by your dependencies'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  echo \"uv sync: universal Python resolution failed; retrying for the selected interpreter only\" >&2\n  uv venv --allow-existing --python python3.12 .venv\n  exec uv pip install --no-cache --python .venv/bin/python -r pyproject.toml\nfi\nexit \"$status\"",
+            "sh",
+            "uv",
+            "sync",
+            "--no-cache",
+            "--python",
+            "python3.12",
+            "--no-dev"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "pyproject_no_lock": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ \"$@\" 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'the resolution failed for other Python versions' -e 'includes Python versions that are not supported by your dependencies'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  echo \"uv sync: universal Python resolution failed; retrying for the selected interpreter only\" >&2\n  uv venv --allow-existing --python python3.12 .venv\n  exec uv pip install --no-cache --python .venv/bin/python -r pyproject.toml\nfi\nexit \"$status\"",
+            "sh",
+            "uv",
+            "sync",
+            "--no-cache",
+            "--python",
+            "python3.12",
+            "--no-dev"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "python_version_file": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "uv",
+            "venv",
+            "--python",
+            "==3.11.*",
+            ".venv"
+          ],
+          [
+            "uv",
+            "pip",
+            "install",
+            "--python",
+            ".venv/bin/python",
+            "--requirement",
+            "requirements.txt"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "readme_sql": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": false,
+        "relative_path": "README.md#sql-1",
+        "sha256": "3043ac8b9b3674d576928d7802f18bbe718df0a9df73e6d6b24492a5cf430af0"
+      }
+    ]
+  },
+  "requirements_only": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3.12",
+            "-m",
+            "venv",
+            ".venv"
+          ],
+          [
+            ".venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "--requirement",
+            "requirements.txt"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "requirements_relative_include": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "cd \"./$1\" && shift && exec \"$@\"",
+            "alk-source-process",
+            "app",
+            "python3.12",
+            "-m",
+            "venv",
+            ".venv"
+          ],
+          [
+            "sh",
+            "-c",
+            "cd \"./$1\" && shift && exec \"$@\"",
+            "alk-source-process",
+            "app",
+            ".venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "--requirement",
+            "requirements.txt"
+          ],
+          [
+            "ln",
+            "-s",
+            "app/.venv",
+            ".venv"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "sh",
+          "-c",
+          "cd \"./$1\" && shift && exec \"$@\"",
+          "alk-source-process",
+          "app",
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "returns_multi_agent": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3.12",
+            "-m",
+            "venv",
+            ".venv"
+          ],
+          [
+            ".venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "--requirement",
+            "requirements.txt"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "sh",
+          "-c",
+          "python ledger.py --port $FI_TOOLS_PORT"
+        ],
+        "name": "tools-api",
+        "user": "svc-tools"
+      },
+      {
+        "build_commands": [
+          [
+            "python3.12",
+            "-m",
+            "venv",
+            ".venv"
+          ],
+          [
+            ".venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "--requirement",
+            "requirements.txt"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      },
+      {
+        "build_commands": [],
+        "build_environment": [],
+        "command": [
+          "/opt/alk-venv/bin/python",
+          "proxy.py"
+        ],
+        "name": "tool-proxy",
+        "user": "svc-door"
+      }
+    ]
+  },
+  "schema_compose_initdb": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": false,
+        "relative_path": "initdb/01-schema.sql",
+        "sha256": "93719332d12bf1e62836134204d58512a84845c139d8a98da7c59bdd0012c1a4"
+      }
+    ]
+  },
+  "schema_db_sql": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": false,
+        "relative_path": "db/schema.sql",
+        "sha256": "aed3eb7a52f4b9cd12999d1acbd64146941b6946cc0fa91e1bc384e16aa31cb1"
+      }
+    ]
+  },
+  "setup_py_only": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3.12",
+            "-m",
+            "venv",
+            ".venv"
+          ],
+          [
+            ".venv/bin/python",
+            "-m",
+            "pip",
+            "install",
+            "-e",
+            "."
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "sqlite_only_alembic_raw": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": false,
+        "relative_path": "README.md#sql-1",
+        "sha256": "19e0ab27282637636d0db21c1fe016fa04b1f256b759bce18cb7b3063241d476"
+      }
+    ]
+  },
+  "tsx_launcher": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "corepack",
+            "npm",
+            "ci",
+            "--ignore-scripts"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "./node_modules/.bin/tsx",
+          "server.ts"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "uv_extras": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --extra voice --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --extra voice\nfi\nexit \"$status\""
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "uv_locked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev\nfi\nexit \"$status\""
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "uv_workspace_member": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "sh",
+            "-c",
+            "set -u\nlog=\"$(mktemp)\"\nrc=\"$(mktemp)\"\ntrap 'rm -f \"$log\" \"$rc\"' EXIT\nset +e\n{ uv sync --no-cache --python python3.12 --no-dev --package member-agent --locked 2>&1; echo $? >\"$rc\"; } | tee \"$log\" >&2\nstatus=\"$(cat \"$rc\")\"\nstatus=\"${status:-1}\"\nset -e\nif [ \"$status\" -eq 0 ]; then exit 0; fi\nif tr \"\\n\" \" \" < \"$log\" | tr -s \" \" | grep -Fq -e 'needs to be updated'; then\n  rm -f \"$log\" \"$rc\"\n  trap - EXIT\n  exec uv sync --no-cache --python python3.12 --no-dev --package member-agent\nfi\nexit \"$status\""
+          ],
+          [
+            "ln",
+            "-s",
+            "../../.venv",
+            "packages/agent/.venv"
+          ],
+          [
+            "sh",
+            "-c",
+            "if [ -x .venv/bin/python ]; then p=.venv/bin/python; else p=python3; fi; \"$p\" -c \"$0\" || echo \"warning: framework instrumentors not installed\" >&2",
+            "import importlib.metadata as m, re, shutil, subprocess, sys, tempfile, time\nn = lambda s: re.sub(r'[-_.]+', '-', s).lower()\nhave = {n(d.metadata['Name']): d.version for d in m.distributions() if d.metadata['Name']}\nwant = [t if '==' in t else t + '==' + have[f] for f, t in (('openai-agents', 'traceai-openai-agents==0.1.7'), ('langchain-core', 'traceai-langchain==0.2.1'), ('crewai', 'traceai-crewai==0.1.11'), ('google-adk', 'traceai-google-adk==0.1.7'), ('autogen-agentchat', 'traceai-autogen==0.2.1'), ('smolagents', 'traceai-smolagents==0.1.6'), ('claude-agent-sdk', 'traceai-claude-agent-sdk==0.1.1'), ('llama-index-core', 'traceai-llamaindex==0.1.10'), ('pydantic-ai-slim', 'traceai-pydantic-ai==0.1.0'), ('strands-agents', 'traceai-strands==0.1.1'), ('openai', 'traceai-openai==0.1.15'), ('anthropic', 'traceai-anthropic==0.1.14'), ('opentelemetry-api', 'opentelemetry-sdk')) if f in have and t.split('==')[0] not in have]\nf = tempfile.NamedTemporaryFile(mode='w', suffix='.txt')\nf.write(''.join(k + '==' + v + '\\n' for k, v in have.items())); f.flush()\ndeadline = time.monotonic() + 300\npip = ['uv', 'pip', 'install', '--python', sys.executable] if shutil.which('uv') else [sys.executable, '-m', 'pip', 'install']\nfor t in want:\n    try:\n        failed = subprocess.run([*pip, '--constraint', f.name, t], timeout=max(1, deadline - time.monotonic())).returncode\n    except (OSError, subprocess.TimeoutExpired) as e:\n        failed = type(e).__name__\n    if failed: print('warning: framework instrumentor not installed, its calls go unobserved: ' + t, file=sys.stderr)\n"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "sh",
+          "-c",
+          "cd \"./$1\" && shift && exec \"$@\"",
+          "alk-source-process",
+          "packages/agent",
+          "python",
+          "agent.py"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "voice_analytics_agent": {
+    "refusal": "engine_unsupported"
+  },
+  "voice_ledger_agent": {
+    "artifacts": [
+      {
+        "is_postgres_ddl": false,
+        "relative_path": "init.sql",
+        "sha256": "486a6ec8405614d80f2cf68152c20d499ee938ad978c6f673ec8c425f7590a6d"
+      }
+    ]
+  },
+  "yarn1_locked": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "YARN_IGNORE_PATH=1",
+            "corepack",
+            "yarn",
+            "install",
+            "--frozen-lockfile",
+            "--ignore-scripts",
+            "--non-interactive"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  },
+  "yarn_berry_pinned": {
+    "processes": [
+      {
+        "build_commands": [
+          [
+            "python3",
+            "-I",
+            "-c",
+            "import shutil,subprocess,sys; node=shutil.which('node'); corepack=shutil.which('corepack'); node and corepack or sys.exit('runtime_unsupported: runtime_node_toolchain_missing: provision Node and Corepack in the certified image'); print('Node toolchain '+subprocess.check_output([node,'--version'],text=True).strip(),flush=True)"
+          ],
+          [
+            "env",
+            "COREPACK_ENV_FILE=0",
+            "COREPACK_ENABLE_AUTO_PIN=0",
+            "COREPACK_DEFAULT_TO_LATEST=0",
+            "YARN_IGNORE_PATH=1",
+            "YARN_ENABLE_SCRIPTS=0",
+            "YARN_ENABLE_CONSTRAINTS_CHECKS=0",
+            "YARN_NODE_LINKER=node-modules",
+            "corepack",
+            "yarn",
+            "install",
+            "--immutable",
+            "--mode=skip-build"
+          ]
+        ],
+        "build_environment": [],
+        "command": [
+          "node",
+          "index.js"
+        ],
+        "name": "agent",
+        "user": "svc-agent"
+      }
+    ]
+  }
+}

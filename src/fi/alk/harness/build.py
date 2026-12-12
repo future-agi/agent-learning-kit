@@ -28,7 +28,7 @@ from .config import (
 from .contract import AgentContract, runtime_owns_tools
 from .session import Stage
 from .world.snapshot import saved as world_saved
-from .world.tools import WORLD_SERVER, world_tools
+from .world.tools import WORLD_SERVER, _requires_simulated_site, world_tools
 
 SKILL = "build-environment"
 
@@ -73,7 +73,9 @@ def blockers(
     if external_runtime:
         return []
     if native_runtime:
-        return [] if source_root else ["native runtime requires the submitted source path"]
+        return (
+            [] if source_root else ["native runtime requires the submitted source path"]
+        )
 
     problems: list[str] = []
     if contract.tools and not source_root:
@@ -84,16 +86,30 @@ def blockers(
     # The provisioning stage still has to prove that the submitted worker can be packaged.
     runtime_owned = runtime_owns_tools(contract)
     entries = {entry.tool: entry for entry in contract.tool_entrypoints}
+    source_path = Path(source_root) if source_root else None
+    adk_tools = None
     for tool in contract.tools:
         entry = entries.get(tool.name)
         if entry is None or entry.mode in ("", "generate", "unreachable"):
             if runtime_owned:
                 continue
-            if entry is not None and source_root:
-                from .tool_certification import framework_coordination
+            if source_path is not None:
+                from .tool_certification import (
+                    adk_agent_tool_lookup,
+                    framework_coordination,
+                    traced_framework_tool,
+                )
 
-                if framework_coordination(tool, entry, contract, Path(source_root)):
-                    # The framework injects it to coordinate the workers; its calls are observed in the run.
+                if adk_tools is None:
+                    adk_tools = adk_agent_tool_lookup(source_path)
+                if framework_coordination(
+                    tool, entry, contract, source_path, adk_tools=adk_tools
+                ):
+                    # The framework provides it (injected middleware or ADK AgentTool);
+                    # its calls are observed in the run.
+                    continue
+                if entry is not None and traced_framework_tool(entry, source_path):
+                    # The agent runs it; bundle_author_v2's source bindings trace its calls.
                     continue
             problems.append(
                 f"{tool.name}: no runnable shipped entrypoint was identified; expose the real "
@@ -175,6 +191,57 @@ def environment_turns_for(
     if limit < 1:
         limit = DEFAULT_HOSTED_ENVIRONMENT_MAX_TURNS
     return min(budget, limit)
+
+
+def _is_hybrid_overlay_world(contract: AgentContract, destination: Path) -> bool:
+    """Whether ``destination`` / ``contract`` represents a URL-to-Gym Hybrid overlay build."""
+    import json
+
+    has_replay_manifest = (destination / "replay" / "manifest.json").is_file()
+    has_blueprint = any(
+        candidate.is_file()
+        for candidate in (
+            destination / "blueprint" / "blueprint.json",
+            destination.parent / "blueprint" / "blueprint.json",
+            destination.parent / "generic-harness" / "blueprint" / "blueprint.json",
+        )
+    )
+    url_gym = (
+        contract.base_environment.get("url_gym")
+        if isinstance(contract.base_environment, dict)
+        else None
+    )
+    track = (
+        str(url_gym.get("track") or "").strip().lower()
+        if isinstance(url_gym, dict)
+        else ""
+    )
+    if track == "hybrid":
+        return True
+    if track == "replay":
+        return False
+    if has_replay_manifest:
+        return True
+    if has_blueprint:
+        site_manifest_path = destination / "site.json"
+        if site_manifest_path.is_file():
+            try:
+                raw_site = json.loads(site_manifest_path.read_text(encoding="utf-8"))
+                if (
+                    isinstance(raw_site, dict)
+                    and str(raw_site.get("kind") or "").strip().lower() == "replay"
+                ):
+                    return True
+            except (OSError, ValueError):
+                pass
+        surface = getattr(contract, "surface", None)
+        if surface is not None and any(
+            str(getattr(site, "mode", "") or "").strip().lower() in ("replay", "hybrid")
+            or "hybrid" in str(getattr(site, "purpose", "") or "").lower()
+            for site in (getattr(surface, "sites", None) or ())
+        ):
+            return True
+    return False
 
 
 def open_stage(
@@ -315,6 +382,58 @@ def open_stage(
             "does not prove these checks: private runtime readiness and real scenario chats "
             "must verify actual tool execution and outcomes before acceptance."
         )
+    has_simulated_site = _requires_simulated_site(contract) or bool(
+        contract.environment_needs
+        and getattr(contract, "surface", None) is not None
+        and any(
+            getattr(site, "mode", "simulated") == "simulated"
+            for site in contract.surface.sites
+        )
+    )
+    if has_simulated_site:
+        environment_note += (
+            "\n\nThis browser agent targets a simulated site declared in contract.surface.sites. "
+            "Create realistic domain database tables with create_schema and seed varied baseline "
+            "records with seed, author one backend /api/<name> handler per site key_flow via "
+            "write_site_handler (when contract.tools is empty or the site needs UI actions), "
+            "then call scaffold_site. Next, use write_site_file to make the simulated site look "
+            "and behave like a real, domain-authentic interactive web app (clear navigation, "
+            "realistic copy and seeded data, interactive forms/buttons/filters/sub-pages matching "
+            "key_flows, CSP-safe external styles.css and app.js with zero inline scripts/styles or "
+            "empty placeholders). Remember: site_server ONLY accepts POST /api/<tool> with JSON "
+            'body and returns {"ok": true, "result": <handler_dict>} (always unwrap data.result, '
+            "never use GET /api/<tool>). Call save_site before save_world."
+        )
+    if _is_hybrid_overlay_world(contract, destination):
+        environment_note += (
+            "\n\n## URL-to-Gym Hybrid Overlay World\n\n"
+            "This environment serves the captured site from `replay/` with a Postgres-backed "
+            "write overlay for mutating routes and read-after-write GET routes. Follow these steps:\n"
+            "1. Use `inspect_blueprint` (`summary`, `endpoints`, `mutations`, `exchanges`, `flows`) "
+            "to inspect captured mutation endpoints, `overlay_reads`, and exact captured JSON "
+            "response shapes without guessing.\n"
+            "2. Call `create_schema` ONLY for entities touched by the overlay (e.g. cart, order, "
+            "booking) and `seed` scrubbed catalog rows extracted from captured JSON so SKUs, IDs, "
+            "and prices match the replayed UI.\n"
+            "3. Call `write_site_handler` for every mutation endpoint AND every `overlay_reads` "
+            "GET endpoint (so read-after-write reflects Postgres state instead of stale replay), "
+            'returning the exact captured JSON response key shape (`response="tool_result"`).\n'
+            "4. Call `save_route_aliases` to bind each overlay route to its handler in "
+            "`replay/manifest.json` `write_overlay` (excluding CSRF/session headers from `args`), "
+            "then call `save_site` and `save_world`.\n"
+            "5. Hybrid scenarios must use `browser_*` actions only — never direct site tool calls."
+        )
+    if contract.environment_needs:
+        from .scenario_tools import _contract_has_cua_surface, _service_tools
+
+        if _contract_has_cua_surface(contract) and not _service_tools(contract):
+            environment_note += (
+                "\n\nThis browser/desktop agent executes its surface tools in-process; its "
+                "browser/desktop actions are NOT recorded in `calls`. Never write sub-goal "
+                "`check(world, calls, ...)` code that reads `calls` — verify simulated-site "
+                "database state via `world.state()` or author `judged` sub-goals (per-scenario "
+                "URL/DOM/DB/file verifiers are attached via `surface_task` in the scenario stage)."
+            )
     server, _world = world_tools(
         contract,
         destination,
@@ -323,6 +442,7 @@ def open_stage(
         external_runtime=external_runtime,
         catalogue=catalogue,
         native_runtime=native_runtime,
+        include_site_tools=bool(contract.environment_needs),
     )
     spec = SessionSpec(
         system_prompt=(
@@ -357,9 +477,11 @@ def opening(
     native_runtime: bool = False,
 ) -> str:
     if native_runtime:
-        return (f"Declare native runtime tests for {contract.agent!r}. Do not seed or replay "
-                "a local world. Add deterministic native response checks and a simulator prompt, "
-                "then check_world and save_world. Live fixture and chat validation is mandatory.")
+        return (
+            f"Declare native runtime tests for {contract.agent!r}. Do not seed or replay "
+            "a local world. Add deterministic native response checks and a simulator prompt, "
+            "then check_world and save_world. Live fixture and chat validation is mandatory."
+        )
     if provisioning():
         return (
             f"Provision the environment for {contract.agent!r}.\n\n"
@@ -433,8 +555,12 @@ async def build(
     destination = out or artifact_dir(contract.agent)
     from .provision import provision_if_present
 
-    provisioned = None if native_runtime else await asyncio.to_thread(
-        provision_if_present, source_root, destination, contract
+    provisioned = (
+        None
+        if native_runtime
+        else await asyncio.to_thread(
+            provision_if_present, source_root, destination, contract
+        )
     )
     stage, destination = open_stage(
         contract,
@@ -446,7 +572,12 @@ async def build(
     )
     async with stage:
         await stage.say(
-            opening(contract, provisioned=provisioned is not None, native_runtime=native_runtime), on_event=on_event
+            opening(
+                contract,
+                provisioned=provisioned is not None,
+                native_runtime=native_runtime,
+            ),
+            on_event=on_event,
         )
         for follow_up in follow_ups or []:
             await stage.say(follow_up, on_event=on_event)

@@ -1,0 +1,3 @@
+def setup(world):
+    world.change('session_caller', 'default', {'policyholder_id': 'PH-60014', 'verified': 0, 'failed_attempts': 0}, by='id')
+    world.put('claims', {'claim_id': 'CL-1993', 'policyholder_id': 'PH-60014', 'policy_number': 'MOT-7014', 'policy_version_id': 'MOT-7014-V2', 'line': 'motor', 'loss_date': '2026-11-18', 'loss_type': 'collision', 'description': 'Hit by another car at the roundabout.', 'location': 'Lake Road roundabout, Northgate', 'fields': '{"injuries": false, "other_party_involved": true}', 'missing_fields': '[]', 'status': 'withdrawn', 'assigned_team': None, 'request_key': None, 'version': 2, 'created_at': '2026-11-18T16:00:00Z'})

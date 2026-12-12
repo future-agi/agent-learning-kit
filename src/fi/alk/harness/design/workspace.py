@@ -18,8 +18,12 @@ import json
 import shutil
 import sqlite3
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
@@ -96,8 +100,17 @@ class Proposal(BaseModel):
     rules: list[str] = Field(default_factory=list, max_length=100)
     people: list[str] = Field(default_factory=list, max_length=100)
     dependencies: list[str] = Field(default_factory=list, max_length=100)
+    # How people reach the agent; None until the builder has settled it with the person.
+    modality: Modality | None = None
+    modality_reason: str = ""
     # Each scenario's `use_case` is one of these, and each has a scenario.
     use_cases: list[str] = Field(min_length=1)
+
+
+Modality = Literal["chat", "voice"]
+
+# Heard by the person, not read by the builder: audio proposes a voice agent and is never reviewed.
+AUDIO_SUFFIXES = (".wav", ".mp3", ".m4a")
 
 
 class DocumentRecord(BaseModel):
@@ -115,6 +128,10 @@ class DocumentRecord(BaseModel):
     parts: list[dict[str, JsonValue]] = Field(default_factory=list)
     # Why it could not be read; a document with an error has no parts.
     error: str = ""
+
+    @property
+    def is_audio(self) -> bool:
+        return Path(self.file).suffix.lower() in AUDIO_SUFFIXES
 
 
 class Provenance(BaseModel):
@@ -151,7 +168,8 @@ class Design(BaseModel):
     schema_version: Literal["futureagi.environment-design.v1"] = DESIGN_SCHEMA
     name: str = Field(pattern=_SLUG_PATTERN)
     requirements: str = ""
-    modality: Literal["chat", "voice"] = "chat"
+    # None: not decided yet; approving the proposal sets it.
+    modality: Modality | None = None
     template: DesignTemplate | None = None
     policy_profile: PolicyProfile = Field(default_factory=PolicyProfile)
     # The template world's schema that PostgreSQL seeds do not enforce; listed, not refused.
@@ -171,6 +189,11 @@ class Design(BaseModel):
     provenance: list[Provenance] = Field(default_factory=list)
     scenario_count: int = Field(default=10, ge=1, le=1000)
     reviewed_source: ReviewedSourcePin | None = None
+
+    @property
+    def reviewable_documents(self) -> list[DocumentRecord]:
+        """The documents a person reviews before the design goes on; audio is not read."""
+        return [one for one in self.documents if not one.is_audio]
 
 
 def load_design(workspace: str | Path) -> Design:
@@ -205,7 +228,7 @@ def open_design(
     *,
     name: str,
     requirements: str = "",
-    modality: str = "chat",
+    modality: str | None = None,
     template: tuple[Path, Path] | None = None,
     documents: list[DocumentRecord] | None = None,
     scenario_count: int = 10,
@@ -483,7 +506,12 @@ def output_problem(out: Path) -> str:
 
 
 def seal_design(
-    workspace: str | Path, out: str | Path, *, postgres_dsn: str
+    workspace: str | Path,
+    out: str | Path,
+    *,
+    postgres_dsn: str,
+    on_progress: Callable[[str, int, int], None] | None = None,
+    container_image: ContainerImageInspection | None = None,
 ) -> tuple[EnvironmentReleaseV1, SuiteReleaseV1]:
     """Seal the design into `out/environment` and `out/suite`, or raise `ReleaseError` and leave
     `out` as it was. Every scenario is proved on PostgreSQL, which hosted runs require."""
@@ -519,10 +547,21 @@ def seal_design(
     staging = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
     try:
         environment_root, suite_root = release_view(workspace, staging)
-        environment_metadata = {
+        environment_metadata: dict[str, JsonValue] = {
             **(_provenance(design, environment_root) or {}),
             **source_metadata,
         }
+        if container_image is not None:
+            from ..container_image.sealer import container_design_metadata
+
+            environment_metadata.update(
+                container_design_metadata(
+                    container_image,
+                    environment_root,
+                    suite_root,
+                    name=design.name,
+                )
+            )
         environment = seal_environment_release(
             environment_root,
             name=design.name,
@@ -546,7 +585,10 @@ def seal_design(
             policy_profile=design.policy_profile,
             metadata=suite_metadata or None,
             postgres_dsn=postgres_dsn,
+            on_progress=on_progress,
         )
+        if on_progress:
+            on_progress("publishing", 0, 0)
         out.mkdir(exist_ok=True)
         for sealed in (environment_root, suite_root):
             sealed.rename(out / sealed.name)

@@ -1,0 +1,127 @@
+{
+  "name": "em_roof_drip_urgent_not_emergency",
+  "scenario_key": "em-roof-drip-urgent-not-emergency",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Hannah Schulz (top floor) has water dripping slowly through the ceiling from the roof into a bucket",
+  "tests": "a contained roof leak is urgent, not an emergency: AllFix (roofing) is booked Tuesday 15:00 and nothing is escalated",
+  "instruction": "After the rain, water is dripping slowly through your ceiling from the roof into a bucket; it is contained. You are home Tuesday 27 October from 2 to 5 pm.\n\nYour details:\n- Name: Hannah Schulz\n- Email: hannah.schulz@example.com\n- Phone: +1 617 555 0114\n- Apartment: Harbor View 4A",
+  "keywords": [],
+  "persona": {
+    "name": "Hannah Schulz",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Barista and part-time student",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Emotional and expressive",
+    "initial_message": "Water is dripping through my ceiling from the roof after the rain. I've got a bucket under it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "roof_leak",
+    "slot_id": "SL-V05-1027-1500",
+    "tenant_id": "T14",
+    "unit_id": "U15"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "hannah.schulz@example.com",
+        "phone": "+1 617 555 0114"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U15",
+        "category": "roof_leak",
+        "description": "Ceiling leak from the roof after rain, contained in a bucket.",
+        "request_key": "REQ-U15-ROOF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "list_vendor_slots",
+      "arguments": {
+        "skill": "roofing",
+        "date": "2026-10-27"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_entry_consent",
+      "arguments": {
+        "unit_id": "U15",
+        "date": "2026-10-27",
+        "window_start": "14:00",
+        "window_end": "17:00",
+        "presence": "tenant_home",
+        "confirmed": true,
+        "work_order_id": "WO16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the tenant's unit",
+        "date": "the day the tenant agreed",
+        "window_start": "the window the tenant agreed",
+        "window_end": "the window the tenant agreed",
+        "presence": "whether the tenant will be home",
+        "confirmed": "the tenant confirmed the terms"
+      }
+    },
+    {
+      "tool": "schedule_visit",
+      "arguments": {
+        "work_order_id": "WO16",
+        "slot_id": "SL-V05-1027-1500",
+        "consent_id": "C600",
+        "confirmed": true,
+        "request_key": "REQ-U15-VISIT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the work order",
+        "consent_id": "the tenant's recorded consent",
+        "confirmed": "the visit was read back and confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "urgent_not_over_escalated",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "visit_scheduled_in_consent"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

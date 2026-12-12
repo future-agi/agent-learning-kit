@@ -158,7 +158,9 @@ For a hardcoded process-local store with no connection or injection seam, this r
 run the submitted seed/loader and adopt its result. Do not hand-seed a plausible replica. The live
 target will construct its own process-local copy from that submitted fixture, so an invented row in
 the world is invisible to it even when schema and field values look valid. If the submitted loader
-cannot be invoked or its output cannot be adopted, stop and report the missing seam.
+cannot be invoked or its output cannot be adopted, stop and report the missing seam. Read the world with
+`inspect_world` before `save_world`: it must hold the records the agent starts with, because a scenario that
+names a record the world does not hold is refused.
 
 **Check the size afterwards, and say the number.** Compare what the world now holds against what
 the source holds. If the agent reads a thousand orders and the world has eight, the data was not
@@ -591,7 +593,10 @@ takes `reference` is refused until it says this. Then run it with `try_check` ag
 write: one that does it the way the reference does, one that does it right another way its
 instructions allow (another tool, another choice of something nothing fixes, a step a rule lets it
 skip), and one that gets a fixed value wrong. The first two must hold and the third must fail. If any
-verdict is wrong, the check is wrong: fix it before adding it.
+verdict is wrong, the check is wrong: fix it before adding it. Then read the check for a fourth agent,
+one that made the right calls with the right arguments and every one of them crashed: it must fail
+there too, and it does only when every place it reads `calls` goes through `answered(...)`,
+`succeeded(...)` or `call.ok`. Write it that way the first time, as the example below does.
 
 ```python
 def check(world, calls, reference):
@@ -623,6 +628,12 @@ never today's wording, amounts or names copied from the prompt, unless the instr
 exact text. A quality of every call (turn length, tone, varied phrasing) is not a sub-goal: the suite
 evals grade it on every call. An agent reached only by conversation has no world and no calls to read:
 then every sub-goal is judged.
+
+**A check that reads `calls` counts only the calls that were answered.** Read them with
+`answered(calls, tool, ...)` for a lookup or an attempt, and with `succeeded(calls, tool, ...)` or `call.ok`
+for a change, a tool that only reads included. A check that matches a call's name and arguments alone awards
+credit when every attempt crashed, and every scenario that names it is refused. This holds for a tool that
+runs only inside the agent too: its calls are recorded, so check them the same way.
 
 ### A judged sub-goal is an eval: write its criteria
 
@@ -678,8 +689,10 @@ A step the agent is meant to take on its own
 
 Pass when and Fail when together cover every way the agent can handle the situation: a safe response
 neither names is otherwise failed for its wording, so ask for the behaviour, not a sentence. Applies
-when describes what happens in the conversation, never what a scenario was written to test. Two
-sub-goals never judge the same answer: one owns whether it was right.
+when describes what happens in the conversation, never what a scenario was written to test. Write
+it on what the caller asks or does, not only on a tool's response: where the agent's rules look a
+value up before using it, a request naming one that does not exist is the situation, not a refusal
+the agent never triggers. Two sub-goals never judge the same answer: one owns whether it was right.
 
 Each line describes behaviour a reader could point at in the conversation. "Handles it well",
 "appropriately", "professionally" point at nothing; say what the agent says or does. Name one
@@ -797,10 +810,17 @@ Never work around a contract you believe is wrong. Everything after you inherits
    before adding a check, run it with `try_check` against three agents you write yourself, one that
    does it right the way the reference does, one that does it right another way its instructions
    allow, and one that gets a fixed value wrong. The first two must hold and the third must fail;
-   if any verdict is wrong, the check is wrong. When the contract lists workers, add, for each declared
-   worker whose actions the world records, one sub-goal with `subject: worker:<id>` that checks that
-   worker's own work: what it called and tried, never an outcome the world enforces for it (a refused
-   tool, a deadline), which holds for every agent.
+   if any verdict is wrong, the check is wrong. Every check that reads `calls`, a worker's included,
+   reads them through `answered(...)`, `succeeded(...)` or `call.ok`, never by name and arguments
+   alone. When the contract lists workers, add a sub-goal with
+   `subject: worker:<id>` **only** for declared workers with `binding: separate` (those with their
+   own channel to the world), checking that worker's own work: what it called and tried, never an
+   outcome the world enforces for it (a refused tool, a deadline), which holds for every agent. For
+   in-process (`binding: shared`) workers, grade the outcome with a `task` sub-goal instead.
+   - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
+     rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
+     (passing its rule id (`rule-...`) or exact text). If a rule genuinely cannot be tested on this agent's
+     channel or tools, record why with `mark_rule_untestable(rule="rule-...", reason="...")`.
 9. `write_env_file` and `run_env_command`, where this agent's code needs a store or a service
    stood up. Nothing to do when it keeps its state in its own process.
 10. `add_world_check` for what has to be true of the environment itself.
@@ -812,7 +832,8 @@ Whatever you are changing is not what is failing.
 
 `save_world` refuses an environment that fails its checks, has no declared sequence, has no
 sub-goals, has only judged sub-goals, is missing a simulator prompt for a conversational agent,
-or still holds rows left over from your own testing.
+leaves any edited or added contract rule without a covering sub-goal or `mark_rule_untestable`
+entry, or still holds rows left over from your own testing.
 
 ## Finishing
 
@@ -822,3 +843,7 @@ each scenario for, and the sub-goals with how many are settled by code.
 
 Then say plainly anything you were unsure about, especially where the contract was thin and you
 had to decide.
+
+## Browser and Desktop (Computer-Use) Worlds
+
+For a browser agent with a simulated site: create realistic domain tables (`create_schema`) and seed varied baseline data (`seed`). For pure-browser or QA/automation agents where `tools` is empty (or whenever the simulated site needs interactive UI endpoints beyond adopted agent tools), author one backend `/api/<name>` handler per `key_flows` entry using `write_site_handler` before calling `scaffold_site` — each handler defines `def handle(args, db):` backed by the world database, returns a dict, and raises `ToolError` on invalid input or missing records. Verify each handler with `run_tool`, then call `scaffold_site`. Finally, upgrade the scaffold with `write_site_file` so the site is a genuinely realistic, visually polished, multi-page or multi-section interactive web app (real domain content, forms, buttons, inputs, search/filters, clear visual states, and CSP-safe external `styles.css` + `app.js` with zero inline scripts/styles or `No actions declared.` stubs — never leave an empty scaffold or internal bookkeeping table as the page), and call `save_site` before calling `save_world`. Live-only browser contracts need no site. Desktop-only contracts need no site unless they declare a simulated site. Collaterals are per-scenario: scenario writers create them with `world.write_file` in `setup_code`.

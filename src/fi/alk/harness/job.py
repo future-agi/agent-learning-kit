@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+import ipaddress
 import json
 import logging
 import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Iterable, Protocol
+from typing import Any, Iterable, Literal, Protocol
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -35,7 +37,65 @@ from .secrets import process_secret_environment_names
 
 HARNESS_JOB_SCHEMA_VERSION = "futureagi.harness-job.v1"
 MAX_HOSTED_SCENARIO_COUNT = 5000
+MAX_WEBSITE_EXTRA_ORIGINS = 10
+MIN_WEBSITE_MAX_STATES = 5
+MAX_WEBSITE_MAX_STATES = 50
+MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
 _E164_PHONE = re.compile(r"^\+[1-9]\d{1,14}$")
+_WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
+    "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
+    "steel": frozenset({"ALK_STEEL_API_KEY", "STEEL_API_KEY"}),
+    "anchor": frozenset(
+        {"ALK_ANCHOR_API_KEY", "ANCHOR_API_KEY", "ANCHOR_BROWSER_API_KEY"}
+    ),
+}
+_ALL_PLATFORM_BROWSER_PROVIDER_KEYS: frozenset[str] = frozenset().union(
+    *_PLATFORM_BROWSER_PROVIDER_KEYS.values()
+)
+
+
+def _has_whitespace_or_control(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _check_public_website_host(raw_host: str) -> Literal["ok", "host_invalid", "host_not_public"]:
+    if (
+        not isinstance(raw_host, str)
+        or not raw_host
+        or _has_whitespace_or_control(raw_host)
+        or any(ch in raw_host for ch in ("/", "@", "*", "?"))
+    ):
+        return "host_invalid"
+    host = raw_host.strip("[]").lower().rstrip(".")
+    if not host or len(host) > 253:
+        return "host_invalid"
+    from .egress_proxy import (
+        is_forbidden_host_name,
+        is_forbidden_ip,
+        is_numeric_ipv4_host,
+    )
+
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        if is_forbidden_ip(host):
+            return "host_not_public"
+        return "ok"
+    if ":" in host:
+        return "host_invalid"
+    if is_forbidden_host_name(host, include_non_public_suffixes=True):
+        return "host_not_public"
+    labels = host.split(".")
+    if len(labels) < 2:
+        return "host_not_public"
+    if is_numeric_ipv4_host(host):
+        return "host_invalid"
+    if not all(_WEBSITE_DNS_LABEL.fullmatch(label) is not None for label in labels):
+        return "host_invalid"
+    return "ok"
 
 
 class ExecutionMode(str, Enum):
@@ -50,6 +110,132 @@ class SourceKind(str, Enum):
     IMAGE = "image"
     REMOTE = "remote"
     PROVIDER = "provider"
+    WEBSITE = "website"
+
+
+class WebsiteSource(BaseModel):
+    """Typed website-capture source for URL-to-Gym builds (``source.kind == 'website'``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str
+    mode: Literal["auto", "replay", "hybrid", "clone"] = "auto"
+    auth_secret_alias: str | None = None
+    openapi_spec: str | None = None
+    extra_origins: list[str] = Field(default_factory=list)
+    max_states: int = Field(
+        default=MAX_WEBSITE_MAX_STATES,
+        ge=MIN_WEBSITE_MAX_STATES,
+        le=MAX_WEBSITE_MAX_STATES,
+    )
+    capture_write_policy: Literal["block", "sandbox_tenant"] = "block"
+    authorization_attested: bool = False
+    target_is_test_tenant: bool = False
+
+    @field_validator("max_states", mode="before")
+    @classmethod
+    def _reject_bool_max_states(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("website_max_states_invalid")
+        return value
+
+    @field_validator("url")
+    @classmethod
+    def _validate_url(cls, value: str) -> str:
+        if not value or _has_whitespace_or_control(value):
+            raise ValueError("website_url_invalid")
+        parsed = urlsplit(value)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("website_url_must_be_https")
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or "@" in parsed.netloc
+        ):
+            raise ValueError("website_url_userinfo_forbidden")
+        try:
+            port = parsed.port
+        except ValueError:
+            raise ValueError("website_url_port_invalid") from None
+        if port is not None and not (1 <= port <= 65535):
+            raise ValueError("website_url_port_invalid")
+        if not parsed.hostname:
+            raise ValueError("website_url_host_missing")
+        host_status = _check_public_website_host(parsed.hostname)
+        if host_status == "host_invalid":
+            raise ValueError("website_url_host_invalid")
+        if host_status == "host_not_public":
+            raise ValueError("website_url_host_not_public")
+        return value
+
+    @field_validator("extra_origins")
+    @classmethod
+    def _validate_extra_origins(cls, value: list[str]) -> list[str]:
+        if len(value) > MAX_WEBSITE_EXTRA_ORIGINS:
+            raise ValueError("website_extra_origins_too_many")
+        for item in value:
+            if not item or _has_whitespace_or_control(item):
+                raise ValueError("website_extra_origin_invalid")
+            if "@" in item:
+                raise ValueError("website_extra_origin_userinfo_forbidden")
+            if "://" in item:
+                parsed = urlsplit(item)
+                if parsed.scheme.lower() != "https":
+                    raise ValueError("website_extra_origin_must_be_https")
+                if (
+                    parsed.username is not None
+                    or parsed.password is not None
+                    or "@" in parsed.netloc
+                ):
+                    raise ValueError("website_extra_origin_userinfo_forbidden")
+                if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+                    raise ValueError("website_extra_origin_invalid")
+            else:
+                if any(ch in item for ch in ("/", "?", "#")):
+                    raise ValueError("website_extra_origin_invalid")
+                parsed = urlsplit(f"https://{item}")
+            try:
+                port = parsed.port
+            except ValueError:
+                raise ValueError("website_extra_origin_port_invalid") from None
+            if port is not None and not (1 <= port <= 65535):
+                raise ValueError("website_extra_origin_port_invalid")
+            if not parsed.hostname:
+                raise ValueError("website_extra_origin_host_missing")
+            host_status = _check_public_website_host(parsed.hostname)
+            if host_status == "host_invalid":
+                raise ValueError("website_extra_origin_host_invalid")
+            if host_status == "host_not_public":
+                raise ValueError("website_extra_origin_host_not_public")
+        return value
+
+    @field_validator("openapi_spec")
+    @classmethod
+    def _validate_openapi_spec(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if len(value.encode("utf-8")) > MAX_WEBSITE_OPENAPI_BYTES:
+            raise ValueError("website_openapi_spec_too_large")
+        return value
+
+    @field_validator("auth_secret_alias")
+    @classmethod
+    def _validate_auth_secret_alias(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        if _has_whitespace_or_control(value):
+            raise ValueError("website_auth_secret_alias_invalid")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_website_policy(self) -> "WebsiteSource":
+        if self.authorization_attested is not True:
+            raise ValueError("website_authorization_not_attested")
+        if self.capture_write_policy == "sandbox_tenant" and (
+            not self.auth_secret_alias or self.target_is_test_tenant is not True
+        ):
+            raise ValueError("website_sandbox_tenant_requires_auth_and_attestation")
+        return self
 
 
 class SourceVisibility(str, Enum):
@@ -60,7 +246,9 @@ class SourceVisibility(str, Enum):
 def is_commit_sha(value: str) -> bool:
     """A full commit SHA: 40 hex characters, either case. The one rule for a GitHub source's
     commit, at intake and on the job, so the two can't drift."""
-    return len(value) == 40 and all(char in "0123456789abcdef" for char in value.lower())
+    return len(value) == 40 and all(
+        char in "0123456789abcdef" for char in value.lower()
+    )
 
 
 class RepositorySource(BaseModel):
@@ -75,6 +263,7 @@ class RepositorySource(BaseModel):
     image: str | None = None
     endpoint: str | None = None
     subfolder: str | None = None
+    website: WebsiteSource | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -89,6 +278,8 @@ class RepositorySource(BaseModel):
     def _required_locator(self) -> "RepositorySource":
         if self.subfolder and self.kind is not SourceKind.GITHUB:
             raise ValueError("subfolder_requires_github_source")
+        if self.website is not None and self.kind is not SourceKind.WEBSITE:
+            raise ValueError("website_requires_website_source")
         # A connected provider agent is itself the source of truth. Its ID lives
         # in AgentConnection.config and its definition is fetched with the
         # run-scoped provider credential during authoring, so no repository
@@ -108,6 +299,7 @@ class RepositorySource(BaseModel):
             SourceKind.ARCHIVE: self.archive_artifact_id,
             SourceKind.IMAGE: self.image,
             SourceKind.REMOTE: self.endpoint,
+            SourceKind.WEBSITE: self.website,
         }[self.kind]
         if not required:
             raise ValueError(f"source_locator_missing: {self.kind.value}")
@@ -220,6 +412,7 @@ class ProviderExecutionMode(str, Enum):
 
 
 PROVIDER_MANAGED_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
+CUA_ENDPOINT = "cua_endpoint"
 
 
 def provider_profile_source(agent: AgentConnection) -> str | None:
@@ -230,7 +423,10 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     connect-only job on a provider-managed connector, and ``None`` when there is none.
     """
     connector = agent.connector.strip().lower()
-    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {"phone", "livekit"}:
+    if agent.mode is ProviderExecutionMode.CONNECT_ONLY and connector in {
+        "phone",
+        "livekit",
+    }:
         return connector
     if agent.mode is ProviderExecutionMode.PROVIDER_IMPORT or (
         agent.mode is ProviderExecutionMode.CONNECT_ONLY
@@ -238,6 +434,18 @@ def provider_profile_source(agent: AgentConnection) -> str | None:
     ):
         return "provider"
     return None
+
+
+def provider_owns_tool_execution(job: Any) -> bool:
+    """Return True when a managed provider connector owns tool execution for ``job``."""
+    agent = getattr(job, "agent", None)
+    return str(
+        getattr(agent, "connector", "") or ""
+    ).strip().lower() in PROVIDER_MANAGED_CONNECTORS and getattr(agent, "mode", None) in {
+        ProviderExecutionMode.CONNECT_ONLY,
+        ProviderExecutionMode.ENVIRONMENT_BACKED,
+        ProviderExecutionMode.PROVIDER_IMPORT,
+    }
 
 
 class ArtifactLevel(str, Enum):
@@ -375,6 +583,71 @@ ACTORS_SWITCH_ENV = "ALK_ACTORS_SWITCH"
 HOSTED_JOB_PATH = Path("/work/job.json")
 
 
+class PolicyEndpoint(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    base_url: str = Field(min_length=1)
+    url_mode: Literal["header", "path"] = "header"
+    model: str | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
+
+    @field_validator("base_url")
+    @classmethod
+    def _public_https(cls, value: str) -> str:
+        """The trainer's key travels to this URL, so only https, and never a literal non-public address.
+
+        The real control is Platform's: it refuses an endpoint whose host resolves to a loopback, private or
+        link-local address (the cloud metadata service among them) before the job exists (future-agi
+        `simulate/services/rl_runs.py`, `_policy`). This checks the shape only, so a host name passes here.
+        """
+        target = urlsplit(value)
+        if target.scheme != "https" or not target.hostname:
+            raise ValueError(
+                "policy_endpoint_not_https: the policy endpoint must be an absolute https URL"
+            )
+        try:
+            address = ipaddress.ip_address(target.hostname)
+        except ValueError:
+            return value  # a host name: Platform checked where it resolves
+        if not address.is_global:
+            raise ValueError(
+                "policy_endpoint_not_public: the policy endpoint must not be a loopback, private or link-local address"
+            )
+        return value
+
+
+class RemoteBrowserProxyMetadata(BaseModel):
+    """Wire shape for ``metadata.remote_browser.proxy``."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    mode: Literal["none", "provider_residential", "byo"] = "none"
+    country: str | None = None
+    url_alias: str | None = None
+
+
+class RemoteBrowserMetadata(BaseModel):
+    """Wire shape for ``metadata.remote_browser`` (PNG capture only).
+
+    Shape-checks at the job boundary with ``extra="forbid"``; runtime parsing and
+    validation live in ``browser_environment.remote_browser_config()``.
+    """
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+
+    provider: str
+    credential_alias: str | None = None
+    project_id: str | None = None
+    endpoint: str | None = None
+    session_timeout_s: int = 600
+    stealth: Literal["off", "basic", "advanced"] = "basic"
+    verified: bool = False
+    proxy: RemoteBrowserProxyMetadata | None = None
+    solve_captcha: bool = False
+    record_session: bool = True
+    block_heavy_media: bool = True
+
+
 class HarnessJobMetadata(BaseModel):
     """The entries of `HarnessJob.metadata` the SDK reads by name, typed.
 
@@ -391,18 +664,43 @@ class HarnessJobMetadata(BaseModel):
     # The hosts a controlled run lets the agent reach; absent when the platform does not control its egress.
     egress_allowed_hosts: list[str] | None = None
     actors: ActorsSwitch | None = None
+    # Browser and desktop (computer-use) environment configuration for jobs whose agent needs them.
+    browser_allowed_sites: list[str] | None = None
+    browser_local_world: bool = False
+    desktop_environment: bool | dict[str, Any] | None = None
+    browser_read_only_writes: bool = False
+    browser_host_overrides: dict[str, str] | None = None
+    browser_storage_state: str | None = None
+    browser_viewport: dict[str, int] | None = None
+    browser_first_page: str | None = None
+    surface_works_by: str | None = None
+    browser_egress_policy: (
+        Literal["strict", "top_level_and_subresources", "open_read_only"] | None
+    ) = None
+    browser_allowed_write_patterns: list[str] | None = None
+    remote_browser: RemoteBrowserMetadata | None = None
+    # RL path B: the outside trainer's model endpoint the agent's model calls go to; its key rides `secrets.json`
+    # under the `policy_endpoint` purpose. Absent on every other run.
+    policy_endpoint: PolicyEndpoint | None = None
+    rl_attempt: int | None = Field(default=None, ge=1)
 
 
-def actors_switch(metadata: Mapping[str, Any] | None, *, hosted: bool) -> ActorsSwitch | None:
+def actors_switch(
+    metadata: Mapping[str, Any] | None, *, hosted: bool
+) -> ActorsSwitch | None:
     """The job's switch. Absent: off for a hosted job, None (the kit's default, on) for a local one. Malformed: off."""
     if not isinstance(metadata, Mapping) or "actors" not in metadata:
         return ACTORS_OFF if hosted else None
     try:
-        switch = HarnessJobMetadata.model_validate({"actors": metadata["actors"]}).actors
+        switch = HarnessJobMetadata.model_validate(
+            {"actors": metadata["actors"]}
+        ).actors
     except ValueError:
         switch = None
     if switch is None:
-        logging.getLogger(__name__).warning("actors switch in the job is malformed, so actors are off")
+        logging.getLogger(__name__).warning(
+            "actors switch in the job is malformed, so actors are off"
+        )
         return ACTORS_OFF
     return switch
 
@@ -428,7 +726,10 @@ def current_actors_switch() -> ActorsSwitch | None:
 
 
 def job_actors_switch(job: Any) -> ActorsSwitch | None:
-    return actors_switch(getattr(job, "metadata", None), hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED)
+    return actors_switch(
+        getattr(job, "metadata", None),
+        hosted=getattr(job, "execution", None) is ExecutionMode.HOSTED,
+    )
 
 
 def actors_on(switch: ActorsSwitch | None) -> bool:
@@ -595,9 +896,8 @@ class HarnessJob(BaseModel):
     @model_validator(mode="after")
     def _validate_job(self) -> HarnessJob:
         if (
-            (self.public_material_admissions or self.public_test_fixture_admissions)
-            and self.execution is not ExecutionMode.LOCAL
-        ):
+            self.public_material_admissions or self.public_test_fixture_admissions
+        ) and self.execution is not ExecutionMode.LOCAL:
             raise ValueError("public_material_admission_local_operator_required")
         if self.schema_version != HARNESS_JOB_SCHEMA_VERSION:
             raise ValueError(f"harness_job_version_unsupported: {self.schema_version}")
@@ -649,20 +949,91 @@ class HarnessJob(BaseModel):
             if self.artifacts.level is ArtifactLevel.LOCAL_ONLY:
                 raise ValueError("local_only_not_hosted")
             for alias, reference in self.agent.secret_refs.items():
-                expected_manager = (
-                    "platform-config"
-                    if reference.purpose
-                    in {"simulator_provider", "observability_export"}
-                    else "platform-vault"
-                )
-                if reference.manager != expected_manager:
-                    raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
                 if reference.purpose not in {
                     "target_provider",
                     "simulator_provider",
                     "observability_export",
+                    "policy_endpoint",
+                    "browser_provider",
+                    "target_site_login",
                 }:
                     raise ValueError(f"hosted_secret_purpose_invalid: {alias}")
+                allowed_managers = (
+                    {"platform-config", "platform-vault"}
+                    if reference.purpose == "browser_provider"
+                    else {"platform-config"}
+                    if reference.purpose
+                    in {"simulator_provider", "observability_export", "policy_endpoint"}
+                    else {"platform-vault"}
+                )
+                if reference.manager not in allowed_managers:
+                    raise ValueError(f"hosted_secret_manager_unsupported: {alias}")
+                if (
+                    reference.purpose == "browser_provider"
+                    and reference.manager == "platform-config"
+                    and reference.key not in _ALL_PLATFORM_BROWSER_PROVIDER_KEYS
+                ):
+                    raise ValueError(
+                        f"hosted_browser_provider_platform_key_mismatch: {alias}"
+                    )
+            raw_rb = (
+                self.metadata.get("remote_browser")
+                if isinstance(self.metadata, dict)
+                else getattr(self.metadata, "remote_browser", None)
+            )
+            if raw_rb is not None:
+                rb = (
+                    raw_rb
+                    if isinstance(raw_rb, RemoteBrowserMetadata)
+                    else RemoteBrowserMetadata.model_validate(raw_rb)
+                    if isinstance(raw_rb, dict)
+                    else None
+                )
+                if rb is not None:
+                    rb_provider = rb.provider.strip().lower()
+                    if rb.credential_alias:
+                        cred_ref = self.agent.secret_refs.get(rb.credential_alias)
+                        if (
+                            cred_ref is not None
+                            and cred_ref.manager == "platform-config"
+                        ):
+                            allowed_keys = _PLATFORM_BROWSER_PROVIDER_KEYS.get(
+                                rb_provider
+                            )
+                            if allowed_keys is None:
+                                raise ValueError(
+                                    f"hosted_browser_provider_platform_key_forbidden: {rb_provider}"
+                                )
+                            if rb.endpoint is not None:
+                                raise ValueError(
+                                    f"hosted_browser_provider_custom_endpoint_forbidden: {rb_provider}"
+                                )
+                            if cred_ref.key not in allowed_keys:
+                                raise ValueError(
+                                    f"hosted_browser_provider_platform_key_mismatch: {rb.credential_alias}"
+                                )
+                    if rb.proxy is not None and rb.proxy.url_alias:
+                        proxy_ref = self.agent.secret_refs.get(rb.proxy.url_alias)
+                        if (
+                            proxy_ref is not None
+                            and proxy_ref.manager == "platform-config"
+                        ):
+                            raise ValueError(
+                                f"hosted_browser_proxy_platform_key_forbidden: {rb.proxy.url_alias}"
+                            )
+            if (
+                self.source.kind is SourceKind.WEBSITE
+                and self.source.website is not None
+                and self.source.website.auth_secret_alias
+            ):
+                alias = self.source.website.auth_secret_alias
+                ref = self.agent.secret_refs.get(alias)
+                if ref is None:
+                    raise ValueError(f"website_auth_secret_ref_missing: {alias}")
+                if ref.purpose != "target_site_login":
+                    raise ValueError(
+                        f"website_auth_secret_ref_purpose_invalid: {alias}"
+                    )
             if self.security.allow_privileged:
                 raise ValueError("hosted_privileged_execution_forbidden")
             if self.security.allow_host_runtime_control:
@@ -676,6 +1047,9 @@ class HarnessJob(BaseModel):
 class HarnessStage(str, Enum):
     QUEUED = "queued"
     ACQUIRING_SOURCE = "acquiring_source"
+    CAPTURING_SITE = "capturing_site"
+    CLASSIFYING_SITE = "classifying_site"
+    COMPILING_REPLAY = "compiling_replay"
     UNDERSTANDING_AGENT = "understanding_agent"
     GENERATING_ENVIRONMENT = "generating_environment"
     BUILDING_ENVIRONMENT = "building_environment"
@@ -706,6 +1080,7 @@ class FailureDomain(str, Enum):
     GRADING = "grading"
     ARTIFACT = "artifact"
     PLATFORM_SYNC = "platform_sync"
+    TRAINER = "trainer"
 
 
 class FailureCause(str, Enum):
@@ -719,9 +1094,13 @@ class FailureCause(str, Enum):
     AGENT_NOT_READY_IN_TIME = "agent_not_ready_in_time"
     CHAT_TARGET_TIMEOUT = "chat_target_timeout"
     CHAT_TARGET_REFUSED = "chat_target_refused"
+    CHAT_INGRESS_UNSUPPORTED = "chat_ingress_unsupported"
+    VOICE_TRANSPORT_UNSUPPORTED = "voice_transport_unsupported"
     # A process the agent depends on, not the agent, was not ready in time. Its name stays out:
     # the manifest the user wrote names it.
     DEPENDENCY_NOT_READY_IN_TIME = "dependency_not_ready_in_time"
+    EGRESS_BLOCKED = "egress_blocked"
+    TOOL_NOT_BOUND = "tool_not_bound"
 
 
 class FailureOwner(str, Enum):
@@ -844,8 +1223,12 @@ __all__ = [
     "HarnessRetryPolicy",
     "HarnessStage",
     "HostedHarnessPort",
+    "RemoteBrowserMetadata",
+    "RemoteBrowserProxyMetadata",
     "RepositorySource",
     "SandboxSecurityPolicy",
     "SourceKind",
     "SourceVisibility",
+    "WebsiteSource",
+    "provider_owns_tool_execution",
 ]

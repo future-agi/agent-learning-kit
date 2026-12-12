@@ -139,12 +139,20 @@ def test_exhausted_runtime_repair_returns_nonretryable_exit(tmp_path, monkeypatc
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "cause.json")
     assert entrypoint.main([]) == 78
-    assert json.loads((tmp_path / "cause.json").read_text()) == {"cause": None}
+    cause_payload = json.loads((tmp_path / "cause.json").read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 @pytest.mark.parametrize(
     "cause",
-    ["agent_exited_before_ready", "dependency_not_ready_in_time"],
+    [
+        "agent_exited_before_ready",
+        "dependency_not_ready_in_time",
+        "chat_ingress_unsupported",
+    ],
 )
 def test_runtime_validation_exit_records_only_the_closed_cause(
     tmp_path, monkeypatch, cause
@@ -166,7 +174,13 @@ def test_runtime_validation_exit_records_only_the_closed_cause(
 
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text()) == {"cause": cause}
+    raw_cause = cause_path.read_text()
+    assert "HELD-BACK CASE" not in raw_cause
+    cause_payload = json.loads(raw_cause)
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == cause
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
@@ -189,7 +203,9 @@ def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
     assert not cause_path.is_symlink()
-    assert json.loads(cause_path.read_text()) == {"cause": None}
+    cause_payload = json.loads(cause_path.read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
     assert elsewhere.read_text() == "untouched"
 
 
@@ -695,3 +711,184 @@ def test_a_job_malformed_otherwise_too_still_raises_in_authoring(tmp_path, monke
         )
     assert not (tmp_path / "authoring" / "failure.json").exists()
     assert calls == []
+
+
+def test_unsupported_chat_ingress_exits_78_with_closed_cause_and_no_refusal_file(
+    tmp_path, monkeypatch
+):
+    from platform_failure_rules import SHOWN_CODE
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import FailureCause, HarnessStage
+
+    monkeypatch.setattr(entrypoint, "_load_values", lambda path: {})
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    cause_path = tmp_path / "cause.json"
+    monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", cause_path)
+    output = tmp_path / "authoring"
+    output.mkdir()
+
+    def failed(argv, *, validate_runtime):
+        diagnostic = HarnessDiagnostic.create(
+            stage=HarnessStage.CONNECTING_AGENT,
+            component="chat_ingress",
+            code="unsupported_chat_ingress",
+            message="Interactive console REPL detected in repl.py",
+        )
+        raise RuntimeValidationError(
+            "environment",
+            f"unsupported_chat_ingress: {diagnostic.redacted_message}",
+            diagnostics=(diagnostic,),
+            cause=FailureCause.CHAT_INGRESS_UNSUPPORTED,
+        )
+
+    monkeypatch.setattr(entrypoint, "authoring_main", failed)
+
+    assert entrypoint.main([]) == 78
+    cause_payload = json.loads(cause_path.read_text(encoding="utf-8"))
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == "chat_ingress_unsupported"
+    assert cause_payload["reason"] == {
+        "code": "unsupported_chat_ingress",
+        "owner": "unsupported",
+        "candidates": [],
+    }
+    assert "Interactive console REPL" not in cause_path.read_text(encoding="utf-8")
+    assert not (output / "failure.json").exists()
+    assert SHOWN_CODE.fullmatch("unsupported_chat_ingress")
+    assert SHOWN_CODE.fullmatch(FailureCause.CHAT_INGRESS_UNSUPPORTED.value)
+
+
+def test_authoring_never_copies_customer_fi_secrets_into_controller_env(
+    tmp_path, monkeypatch
+):
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text(
+        json.dumps(
+            {
+                "FI_API_KEY": "customer-fi-key-12345678",
+                "FI_SECRET_KEY": "customer-fi-secret-12345678",
+                "FI_BASE_URL": "https://customer-fi.example",
+                "FI_HARNESS_PROJECT": "customer-project",
+                "HARNESS_OBSERVABILITY": "on",
+            }
+        ),
+        encoding="utf-8",
+    )
+    gateway.write_text(
+        json.dumps(
+            {
+                "HARNESS_OBSERVABILITY": "off",
+                "HARNESS_OBSERVABILITY_URL": "https://platform-obs.example",
+                "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-prod",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_HARNESS_PROJECT",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    all_values, gateway_values = entrypoint.configure_authoring_credentials()
+
+    assert all_values["FI_API_KEY"] == "customer-fi-key-12345678"
+    assert "FI_API_KEY" not in entrypoint.os.environ
+    assert "FI_SECRET_KEY" not in entrypoint.os.environ
+    assert "FI_BASE_URL" not in entrypoint.os.environ
+    assert "FI_HARNESS_PROJECT" not in entrypoint.os.environ
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY"] == "off"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_URL"] == "https://platform-obs.example"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+    assert gateway_values["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+
+
+def test_authoring_normalizes_legacy_gateway_fi_observability_keys_for_span_masking(
+    tmp_path, monkeypatch
+):
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from fi.alk.harness import observability
+
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text(
+        json.dumps(
+            {
+                "FI_API_KEY": "customer-fi-key-value-9988",
+                "FI_SECRET_KEY": "customer-fi-secret-value-7766",
+                "FI_BASE_URL": "https://customer-private-endpoint.example",
+            }
+        ),
+        encoding="utf-8",
+    )
+    gateway.write_text(
+        json.dumps(
+            {
+                "FI_BASE_URL": "https://collector.example.test",
+                "FI_HARNESS_PROJECT": "hosted-harness-prod",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_HARNESS_PROJECT",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    all_values, gateway_values = entrypoint.configure_authoring_credentials()
+
+    assert "FI_BASE_URL" not in entrypoint.os.environ
+    assert "FI_HARNESS_PROJECT" not in entrypoint.os.environ
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_URL"] == "https://collector.example.test"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+    assert "FI_BASE_URL" not in gateway_values
+    assert "FI_HARNESS_PROJECT" not in gateway_values
+    assert gateway_values["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+
+    handed = entrypoint._span_secret_values(all_values, gateway_values)
+    memory = InMemorySpanExporter()
+    provider = TracerProvider(resource=Resource({"project_name": "hosted-harness-prod"}))
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    with provider.get_tracer("test").start_as_current_span(
+        "llm",
+        attributes={
+            "input.value": (
+                "a customer-fi-key-value-9988 b customer-fi-secret-value-7766 "
+                "c https://customer-private-endpoint.example"
+            )
+        },
+    ):
+        pass
+    sink = InMemorySpanExporter()
+    observability._CleaningExporter(sink, handed).export(memory.get_finished_spans())
+    (copy,) = sink.get_finished_spans()
+    assert copy.resource.attributes["project_name"] == "hosted-harness-prod"
+    assert copy.attributes["input.value"] == "a *** b *** c ***"

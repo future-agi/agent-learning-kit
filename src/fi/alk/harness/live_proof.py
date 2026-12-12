@@ -48,7 +48,7 @@ from .prove import (
 )
 from .scenario import Scenario, Step
 from .scenario_tools import load_scenarios
-from .world.handle import MCP_ROUTE, mcp_request
+from .world.handle import MCP_ROUTE, WORLD_MCP_ROUTE, mcp_request
 from .world.runtime import Call, as_gone_through
 from .world.snapshot import world_state_digest
 
@@ -69,6 +69,7 @@ LIVE_UNPLAYED = ".futureagi-live-unplayed.json"
 BUDGET_SPENT = "the time budget ran out before it"
 TOOL_PROXY = "tool_proxy"
 MCP_TOOLBOX = "mcp_toolbox"
+WORLD_MCP = "world_mcp"
 # Entry modes whose tool runs inside the agent's own process: a server serving a tool of the same name is not it.
 IN_PROCESS_MODES = ("import", "construct")
 
@@ -77,12 +78,14 @@ def service_endpoints(
     contract: AgentContract,
     endpoints: Mapping[str, RuntimeEndpoint],
     toolbox_tools: set[str] | frozenset[str] = frozenset(),
+    world_mcp_tools: set[str] | frozenset[str] = frozenset(),
 ) -> dict[str, str]:
     """Contract tool -> route a live proof plays it on: the path behind the tool proxy for an entry whose mode is
-    `service`, else `MCP_ROUTE` for a tool in `toolbox_tools` (what the MCP Toolbox serves) that the contract does not
+    `service`, else `MCP_ROUTE` for a tool in `toolbox_tools` (what the MCP Toolbox serves), else
+    `WORLD_MCP_ROUTE` for a tool in `world_mcp_tools` (what `world_mcp` serves) that the contract does not
     place in the agent's own process.
 
-    Empty when neither server is up: nothing could be played."""
+    Empty when none of those servers is up: nothing could be played."""
     endpoints = endpoints or {}
     outside = outside_the_agent(contract)
     bound: dict[str, str] = {}
@@ -93,12 +96,14 @@ def service_endpoints(
             bound[name] = str(entry.endpoint or name).strip("/")
         elif MCP_TOOLBOX in endpoints and name in toolbox_tools and name in outside:
             bound[name] = MCP_ROUTE + name
+        elif WORLD_MCP in endpoints and name in world_mcp_tools and name in outside:
+            bound[name] = WORLD_MCP_ROUTE + name
     return bound
 
 
 def outside_the_agent(contract: AgentContract) -> set[str]:
     """The tools a live lane could play: every one the contract does not place in the agent's own process, served
-    behind the tool proxy or by an MCP Toolbox."""
+    behind the tool proxy or by an MCP server."""
     return {
         name
         for name in contract.tool_names()
@@ -106,17 +111,27 @@ def outside_the_agent(contract: AgentContract) -> set[str]:
     }
 
 
-def served_by_toolbox(endpoints: Mapping[str, RuntimeEndpoint]) -> set[str]:
-    """The tool names the runtime's MCP Toolbox lists; empty when it has none or cannot be listed."""
-    if MCP_TOOLBOX not in (endpoints or {}):
+def _served_by_mcp(endpoints: Mapping[str, RuntimeEndpoint], capability: str) -> set[str]:
+    """The tool names listed by the MCP server at `capability`; empty when absent or unlisted."""
+    if capability not in (endpoints or {}):
         return set()
     try:
-        body = mcp_request(_address(endpoints[MCP_TOOLBOX]), "tools/list", {})
-    except Exception as exc:  # noqa: BLE001 - an unlisted toolbox plays nothing, the cases keep their offline proof
-        logger.warning("live proof: MCP Toolbox tools not listed: %s: %s", type(exc).__name__, exc)
+        body = mcp_request(_address(endpoints[capability]), "tools/list", {})
+    except Exception as exc:  # noqa: BLE001 - an unlisted server plays nothing, the cases keep their offline proof
+        logger.warning("live proof: %s tools not listed: %s: %s", capability, type(exc).__name__, exc)
         return set()
     tools = (body.get("result") or {}).get("tools") if isinstance(body.get("result"), dict) else None
     return {str(tool["name"]) for tool in tools or [] if isinstance(tool, dict) and tool.get("name")}
+
+
+def served_by_toolbox(endpoints: Mapping[str, RuntimeEndpoint]) -> set[str]:
+    """The tool names the runtime's MCP Toolbox lists; empty when it has none or cannot be listed."""
+    return _served_by_mcp(endpoints, MCP_TOOLBOX)
+
+
+def served_by_world_mcp(endpoints: Mapping[str, RuntimeEndpoint]) -> set[str]:
+    """The tool names the runtime's `world_mcp` server lists; empty when it has none or cannot be listed."""
+    return _served_by_mcp(endpoints, WORLD_MCP)
 
 
 def _address(endpoint: RuntimeEndpoint | str) -> str:
@@ -143,6 +158,19 @@ def _outcomes(scenario: Scenario, catalogue: Catalogue, world: Any, calls: list[
     return [run_check(source, world, calls, name=name, reference=reference) for name, source in checks_for(scenario, catalogue)]
 
 
+def set_up(scenario: Scenario, world: Any) -> None:
+    """Make `world` ready for `scenario`: its setup applied, its readiness checked, and the calls those made cleared.
+    Raises RuntimeError saying which failed."""
+    applied = apply_setup(scenario, world)
+    if not applied.ok:
+        raise RuntimeError(f"setup: {applied.said}")
+    ready = check_ready(scenario, world)
+    if not ready.ok:
+        raise RuntimeError(f"ready: {ready.said}")
+    world.calls = []
+    world.recorded = []
+
+
 def _play(
     scenario: Scenario,
     world: Any,
@@ -156,14 +184,7 @@ def _play(
     `authoring` tree, a scenario's actors act around the steps as in the offline proof (`actors_in`), so an
     approval an actor gives reaches the world before the step that needs it; their calls are never the agent's. As
     offline, they act before the first step of a reference or a control (`with_solution`), never in the empty run."""
-    applied = apply_setup(scenario, world)
-    if not applied.ok:
-        raise RuntimeError(f"setup: {applied.said}")
-    ready = check_ready(scenario, world)
-    if not ready.ok:
-        raise RuntimeError(f"ready: {ready.said}")
-    world.calls = []
-    world.recorded = []
+    set_up(scenario, world)
     acting, by_actors = (
         actors_in(scenario, authoring, world) if authoring is not None and has_actors(scenario) else (None, {})
     )
@@ -245,6 +266,33 @@ def _lanes_that_fit(lanes: int, before: float | None, peak: float | None) -> int
     return max(1, min(lanes, 1 + int(room // growth)))
 
 
+async def fresh_world(
+    provider: ProcessRuntimeProvider,
+    factory: ProcessWorldFactory,
+    lane: EnvironmentRuntime,
+    contract: AgentContract,
+    work: Path,
+    seed: int = 0,
+) -> Any:
+    """`lane` reset to its baseline and a hosted world opened on it, with the tools the lane serves bound to it."""
+    endpoints = service_endpoints(
+        contract,
+        lane.endpoints,
+        served_by_toolbox(lane.endpoints),
+        served_by_world_mcp(lane.endpoints),
+    )
+    await provider.reset(lane, work_directory=work)
+    world = await factory.create(lane, rng=random.Random(seed))
+    world.bind_tools(
+        _address(lane.endpoints.get(TOOL_PROXY, "")),
+        endpoints,
+        contract.tool_names(),
+        mcp_toolbox=_address(lane.endpoints.get(MCP_TOOLBOX, "")),
+        world_mcp=_address(lane.endpoints.get(WORLD_MCP, "")),
+    )
+    return world
+
+
 async def prove_live(
     *,
     authoring: Path,
@@ -276,7 +324,12 @@ async def prove_live(
         "lane_changes": [],
         "cases": [],
     }
-    bound = service_endpoints(contract, runtime.endpoints, served_by_toolbox(runtime.endpoints))
+    bound = service_endpoints(
+        contract,
+        runtime.endpoints,
+        served_by_toolbox(runtime.endpoints),
+        served_by_world_mcp(runtime.endpoints),
+    )
     if not bound:
         return {}
     scenarios = load_scenarios(authoring)
@@ -315,15 +368,8 @@ async def prove_live(
             )
 
     async def _prove_on(lane: Any, scenario: Scenario) -> LiveResult:
-        endpoints = service_endpoints(contract, lane.endpoints, served_by_toolbox(lane.endpoints))
-        proxy = _address(lane.endpoints.get(TOOL_PROXY, ""))
-        toolbox = _address(lane.endpoints.get(MCP_TOOLBOX, ""))
-
         async def fresh() -> Any:
-            await provider.reset(lane, work_directory=work)
-            world = await factory.create(lane, rng=random.Random(seed))
-            world.bind_tools(proxy, endpoints, contract.tool_names(), mcp_toolbox=toolbox)
-            return world
+            return await fresh_world(provider, factory, lane, contract, work, seed)
 
         return await _prove_case(
             scenario,

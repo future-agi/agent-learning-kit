@@ -84,6 +84,56 @@ def isolation_mode() -> str | None:
     return mode
 
 
+def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
+    """Parse `/etc/subuid` or `/etc/subgid` lines into `{owner: [range(...), ...]}`.
+
+    Rejects numeric-UID owners and overlapping ranges across different users.
+    """
+    parsed: dict[str, list[range]] = {}
+    seen_ranges: list[tuple[str, range]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        owner, _, rest = line.partition(":")
+        start, _, count = rest.partition(":")
+        if not owner:
+            continue
+        if owner.isdigit():
+            raise HandlerHostError(f"numeric owner {owner!r} is not allowed in subordinate ranges")
+        if not (start.isdigit() and count.isdigit() and int(count) > 0):
+            continue
+        new_range = range(int(start), int(start) + int(count))
+        for prev_owner, prev_range in seen_ranges:
+            if prev_owner != owner and prev_range.start < new_range.stop and new_range.start < prev_range.stop:
+                raise HandlerHostError(
+                    f"overlapping subordinate range between {prev_owner!r} ({prev_range}) and {owner!r} ({new_range})"
+                )
+        seen_ranges.append((owner, new_range))
+        parsed.setdefault(owner, []).append(new_range)
+    return parsed
+
+
+def check_subordinate_ranges(
+    subuid_path: Path = _SUBUID,
+    subgid_path: Path = _SUBGID,
+) -> None:
+    """Verify the hosted image's subordinate uid/gid allocation matches expectations."""
+    for path in (subuid_path, subgid_path):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise HandlerHostError(f"could not read {path}: {exc}") from exc
+        ranges = parse_subordinate_ranges(text)
+        if ranges.get("svc-control") != [range(165536, 165536 + 65536)]:
+            raise HandlerHostError(f"{path}: unexpected svc-control range {ranges.get('svc-control')!r}")
+        if ranges.get("svc-tools") != [range(655360, 655361)]:
+            raise HandlerHostError(f"{path}: unexpected svc-tools range {ranges.get('svc-tools')!r}")
+        for user in ("svc-agent", "svc-data", "svc-door", "svc-browser"):
+            if user in ranges:
+                raise HandlerHostError(f"{path}: unexpected subordinate range for {user!r}: {ranges[user]!r}")
+
+
 def _subordinate_id(ranges: Path) -> int:
     """The first id the current user may map: `newuidmap` refuses one from another user's range,
     and the sandbox user and a world's tool server are different users."""
@@ -128,6 +178,8 @@ def _command(mode: str) -> list[str]:
         "-ec",
         f'{hide}; exec "$@"',
         "handler-child",
+        "setpriv",
+        "--no-new-privs",
         *python,
     ]
 
@@ -315,8 +367,11 @@ def _rebuild(raised: dict[str, Any]) -> Exception:
     names = [str(name) for name in raised.get("mro") or []]
     message = str(raised.get("message") or "")
     if "ToolError" in names:
+        # An agent's own ToolError is matched by name in process, whatever category it carries: so it is here, without
+        # one. Only the world's own ToolError checks its category.
+        category = raised.get("category") if raised.get("own") else None
         try:
-            refusal = ToolError(message, category=raised.get("category"))
+            refusal = ToolError(message, category=category)
         except ValueError as exc:
             # In process the bad category raised inside the handler: a crash, not a refusal.
             return type("ValueError", (HandlerFault,), {})(str(exc))

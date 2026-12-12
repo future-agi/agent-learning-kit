@@ -3,8 +3,10 @@
     python -m fi.alk.environments.attach_capability <vertical> <capability> [--overwrite]
 
 A capability package (`gmail_inbox_triage`, `drive_policy_search`, `slack_channel_digest`,
-`calendar_scheduling_desk`) is a tool set in the official server's shape over its own, namespaced
-tables (`gmail_*`, `drive_*`, `slack_*`, `calendar_*`, plus the shared `current_actor`). A vertical
+`calendar_scheduling_desk`, `sheets_expense_reconciliation`, `hubspot_lead_followup`,
+`zendesk_ticket_triage`, `stripe_invoice_reconciliation`) is a tool set
+in the official server's shape over its own, namespaced tables (`gmail_*`, `drive_*`, `slack_*`,
+`calendar_*`, `sheets_*`, `hubspot_*`, `zendesk_*`, `stripe_*`, plus the shared `current_actor`). A vertical
 copies the capability rather than importing it, so the sealed release is self-contained. The copy
 is a starting point: a vertical then adds its own rules to it (who in the conversation may read or
 write, whose records are hidden), so most attached handlers differ from the capability's. The

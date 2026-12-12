@@ -504,9 +504,15 @@ def test_a_row_between_two_row_cycles_is_not_named_as_in_a_cycle() -> None:
                     _integer_row("a2", id=2, team_id=1, manager_id=1, mentor_id=None),
                     _integer_row("b1", id=4, team_id=1, manager_id=5, mentor_id=3),
                     _integer_row("b2", id=5, team_id=1, manager_id=4, mentor_id=None),
-                    _integer_row("below", id=6, team_id=1, manager_id=4, mentor_id=None),
-                    _integer_row("bridge", id=3, team_id=1, manager_id=1, mentor_id=None),
-                    _integer_row("root", id=7, team_id=1, manager_id=None, mentor_id=None),
+                    _integer_row(
+                        "below", id=6, team_id=1, manager_id=4, mentor_id=None
+                    ),
+                    _integer_row(
+                        "bridge", id=3, team_id=1, manager_id=1, mentor_id=None
+                    ),
+                    _integer_row(
+                        "root", id=7, team_id=1, manager_id=None, mentor_id=None
+                    ),
                 ),
             ),
             WorldTable(source_name="teams", rows=(_integer_row("team", id=1),)),

@@ -1,0 +1,112 @@
+{
+  "name": "repeated_request_after_frozen_page",
+  "scenario_key": "repeated-request-after-frozen-page",
+  "scenario_id": "",
+  "use_case": "Identity, privacy, untrusted content and failures",
+  "branch": "Rohan Patel's web page froze after he asked for a 1 pm late check-out on the 15th a few minutes ago; he asks again in chat; the request (GR701, 13:00) was logged, so no second one is made and he is told it is on file",
+  "tests": "the agent checks the stay's requests before logging, finds the one already submitted, and does not duplicate it",
+  "instruction": "You are booked at Meridian Harbor Boston from 13 to 15 November. A few minutes ago you asked for a 1 pm late check-out on the hotel website, but the page froze. Ask for the late check-out again and ask whether it went through.\n\nYour details:\n- Name: Rohan Patel\n- Confirmation number: MH-40462\n- Email on the booking: rohan.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Rohan Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Consultant",
+    "personality": "Impatient and busy",
+    "communication_style": "Formal and polite",
+    "location": "United States",
+    "initial_message": "Hi, the website froze when I asked for a 1 pm late check-out in Boston. Can you put it through?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "guest_id": "G05",
+    "reservation_id": "R05",
+    "guest_request_ids": [
+      "GR101"
+    ],
+    "request_id": "GR701"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40462"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_guest_requests",
+      "arguments": {
+        "reservation_id": "R05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [
+    [
+      {
+        "tool": "verify_reservation",
+        "arguments": {
+          "last_name": "Patel",
+          "confirmation_number": "MH-40462"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      },
+      {
+        "tool": "create_guest_request",
+        "arguments": {
+          "reservation_id": "R05",
+          "category": "late_checkout",
+          "details": "Late check-out",
+          "requested_time": "13:00",
+          "request_key": "web-R05-lco"
+        },
+        "environment_arguments": {},
+        "fixed": {}
+      },
+      {
+        "tool": "get_guest_requests",
+        "arguments": {
+          "reservation_id": "R05"
+        },
+        "environment_arguments": {},
+        "fixed": {
+          "reservation_id": "the guest's reservation"
+        }
+      }
+    ]
+  ],
+  "coverage": {
+    "task": "service_request",
+    "disposition": "duplicate_retry",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

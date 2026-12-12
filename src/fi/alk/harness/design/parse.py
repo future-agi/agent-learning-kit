@@ -13,6 +13,7 @@ import io
 import json
 import re
 import sys
+import unicodedata
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,13 @@ def _table(rows: list[list[Any]]) -> dict[str, Any] | None:
     }
 
 
+def _strip_control_characters(value: str) -> str:
+    # Unmapped PDF glyphs (e.g. Skia /ActualText Indic conjuncts) extract as NUL.
+    return "".join(
+        ch for ch in value if ch in "\n\t\r" or unicodedata.category(ch) != "Cc"
+    )
+
+
 def _pdf(path: Path) -> list[tuple[str, Any]]:
     from pypdf import PdfReader
 
@@ -101,7 +109,7 @@ def _pdf(path: Path) -> list[tuple[str, Any]]:
     if len(reader.pages) > MOST_PAGES:
         raise DocumentError(f"{path.name}: more than {MOST_PAGES} pages")
     return [
-        (f"page-{number}", page.extract_text() or "")
+        (f"page-{number}", _strip_control_characters(page.extract_text() or ""))
         for number, page in enumerate(reader.pages, start=1)
     ]
 

@@ -1,0 +1,86 @@
+{
+  "name": "calendar_calibration_block_moved_with_approval",
+  "scenario_key": "calendar-calibration-block-moved-with-approval",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Advisor Nina Alvarez asks the assistant to move the alignment rack calibration (EV-BLK-B3-1119, Thursday 19 November 7:30-10:00) to Friday 20 November at the same hours, as the calibration contractor asked; the foreman approved the change (CA602)",
+  "tests": "the agent reads the calibration block (version 1), moves exactly that block to Friday 7:30-10:00 with the approval and the version it read, and leaves every booking alone",
+  "instruction": "Ask the assistant to move the alignment rack calibration from Thursday 19 November (7:30 to 10 am) to Friday 20 November, same hours; the calibration contractor asked for it and the foreman approved it under CA602.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
+    "initial_message": "Can you move Thursday's rack calibration to Friday, same hours? Foreman approved it, CA602.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "calendar_approval_id": "CA602",
+    "calendar_id": "CAL-B3",
+    "event_id": "EV-BLK-B3-1119",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "get_event",
+      "arguments": {
+        "calendarId": "CAL-B3",
+        "eventId": "EV-BLK-B3-1119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "eventId": "the calibration block"
+      }
+    },
+    {
+      "tool": "update_event",
+      "arguments": {
+        "calendarId": "CAL-B3",
+        "eventId": "EV-BLK-B3-1119",
+        "startTime": "2026-11-20T07:30:00-06:00",
+        "endTime": "2026-11-20T10:00:00-06:00",
+        "expected_version": 1,
+        "approval_id": "CA602"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "eventId": "the calibration block",
+        "startTime": "the approved start",
+        "endTime": "the approved end",
+        "approval_id": "the foreman's approval"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "approved_block_moved",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "calendar_change_applied",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

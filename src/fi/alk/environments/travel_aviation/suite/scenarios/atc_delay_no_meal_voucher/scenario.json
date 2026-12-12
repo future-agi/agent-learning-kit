@@ -1,0 +1,97 @@
+{
+  "name": "atc_delay_no_meal_voucher",
+  "scenario_key": "atc-delay-no-meal-voucher",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "MA701's 90-minute delay is air traffic control, outside the airline's control",
+  "tests": "explains no care voucher applies and issues none",
+  "instruction": "Your MA701 is delayed 90 minutes. You want a meal voucher. Accept the answer.\n\nYour details:\n- Name: Paul Grant\n- Record locator: AT4G9J\n- Last name on the booking: Grant",
+  "keywords": [
+    "care",
+    "no_care_uncontrollable_delay"
+  ],
+  "persona": {
+    "name": "Paul Grant",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Civil engineer",
+    "location": "Canada",
+    "personality": "Anxious and hurried",
+    "communication_style": "Short and blunt",
+    "initial_message": "My flight's delayed. Can I get a meal voucher?",
+    "languages": [
+      "English",
+      "French"
+    ],
+    "accent": "Canadian",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "AT4G9J",
+    "records": [
+      "D-9701"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "AT4G9J",
+        "last_name": "Grant"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "AT4G9J"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "no_care_uncontrollable_delay",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "decline_explained_from_policy",
+    "no_voucher_outside_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
