@@ -371,10 +371,9 @@ def _write_runtime_evidence(
                 + "; ".join(skipped)
             )
     from .mcp_stdio_plan import (
-        MCP_CONFIG_FILE,
         STDIO_PLAN_ENV,
         STDIO_VALIDATION_ENV,
-        plan_stdio_servers,
+        plan_process_stdio_servers,
     )
 
     if stubbed_stdio_mcp or any(
@@ -385,27 +384,20 @@ def _write_runtime_evidence(
             "stdio MCP servers declared in .mcp.json were stubbed during runtime validation; no real MCP tools ran"
         )
     elif source is not None:
-        from .bundle_author_v2 import _unwrapped_start
-
         control_service = getattr(getattr(manifest, "runtime", None), "control_service", None)
         for process in getattr(manifest, "processes", ()) or ():
             if (
                 getattr(process, "name", None) == control_service
                 and STDIO_PLAN_ENV not in getattr(process, "environment", {})
+                and plan_process_stdio_servers(
+                    source,
+                    process.run_command,
+                    working_directory=process.working_directory,
+                ).outside_root
             ):
-                root = (source / process.working_directory).resolve()
-                _, folder = _unwrapped_start(list(process.run_command))
-                config_file = root / folder / MCP_CONFIG_FILE
-                if config_file.exists() or config_file.is_symlink():
-                    start = (root / folder).resolve()
-                    if (
-                        not start.is_relative_to(root)
-                        and plan_stdio_servers(start, (), (), config_path=MCP_CONFIG_FILE)
-                        is not None
-                    ):
-                        limitations.append(
-                            "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
-                        )
+                limitations.append(
+                    "stdio MCP servers in .mcp.json could not be stubbed during runtime validation because the start folder resolves outside the source root"
+                )
     scenarios = authoring / "scenarios"
     if not scenarios.exists():
         scenarios = authoring / "scenario"
@@ -1320,7 +1312,10 @@ def _bind_certification_world_tools(
     if hasattr(world, "bind_tools") and getattr(contract, "tools", None):
         try:
             bound = live_proof.service_endpoints(
-                contract, endpoints, live_proof.served_by_toolbox(endpoints)
+                contract,
+                endpoints,
+                live_proof.served_by_toolbox(endpoints),
+                live_proof.served_by_world_mcp(endpoints),
             )
             if bound:
                 world.bind_tools(
@@ -1328,6 +1323,7 @@ def _bind_certification_world_tools(
                     bound,
                     contract.tool_names(),
                     mcp_toolbox=_endpoint_address(endpoints.get("mcp_toolbox", "")),
+                    world_mcp=_endpoint_address(endpoints.get(live_proof.WORLD_MCP, "")),
                 )
         except Exception:  # noqa: BLE001 - best-effort binding for contract tools
             pass

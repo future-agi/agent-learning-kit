@@ -1,0 +1,131 @@
+{
+  "dependencies": [
+    {
+      "engine": "postgres",
+      "kind": "datastore",
+      "name": "records",
+      "used_by": [
+        "query_records"
+      ]
+    },
+    {
+      "engine": "mcp",
+      "kind": "service",
+      "name": "chat",
+      "used_by": [
+        "chat_list_rooms",
+        "chat_get_room_history",
+        "chat_get_replies",
+        "chat_post_message",
+        "chat_reply",
+        "chat_add_reaction",
+        "chat_get_users",
+        "chat_get_user"
+      ]
+    }
+  ],
+  "modality": "chat",
+  "runtime": {
+    "command": [
+      "python",
+      "-m",
+      "app.server"
+    ],
+    "language": "python"
+  },
+  "schema_version": "agent_contract.v1",
+  "tool_entrypoints": [
+    {
+      "callable": "describe_records",
+      "mode": "construct",
+      "module": "app.graph",
+      "tool": "describe_records"
+    },
+    {
+      "callable": "query_records",
+      "mode": "construct",
+      "module": "app.graph",
+      "tool": "query_records"
+    },
+    {
+      "callable": "chat_list_rooms",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_list_rooms"
+    },
+    {
+      "callable": "chat_get_room_history",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_get_room_history"
+    },
+    {
+      "callable": "chat_get_replies",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_get_replies"
+    },
+    {
+      "callable": "chat_post_message",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_post_message"
+    },
+    {
+      "callable": "chat_reply",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_reply"
+    },
+    {
+      "callable": "chat_add_reaction",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_add_reaction"
+    },
+    {
+      "callable": "chat_get_users",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_get_users"
+    },
+    {
+      "callable": "chat_get_user",
+      "mode": "import",
+      "module": "tests.fake_chat_server",
+      "tool": "chat_get_user"
+    }
+  ],
+  "tools": [
+    {
+      "name": "describe_records"
+    },
+    {
+      "name": "query_records"
+    },
+    {
+      "name": "chat_list_rooms"
+    },
+    {
+      "name": "chat_get_room_history"
+    },
+    {
+      "name": "chat_get_replies"
+    },
+    {
+      "name": "chat_post_message"
+    },
+    {
+      "name": "chat_reply"
+    },
+    {
+      "name": "chat_add_reaction"
+    },
+    {
+      "name": "chat_get_users"
+    },
+    {
+      "name": "chat_get_user"
+    }
+  ]
+}

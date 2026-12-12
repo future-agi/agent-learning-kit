@@ -2337,28 +2337,58 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     # contract.json's content: the actors file, and the kit's own door modules (world_door.py,
     # in_process_door.py, tool_trace_proxy.py) into the bundle's generated folders, so each is a copy
     # of a file that is not the contract.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_site_assets"): (
-        1,
-        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
-    ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_replay_assets"): (
-        1,
-        _COPIES + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
-    ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (
         6,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copyfile"): (
+    # The tool server's staging (world-mcp's tools.json, site assets, site_server.py) moved into
+    # _stage_tool_server, called twice (site and world-mcp). None of it is the contract.
+    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_stage_tool_server"): (
         2,
-        _COPIES + " (copies site_server.py and site_routes.json into the bundle, not the contract)",
+        _COPIES + " (stages the tool server's files, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copytree"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "_copy_site_assets",
+    ): (
+        1,
+        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "_copy_replay_assets",
+    ): (
+        1,
+        _COPIES + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "shutil.copyfile",
+    ): (
+        2,
+        _COPIES + " (copies tools.json and site_routes.json into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "shutil.copytree",
+    ): (
         1,
         _COPIES + " (copies site/ assets into the bundle, not the contract)",
     ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "write_text",
+    ): (
+        1,
+        _COPIES + " (writes world-mcp's tools.json from the world's tool definitions, not the contract)",
+    ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_text"): (
-        9,
+        8,
         _COPIES
         + " (one writes the parsed authoring body back as written; door.json is the door's "
         "sealed outcome, read from the plan and the tool modes; reviewed-source pin and site runtime files)",
