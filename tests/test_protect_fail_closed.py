@@ -36,7 +36,7 @@ from fi.evals.guardrails.config import (
 )
 from fi.evals.guardrails.types import GuardrailResult
 from fi.evals.protect import _NOT_RUN_MESSAGE, Protect
-from fi.utils.errors import InvalidValueType
+from fi._alk_internal.utils.errors import InvalidValueType
 
 ALL_PASSED = "All checks passed"
 TEXT = "hello there"
@@ -100,7 +100,7 @@ def server():
 
 @pytest.fixture(autouse=True)
 def _no_retry_sleep(monkeypatch):
-    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+    monkeypatch.setattr("fi._alk_internal.api.auth.time.sleep", lambda *_: None)
 
 
 @pytest.fixture(autouse=True)
@@ -973,7 +973,7 @@ def test_guardrails_default_timeout_rate_limited_blocks_as_refused(
     """Default timeout_ms, real retry sleeps, sync and async: a 429 is not
     retried, so it is classified as "refused" inside the budget, not cut off
     as a timeout."""
-    monkeypatch.setattr("fi.api.auth.time.sleep", _REAL_SLEEP)
+    monkeypatch.setattr("fi._alk_internal.api.auth.time.sleep", _REAL_SLEEP)
     server["status"] = 429
     server["body"] = {"code": "rate_limited", "message": "Rate limit exceeded"}
     config = GuardrailsConfig(fail_open=fail_open)

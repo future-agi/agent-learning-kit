@@ -12,8 +12,8 @@ from typing import Dict, Generic, Optional, TypeVar, Union
 from requests import Response
 from requests_futures.sessions import FuturesSession
 
-from fi.api.types import RequestConfig
-from fi.utils.constants import (
+from fi._alk_internal.api.types import RequestConfig
+from fi._alk_internal.utils.constants import (
     API_KEY_ENVVAR_NAME,
     DEFAULT_MAX_QUEUE,
     DEFAULT_MAX_WORKERS,
@@ -21,7 +21,7 @@ from fi.utils.constants import (
     SECRET_KEY_ENVVAR_NAME,
     get_base_url,
 )
-from fi.utils.errors import (
+from fi._alk_internal.utils.errors import (
     DatasetNotFoundError,
     EvaluationBadRequestError,
     EvaluationBatchDenied,
@@ -29,7 +29,7 @@ from fi.utils.errors import (
     InvalidAuthError,
     MissingAuthError,
 )
-from fi.utils.executor import BoundedExecutor
+from fi._alk_internal.utils.executor import BoundedExecutor
 
 T = TypeVar("T")
 U = TypeVar("U")

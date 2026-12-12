@@ -1728,9 +1728,9 @@ def _load_futureagi_dataset_client(
         pass
 
     try:
-        from fi.api.auth import APIKeyAuth  # type: ignore
-        from fi.api.types import HttpMethod, RequestConfig  # type: ignore
-        from fi.utils.routes import Routes  # type: ignore
+        from fi._alk_internal.api.auth import APIKeyAuth  # type: ignore
+        from fi._alk_internal.api.types import HttpMethod, RequestConfig  # type: ignore
+        from fi._alk_internal.utils.routes import Routes  # type: ignore
     except Exception:
         return None
 
@@ -1754,9 +1754,9 @@ def _load_futureagi_dataset_reader_client(
     timeout: float,
 ) -> Any:
     try:
-        from fi.api.auth import APIKeyAuth  # type: ignore
-        from fi.api.types import HttpMethod, RequestConfig  # type: ignore
-        from fi.utils.routes import Routes  # type: ignore
+        from fi._alk_internal.api.auth import APIKeyAuth  # type: ignore
+        from fi._alk_internal.api.types import HttpMethod, RequestConfig  # type: ignore
+        from fi._alk_internal.utils.routes import Routes  # type: ignore
     except Exception:
         return None
 
@@ -1780,8 +1780,8 @@ def _load_futureagi_experiment_reader_client(
     timeout: float,
 ) -> Any:
     try:
-        from fi.api.auth import APIKeyAuth  # type: ignore
-        from fi.api.types import HttpMethod, RequestConfig  # type: ignore
+        from fi._alk_internal.api.auth import APIKeyAuth  # type: ignore
+        from fi._alk_internal.api.types import HttpMethod, RequestConfig  # type: ignore
     except Exception:
         return None
 

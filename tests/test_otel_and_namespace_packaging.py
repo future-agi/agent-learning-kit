@@ -1,0 +1,188 @@
+"""Regression tests for PEP 420 fi/ namespace packaging and OpenTelemetry SpanProcessor lifecycle."""
+
+from __future__ import annotations
+
+import logging
+import subprocess
+import sys
+from pathlib import Path
+
+from fi.evals.otel import (
+    CompositeSpanProcessor,
+    CostSpanProcessor,
+    FilteringSpanProcessor,
+    LLMSpanProcessor,
+    TraceConfig,
+    setup_tracing,
+    shutdown_tracing,
+    trace_llm_call,
+)
+from fi.evals.otel.processors.base import (
+    AttributeEnrichmentProcessor,
+    BaseSpanProcessor,
+    ConditionalProcessor,
+)
+from opentelemetry.sdk.trace import SpanProcessor, TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+
+
+def test_agent_learning_kit_ships_pure_pep420_fi_namespace():
+    """agent-learning-kit must not ship fi/__init__.py, fi/api, or fi/utils."""
+    fi_dir = SRC_DIR / "fi"
+    assert fi_dir.is_dir()
+    assert not (fi_dir / "__init__.py").exists(), "ALK must be a pure PEP 420 namespace package"
+    assert not (fi_dir / "api").exists(), "ALK must keep HTTP helpers private under fi._alk_internal"
+    assert not (fi_dir / "utils").exists(), "ALK must keep utility helpers private under fi._alk_internal"
+    assert (fi_dir / "_alk_internal" / "api" / "auth.py").is_file()
+    assert (fi_dir / "_alk_internal" / "utils" / "routes.py").is_file()
+
+
+def test_coinstall_with_futureagi_namespace_both_path_orders(tmp_path: Path):
+    """Co-existing with a futureagi fi/__init__.py + fi/utils works in either sys.path order."""
+    fake_futureagi = tmp_path / "futureagi_site"
+    (fake_futureagi / "fi" / "utils").mkdir(parents=True)
+    (fake_futureagi / "fi" / "__init__.py").write_text(
+        "from pkgutil import extend_path\n"
+        "__path__ = extend_path(__path__, __name__)\n"
+        "__version__ = '0.9.9'\n"
+        "class Client:\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    (fake_futureagi / "fi" / "utils" / "__init__.py").write_text("", encoding="utf-8")
+    (fake_futureagi / "fi" / "utils" / "errors.py").write_text(
+        "class DatasetError(Exception):\n    pass\n",
+        encoding="utf-8",
+    )
+
+    script = (
+        "import sys\n"
+        "from fi import Client, __version__\n"
+        "from fi.utils.errors import DatasetError\n"
+        "from fi.evals.evaluator import Evaluator\n"
+        "from fi.evals.protect import Protect\n"
+        "from fi.evals.otel import CompositeSpanProcessor\n"
+        "assert Client is not None and __version__ == '0.9.9'\n"
+        "assert issubclass(DatasetError, Exception)\n"
+        "assert Evaluator is not None and Protect is not None\n"
+        "assert CompositeSpanProcessor is not None\n"
+    )
+
+    for order in ([str(fake_futureagi), str(SRC_DIR)], [str(SRC_DIR), str(fake_futureagi)]):
+        env_path = f"{order[0]}:{order[1]}"
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env={"PYTHONPATH": env_path, "PATH": ""},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Failed for order {order}: {proc.stderr}"
+
+
+def test_base_and_composite_processors_inherit_otel_span_processor():
+    """BaseSpanProcessor subclasses must implement the OTel SpanProcessor lifecycle."""
+    composite = CompositeSpanProcessor([LLMSpanProcessor(), CostSpanProcessor()])
+    assert isinstance(composite, BaseSpanProcessor)
+    assert isinstance(composite, SpanProcessor)
+    assert callable(getattr(composite, "_on_ending", None))
+
+
+def test_composite_span_processor_end_and_export_logs_no_otel_errors(caplog):
+    """Ending spans with CompositeSpanProcessor logs zero OTel _on_ending errors."""
+    events: list[str] = []
+
+    class _TrackingProcessor(BaseSpanProcessor):
+        def on_start(self, span, parent_context=None):
+            events.append("start")
+
+        def _on_ending(self, span):
+            events.append("ending")
+
+        def on_end(self, span):
+            events.append("end")
+
+    class _LegacyDuckProcessor:
+        """Duck-typed processor with no _on_ending and no .enabled attribute."""
+
+        def on_start(self, span, parent_context=None):
+            events.append("legacy_start")
+
+        def on_end(self, span):
+            events.append("legacy_end")
+
+        def shutdown(self):
+            pass
+
+        def force_flush(self, timeout_millis=30000):
+            return True
+
+    exporter = InMemorySpanExporter()
+    composite = CompositeSpanProcessor(
+        [
+            LLMSpanProcessor(),
+            CostSpanProcessor(),
+            AttributeEnrichmentProcessor({"fi.test.attr": "ok"}),
+            FilteringSpanProcessor(lambda _s: True, delegate=_TrackingProcessor()),
+            ConditionalProcessor([(lambda _s: True, _TrackingProcessor())]),
+            _LegacyDuckProcessor(),
+        ]
+    )
+
+    provider = TracerProvider()
+    provider.add_span_processor(composite)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test-otel-span-lifecycle")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="opentelemetry"),
+        tracer.start_as_current_span("chat") as span,
+    ):
+        span.set_attribute("gen_ai.request.model", "gpt-4o")
+        span.set_attribute("gen_ai.system", "openai")
+        span.set_attribute("gen_ai.usage.input_tokens", 10)
+        span.set_attribute("gen_ai.usage.output_tokens", 5)
+
+    assert provider.force_flush() is True
+    spans = exporter.get_finished_spans()
+    assert len(spans) == 1
+    assert spans[0].attributes["fi.test.attr"] == "ok"
+    if hasattr(SpanProcessor, "_on_ending"):
+        assert "ending" in events
+    else:
+        # Older OTel SDKs (<1.40) do not invoke _on_ending; verify direct delegation while enabled.
+        composite._on_ending(spans[0])
+        assert "ending" in events
+    assert "end" in events
+    assert "legacy_end" in events
+
+    provider.shutdown()
+
+    otel_errors = [
+        rec for rec in caplog.records
+        if rec.levelno >= logging.ERROR or "_on_ending" in rec.getMessage()
+    ]
+    assert otel_errors == [], f"Unexpected OTel errors: {[r.getMessage() for r in otel_errors]}"
+
+
+def test_setup_tracing_and_trace_llm_call_repro_clean(caplog):
+    """setup_tracing + trace_llm_call completes cleanly with zero logged OTel exceptions."""
+    with caplog.at_level(logging.WARNING, logger="opentelemetry"):
+        provider = setup_tracing(TraceConfig(service_name="x", exporters=[]))
+        try:
+            assert provider is not None
+            with trace_llm_call("chat", model="gpt-4o", system="openai") as span:
+                span.set_attribute("a", 1)
+            assert provider.force_flush() is True
+        finally:
+            shutdown_tracing()
+
+    otel_errors = [
+        rec for rec in caplog.records
+        if rec.levelno >= logging.ERROR or "_on_ending" in rec.getMessage()
+    ]
+    assert otel_errors == [], f"Unexpected OTel errors: {[r.getMessage() for r in otel_errors]}"

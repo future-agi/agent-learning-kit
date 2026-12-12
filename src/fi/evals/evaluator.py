@@ -8,18 +8,18 @@ from typing import Any, Dict, List, Optional, Union
 
 from requests import Response
 
-from fi.api.auth import APIKeyAuth, ResponseHandler
-from fi.api.types import HttpMethod, RequestConfig
+from fi._alk_internal.api.auth import APIKeyAuth, ResponseHandler
+from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi.evals.execution import Execution, _normalize_status
 from fi.evals.templates import EvalTemplate
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import (
+from fi._alk_internal.utils.errors import (
     EvaluationBadRequestError,
     EvaluationBatchDenied,
     EvaluationRefused,
     InvalidAuthError,
 )
-from fi.utils.routes import Routes
+from fi._alk_internal.utils.routes import Routes
 
 def _coerce_to_api_input(value: Any) -> Any:
     """Serialize rich native Python objects into API-supported input values."""
