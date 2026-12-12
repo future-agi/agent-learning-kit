@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .job import HarnessJob
 
-FEATURES: tuple[str, ...] = ()
+FEATURES: tuple[str, ...] = ("live_schema",)
 
 
 def enabled(name: str, job: HarnessJob | None = None) -> bool:

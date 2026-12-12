@@ -20,7 +20,10 @@ ALLOWED: dict[tuple[str, str], frozenset[str]] = {
     ("authoring_runtime_validation.py", "_validate_and_repair"): frozenset(
         {"kit_adapt.adapt", "kit_adapt.AdaptContext"}
     ),
-    # ALK-4 adds: ("bundle_author_v2.py", "_adopted_seed_sql") / ("…", "_generic_postgres_seed_artifacts"): {"live.captured"}
+    ("bundle_author_v2.py", "_adopted_seed_sql"): frozenset({"live.captured"}),
+    ("bundle_author_v2.py", "_generic_postgres_seed_artifacts"): frozenset(
+        {"live.captured"}
+    ),
     # ALK-5 adds: ("process_runtime.py", "build_process_trees"): {"install_ladder.for_context"},
     #             ("bundle_author_v2.py", "author_bundle_v2"): {"install_ladder.promote"}
     # ALK-6 adds: ("bundle_author_v2.py", "author_bundle_v2"): {"observe.promote"}

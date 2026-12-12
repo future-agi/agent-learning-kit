@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import features
 from .privilege import IsolationMode, isolation_mode
+from .source_schema.live import LiveSchemaAdapter
 
 if TYPE_CHECKING:
     from .authoring_runtime_validation import RuntimeValidationError
@@ -55,7 +56,7 @@ class Adapter(Protocol):
     async def __call__(self, ctx: AdaptContext) -> Adapted | None: ...
 
 
-ADAPTERS: tuple[Adapter, ...] = ()
+ADAPTERS: tuple[Adapter, ...] = (LiveSchemaAdapter(),)
 
 
 def signature(adapter: Adapter, ctx: AdaptContext) -> str:
@@ -255,10 +256,10 @@ async def adapt(ctx: AdaptContext) -> Adapted | None:
 
 __all__ = [
     "ADAPTERS",
+    "LEDGER",
     "AdaptContext",
     "Adapted",
     "Adapter",
-    "LEDGER",
     "adapt",
     "signature",
 ]

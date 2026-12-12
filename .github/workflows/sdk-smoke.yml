@@ -733,6 +733,12 @@ jobs:
               tests/harness/test_input_requests.py \
               tests/harness/test_repair_controller_ask.py \
               tests/harness/test_validate_and_repair_ask.py \
+              tests/harness/test_live_schema_detect.py \
+              tests/harness/test_live_schema_sanitize.py \
+              tests/harness/test_live_schema_compile_hooks.py \
+              tests/harness/test_live_schema_capture.py \
+              tests/harness/test_live_schema_namespace.py \
+              tests/harness/test_live_schema_adapter.py \
               tests/test_pydantic_floor.py
             echo "::endgroup::"
           done

@@ -100,7 +100,9 @@ def test_features_precedence_and_strict_true(monkeypatch: pytest.MonkeyPatch) ->
 # --- Case 1: Empty registry re-raises identical exception ---
 
 
-def test_empty_registry_reraises_identical_exception(tmp_path: Path) -> None:
+def test_empty_registry_reraises_identical_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "source"
     authoring = tmp_path / "authoring"
     source.mkdir()
@@ -119,6 +121,7 @@ def test_empty_registry_reraises_identical_exception(tmp_path: Path) -> None:
         pytest.fail("REJECT decision must not call model repair")
 
     controller = RepairController()
+    monkeypatch.setattr(kit_adapt, "ADAPTERS", ())
     assert kit_adapt.ADAPTERS == ()
 
     with pytest.raises(RuntimeValidationError) as exc_info:

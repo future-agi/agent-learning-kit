@@ -3354,21 +3354,28 @@ def postgres_bootstrap_argv(
     ]
 
 
-def postgres_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
+def postgres_daemon_argv(
+    *, data_dir: Path, port: int, socket_dir: Path | None = None
+) -> list[str]:
     # n1, p6-review-r1: every connection this module makes is TCP `-h localhost` (seed, sentinel,
     # canary, probes) — nothing ever dials the unix socket, so `-k ""` closes that listening
-    # surface entirely instead of leaving it open at `data_dir` unused.
-    return [
+    # surface entirely instead of leaving it open at `data_dir` unused. When a caller explicitly
+    # requests a unix socket directory (e.g. live schema capture across a network namespace),
+    # listen on that directory with world-connectable socket permissions.
+    argv = [
         _resolve_postgres_binary("postgres"),
         "-D",
         str(data_dir),
         "-p",
         str(port),
         "-k",
-        "",
+        str(socket_dir) if socket_dir is not None else "",
         "-h",
         "localhost",
     ]
+    if socket_dir is not None:
+        argv.extend(["-c", "unix_socket_permissions=0777"])
+    return argv
 
 
 def redis_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
