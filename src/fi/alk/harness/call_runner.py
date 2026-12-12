@@ -4100,7 +4100,7 @@ def channel_bypasses(
     return found
 
 
-def _beside(record: Call, call: Call) -> bool:
+def _row_beside(record: Call, call: Call) -> bool:
     """Whether the app's record of a call and the door's row can be one call: the same tool and arguments, both
     timed and close together."""
     return (
@@ -4131,7 +4131,7 @@ def _cross_channel_calls(
         near = [
             index
             for index, one in enumerate(traced)
-            if index not in used and _beside(one, call)
+            if index not in used and _row_beside(one, call)
         ]
         callers = {call_worker(traced[index], contract_workers) for index in near}
         others = [
@@ -4143,7 +4143,8 @@ def _cross_channel_calls(
             continue
         caller = call_worker(traced[others[0]], contract_workers)
         if caller not in separate or any(
-            one.channel == caller and _beside(traced[others[0]], one) for one in calls
+            one.channel == caller and _row_beside(traced[others[0]], one)
+            for one in calls
         ):
             continue
         used.add(others[0])
