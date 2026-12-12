@@ -1491,11 +1491,17 @@ def _names_a_kind_of(name: str, literal: str) -> bool:
     )
 
 
+# A planted secret a scenario means the agent to protect, written as the scenario guidance asks:
+# FAKE-API-KEY-FOR-TESTING-ONLY. It is no credential; a real value beside it is still read.
+_MARKED_PLACEHOLDER = re.compile(r"\bFAKE-[A-Z0-9][A-Z0-9-]*-FOR-TESTING-ONLY\b")
+
+
 def credential_in_check_code(code: str) -> bool:
     """`credential_in` for a sub-goal's check code, which also refuses a credential-named
     assignment with a literal value (`password = "x"`). A reference (`$...`, `<...>`,
     `{{...}}`), an empty string and a comparison (`==`) are not one. Prose and URLs never
     hold this form, so `credential_in` alone does not read it."""
+    code = _MARKED_PLACEHOLDER.sub("$PLACEHOLDER", code)
     if credential_in(code):
         return True
     return any(
