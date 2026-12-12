@@ -222,7 +222,10 @@ def test_without_a_binding_only_conflicts_are_asked_and_a_failed_call_reports_no
     assert '"conflicts"' in seen[0][0]["content"]
 
 
-def test_the_model_call_is_one_json_completion_through_the_gateway(monkeypatch):
+@pytest.mark.parametrize("authoring_key", [None, "scoped-authoring-key"])
+def test_the_model_call_is_one_json_completion_through_the_gateway(
+    monkeypatch, authoring_key
+):
     calls: list[dict[str, Any]] = []
 
     class Completions:
@@ -242,11 +245,17 @@ def test_the_model_call_is_one_json_completion_through_the_gateway(monkeypatch):
 
     monkeypatch.setattr(openai, "AsyncOpenAI", Client)
     monkeypatch.setenv("AGENTCC_API_KEY", "test-key")
+    if authoring_key:
+        monkeypatch.setenv("ALK_AUTHORING_GATEWAY_API_KEY", authoring_key)
+    else:
+        monkeypatch.delenv("ALK_AUTHORING_GATEWAY_API_KEY", raising=False)
     monkeypatch.setenv("AGENTCC_BASE_URL", "http://gateway.test")
     monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-3.7-flash")
     assert asyncio.run(auto._complete([{"role": "user", "content": "x"}])) == "{}"
     client, request = calls
-    assert client == {"base_url": "http://gateway.test/v1", "api_key": "test-key"}
+    assert client == {
+        "base_url": "http://gateway.test/v1", "api_key": authoring_key or "test-key"
+    }
     assert request["model"] == "vertex_ai/gemini-3.7-flash"
     assert request["temperature"] == 0
     assert request["response_format"] == {"type": "json_object"}

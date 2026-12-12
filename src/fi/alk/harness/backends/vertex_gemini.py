@@ -134,7 +134,7 @@ def _location() -> str:
 
 def _llm(model: str) -> Any:
     """What an agent runs on: the model name for Vertex, or a Gemini aimed at the gateway."""
-    gateway = agentcc.gateway()
+    gateway = agentcc.authoring_gateway()
     if gateway is None:
         return agentcc.vendor_model(model)
     from google.adk.models import Gemini
@@ -453,7 +453,7 @@ class VertexGeminiSession:
         from google.adk.sessions import InMemorySessionService
         from google.genai import types
 
-        if agentcc.gateway() is None:
+        if agentcc.authoring_gateway() is None:
             os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "TRUE"
             os.environ["GOOGLE_CLOUD_PROJECT"] = _project()
             os.environ["GOOGLE_CLOUD_LOCATION"] = _location()

@@ -61,6 +61,15 @@ def gateway() -> Gateway | None:
     return Gateway(base_url=base_url.rstrip("/"), api_key=api_key)
 
 
+def authoring_gateway() -> Gateway | None:
+    """Use the execution-scoped authoring key without changing simulator/target clients."""
+    key = os.environ.get("ALK_AUTHORING_GATEWAY_API_KEY", "").strip()
+    if not key:
+        return gateway()
+    base_url = os.environ.get("AGENTCC_BASE_URL", "").strip() or DEFAULT_BASE_URL
+    return Gateway(base_url=base_url.rstrip("/"), api_key=key)
+
+
 def vendor_model(model: str) -> str:
     """The vendor's own name for a gateway model: ``vertex_ai/gemini-3.7-flash`` is ``gemini-3.7-flash``.
 

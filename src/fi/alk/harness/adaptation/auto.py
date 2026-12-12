@@ -106,7 +106,7 @@ async def _complete(messages: list[dict[str, str]]) -> str:
     from ..config import chosen_model, refuse_a_model_we_cannot_afford
     from ..session import record_turn
 
-    configured = agentcc.gateway()
+    configured = agentcc.authoring_gateway()
     if configured is None:
         raise AdaptationFailure(
             "adaptation_model_unavailable", "AGENTCC_API_KEY is not set"
