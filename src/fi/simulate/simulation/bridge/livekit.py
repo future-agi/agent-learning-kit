@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+from collections.abc import Callable
 import logging
 import os
 import sys
@@ -54,13 +55,6 @@ def _frame_has_speech(pcm: bytes) -> bool:
     return max(abs(min(samples)), abs(max(samples))) > SPEECH_PEAK_THRESHOLD
 
 
-def _is_target_held() -> bool:
-    """Whether the engine hold context says the provider target is busy on a tool call."""
-    from fi.simulate.simulation.engines.livekit import _target_held
-
-    return _target_held()
-
-
 class LiveKitAudioBridge:
     def __init__(
         self,
@@ -72,6 +66,7 @@ class LiveKitAudioBridge:
         identity: str,
         connector: ProviderConnector,
         source_identity: str | None = None,
+        is_target_held: Callable[[], bool] | None = None,
     ) -> None:
         self._url = url
         self._api_key = api_key
@@ -80,6 +75,9 @@ class LiveKitAudioBridge:
         self._identity = identity
         self._connector = connector
         self._source_identity = source_identity
+        self._is_target_held: Callable[[], bool] = (
+            is_target_held if is_target_held is not None else (lambda: False)
+        )
         self._room = rtc.Room()
         self._track_future: asyncio.Future[rtc.RemoteAudioTrack] | None = None
         self._room_disconnected: asyncio.Future[None] | None = None
@@ -90,11 +88,10 @@ class LiveKitAudioBridge:
         self._last_provider_audio_at = time.monotonic()
         self._last_caller_speech_at: float | None = None
         self._last_provider_speech_at: float | None = None
-        self._reply_owed_since: float | None = None
+        self._last_held_at: float | None = None
         self._active_track_sid: str | None = None
         self._republish_event: asyncio.Event | None = None
         self._pending_track: rtc.RemoteAudioTrack | None = None
-        self._track_unpublished_flag = False
 
     @property
     def call_id(self) -> str | None:
@@ -119,8 +116,6 @@ class LiveKitAudioBridge:
 
     def _record_caller_speech(self, now: float) -> None:
         self._last_caller_speech_at = now
-        if self._reply_owed_since is None:
-            self._reply_owed_since = now
 
     async def connect(self) -> None:
         loop = asyncio.get_running_loop()
@@ -129,14 +124,12 @@ class LiveKitAudioBridge:
         self._republish_event = asyncio.Event()
         self._pending_track = None
         self._active_track_sid = None
-        self._track_unpublished_flag = False
 
         @self._room.on("track_subscribed")
         def _on_track(track, publication, participant) -> None:
             if not self._accept_source_track(track, publication, participant):
                 return
             self._active_track_sid = getattr(publication, "sid", None)
-            self._track_unpublished_flag = False
             if self._track_future is not None and not self._track_future.done():
                 self._track_future.set_result(track)
                 return
@@ -161,7 +154,6 @@ class LiveKitAudioBridge:
             ):
                 return
             self._active_track_sid = None
-            self._track_unpublished_flag = True
             if self._track_future is not None and self._track_future.done():
                 self._track_future = asyncio.get_running_loop().create_future()
             if self._republish_event is not None:
@@ -257,9 +249,7 @@ class LiveKitAudioBridge:
                     self._track_future.set_result(publication.track)
                     return
 
-    async def _wait_for_source_track(
-        self, timeout: float
-    ) -> rtc.RemoteAudioTrack:
+    async def _wait_for_source_track(self, timeout: float) -> rtc.RemoteAudioTrack:
         future = self._track_future
         if future is None:
             raise RuntimeError("bridge_not_connected")
@@ -274,7 +264,7 @@ class LiveKitAudioBridge:
         self,
         track: rtc.RemoteAudioTrack,
         buffered_frames: list[tuple[bytes, int]],
-    ) -> bool:
+    ) -> None:
         stream = rtc.AudioStream(track)
         stream_iter = stream.__aiter__()
         republish = self._republish_event
@@ -285,7 +275,7 @@ class LiveKitAudioBridge:
         try:
             while True:
                 if republish is not None and republish.is_set():
-                    return True
+                    return
                 next_event = asyncio.create_task(stream_iter.__anext__())
                 wait_set = (
                     {next_event, republish_wait}
@@ -296,12 +286,16 @@ class LiveKitAudioBridge:
                     wait_set,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                if republish_wait is not None and republish_wait in done and next_event not in done:
-                    return True
+                if (
+                    republish_wait is not None
+                    and republish_wait in done
+                    and next_event not in done
+                ):
+                    return
                 try:
                     event = next_event.result()
                 except StopAsyncIteration:
-                    return False
+                    return
                 finally:
                     next_event = None
                 frame = event.frame
@@ -341,26 +335,22 @@ class LiveKitAudioBridge:
         buffered_frames: list[tuple[bytes, int]] = []
         while True:
             self._republish_event.clear()
-            replaced = await self._forward_track(track, buffered_frames)
+            await self._forward_track(track, buffered_frames)
             if self._pending_track is not None:
                 track = self._pending_track
                 self._pending_track = None
                 continue
-            if replaced or self._track_unpublished_flag:
-                if self._track_future is not None and self._track_future.done():
-                    candidate = self._track_future.result()
-                    if candidate is not track:
-                        track = candidate
-                        continue
-                    self._track_future = asyncio.get_running_loop().create_future()
-                try:
-                    track = await self._wait_for_source_track(
-                        TRACK_RELATCH_TIMEOUT_SECONDS
-                    )
+            if self._track_future is not None and self._track_future.done():
+                candidate = self._track_future.result()
+                if candidate is not track:
+                    track = candidate
                     continue
-                except asyncio.TimeoutError:
-                    return
-            return
+                self._track_future = asyncio.get_running_loop().create_future()
+            try:
+                track = await self._wait_for_source_track(TRACK_RELATCH_TIMEOUT_SECONDS)
+                continue
+            except asyncio.TimeoutError:
+                return
 
     async def _provider_to_room(self) -> None:
         if self._audio_source is None:
@@ -380,7 +370,7 @@ class LiveKitAudioBridge:
                     self._last_provider_audio_at = now
                     if _frame_has_speech(chunk[0]):
                         self._last_provider_speech_at = now
-                        self._reply_owed_since = None
+                        self._last_held_at = None
                     if queue.full():
                         queue.get_nowait()
                     queue.put_nowait(chunk)
@@ -456,28 +446,25 @@ class LiveKitAudioBridge:
             now = time.monotonic()
             if now - self._last_audio_at > WATCHDOG_TIMEOUT_SECONDS:
                 raise RuntimeError("bridge_audio_watchdog_timeout")
-            if (
-                now - self._last_provider_audio_at
-                > PROVIDER_AUDIO_TIMEOUT_SECONDS
-            ):
+            if now - self._last_provider_audio_at > PROVIDER_AUDIO_TIMEOUT_SECONDS:
                 raise RuntimeError("provider_audio_timeout")
             reply_owed = self._last_caller_speech_at is not None and (
                 self._last_provider_speech_at is None
                 or self._last_caller_speech_at > self._last_provider_speech_at
             )
             if reply_owed:
-                if _is_target_held():
-                    self._reply_owed_since = now
+                if self._is_target_held():
+                    self._last_held_at = now
                 else:
                     owed_since = (
-                        self._reply_owed_since
-                        if self._reply_owed_since is not None
+                        max(self._last_caller_speech_at, self._last_held_at)
+                        if self._last_held_at is not None
                         else self._last_caller_speech_at
                     )
                     if now - owed_since > PROVIDER_SPEECH_STALL_SECONDS:
                         raise RuntimeError("provider_speech_stall")
             else:
-                self._reply_owed_since = None
+                self._last_held_at = None
 
     async def _wait_for_room_disconnect(self) -> None:
         if self._room_disconnected is None:

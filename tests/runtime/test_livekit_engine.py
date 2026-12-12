@@ -4615,6 +4615,122 @@ def test_reconcile_provider_end_reclassifies_and_records_provider_reason() -> No
     assert inactivity.metadata["provider_end_reason"] == "inactivity"
 
 
+def test_reconcile_provider_end_reclassifies_short_drop_before_turn_floor() -> None:
+    short_messages = [
+        {"role": "assistant", "content": "Hi, how can I help you today?"},
+        {"role": "user", "content": "I lost my 2FA device."},
+    ]
+    # Below min_turn_messages=6, _conversation_outcome returns FAILED insufficient_conversation
+    # (retryable=False) without metadata["stop_reason"].
+    outcome = livekit._conversation_outcome(
+        "provider_disconnected", short_messages, min_turn_messages=6
+    )
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+    assert outcome.failure.retryable is False
+    assert "stop_reason" not in outcome.metadata
+
+    summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "user_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        outcome,
+        summary,
+        stop_reason="provider_disconnected",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(outcome, summary)
+    livekit._recover_successful_provider_end_call(outcome, summary)
+
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "provider_media_lost"
+    assert outcome.failure.retryable is True
+    assert outcome.metadata["stop_reason"] == "provider_media_lost"
+    assert outcome.metadata["provider_end_reason"] == "user_hangup"
+
+
+def test_reconcile_provider_end_reverse_path_preserves_target_tool_failure() -> None:
+    short_messages = [
+        {"role": "assistant", "content": "Let me look up your order."},
+        {"role": "user", "content": "Order number 12345."},
+    ]
+    # Reverse path with a failed custom tool must attribute target_agent_tool_failed,
+    # matching the provider_disconnected path instead of promoting to COMPLETED.
+    failed_tool_summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={
+            "provider": "retell",
+            "end_reason": "agent_hangup",
+            "tool_calls": [
+                {
+                    "name": "lookup_order",
+                    "type": "custom",
+                    "ok": False,
+                    "error": "upstream 500",
+                }
+            ],
+        },
+    )
+    raced_with_tool_failure = livekit._conversation_outcome(
+        "provider_media_lost",
+        short_messages,
+        min_turn_messages=6,
+        bridge_end_cause="media_closed",
+    )
+    livekit._reconcile_provider_end(
+        raced_with_tool_failure,
+        failed_tool_summary,
+        stop_reason="provider_media_lost",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(
+        raced_with_tool_failure, failed_tool_summary
+    )
+    livekit._recover_successful_provider_end_call(
+        raced_with_tool_failure, failed_tool_summary
+    )
+
+    assert raced_with_tool_failure.status == CaseStatus.FAILED
+    assert raced_with_tool_failure.failure is not None
+    assert raced_with_tool_failure.failure.code == "target_agent_tool_failed"
+    assert raced_with_tool_failure.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_with_tool_failure.metadata["provider_end_reason"] == "agent_hangup"
+
+    # Without a failed tool, a clean short agent_hangup still recovers to COMPLETED.
+    clean_summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"provider": "retell", "end_reason": "agent_hangup"},
+    )
+    raced_clean = livekit._conversation_outcome(
+        "provider_media_lost",
+        short_messages,
+        min_turn_messages=6,
+        bridge_end_cause="media_closed",
+    )
+    livekit._reconcile_provider_end(
+        raced_clean,
+        clean_summary,
+        stop_reason="provider_media_lost",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(raced_clean, clean_summary)
+    livekit._recover_successful_provider_end_call(raced_clean, clean_summary)
+
+    assert raced_clean.status == CaseStatus.COMPLETED
+    assert raced_clean.failure is None
+    assert raced_clean.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_clean.metadata["provider_end_reason"] == "agent_hangup"
+
+
 @pytest.mark.parametrize(
     "line",
     [

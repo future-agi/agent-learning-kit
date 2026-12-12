@@ -2623,6 +2623,7 @@ class LiveKitEngine(BaseEngine):
                         identity=bridge_identity or "fagi-provider-bridge",
                         connector=connector,
                         source_identity=simulator_identity,
+                        is_target_held=_target_held,
                     )
                     await asyncio.wait_for(
                         audio_bridge.connect(), timeout=connect_timeout
@@ -3549,14 +3550,15 @@ class LiveKitEngine(BaseEngine):
                     resolved_call_id = provider_summary.metadata.get("call_id")
                     if resolved_call_id:
                         provider_call_id = str(resolved_call_id)
-                _reconcile_provider_observation(outcome, provider_summary)
-                _recover_successful_provider_end_call(outcome, provider_summary)
                 _reconcile_provider_end(
                     outcome,
                     provider_summary,
+                    stop_reason=stop_reason,
                     min_turn_messages=min_turn_messages,
                     text_rehearsal=text_rehearsal,
                 )
+                _reconcile_provider_observation(outcome, provider_summary)
+                _recover_successful_provider_end_call(outcome, provider_summary)
             outcome.provider_artifacts.extend(provider_artifacts)
         outcome.metadata.update(
             {
@@ -5365,6 +5367,7 @@ def _reconcile_provider_end(
     outcome: _CaseOutcome,
     provider_summary: EvidenceSourceSummary,
     *,
+    stop_reason: str | None = None,
     min_turn_messages: int = 0,
     text_rehearsal: bool = False,
 ) -> None:
@@ -5378,10 +5381,19 @@ def _reconcile_provider_end(
     if not end_reason:
         return
     normalized = end_reason.lower()
-    stop_reason = str(outcome.metadata.get("stop_reason") or "")
-    if not stop_reason and outcome.failure is not None:
-        stop_reason = outcome.failure.code
-    if stop_reason == "provider_disconnected" and normalized in _RETELL_OUR_SIDE_REASONS:
+    effective_stop_reason = (
+        str(stop_reason).strip()
+        if stop_reason
+        else str(outcome.metadata.get("stop_reason") or "").strip()
+    )
+    if not effective_stop_reason and outcome.failure is not None:
+        effective_stop_reason = str(
+            outcome.failure.details.get("stop_reason") or outcome.failure.code or ""
+        ).strip()
+    if (
+        effective_stop_reason == "provider_disconnected"
+        and normalized in _RETELL_OUR_SIDE_REASONS
+    ):
         details: dict[str, str] = {"provider_end_reason": end_reason}
         bridge_cause = outcome.metadata.get("bridge_end_cause")
         if isinstance(bridge_cause, str) and bridge_cause:
@@ -5401,7 +5413,7 @@ def _reconcile_provider_end(
     provider_ended_by_agent = normalized in _AGENT_ENDED_REASONS or (
         "transfer" in normalized and not _caller_or_unfinished_transfer(normalized)
     )
-    if stop_reason == "provider_media_lost" and provider_ended_by_agent:
+    if effective_stop_reason == "provider_media_lost" and provider_ended_by_agent:
         recomputed = _conversation_outcome(
             "provider_disconnected",
             outcome.messages,
@@ -5412,7 +5424,6 @@ def _reconcile_provider_end(
         outcome.failure = recomputed.failure
         outcome.metadata.update(recomputed.metadata)
         outcome.metadata["stop_reason"] = "provider_disconnected"
-        _recover_successful_provider_end_call(outcome, provider_summary)
 
 
 def _recover_successful_provider_end_call(
