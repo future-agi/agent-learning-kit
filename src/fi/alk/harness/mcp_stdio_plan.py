@@ -356,8 +356,8 @@ def plan_stdio_servers(
     """The stdio plan for an agent that starts in `folder` (`config_path` is the file's path below the build tree),
     or None when the folder has no `.mcp.json` or the file names no stdio server.
 
-    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`). `mcp_tools` are the
-    tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`)."""
+    `in_process` are every tool the agent runs in its own process (`in_process_callables`), door-bound or not.
+    `mcp_tools` are the tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`)."""
     path = folder / MCP_CONFIG_FILE
     if not path.is_file():
         return None

@@ -3147,6 +3147,7 @@ def _code_agent_process(
         resolve_environment_plan,
         route_start_refusal,
         run_bound_script_as_module,
+        tools_sharing_a_callable,
     )
 
     runtime = code_agent.get("runtime")
@@ -3229,11 +3230,12 @@ def _code_agent_process(
         )
     else:
         bound = in_process_door_bindings(entrypoints, language)
+        own = in_process_callables(entrypoints, language)
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
         # The planner is told every tool the agent runs itself, a door-unbound one included.
         stdio = _code_agent_stdio_plan(
-            source, control, agent_tools, in_process_callables(entrypoints, language), language
+            source, control, agent_tools, own, language
         )
         if stdio is not None and stdio.unreadable:
             # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
@@ -3246,6 +3248,15 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
+        shared = tools_sharing_a_callable(own) - stdio_tools
+        if shared:
+            # The door can't tell their calls apart, so it binds none of them: say why, not "not in its process".
+            functions = sorted({f"{item['module']}.{item['callable']}" for item in own if item["name"] in shared})
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                f"{', '.join(sorted(shared))} share one function ({', '.join(functions)}), so the world can't "
+                "tell their calls apart; give each tool its own function",
+            )
         if (
             not bound
             and not stdio_tools

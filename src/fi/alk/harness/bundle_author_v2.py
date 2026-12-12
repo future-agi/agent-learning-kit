@@ -4645,16 +4645,16 @@ def in_process_door_bindings(
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
     service already has the proxy; one with no runnable seam has nothing to wrap. Tools that name one callable
-    between them are left out (`_sharing_a_callable`)."""
+    between them are left out (`tools_sharing_a_callable`)."""
     # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
-    shared = _sharing_a_callable(in_process_callables(tool_entrypoints, language))
+    shared = tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
     return [item for item in in_process_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
 
 
 DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
 
 
-def _sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
+def tools_sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
     """The tools whose entry names a callable another tool's entry names too (a factory that builds them both, say).
     The door holds a callable under one tool's name, so it would record that callable's calls as one of them and
     never record the other: none of them is bound."""
@@ -5302,7 +5302,7 @@ def door_unreached_tools(
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
     shared = dict.fromkeys(
-        sorted(_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
+        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
     )
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
