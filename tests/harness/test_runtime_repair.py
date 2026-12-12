@@ -3942,6 +3942,42 @@ def test_a_repair_that_keeps_the_runtimes_reader_keeps_the_saved_instrumentation
     assert repaired.instrumentation == "traceai"
 
 
+def test_a_repair_that_moves_the_agent_onto_managed_compose_saves_it_untraced(
+    tmp_path, monkeypatch
+):
+    """Same language, workdir and command: selecting the Compose service alone moves the agent
+    where no mark hook reaches, so the saved label is read again."""
+    monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", "/private/alk/broker.sock")
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("from fi_instrumentation import register\n")
+    (tmp_path / "compose.yaml").write_text("services:\n  app:\n    build: service\n")
+    contract = AgentContract(
+        agent="agent",
+        runtime=Runtime(
+            language="python",
+            workdir="service",
+            command=["python", "app.py"],
+            interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
+        ),
+        instrumentation="traceai",
+    )
+    patch = _patch(
+        contract, execution="compose", compose_file="compose.yaml", service="app"
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path,
+        contract,
+        patch,
+        allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
+    )
+
+    assert repaired.runtime.service == "app"
+    assert repaired.instrumentation == "none"
+
+
 def _chatkit_contract(tmp_path):
     (tmp_path / "main.py").write_text("ROUTE = '/chatkit'\n# threads.create\n")
     (tmp_path / "sub").mkdir(exist_ok=True)

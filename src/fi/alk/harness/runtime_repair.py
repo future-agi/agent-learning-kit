@@ -2357,6 +2357,23 @@ def _tool_mapping_selectors_changed(before, after) -> bool:
 _FOLDER_FLAGS = ("--directory", "--cwd", "--chdir", "--project", "--prefix", "--dir")
 
 
+def _bun_cwd(arguments: list[str]) -> tuple[list[str], list[str]]:
+    """The folders a ``bun`` command's ``--cwd`` names, in order (``""`` for one with nothing
+    after it), and the arguments left without them. Bun starts in that folder, so repair checks
+    the entrypoint there and the saved instrumentation reads the package there."""
+    folders: list[str] = []
+    rest: list[str] = []
+    tokens = iter(arguments)
+    for token in tokens:
+        if token == "--cwd":
+            folders.append(next(tokens, ""))
+        elif token.startswith("--cwd="):
+            folders.append(token.partition("=")[2])
+        else:
+            rest.append(token)
+    return folders, rest
+
+
 _PYTHON_VALUE_OPTIONS = frozenset({"--check-hash-based-pycs"})
 _SCRIPT_VALUE_OPTIONS = frozenset({"-r", "--require", "--import"})
 # Standard modules that run their arguments (or stdin) as code: `python -m timeit "<code>"`.
@@ -2622,6 +2639,19 @@ def _runtime_names_listed_file(
             except (ValueError, OSError):
                 continue  # a name no system can open (a NUL, past the length limit) names no file
     return False
+
+
+def _how_it_runs(runtime: Runtime) -> tuple[object, ...]:
+    """What the saved instrumentation is read from: the language, folder and command the
+    agent starts with, and whether a Compose file runs it as a service."""
+    return (
+        runtime.language,
+        runtime.workdir,
+        runtime.command,
+        runtime.execution,
+        runtime.compose_file,
+        runtime.service,
+    )
 
 
 def validate_runtime_plan_patch(
@@ -3156,16 +3186,7 @@ def validate_runtime_plan_patch(
         ):
             raise ValueError("runtime_repair_registry_package_execution_forbidden")
         if launcher == "bun":
-            directories = []
-            arguments = iter(entry_tokens)
-            entry_tokens = []
-            for token in arguments:
-                if token == "--cwd":
-                    directories.append(next(arguments, ""))
-                elif token.startswith("--cwd="):
-                    directories.append(token.partition("=")[2])
-                else:
-                    entry_tokens.append(token)
+            directories, entry_tokens = _bun_cwd(entry_tokens)
             if len(directories) > 1:
                 raise ValueError("runtime_repair_workdir_ambiguous")
             if directories:
@@ -3262,11 +3283,7 @@ def validate_runtime_plan_patch(
     if patch.runtime_dependencies is not None:
         updates["runtime_dependencies"] = patch.runtime_dependencies
     before = contract.runtime
-    if before is None or (before.language, before.workdir, before.command) != (
-        runtime.language,
-        runtime.workdir,
-        runtime.command,
-    ):
+    if before is None or _how_it_runs(before) != _how_it_runs(runtime):
         # The saved instrumentation is read the way the runtime runs the agent, so a repair
         # that changes how it runs reads it again.
         from .tools import saved_instrumentation
