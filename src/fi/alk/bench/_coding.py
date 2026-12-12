@@ -70,11 +70,7 @@ def load_coding_suite(obj: Mapping[str, Any] | str | Path) -> dict[str, Any]:
     for i, task in enumerate(tasks):
         if not isinstance(task, Mapping):
             raise CodingSuiteError(f"task #{i} is not an object")
-        required = (
-            _COMMAND_FIELDS
-            if _task_grading(task) == GRADING_COMMAND
-            else _CHECKS_FIELDS
-        )
+        required = _COMMAND_FIELDS if _task_grading(task) == GRADING_COMMAND else _CHECKS_FIELDS
         for field in required:
             if not task.get(field):
                 raise CodingSuiteError(
@@ -85,12 +81,8 @@ def load_coding_suite(obj: Mapping[str, Any] | str | Path) -> dict[str, Any]:
         # and apart from the grader, which then only compares captured outputs.
         if task.get("run_cmd") is not None or task.get("cases") is not None:
             cases = task.get("cases")
-            if (
-                not task.get("run_cmd")
-                or not isinstance(cases, list)
-                or not cases
-                or not all(isinstance(c, Mapping) for c in cases)
-            ):
+            if not task.get("run_cmd") or not isinstance(cases, list) or not cases \
+                    or not all(isinstance(c, Mapping) for c in cases):
                 raise CodingSuiteError(
                     f"task {tid!r}: 'run_cmd' needs a non-empty 'cases' list of objects"
                 )
@@ -136,9 +128,7 @@ def _coding_row(
     }
 
 
-def _void_row(
-    task: Mapping[str, Any], reason: str, *, evidence_class: str
-) -> dict[str, Any]:
+def _void_row(task: Mapping[str, Any], reason: str, *, evidence_class: str) -> dict[str, Any]:
     return {
         "task_id": str(task["id"]),
         "modality": "coding",
@@ -190,47 +180,30 @@ def run_coding_artifact_in(
         tid = str(task["id"])
         candidate = submission.get(tid)
         if candidate is None:
-            rows.append(
-                _void_row(task, "no submission provided", evidence_class=evidence_class)
-            )
+            rows.append(_void_row(task, "no submission provided", evidence_class=evidence_class))
             continue
         timeout_s = float(task.get("timeout_s", default_timeout_s))
         if _task_grading(task) == GRADING_COMMAND:
-            files = (
-                candidate
-                if isinstance(candidate, Mapping)
-                else {"solution": str(candidate)}
-            )
+            files = candidate if isinstance(candidate, Mapping) else {"solution": str(candidate)}
             verdict_obj = run_command_graded(
-                task,
-                {str(k): str(v) for k, v in files.items()},
-                sandbox=sandbox,
-                timeout_s=timeout_s,
+                task, {str(k): str(v) for k, v in files.items()},
+                sandbox=sandbox, timeout_s=timeout_s,
             )
         else:
             verdict_obj = run_code_tests(
-                str(candidate),
-                str(task["checks"]),
-                language=language,
-                timeout_s=timeout_s,
-                sandbox=sandbox,
+                str(candidate), str(task["checks"]),
+                language=language, timeout_s=timeout_s, sandbox=sandbox,
             )
         # An infra/config failure (no Docker daemon, image pull failure, bad
         # sandbox/language) means the lane never ran — record it as VOID, never as
         # a real "fail". Conflating "the daemon was missing" with "the agent was
         # wrong" would silently report a correct agent at 0%.
         if (verdict_obj.get("raw") or {}).get("infra_error"):
-            reason = (verdict_obj.get("result") or {}).get(
-                "explanation"
-            ) or "infrastructure error"
-            rows.append(
-                _void_row(task, f"infra: {reason}", evidence_class=evidence_class)
-            )
+            reason = (verdict_obj.get("result") or {}).get("explanation") or "infrastructure error"
+            rows.append(_void_row(task, f"infra: {reason}", evidence_class=evidence_class))
             continue
         rows.append(
-            _coding_row(
-                task, verdict_obj, evidence_class=evidence_class, sandbox=sandbox
-            )
+            _coding_row(task, verdict_obj, evidence_class=evidence_class, sandbox=sandbox)
         )
     return rows
 
@@ -245,9 +218,7 @@ def reference_submission(suite: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for t in suite["tasks"]:
         if _task_grading(t) == GRADING_COMMAND:
-            out[str(t["id"])] = {
-                str(k): str(v) for k, v in (t["reference_files"] or {}).items()
-            }
+            out[str(t["id"])] = {str(k): str(v) for k, v in (t["reference_files"] or {}).items()}
         else:
             out[str(t["id"])] = str(t["reference_solution"])
     return out

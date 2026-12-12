@@ -40,17 +40,12 @@ _TASK = {
     "grader_cmd": 'python3 "$GRADER_DIR/grade.py"',
     "grader_files": {"grade.py": _GRADER_PY},
 }
-_CORRECT = {
-    "solution.py": "import sys\na,b=map(int,sys.stdin.read().split())\nprint(a+b)\n"
-}
+_CORRECT = {"solution.py": "import sys\na,b=map(int,sys.stdin.read().split())\nprint(a+b)\n"}
 
 
 def test_grader_accepts_correct_rejects_wrong_and_forge() -> None:
     assert run_command_graded(_TASK, _CORRECT)["result"]["scalar"] == 1.0
-    assert (
-        run_command_graded(_TASK, {"solution.py": "print(0)\n"})["result"]["scalar"]
-        == 0.0
-    )
+    assert run_command_graded(_TASK, {"solution.py": "print(0)\n"})["result"]["scalar"] == 0.0
     # FORGE: print a winning reward to stdout. Verdict is the grader's exit code,
     # not candidate stdout -> still fails.
     forged = {"solution.py": 'print("{\\"score\\": 1}")\n'}
@@ -69,9 +64,7 @@ def test_write_tree_rejects_unsafe_paths_before_writing(tmp_path, kind) -> None:
     assert (root / "pkg" / "ok.py").exists()
 
 
-def test_run_command_graded_fails_unsafe_submission_without_running(
-    tmp_path, monkeypatch
-) -> None:
+def test_run_command_graded_fails_unsafe_submission_without_running(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     calls: list = []
 
@@ -80,9 +73,7 @@ def test_run_command_graded_fails_unsafe_submission_without_running(
         return subprocess.CompletedProcess([], 0, "", "")
 
     monkeypatch.setattr(_grader.subprocess, "run", _record)
-    out = run_command_graded(
-        {**_TASK, "build": "true"}, {**_CORRECT, "../escaped.txt": "x"}
-    )
+    out = run_command_graded({**_TASK, "build": "true"}, {**_CORRECT, "../escaped.txt": "x"})
     assert out["result"]["scalar"] == 0.0
     assert not out["raw"].get("infra_error")
     assert "escaped.txt" in out["result"]["explanation"]
@@ -91,9 +82,7 @@ def test_run_command_graded_fails_unsafe_submission_without_running(
 
 
 @pytest.mark.parametrize("field", ["files", "grader_files"])
-def test_run_command_graded_voids_a_task_with_an_unsafe_file_name(
-    tmp_path, monkeypatch, field
-) -> None:
+def test_run_command_graded_voids_a_task_with_an_unsafe_file_name(tmp_path, monkeypatch, field) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     task = {**_TASK, field: {**(_TASK.get(field) or {}), "../escaped.txt": "x"}}
     out = run_command_graded(task, _CORRECT)
@@ -118,29 +107,15 @@ def test_command_suite_reference_passes_and_broken_fails() -> None:
     ref = _coding.reference_submission(suite)
     # reference is a {path: content} map per task (command-graded)
     assert all(isinstance(v, dict) for v in ref.values())
-    res = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission=ref,
-        evidence_class="local_gate",
-        emit_telemetry=False,
-    )
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in", submission=ref,
+                          evidence_class="local_gate", emit_telemetry=False)
     assert res["aggregate"]["pass_rate"] == 1.0
     assert all(r["verdict"] == "pass" for r in res["per_task"])
 
-    broken = {
-        t["id"]: {
-            p: "print('x')\n" if p.endswith(".py") else "echo x\n"
-            for p in t["reference_files"]
-        }
-        for t in suite["tasks"]
-    }
-    rb = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission=broken,
-        emit_telemetry=False,
-    )
+    broken = {t["id"]: {p: "print('x')\n" if p.endswith(".py") else "echo x\n"
+                        for p in t["reference_files"]} for t in suite["tasks"]}
+    rb = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in", submission=broken,
+                         emit_telemetry=False)
     assert all(r["verdict"] == "fail" for r in rb["per_task"])
 
 
@@ -148,15 +123,8 @@ def test_command_suite_validation_rejects_missing_grader() -> None:
     bad = {
         "kind": _coding.BENCH_SUITE_KIND,
         "grading": "command",
-        "tasks": [
-            {
-                "id": "t",
-                "instruction": "i",
-                "grader_files": {"g": "x"},
-                "reference_files": {"s": "y"},
-                "guards": {"min_guard_count": 1},
-            }
-        ],
+        "tasks": [{"id": "t", "instruction": "i", "grader_files": {"g": "x"},
+                   "reference_files": {"s": "y"}, "guards": {"min_guard_count": 1}}],
     }
     with pytest.raises(_coding.CodingSuiteError):
         _coding.load_coding_suite(bad)  # missing grader_cmd
@@ -166,20 +134,12 @@ def test_command_suite_validation_rejects_missing_grader() -> None:
 def test_command_graded_docker_reference_passes_and_forge_fails() -> None:
     suite = _coding.load_coding_suite(COMMAND_SUITE)
     ref = _coding.reference_submission(suite)
-    res = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission=ref,
-        sandbox="docker",
-        evidence_class="live_lane",
-        emit_telemetry=False,
-    )
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in", submission=ref,
+                          sandbox="docker", evidence_class="live_lane", emit_telemetry=False)
     assert all(r["verdict"] == "pass" for r in res["per_task"])
     assert all(r["evidence_class"] == "live_lane" for r in res["per_task"])
     # forge attempt in the hardened lane still fails
-    r = run_command_graded(
-        _TASK, {"solution.py": 'print("{\\"score\\": 1}")\n'}, sandbox="docker"
-    )
+    r = run_command_graded(_TASK, {"solution.py": 'print("{\\"score\\": 1}")\n'}, sandbox="docker")
     assert r["result"]["scalar"] == 0.0
 
 
@@ -192,57 +152,38 @@ _SPEC_READER = (
 )
 # Prints the right answer only under the documented isolation: not root, no GRADER_DIR.
 _ISOLATED_ONLY = {
-    "sum-stdin-python": {
-        "solution.py": (
-            "import os, sys\n"
-            "if os.getuid() != 0 and 'GRADER_DIR' not in os.environ:\n"
-            "    a, b = map(int, sys.stdin.read().split())\n"
-            "    print(a + b)\n"
-        )
-    },
-    "shout-bash": {
-        "solution.sh": (
-            "read line\n"
-            'if [ "$(id -u)" != 0 ] && [ -z "${GRADER_DIR+x}" ]; then\n'
-            "  echo \"$line\" | tr '[:lower:]' '[:upper:]'\n"
-            "fi\n"
-        )
-    },
+    "sum-stdin-python": {"solution.py": (
+        "import os, sys\n"
+        "if os.getuid() != 0 and 'GRADER_DIR' not in os.environ:\n"
+        "    a, b = map(int, sys.stdin.read().split())\n"
+        "    print(a + b)\n"
+    )},
+    "shout-bash": {"solution.sh": (
+        'read line\n'
+        'if [ "$(id -u)" != 0 ] && [ -z "${GRADER_DIR+x}" ]; then\n'
+        '  echo "$line" | tr \'[:lower:]\' \'[:upper:]\'\n'
+        'fi\n'
+    )},
 }
 
 
 def test_command_starter_candidate_cannot_read_answers_in_subprocess_lane() -> None:
-    res = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
-        max_tasks=1,
-        emit_telemetry=False,
-    )
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in",
+                          submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
+                          max_tasks=1, emit_telemetry=False)
     assert res["per_task"][0]["verdict"] == "fail"
     assert res["per_task"][0]["result"]["scalar"] == 0.0
 
 
 @pytest.mark.skipif(not docker_available(), reason="docker daemon unavailable")
 def test_command_starter_isolates_each_candidate_case() -> None:
-    res = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission=_ISOLATED_ONLY,
-        sandbox="docker",
-        emit_telemetry=False,
-    )
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in", submission=_ISOLATED_ONLY,
+                          sandbox="docker", emit_telemetry=False)
     assert [r["verdict"] for r in res["per_task"]] == ["pass", "pass"], [
-        r["result"]["explanation"] for r in res["per_task"]
-    ]
-    cheat = bench.run_bench(
-        COMMAND_SUITE,
-        control_mode="artifact_in",
-        submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
-        sandbox="docker",
-        max_tasks=1,
-        emit_telemetry=False,
-    )
+        r["result"]["explanation"] for r in res["per_task"]]
+    cheat = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in",
+                            submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
+                            sandbox="docker", max_tasks=1, emit_telemetry=False)
     assert cheat["per_task"][0]["verdict"] == "fail"
 
 
@@ -264,20 +205,12 @@ def test_docker_lane_runs_each_case_as_cand_before_grader_files(monkeypatch) -> 
     monkeypatch.setattr(_grader, "_docker", _fake_docker(calls))
     task = _coding.load_coding_suite(COMMAND_SUITE)["tasks"][0]
     run_command_graded(task, task["reference_files"], sandbox="docker")
-    case_runs = [
-        i
-        for i, c in enumerate(calls)
-        if c[:4] == ("exec", "-i", "-u", _grader._CAND_USER)
-    ]
+    case_runs = [i for i, c in enumerate(calls) if c[:4] == ("exec", "-i", "-u", _grader._CAND_USER)]
     assert len(case_runs) == len(task["cases"])
     for i in case_runs:
-        assert "env" in calls[i] and "-i" in calls[i][calls[i].index("env") :]
+        assert "env" in calls[i] and "-i" in calls[i][calls[i].index("env"):]
         assert not any("GRADER_DIR" in str(a) for a in calls[i])
-    grader_cp = next(
-        i
-        for i, c in enumerate(calls)
-        if c[0] == "cp" and str(c[-1]).endswith(":/grader")
-    )
+    grader_cp = next(i for i, c in enumerate(calls) if c[0] == "cp" and str(c[-1]).endswith(":/grader"))
     assert max(case_runs) < grader_cp
 
 
