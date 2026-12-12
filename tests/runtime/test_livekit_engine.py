@@ -3651,6 +3651,32 @@ def test_no_conversation_guard_parks_once_turns_exist() -> None:
     asyncio.run(run())
 
 
+def test_a_cut_cue_is_cleaned_in_the_report_only_and_live_checks_read_it_as_said() -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[
+                SimpleNamespace(type="message", role="assistant", text_content="<emo", interrupted=True),
+            ]
+        )
+    )
+
+    # Live checks read the fragment as said: the conversation counts as started, as on dev.
+    assert [message["content"] for message in livekit._session_messages(session)] == ["<emo"]
+
+    async def run() -> None:
+        task = asyncio.create_task(
+            livekit._wait_for_conversation_never_started(session, timeout_seconds=0.05)
+        )
+        done, _pending = await asyncio.wait({task}, timeout=0.3)
+        assert not done
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    # The reported transcript has no raw cue.
+    assert _role_content(livekit._canonical_report_messages(session)) == [{"role": "user", "content": ""}]
+
+
 class _FakeTranscriptionReader:
     def __init__(self, text: str) -> None:
         self._text = text

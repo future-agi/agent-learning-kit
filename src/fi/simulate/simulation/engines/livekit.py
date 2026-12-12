@@ -5015,7 +5015,7 @@ async def _wait_for_agent_first_silence(
         await asyncio.sleep(0.1)
 
 
-def _session_messages(session: AgentSession) -> list[dict[str, Any]]:
+def _session_messages(session: AgentSession, *, for_report: bool = False) -> list[dict[str, Any]]:
     """Return normalized transcript messages with real per-item speech timing.
 
     Each dict carries:
@@ -5048,9 +5048,9 @@ def _session_messages(session: AgentSession) -> list[dict[str, Any]]:
         stopped_speaking_at = _maybe_float(metrics.get("stopped_speaking_at"))
         e2e_latency = _maybe_float(metrics.get("e2e_latency"))
         text = str(text)
-        if role == "assistant":
-            # Our caller. A fragment's end is where it was cut off, so a cue it ends inside is removed
-            # here, before interrupted fragments are joined.
+        if for_report and role == "assistant":
+            # Our caller, for the reported transcript only; the live checks read the text as said. A
+            # fragment's end is where it was cut off, so a cue it ends inside is removed before the join.
             text = _without_cut_cue(text)
         current: dict[str, Any] = {
             "role": str(role),
@@ -5116,7 +5116,7 @@ def _canonical_report_messages(session: AgentSession) -> list[dict[str, Any]]:
     """
     role_map = {"assistant": "user", "user": "assistant"}
     messages: list[dict[str, Any]] = []
-    for source in _session_messages(session):
+    for source in _session_messages(session, for_report=True):
         content = source["content"]
         if source["role"] == "assistant" and isinstance(content, str):
             content = " ".join(_DELIVERY_MARKUP.sub(" ", content).split())
