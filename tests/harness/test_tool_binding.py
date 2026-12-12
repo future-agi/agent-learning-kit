@@ -493,3 +493,178 @@ def test_document_part_omits_none_path_and_line() -> None:
             },
         ]
     }
+
+
+def test_python_tracing_name_kwarg_stays_bound(tmp_path: Path) -> None:
+    """B1: a non-tool call like tracer.start_as_current_span(name=...) must not flag factory_created."""
+    source = tmp_path / "source"
+    _write(
+        source,
+        "agent/tools.py",
+        """def handle(x):
+    with tracer.start_as_current_span(name="lookup_order"):
+        return x
+
+
+def make_structured_tools(db):
+    return [StructuredTool.from_function(name="cancel_order", func=lambda oid: db.cancel(oid))]
+""",
+    )
+    contract = AgentContract(
+        runtime=Runtime(language="python", command=["python", "-m", "agent"]),
+        tools=[
+            ToolSpec(name="lookup_order"),
+            ToolSpec(name="cancel_order"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_order",
+                mode="import",
+                module="agent.tools",
+                callable="handle",
+            ),
+            ToolEntry(
+                tool="cancel_order",
+                mode="unreachable",
+                module="agent.tools",
+                callable="make_structured_tools",
+            ),
+        ],
+    )
+
+    verdicts = tool_bindings(contract, source)
+
+    assert verdicts["lookup_order"] == ToolBinding(
+        tool="lookup_order",
+        code=Binding.BOUND,
+        path="agent/tools.py",
+        line=1,
+    )
+    assert verdicts["cancel_order"] == ToolBinding(
+        tool="cancel_order",
+        code=Binding.FACTORY_CREATED,
+        path="agent/tools.py",
+        line=6,
+    )
+
+
+def test_python_star_import_getattr_match_and_trystar_stay_bound(
+    tmp_path: Path,
+) -> None:
+    """B2: star re-exports, module __getattr__, match, and except* definitions must stay bound."""
+    source = tmp_path / "source"
+    _write(source, "agent/star/__init__.py", "from .impl import *\n")
+    _write(source, "agent/star/impl.py", "def lookup_order(oid):\n    return oid\n")
+    _write(
+        source,
+        "agent/dynamic.py",
+        "def __getattr__(name):\n    return lambda *a, **k: name\n",
+    )
+    _write(
+        source,
+        "agent/matched.py",
+        """MODE = "prod"
+match MODE:
+    case "prod":
+        def lookup_matched(oid):
+            return oid
+""",
+    )
+    _write(
+        source,
+        "agent/trystar.py",
+        """try:
+    pass
+except* ValueError:
+    def lookup_trystar(oid):
+        return oid
+""",
+    )
+    contract = AgentContract(
+        runtime=Runtime(language="python", command=["python", "-m", "agent"]),
+        tools=[
+            ToolSpec(name="lookup_order"),
+            ToolSpec(name="lookup_dynamic"),
+            ToolSpec(name="lookup_matched"),
+            ToolSpec(name="lookup_trystar"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_order",
+                mode="import",
+                module="agent.star",
+                callable="lookup_order",
+            ),
+            ToolEntry(
+                tool="lookup_dynamic",
+                mode="import",
+                module="agent.dynamic",
+                callable="lookup_dynamic",
+            ),
+            ToolEntry(
+                tool="lookup_matched",
+                mode="import",
+                module="agent.matched",
+                callable="lookup_matched",
+            ),
+            ToolEntry(
+                tool="lookup_trystar",
+                mode="import",
+                module="agent.trystar",
+                callable="lookup_trystar",
+            ),
+        ],
+    )
+
+    verdicts = tool_bindings(contract, source)
+
+    assert verdicts["lookup_order"].code is Binding.BOUND
+    assert verdicts["lookup_dynamic"].code is Binding.BOUND
+    assert verdicts["lookup_matched"].code is Binding.BOUND
+    assert verdicts["lookup_trystar"].code is Binding.BOUND
+
+
+def test_js_switch_case_dispatcher_stays_bound(tmp_path: Path) -> None:
+    """B3: a JS dispatcher switching on tool name strings must not be flagged as factory_created."""
+    source = tmp_path / "source"
+    _write(
+        source,
+        "src/tools.ts",
+        """export async function handleToolCall(name: string, args: Record<string, unknown>) {
+  switch (name) {
+    case 'lookup_order':
+      return { ok: true, args };
+    case "cancel_order":
+      return { cancelled: true };
+    default:
+      throw new Error(`unknown ${name}`);
+  }
+}
+""",
+    )
+    contract = AgentContract(
+        runtime=Runtime(language="node", command=["node", "dist/index.js"]),
+        tools=[
+            ToolSpec(name="lookup_order"),
+            ToolSpec(name="cancel_order"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_order",
+                mode="unreachable",
+                module="src/tools.ts",
+                callable="handleToolCall",
+            ),
+            ToolEntry(
+                tool="cancel_order",
+                mode="unreachable",
+                module="src/tools.ts",
+                callable="handleToolCall",
+            ),
+        ],
+    )
+
+    verdicts = tool_bindings(contract, source)
+
+    assert verdicts["lookup_order"].code is Binding.BOUND
+    assert verdicts["cancel_order"].code is Binding.BOUND

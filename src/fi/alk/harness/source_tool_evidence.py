@@ -31,6 +31,65 @@ _NOT_AGENT_CODE = {"tests", "test", "node_modules", "site-packages", "venv", "__
 _LARGEST_TOOL_MODULE = 1024 * 1024
 
 
+def contract_search_bases(contract: AgentContract, source: Path) -> list[Path]:
+    """Ordered search directories inside ``source`` for resolving a contract's tool modules.
+
+    Shared by tool certification and static tool binding so both resolve the same file.
+    Checks ``workdir`` (both with ``source_subfolder`` stripped when ``source`` is already
+    scoped and directly under ``source``), then ``source_subfolder`` via ``agent_folder``,
+    walking up to ``source`` with each folder before its ``src/`` subdirectory.
+    """
+    root = source.resolve()
+    starts: list[Path] = []
+    runtime = contract.runtime
+    if runtime is not None:
+        workdir = runtime.workdir.strip().strip("/")
+        subfolder = (runtime.source_subfolder or "").strip().strip("/")
+        candidates_rel: list[str] = []
+        if workdir:
+            if subfolder and (
+                workdir == subfolder or workdir.startswith(subfolder + "/")
+            ):
+                stripped = workdir[len(subfolder) :].lstrip("/")
+                if stripped:
+                    candidates_rel.append(stripped)
+            candidates_rel.append(workdir)
+        for rel in candidates_rel:
+            if "\\" in rel or ".." in Path(rel).parts:
+                continue
+            try:
+                candidate = (root / rel).resolve()
+            except OSError:
+                continue
+            if candidate.is_relative_to(root) and candidate.is_dir():
+                starts.append(candidate)
+                break
+        if subfolder:
+            try:
+                folder = agent_folder(root, subfolder)
+            except SubfolderNotFound:
+                pass
+            else:
+                if folder.is_dir() and folder not in starts:
+                    starts.append(folder)
+    if not starts:
+        starts.append(root)
+
+    bases: list[Path] = []
+    seen: set[Path] = set()
+    for start in starts:
+        cur = start
+        while True:
+            for folder in (cur, cur / "src"):
+                if folder not in seen:
+                    seen.add(folder)
+                    bases.append(folder)
+            if cur == root or not cur.is_relative_to(root):
+                break
+            cur = cur.parent
+    return bases
+
+
 def _file_in(candidate: Path, root: Path) -> bool:
     """A file, resolving inside ``root``. The resolve is charged to the save's path budget: a
     module's name can be dozens of links. A name past the system's limit can't be a file."""
@@ -1083,6 +1142,56 @@ def script_module_path(
     return found[1] if found is not None else None
 
 
+def _prev_token_is_case(text: str, pos: int) -> bool:
+    """Whether the non-whitespace identifier immediately preceding ``pos`` is ``case``."""
+    k = pos - 1
+    while k >= 0 and text[k] in " \t\n\r":
+        k -= 1
+    if k < 0:
+        return False
+    return _ident_ending_at(text, k + 1) == "case"
+
+
+def _js_body_defines_tool(body: str, tool_name: str) -> bool:
+    """Whether ``body`` defines ``tool_name`` as a tool (``name:``/``name =`` property, object key,
+    ``defineTool(``/``tool(`` first argument, or nested declaration) — never a bare string or
+    switch ``case`` label."""
+    escaped = re.escape(tool_name)
+    if re.search(rf"""\bname[ \t]*[:=][ \t]*(['"]){escaped}\1""", body):
+        return True
+    if re.search(
+        rf"""\b(?:defineTool|tool|dynamicTool|createTool)[ \t]*\([ \t]*(['"]){escaped}\1""",
+        body,
+    ):
+        return True
+    for m in re.finditer(
+        rf"""(?:^|[\{{,])[ \t]*((['"]){escaped}\2)[ \t]*:(?!:)""",
+        body,
+        re.MULTILINE,
+    ):
+        if not _prev_token_is_case(body, m.start(1)):
+            return True
+    if _JS_IDENT.fullmatch(tool_name):
+        for m in re.finditer(
+            rf"""(?:^|[\{{,])[ \t]*({escaped})[ \t]*:(?!:)""",
+            body,
+            re.MULTILINE,
+        ):
+            if not _prev_token_is_case(body, m.start(1)):
+                return True
+        if re.search(
+            rf"""\b(?:async[ \t]+)?function(?:[ \t]*\*)?[ \t]+{escaped}\b""",
+            body,
+        ):
+            return True
+        if re.search(
+            rf"""\b(?:const|let|var)[ \t]+{escaped}(?:[ \t]*:[^=\n]+)?[ \t]*=""",
+            body,
+        ):
+            return True
+    return False
+
+
 def script_tool_site(
     root: Path,
     bases: Sequence[Path],
@@ -1094,7 +1203,8 @@ def script_tool_site(
 
     Returns ``("module_level" | "inside_callable", relpath, line)`` when the site is
     statically proven, or ``None`` when the file is missing, the callable isn't top-level,
-    the tool isn't referenced, or syntax cannot be scoped (callers fail safe toward ``bound``).
+    the tool isn't defined as a tool inside the body, or syntax cannot be scoped
+    (callers fail safe toward ``bound``).
     """
     cname = callable_name.strip()
     tname = tool.strip()
@@ -1131,7 +1241,7 @@ def script_tool_site(
         body_start, body_end = span
         if all(
             body_start <= m.start() and m.end() <= body_end for m in tool_matches
-        ):
+        ) and _js_body_defines_tool(stripped[body_start:body_end], tname):
             return ("inside_callable", relpath, line)
         return None
     return None
@@ -1155,26 +1265,31 @@ def _locate_python_file(
     return None
 
 
-def python_module_parsed_path(
-    root: Path, bases: Sequence[Path], module: str
-) -> Path | None:
-    """Return the root-relative path of Python ``module`` when it exists and parses cleanly."""
-    located = _locate_python_file(root, bases, module)
-    if located is None:
-        return None
-    candidate, relpath = located
-    text = read_module(candidate, _LARGEST_TOOL_MODULE)
-    if text is None or parsed(text) is None:
-        return None
-    return relpath
+_TRY_STAR = getattr(ast, "TryStar", None)
+_MATCH = getattr(ast, "Match", None)
+_PYTHON_TOOL_CONSTRUCTORS = frozenset(
+    {
+        "tool",
+        "Tool",
+        "StructuredTool",
+        "BaseTool",
+        "FunctionTool",
+        "function_tool",
+        "from_function",
+        "as_tool",
+    }
+)
 
 
 def _iter_module_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
-    """Yield statements executing at module scope (descending into ``if``/``try``/``with`` blocks,
-    never into ``def`` or ``class`` bodies)."""
+    """Yield statements executing at module scope (descending into ``if``/``try``/``try*``/``with``/``match``
+    blocks, never into ``def`` or ``class`` bodies)."""
+    compound: tuple[type, ...] = (ast.If, ast.Try, ast.With, ast.AsyncWith)
+    if _TRY_STAR is not None:
+        compound = (*compound, _TRY_STAR)
     for stmt in stmts:
         yield stmt
-        if isinstance(stmt, (ast.If, ast.Try, ast.With, ast.AsyncWith)):
+        if isinstance(stmt, compound):
             yield from _iter_module_scope_stmts(stmt.body)
             for branch in getattr(stmt, "orelse", ()):
                 yield from _iter_module_scope_stmts((branch,))
@@ -1182,6 +1297,9 @@ def _iter_module_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterator[ast.stmt]:
                 yield from _iter_module_scope_stmts(handler.body)
             for final in getattr(stmt, "finalbody", ()):
                 yield from _iter_module_scope_stmts((final,))
+        elif _MATCH is not None and isinstance(stmt, _MATCH):
+            for case in stmt.cases:
+                yield from _iter_module_scope_stmts(case.body)
 
 
 def _stmt_binds_name(stmt: ast.stmt, name: str) -> bool:
@@ -1198,8 +1316,53 @@ def _stmt_binds_name(stmt: ast.stmt, name: str) -> bool:
     return False
 
 
+def _python_module_has_dynamic_exports(top_stmts: Sequence[ast.stmt]) -> bool:
+    """Whether module scope uses ``from x import *`` or defines ``__getattr__``."""
+    for stmt in top_stmts:
+        if isinstance(stmt, ast.ImportFrom) and any(
+            alias.name == "*" for alias in stmt.names
+        ):
+            return True
+        if _stmt_binds_name(stmt, "__getattr__"):
+            return True
+    return False
+
+
+def python_module_binding_status(
+    root: Path, bases: Sequence[Path], module: str
+) -> tuple[str, Path] | None:
+    """Return ``("closed" | "dynamic", relpath)`` when Python ``module`` exists and parses cleanly.
+
+    ``"dynamic"`` means the module has a star import (``from x import *``) or module-level
+    ``__getattr__``, so absent static bindings cannot prove ``not_module_level``.
+    """
+    located = _locate_python_file(root, bases, module)
+    if located is None:
+        return None
+    candidate, relpath = located
+    text = read_module(candidate, _LARGEST_TOOL_MODULE)
+    if text is None:
+        return None
+    tree = parsed(text)
+    if tree is None:
+        return None
+    top_stmts = list(_iter_module_scope_stmts(tree.body))
+    if _python_module_has_dynamic_exports(top_stmts):
+        return ("dynamic", relpath)
+    return ("closed", relpath)
+
+
+def _call_leaf_name(func: ast.expr) -> str:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return ""
+
+
 def _python_body_defines_tool(body: Sequence[ast.stmt], tool_name: str) -> bool:
-    """Whether ``body`` defines a nested ``def`` named ``tool_name`` or passes ``name="tool_name"``."""
+    """Whether ``body`` defines a nested ``def`` named ``tool_name`` or passes ``name="tool_name"``
+    to a recognized tool-constructor call."""
     for stmt in body:
         for node in ast.walk(stmt):
             if (
@@ -1208,10 +1371,14 @@ def _python_body_defines_tool(body: Sequence[ast.stmt], tool_name: str) -> bool:
             ):
                 return True
             if (
-                isinstance(node, ast.keyword)
-                and node.arg == "name"
-                and isinstance(node.value, ast.Constant)
-                and node.value.value == tool_name
+                isinstance(node, ast.Call)
+                and _call_leaf_name(node.func) in _PYTHON_TOOL_CONSTRUCTORS
+                and any(
+                    kw.arg == "name"
+                    and isinstance(kw.value, ast.Constant)
+                    and kw.value.value == tool_name
+                    for kw in node.keywords
+                )
             ):
                 return True
     return False
@@ -1246,7 +1413,8 @@ def python_tool_site(
     """Classify where a Python tool is declared in ``module`` without importing it.
 
     Returns ``("module_level" | "inside_callable", relpath, line)`` when statically proven,
-    or ``None`` when the file is absent, unparseable, or defines neither a top-level nor nested site.
+    or ``None`` when the file is absent, unparseable, dynamically exported, or defines neither
+    a top-level nor nested site.
     """
     cname = callable_name.strip()
     tname = tool.strip()
@@ -1263,11 +1431,13 @@ def python_tool_site(
     if tree is None:
         return None
 
+    top_stmts = list(_iter_module_scope_stmts(tree.body))
+
     if "." in cname:
         owner, _, attr = cname.partition(".")
         if not owner.isidentifier() or not attr.isidentifier():
             return None
-        for stmt in _iter_module_scope_stmts(tree.body):
+        for stmt in top_stmts:
             if isinstance(stmt, ast.ClassDef) and stmt.name == owner:
                 for member in stmt.body:
                     if _stmt_binds_name(member, attr):
@@ -1276,8 +1446,10 @@ def python_tool_site(
                 if stmt.bases:
                     return ("module_level", relpath, stmt.lineno)
                 return None
+        if _python_module_has_dynamic_exports(top_stmts):
+            return None
         # Class itself nested inside a function?
-        for stmt in _iter_module_scope_stmts(tree.body):
+        for stmt in top_stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 if any(
                     isinstance(node, ast.ClassDef) and node.name == owner
@@ -1290,7 +1462,6 @@ def python_tool_site(
     if not cname.isidentifier():
         return None
 
-    top_stmts = list(_iter_module_scope_stmts(tree.body))
     tool_is_top_level = tname.isidentifier() and any(
         _stmt_binds_name(stmt, tname) for stmt in top_stmts
     )
@@ -1306,6 +1477,8 @@ def python_tool_site(
             return ("inside_callable", relpath, stmt.lineno)
         return ("module_level", relpath, stmt.lineno)
 
+    if _python_module_has_dynamic_exports(top_stmts):
+        return None
     enclosing_line = _enclosing_function_defining(tree.body, {cname, tname})
     if enclosing_line is not None:
         return ("inside_callable", relpath, enclosing_line)

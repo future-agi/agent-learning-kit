@@ -294,7 +294,7 @@ def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped
         "line": 1,
     }
 
-    # Defense-in-depth: bypassed ToolBinding with bad path is dropped.
+    # Defense-in-depth: bypassed ToolBinding with bad path drops path/line but keeps the tool binding.
     bypassed = object.__new__(FailureReason)
     object.__setattr__(bypassed, "code", ReasonCode.TOOL_NOT_BOUND)
     object.__setattr__(bypassed, "owner", RepairOwner.SOURCE)
@@ -305,7 +305,7 @@ def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped
         "tools",
         (
             ToolBinding(
-                tool="bad_tool",
+                tool="bad_path_tool",
                 code=Binding.FACTORY_CREATED,
                 path="/etc/passwd",
                 line=1,
@@ -319,7 +319,10 @@ def test_failure_cause_payload_tools_bounded_trimmed_first_and_bad_paths_dropped
     cleaned = build_failure_cause_payload(
         FailureCause.TOOL_NOT_BOUND.value, bypassed, kit_version="0.1.0"
     )
-    assert cleaned["tools"] == [{"name": "good_tool", "binding": "no_entrypoint"}]
+    assert cleaned["tools"] == [
+        {"name": "bad_path_tool", "binding": "factory_created"},
+        {"name": "good_tool", "binding": "no_entrypoint"},
+    ]
     assert "/etc/passwd" not in json.dumps(cleaned)
 
     # Under 8 KiB cap, tools are trimmed before evidence and candidates.

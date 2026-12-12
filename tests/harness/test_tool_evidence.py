@@ -2043,3 +2043,71 @@ def test_failed_tool_calls_never_record_empty_error(tmp_path) -> None:
         ("verify_requester", False, "no error given"),
         ("get_leave_balance", False, "backend not initialized"),
     ]
+
+
+def test_paired_errored_span_lends_real_error_words_to_sentinel_failed_call() -> None:
+    """P1: merging an agent/hook failed call carrying NO_ERROR_GIVEN with a paired errored span
+    keeps one call and adopts the span's real error words."""
+    from fi.alk.harness.failure_reasons import NO_ERROR_GIVEN
+
+    agent_line = _call(
+        "verify_requester",
+        AGENT,
+        at=10.0,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error=NO_ERROR_GIVEN,
+    )
+    errored_span = _call(
+        "verify_requester",
+        SPAN,
+        at=9.9,
+        ended_at=10.1,
+        arguments={"employee_id": "E-1"},
+        result=None,
+        ok=False,
+        error="backend not initialized",
+    )
+
+    merged = call_runner._merge_span_calls([agent_line], [errored_span])
+
+    assert len(merged) == 1
+    assert merged[0].ok is False
+    assert merged[0].error == "backend not initialized"
+    assert merged[0].source == AGENT
+    assert merged[0].seen_by == [SPAN]
+
+
+def test_span_error_detail_reads_status_description_and_exception_events() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.simulation_worker_events import _span_error_detail
+
+    with_status = SimpleNamespace(
+        status=SimpleNamespace(description="directory lookup timed out"),
+        events=(),
+    )
+    assert _span_error_detail(with_status) == "directory lookup timed out"
+
+    with_exc_msg = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(
+            SimpleNamespace(
+                attributes={
+                    "exception.type": "RuntimeError",
+                    "exception.message": "backend not seeded",
+                }
+            ),
+        ),
+    )
+    assert _span_error_detail(with_exc_msg) == "backend not seeded"
+
+    with_exc_type_only = SimpleNamespace(
+        status=SimpleNamespace(description=""),
+        events=(SimpleNamespace(attributes={"exception.type": "KeyError"}),),
+    )
+    assert _span_error_detail(with_exc_type_only) == "KeyError"
+
+    empty = SimpleNamespace(status=SimpleNamespace(description=""), events=())
+    assert _span_error_detail(empty) == ""

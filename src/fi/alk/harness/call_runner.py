@@ -95,6 +95,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
+from .failure_reasons import NO_ERROR_GIVEN
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -4080,11 +4081,8 @@ def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
     return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
 
 
-_NO_ERROR_GIVEN = "no error given"
-
-
 def _has_real_error(call: Call) -> bool:
-    return bool(call.error and call.error != _NO_ERROR_GIVEN)
+    return bool(call.error and call.error != NO_ERROR_GIVEN)
 
 
 def _stays_on(
@@ -4432,13 +4430,8 @@ def _read_file_tool_calls(
         raw_error = _storable(failed)
         if not raw_error and is_error:
             output_text = str(output).strip() if output is not None else ""
-            span_error = str(
-                record.get("error")
-                or record.get("status_description")
-                or record.get("exception_message")
-                or ""
-            ).strip()
-            raw_error = output_text or span_error or _NO_ERROR_GIVEN
+            span_error = str(record.get("error") or "").strip()
+            raw_error = output_text or span_error or NO_ERROR_GIVEN
         call = Call(
             name=name,
             arguments=arguments,
@@ -5298,6 +5291,10 @@ def _lend_span(span: Call, other: Call) -> None:
             span.parent_span_id,
             span.relationship,
         )
+    # When the kept call failed without real error words and the paired span carries a real error,
+    # adopt the span's words so the merged record never loses the error.
+    if not other.ok and not _has_real_error(other) and not span.ok and _has_real_error(span):
+        other.error = span.error
     # The call's time is not a graded fact: it comes from the source that measured it. A span starts when the call
     # does; another tracer may stamp a call only once it reads its result.
     other.at = span.at or other.at

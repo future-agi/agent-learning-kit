@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 
 from .diagnostics import DiagnosticLocation, RepairOwner
 from .public_material import SECRET_CONTENT_PATTERNS
-from .tool_binding import Binding, ToolBinding
 
 if TYPE_CHECKING:
     from .credentials import CredentialManifest
@@ -45,6 +44,30 @@ MAX_EVIDENCE_LINE = 1_000_000
 MAX_TOOLS = 12
 MAX_TOOL_NAME_CHARS = 128
 _TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+NO_ERROR_GIVEN = "no error given"
+
+
+class Binding(_StrEnum):
+    """Closed vocabulary describing whether and why the world can bind a declared tool."""
+
+    BOUND = "bound"
+    FACTORY_CREATED = "factory_created"
+    NOT_MODULE_LEVEL = "not_module_level"
+    NO_ENTRYPOINT = "no_entrypoint"
+    STARTED_AS_SCRIPT = "started_as_script"
+    # Shared Platform/docs vocabulary; ALK does not emit import_failed statically yet.
+    IMPORT_FAILED = "import_failed"
+    CALL_FAILED = "call_failed"
+
+
+@dataclass(frozen=True)
+class ToolBinding:
+    """Binding verdict for one tool, with optional portable source location of its declaration."""
+
+    tool: str
+    code: Binding
+    path: str | None = None
+    line: int | None = None
 
 
 class ReasonCode(_StrEnum):
@@ -366,6 +389,68 @@ def find_env_read_locations(
     return resolved
 
 
+def _valid_tool_name(name: Any) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and len(name) <= MAX_TOOL_NAME_CHARS
+        and _TOOL_NAME_RE.fullmatch(name) is not None
+        and not _contains_secret_noise(name)
+    )
+
+
+def _valid_tool_line(line: Any) -> bool:
+    return (
+        isinstance(line, int)
+        and not isinstance(line, bool)
+        and 1 <= line <= MAX_EVIDENCE_LINE
+    )
+
+
+def sanitize_tool_binding(item: Any) -> ToolBinding | None:
+    """Normalize a ``ToolBinding`` to safe C1 bounds, dropping bad path/line without losing the tool."""
+    if (
+        not isinstance(item, ToolBinding)
+        or not isinstance(item.code, Binding)
+        or not _valid_tool_name(item.tool)
+    ):
+        return None
+    safe_path = (
+        item.path
+        if item.path is not None
+        and is_portable_relative_path(item.path, max_chars=MAX_CANDIDATE_CHARS)
+        else None
+    )
+    safe_line = (
+        item.line
+        if safe_path is not None and _valid_tool_line(item.line)
+        else None
+    )
+    return ToolBinding(
+        tool=item.tool,
+        code=item.code,
+        path=safe_path,
+        line=safe_line,
+    )
+
+
+def sanitize_tool_bindings(
+    items: Iterable[Any], *, limit: int = MAX_TOOLS
+) -> tuple[ToolBinding, ...]:
+    """Return deduplicated, sanitized ``ToolBinding`` entries bounded to ``limit``."""
+    cleaned: list[ToolBinding] = []
+    seen: set[str] = set()
+    for raw in items:
+        item = sanitize_tool_binding(raw)
+        if item is None or item.tool in seen:
+            continue
+        seen.add(item.tool)
+        cleaned.append(item)
+        if len(cleaned) >= limit:
+            break
+    return tuple(cleaned)
+
+
 @dataclass(frozen=True)
 class FailureReason:
     """Typed, secret-safe reason carried by harness exceptions into failure-cause.json."""
@@ -400,28 +485,13 @@ class FailureReason:
                 raise ValueError("failure_reason_tool_must_be_tool_binding")
             if not isinstance(item.code, Binding):
                 raise ValueError(f"failure_reason_tool_code_invalid: {item.code!r}")
-            if (
-                not isinstance(item.tool, str)
-                or not item.tool
-                or len(item.tool) > MAX_TOOL_NAME_CHARS
-                or _TOOL_NAME_RE.fullmatch(item.tool) is None
-            ):
+            if not _valid_tool_name(item.tool):
                 raise ValueError("failure_reason_tool_name_invalid")
-            if item.path is not None and (
-                not isinstance(item.path, str)
-                or not item.path
-                or item.path.startswith(("/", "\\", "~"))
-                or _WINDOWS_DRIVE_RE.match(item.path)
-                or "\\" in item.path
-                or ".." in PurePosixPath(item.path).parts
-                or any(ch in item.path for ch in ("\x00", "\r", "\n"))
+            if item.path is not None and not is_portable_relative_path(
+                item.path, max_chars=MAX_CANDIDATE_CHARS
             ):
                 raise ValueError("failure_reason_tool_path_must_be_relative")
-            if item.line is not None and (
-                not isinstance(item.line, int)
-                or isinstance(item.line, bool)
-                or not (1 <= item.line <= MAX_EVIDENCE_LINE)
-            ):
+            if item.line is not None and not _valid_tool_line(item.line):
                 raise ValueError("failure_reason_tool_line_invalid")
 
 
@@ -836,42 +906,16 @@ def build_failure_cause_payload(
                 break
 
         tools_payload: list[dict[str, Any]] = []
-        seen_tools: set[str] = set()
-        for item in getattr(reason, "tools", ()):
-            if not isinstance(item, ToolBinding) or not isinstance(item.code, Binding):
-                continue
-            if (
-                not isinstance(item.tool, str)
-                or not item.tool
-                or len(item.tool) > MAX_TOOL_NAME_CHARS
-                or _TOOL_NAME_RE.fullmatch(item.tool) is None
-                or _contains_secret_noise(item.tool)
-            ):
-                continue
-            if item.tool in seen_tools:
-                continue
+        for item in sanitize_tool_bindings(getattr(reason, "tools", ()), limit=MAX_TOOLS):
             entry: dict[str, Any] = {
                 "name": item.tool,
                 "binding": item.code.value,
             }
             if item.path is not None:
-                if not is_portable_relative_path(
-                    item.path, max_chars=MAX_CANDIDATE_CHARS
-                ):
-                    continue
                 entry["path"] = item.path
             if item.line is not None:
-                if (
-                    not isinstance(item.line, int)
-                    or isinstance(item.line, bool)
-                    or not (1 <= item.line <= MAX_EVIDENCE_LINE)
-                ):
-                    continue
                 entry["line"] = item.line
-            seen_tools.add(item.tool)
             tools_payload.append(entry)
-            if len(tools_payload) >= MAX_TOOLS:
-                break
 
         payload["reason"] = {
             "code": reason.code.value,
@@ -908,6 +952,7 @@ def build_failure_cause_payload(
 
 
 __all__ = [
+    "Binding",
     "Bucket",
     "FAILURE_CAUSE_SCHEMA_VERSION",
     "FailureReason",
@@ -918,9 +963,11 @@ __all__ = [
     "MAX_FAILURE_CAUSE_BYTES",
     "MAX_TOOLS",
     "MAX_TOOL_NAME_CHARS",
+    "NO_ERROR_GIVEN",
     "REASON_BUCKETS",
     "REASON_OWNERS",
     "ReasonCode",
+    "ToolBinding",
     "build_failure_cause_payload",
     "classify_env_missing",
     "classify_npm_lockfile",
@@ -934,4 +981,6 @@ __all__ = [
     "normalize_unsupported_language",
     "portable_candidates",
     "reason_of",
+    "sanitize_tool_binding",
+    "sanitize_tool_bindings",
 ]

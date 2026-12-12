@@ -23,12 +23,14 @@ from .contract import AgentContract, runtime_owns_tools
 from .runtime_selection import charged_path
 from .source_tool_evidence import (
     adk_agent_tool_names,
+    contract_search_bases,
     module_defines_top_level_function,
     script_module_defines,
 )
 from .world_door import READ_METHODS
 
 if TYPE_CHECKING:
+    from .failure_reasons import ToolBinding
     from .process_runtime import RuntimeEndpoint
 
 TOOL_CERTIFICATION_SCHEMA_VERSION = "futureagi.tool-certification.v1"
@@ -259,36 +261,7 @@ def javascript_runtime(contract: AgentContract) -> bool:
 
 
 def _script_search_bases(contract: AgentContract, source: Path) -> list[Path]:
-    root = source.resolve()
-    start = root
-    runtime = contract.runtime
-    if runtime is not None and runtime.workdir.strip():
-        workdir = runtime.workdir.strip().strip("/")
-        subfolder = (runtime.source_subfolder or "").strip().strip("/")
-        if subfolder and (workdir == subfolder or workdir.startswith(subfolder + "/")):
-            rel = workdir[len(subfolder) :].lstrip("/")
-        else:
-            rel = workdir
-        if rel and "\\" not in rel and ".." not in Path(rel).parts:
-            candidate_raw = root / rel
-            try:
-                candidate = candidate_raw.resolve()
-                if candidate.is_relative_to(root) and candidate.is_dir():
-                    start = candidate
-            except OSError:
-                pass
-    bases: list[Path] = []
-    seen: set[Path] = set()
-    cur = start
-    while True:
-        for folder in (cur, cur / "src"):
-            if folder not in seen:
-                seen.add(folder)
-                bases.append(folder)
-        if cur == root or not cur.is_relative_to(root):
-            break
-        cur = cur.parent
-    return bases
+    return contract_search_bases(contract, source)
 
 
 def _script_defined_in_source(
@@ -304,9 +277,9 @@ def _script_defined_in_source(
 
 
 def _js_runtime_only_certification(
-    tool_name: str, entry: Any, *, binding: Any = None
+    tool_name: str, entry: Any, *, binding: ToolBinding | None = None
 ) -> ToolCertification:
-    from .tool_binding import Binding
+    from .failure_reasons import Binding
 
     if binding is not None and binding.code is Binding.FACTORY_CREATED:
         reason = (

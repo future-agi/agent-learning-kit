@@ -3456,3 +3456,9 @@ export function createTools(backend: unknown, state: unknown) {
         ]
     }
     Agent.model_validate(document["agent"])
+
+    contract_text = (tmp_path / "reading" / "contract.json").read_text(encoding="utf-8")
+    without_source = scenario_source.authored_agent_document(
+        contract_text, subfolder=None, framework=None, source=None
+    )
+    assert "tool_binding" not in without_source["agent"]["extension"]

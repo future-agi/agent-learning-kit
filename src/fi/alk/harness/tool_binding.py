@@ -7,103 +7,21 @@ reasons — so the vocabulary and verdicts cannot drift across repos or stages.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .contract import AgentContract, ToolEntry, runtime_owns_tools
+from .failure_reasons import Binding, ToolBinding
 from .source_tool_evidence import (
+    contract_search_bases,
     defined_tool_names,
-    python_module_parsed_path,
+    python_module_binding_status,
     python_tool_site,
     script_module_defines,
     script_module_path,
     script_tool_site,
 )
-
-if sys.version_info >= (3, 11):
-    from enum import StrEnum as _StrEnum
-else:  # pragma: no cover - Python 3.10 fallback
-    from enum import Enum
-
-    class _StrEnum(str, Enum):
-        def __str__(self) -> str:
-            return str(self.value)
-
-
-class Binding(_StrEnum):
-    """Closed vocabulary describing whether and why the world can bind a declared tool."""
-
-    BOUND = "bound"
-    FACTORY_CREATED = "factory_created"
-    NOT_MODULE_LEVEL = "not_module_level"
-    NO_ENTRYPOINT = "no_entrypoint"
-    STARTED_AS_SCRIPT = "started_as_script"
-    IMPORT_FAILED = "import_failed"
-    CALL_FAILED = "call_failed"
-
-
-@dataclass(frozen=True)
-class ToolBinding:
-    """Binding verdict for one tool, with optional portable source location of its declaration."""
-
-    tool: str
-    code: Binding
-    path: str | None = None
-    line: int | None = None
-
-
-def _dir_in(root: Path, rel: str) -> Path | None:
-    cleaned = rel.strip().strip("/")
-    if not cleaned or "\\" in cleaned or ".." in Path(cleaned).parts:
-        return None
-    try:
-        candidate = (root / cleaned).resolve()
-    except OSError:
-        return None
-    if candidate.is_relative_to(root) and candidate.is_dir():
-        return candidate
-    return None
-
-
-def _python_search_bases(contract: AgentContract, source: Path) -> list[Path]:
-    root = source.resolve()
-    bases: list[Path] = []
-    seen: set[Path] = set()
-
-    def _add(folder: Path) -> None:
-        for candidate in (folder, folder / "src"):
-            if candidate not in seen:
-                seen.add(candidate)
-                bases.append(candidate)
-
-    runtime = contract.runtime
-    if runtime is not None:
-        for rel in (runtime.workdir, runtime.source_subfolder or ""):
-            folder = _dir_in(root, rel)
-            if folder is not None:
-                _add(folder)
-    _add(root)
-    return bases
-
-
-def _js_search_bases(contract: AgentContract, source: Path) -> list[Path]:
-    from .tool_certification import _script_search_bases
-
-    root = source.resolve()
-    bases = list(_script_search_bases(contract, root))
-    seen = set(bases)
-    runtime = contract.runtime
-    if runtime is not None and (runtime.source_subfolder or "").strip():
-        folder = _dir_in(root, runtime.source_subfolder or "")
-        if folder is not None:
-            for candidate in (folder, folder / "src"):
-                if candidate not in seen:
-                    seen.add(candidate)
-                    bases.insert(0, candidate)
-    return bases
 
 
 def _preferred_entry(matches: list[ToolEntry]) -> ToolEntry:
@@ -119,7 +37,7 @@ def _is_script_start_unreached(door_unreached: str) -> bool:
         return False
     from .bundle_author_v2 import DOOR_UNREACHED_SCRIPT
 
-    return cleaned == DOOR_UNREACHED_SCRIPT or "started as a script" in cleaned.lower()
+    return cleaned == DOOR_UNREACHED_SCRIPT
 
 
 def _classify_js_tool(
@@ -138,7 +56,7 @@ def _classify_js_tool(
         code = Binding.FACTORY_CREATED if kind == "inside_callable" else Binding.BOUND
         return ToolBinding(tool=tool_name, code=code, path=relpath.as_posix(), line=line)
     # Fail safe toward bound when the callable is top-level and references the tool,
-    # e.g. unusual syntax where body-span matching could not prove enclosure.
+    # e.g. dispatcher switch statements or unusual syntax where factory construction isn't proven.
     if script_module_defines(source, bases, entry.module, entry.callable, tool_name):
         return ToolBinding(tool=tool_name, code=Binding.BOUND)
     mod_path = script_module_path(source, bases, entry.module)
@@ -179,13 +97,16 @@ def _classify_python_tool(
         if _watched_in_source(entry, source):
             return ToolBinding(tool=tool_name, code=Binding.BOUND)
 
-    parsed_path = python_module_parsed_path(source, bases, entry.module)
-    if parsed_path is not None:
-        # The module lives in the submitted source and parsed cleanly without binding the callable.
+    status = python_module_binding_status(source, bases, entry.module)
+    if status is not None:
+        kind, relpath = status
+        if kind == "dynamic":
+            # Star re-exports or module-level __getattr__ resolve attributes at runtime; fail safe.
+            return ToolBinding(tool=tool_name, code=Binding.BOUND)
         return ToolBinding(
             tool=tool_name,
             code=Binding.NOT_MODULE_LEVEL,
-            path=parsed_path.as_posix(),
+            path=relpath.as_posix(),
         )
     # Absent or unparseable module in source: installed libraries and unparseable files stay bound
     # for import/construct entries, while unreachable entries without source proof stay not_module_level.
@@ -211,10 +132,7 @@ def tool_bindings(
     is_js = javascript_runtime(contract)
     runtime_owned = runtime_owns_tools(contract)
     adk_tools = adk_agent_tool_lookup(source) if source is not None else None
-    js_bases = _js_search_bases(contract, source) if (source is not None and is_js) else []
-    py_bases = (
-        _python_search_bases(contract, source) if (source is not None and not is_js) else []
-    )
+    bases = contract_search_bases(contract, source) if source is not None else []
     defined_py: set[str] | None = None
 
     verdicts: dict[str, ToolBinding] = {}
@@ -264,10 +182,10 @@ def tool_bindings(
             continue
 
         if is_js:
-            verdicts[tool.name] = _classify_js_tool(tool.name, entry, source, js_bases)
+            verdicts[tool.name] = _classify_js_tool(tool.name, entry, source, bases)
         else:
             verdicts[tool.name] = _classify_python_tool(
-                tool.name, entry, source, py_bases
+                tool.name, entry, source, bases
             )
 
     return verdicts

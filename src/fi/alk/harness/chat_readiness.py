@@ -7,7 +7,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -42,46 +42,48 @@ from .egress_failure import (
     strip_egress_blocked_note,
 )
 from .failure_reasons import (
-    MAX_CANDIDATE_CHARS,
     MAX_EVIDENCE,
-    MAX_EVIDENCE_LINE,
-    MAX_TOOL_NAME_CHARS,
-    MAX_TOOLS,
+    NO_ERROR_GIVEN,
+    Binding,
     FailureReason,
     ReasonCode,
-    _TOOL_NAME_RE,
-    is_portable_relative_path,
+    ToolBinding,
     portable_candidates,
+    sanitize_tool_bindings,
 )
 from .job import FailureCause, HarnessFailure, HarnessStage
-from .tool_binding import Binding, ToolBinding, tool_bindings
+from .tool_binding import tool_bindings
 from .tool_certification import javascript_runtime
 from .tool_routing import received_calls, record_tool_routing, world_call_log
 from .world.runtime import graded_calls, trace_row
 
 if TYPE_CHECKING:
+    from .contract import AgentContract
     from .hosted_scheduler import CallOutcome
+    from .world.runtime import Call
 
 logger = logging.getLogger(__name__)
 _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 
-def _tool_not_bound_failure(contract, calls, source: Path | None) -> tuple[str, FailureReason]:
+def _tool_not_bound_failure(
+    contract: AgentContract, calls: Sequence[Call], source: Path | None
+) -> tuple[str, FailureReason]:
     """Assemble the per-tool readiness failure message and typed ``FailureReason``."""
-    distinct: dict[str, object] = {}
+    distinct: dict[str, Call] = {}
     for call in calls:
-        name = getattr(call, "name", "")
+        name = call.name
         if not name:
             continue
         prev = distinct.get(name)
         if prev is None or (
-            not (getattr(prev, "refusal_code", "") or getattr(prev, "error", ""))
-            and (getattr(call, "refusal_code", "") or getattr(call, "error", ""))
+            not (prev.refusal_code or prev.error)
+            and (call.refusal_code or call.error)
         ):
             distinct[name] = call
 
     static_bindings = tool_bindings(contract, source)
-    effective: list[tuple[str, object, ToolBinding]] = []
+    effective: list[tuple[str, Call, ToolBinding]] = []
     for name, call in distinct.items():
         static = static_bindings.get(name)
         if static is not None and static.code is not Binding.BOUND:
@@ -119,6 +121,7 @@ def _tool_not_bound_failure(contract, calls, source: Path | None) -> tuple[str, 
         elif verdict.code is Binding.STARTED_AS_SCRIPT:
             line = f"{name}: agent started as a script, so the world's door cannot reach it"
         elif verdict.code is Binding.IMPORT_FAILED:
+            # Shared Platform/docs vocabulary; reserved for future build-time import classification.
             site = (
                 f" ({verdict.path}:{verdict.line})"
                 if verdict.path and verdict.line
@@ -126,11 +129,7 @@ def _tool_not_bound_failure(contract, calls, source: Path | None) -> tuple[str, 
             )
             line = f"{name}: module failed to import{site}"
         else:
-            detail = (
-                getattr(call, "refusal_code", None)
-                or getattr(call, "error", None)
-                or "no error given"
-            )
+            detail = call.refusal_code or call.error or NO_ERROR_GIVEN
             line = f"{name}: {detail}"
         parts.append(line[:200])
 
@@ -152,46 +151,18 @@ def _tool_not_bound_failure(contract, calls, source: Path | None) -> tuple[str, 
         + expected_shape
     )
 
-    safe_tools: list[ToolBinding] = []
+    safe_tools = sanitize_tool_bindings(verdict for _name, _call, verdict in effective)
     evidence: list[DiagnosticLocation] = []
     seen_evidence: set[tuple[str, int]] = set()
-    for _name, _call, verdict in effective:
+    for cleaned in safe_tools:
         if (
-            not verdict.tool
-            or len(verdict.tool) > MAX_TOOL_NAME_CHARS
-            or _TOOL_NAME_RE.fullmatch(verdict.tool) is None
-        ):
-            continue
-        safe_path = (
-            verdict.path
-            if verdict.path is not None
-            and is_portable_relative_path(verdict.path, max_chars=MAX_CANDIDATE_CHARS)
-            else None
-        )
-        safe_line = (
-            verdict.line
-            if safe_path is not None
-            and isinstance(verdict.line, int)
-            and not isinstance(verdict.line, bool)
-            and 1 <= verdict.line <= MAX_EVIDENCE_LINE
-            else None
-        )
-        cleaned = ToolBinding(
-            tool=verdict.tool,
-            code=verdict.code,
-            path=safe_path,
-            line=safe_line,
-        )
-        if len(safe_tools) < MAX_TOOLS:
-            safe_tools.append(cleaned)
-        if (
-            safe_path is not None
-            and safe_line is not None
-            and (safe_path, safe_line) not in seen_evidence
+            cleaned.path is not None
+            and cleaned.line is not None
+            and (cleaned.path, cleaned.line) not in seen_evidence
             and len(evidence) < MAX_EVIDENCE
         ):
-            seen_evidence.add((safe_path, safe_line))
-            evidence.append(DiagnosticLocation(source_path=safe_path, line=safe_line))
+            seen_evidence.add((cleaned.path, cleaned.line))
+            evidence.append(DiagnosticLocation(source_path=cleaned.path, line=cleaned.line))
 
     reason = FailureReason(
         code=ReasonCode.TOOL_NOT_BOUND,
@@ -200,7 +171,7 @@ def _tool_not_bound_failure(contract, calls, source: Path | None) -> tuple[str, 
             item.path for item in safe_tools if item.path is not None
         ),
         evidence=tuple(evidence),
-        tools=tuple(safe_tools),
+        tools=safe_tools,
     )
     return message, reason
 
