@@ -557,6 +557,112 @@ def test_a_submit_under_a_closed_deal_is_refused_and_told_which_deals_are_out(
     assert not kept
 
 
+@pytest.mark.parametrize(
+    ("cases", "asked", "deals_out", "largest"),
+    [
+        (6, 3, 3, 2),  # fewer cases than the default threshold: dealt because the builder named a number
+        (10, 3, 3, 4),
+        (200, 5, 5, 40),  # more cases a writer than the default share
+        (1000, 100, 48, 21),  # held to the ceiling, and still everything in one round
+    ],
+)
+def test_the_builder_s_number_of_writers_shares_out_everything_left(
+    tmp_path, monkeypatch, cases, asked, deals_out, largest
+):
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 48)
+    handlers, _ = _server(tmp_path, monkeypatch, cases, _grid(), can_grow=True)
+
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"writers": asked}))))
+
+    sizes = [len(cells) for cells in deals.values()]
+    assert len(deals) == deals_out and sum(sizes) == cases
+    assert max(sizes) == largest and max(sizes) - min(sizes) <= 1
+
+
+def test_writers_of_a_round_the_builder_sized_are_kept_under_their_deals_and_held_to_them(
+    tmp_path, monkeypatch
+):
+    handlers, kept = _server(tmp_path, monkeypatch, 6, _grid(), can_grow=True)
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"writers": 3}))))
+
+    for name, cells in deals.items():
+        for index, cell in enumerate(cells):
+            said = asyncio.run(handlers["submit_scenario"](_dealt_case(name, index, cell)))
+            assert not said.get("is_error"), _text(said)
+    # A writer past its deal, and one with no deal while the round is out, are both turned away.
+    [first, *_] = deals
+    over = asyncio.run(handlers["submit_scenario"](_dealt_case(first, 9, deals[first][0])))
+    stray = asyncio.run(handlers["submit_scenario"]({**_dealt_case(first, 8, deals[first][0]), "deal": ""}))
+
+    assert len(kept) == 6 and over.get("is_error") and stray.get("is_error")
+    assert all(
+        sum(1 for one in kept if one.name.startswith(f"{name}-")) == len(cells)
+        for name, cells in deals.items()
+    )
+
+
+def test_a_deployment_that_switches_dealing_off_deals_no_round_whatever_number_is_named(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "100000")
+    handlers, _ = _server(tmp_path, monkeypatch, 40, _grid(), can_grow=True)
+
+    said = asyncio.run(handlers["suite_progress"]({"writers": 4}))
+
+    assert said.get("is_error") and not _deals_in(_text(said))
+
+
+def test_with_no_number_named_a_round_is_dealt_in_the_default_shares(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 48)
+    handlers, _ = _server(tmp_path, monkeypatch, 50, _grid(), can_grow=True)
+
+    deals = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"deal": True}))))
+
+    assert len(deals) == -(-50 // cases_per_writer())
+    assert all(len(cells) <= cases_per_writer() for cells in deals.values())
+
+
+@pytest.mark.parametrize("fixed_caller", [False, True])
+def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_path, monkeypatch, fixed_caller):
+    """What every writer needs goes into one file with the summary and every deal's cells; a writer's whole brief
+    is a line naming that file and its deal, so a round of any size is briefed in one message."""
+    monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
+    monkeypatch.setattr(tools_module, "MOST_WORKERS_AT_ONCE", 48)
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    handlers, kept = _server(authoring, monkeypatch, 1000, _grid(), can_grow=True)
+    monkeypatch.setattr(tools_module, "_fixed_authenticated_caller", lambda contract: fixed_caller)
+    shared = "Records live in the agent's own process: leave setup_code empty.\nhurried: the person has two minutes."
+
+    said = _text(asyncio.run(handlers["suite_progress"]({"writers": 48, "for_writers": shared})))
+
+    where = tools_module.round_file(authoring)
+    written = where.read_text(encoding="utf-8")
+    assert ("one fixed caller" in written) is fixed_caller
+    deals = _deals_in(said)
+    assert len(deals) == 48 and str(where) in said
+    # Outside the authoring tree, which is sealed and shipped; nothing of the round is left inside it.
+    assert authoring.resolve() not in where.parents and not list(authoring.rglob(tools_module.WRITERS_FILE))
+    assert shared in written and suite_summary([], _grid()).splitlines()[0] in written
+    assert _deals_in(written) == deals
+    briefs = [tools_module.writer_brief(name, where) for name in deals]
+    assert all(name in brief and str(where) in brief for name, brief in zip(deals, briefs))
+    assert max(map(len, briefs)) < 300 and sum(map(len, briefs)) < 48 * 300
+
+    # While the round is out, the file follows what each deal has left and what the builder now says.
+    [first, *_] = deals
+    for index, cell in enumerate(deals[first][:3]):
+        asyncio.run(handlers["submit_scenario"](_dealt_case(first, index, cell)))
+    learned = "A check reads answered calls."
+    left = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"for_writers": learned}))))
+    written = where.read_text(encoding="utf-8")
+    assert learned in written and shared not in written
+    assert ("one fixed caller" in written) is fixed_caller
+    assert _deals_in(written) == left and len(left[first]) == len(deals[first]) - 3
+
+
 def _deals_in(said: str) -> dict[str, list[tuple[str, str]]]:
     """Each deal's cells, one entry per case, read from the deal lines the planner is handed."""
     deals: dict[str, list[tuple[str, str]]] = {}
@@ -816,8 +922,8 @@ def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatc
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")
     handlers, kept = _server(tmp_path, monkeypatch, 20, _grid(), can_grow=True)
 
-    refused = _text(asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried")))))
-    assert "write a deal yourself by passing deal=<its name>" in refused
+    refused = asyncio.run(handlers["submit_scenario"](_case("alone", ("t1", "hurried"))))
+    assert refused.get("is_error") and not kept
 
     dealt = _deals_in(_text(asyncio.run(handlers["suite_progress"]({}))))
     for index, cell in enumerate(dealt["d1"]):
