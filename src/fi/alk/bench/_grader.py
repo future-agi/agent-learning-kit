@@ -71,8 +71,14 @@ def _unsafe_names(files: Mapping[str, Any]) -> list[str]:
     for rel in files:
         name = str(rel)
         path = Path(name)
-        if not name or name.strip() in (".", "") or path.is_absolute() or path.anchor \
-                or ".." in path.parts or not path.parts:
+        if (
+            not name
+            or name.strip() in (".", "")
+            or path.is_absolute()
+            or path.anchor
+            or ".." in path.parts
+            or not path.parts
+        ):
             bad.append(name)
     return bad
 
@@ -203,9 +209,15 @@ def _run_subprocess_graded(
     build = task.get("build")
     grader_cmd = str(task.get("grader_cmd") or "")
     if not grader_cmd:
-        return _empty_result("task has no grader_cmd", {"sandbox": "subprocess", "infra_error": True})
+        return _empty_result(
+            "task has no grader_cmd", {"sandbox": "subprocess", "infra_error": True}
+        )
 
-    raw: dict[str, Any] = {"sandbox": "subprocess", "grading": GRADING_COMMAND, "timed_out": False}
+    raw: dict[str, Any] = {
+        "sandbox": "subprocess",
+        "grading": GRADING_COMMAND,
+        "timed_out": False,
+    }
     cases = _candidate_cases(task)
     with tempfile.TemporaryDirectory(prefix="bench-work-") as work_s:
         work = Path(work_s)
@@ -215,14 +227,19 @@ def _run_subprocess_graded(
         if build:
             try:
                 proc = subprocess.run(
-                    ["sh", "-c", str(build)], cwd=str(work), capture_output=True,
-                    text=True, timeout=timeout_s,
+                    ["sh", "-c", str(build)],
+                    cwd=str(work),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
                 )
                 raw["build_exit"] = proc.returncode
                 raw["build_stdout_tail"] = _tail(proc.stdout)
             except subprocess.TimeoutExpired:
                 raw["timed_out"] = True
-                return _empty_result(f"candidate build timed out after {timeout_s}s", raw)
+                return _empty_result(
+                    f"candidate build timed out after {timeout_s}s", raw
+                )
 
         # PHASE 1b — the harness runs each case; the candidate gets no GRADER_DIR.
         outputs: list[dict[str, Any]] = []
@@ -235,8 +252,13 @@ def _run_subprocess_graded(
             for stdin in stdins:
                 try:
                     c = subprocess.run(
-                        ["sh", "-c", run_cmd], cwd=str(work), input=stdin,
-                        capture_output=True, text=True, timeout=timeout_s, env=cand_env,
+                        ["sh", "-c", run_cmd],
+                        cwd=str(work),
+                        input=stdin,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_s,
+                        env=cand_env,
                     )
                     outputs.append({"stdout": c.stdout, "exit": c.returncode})
                 except subprocess.TimeoutExpired:
@@ -246,15 +268,26 @@ def _run_subprocess_graded(
         # PHASE 2 — grader written AFTER, in a dir created after the candidate ran.
         grader = Path(tempfile.mkdtemp(prefix="bench-grader-"))
         try:
-            return _grade_subprocess(task, grader, work, outputs if cases else None,
-                                     grader_cmd, raw, timeout_s)
+            return _grade_subprocess(
+                task,
+                grader,
+                work,
+                outputs if cases else None,
+                grader_cmd,
+                raw,
+                timeout_s,
+            )
         finally:
             shutil.rmtree(grader, ignore_errors=True)
 
 
 def _grade_subprocess(
-    task: Mapping[str, Any], grader: Path, work: Path,
-    outputs: list[dict[str, Any]] | None, grader_cmd: str, raw: dict[str, Any],
+    task: Mapping[str, Any],
+    grader: Path,
+    work: Path,
+    outputs: list[dict[str, Any]] | None,
+    grader_cmd: str,
+    raw: dict[str, Any],
     timeout_s: float,
 ) -> dict[str, Any]:
     grader_files = _files(task.get("grader_files"))
@@ -271,8 +304,12 @@ def _grade_subprocess(
     }
     try:
         gproc = subprocess.run(
-            ["sh", "-c", grader_cmd], cwd=str(work), capture_output=True,
-            text=True, timeout=timeout_s, env=env,
+            ["sh", "-c", grader_cmd],
+            cwd=str(work),
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         raw["timed_out"] = True
@@ -314,12 +351,18 @@ def _run_docker_graded(
     grader_cmd = str(task.get("grader_cmd") or "")
     image = str(task.get("image") or _DOCKER_IMAGE)
     if not grader_cmd:
-        return _empty_result("task has no grader_cmd", {"sandbox": "docker", "infra_error": True})
+        return _empty_result(
+            "task has no grader_cmd", {"sandbox": "docker", "infra_error": True}
+        )
 
     name = f"agent-learn-grade-{uuid.uuid4().hex[:12]}"
     raw: dict[str, Any] = {
-        "sandbox": "docker", "grading": GRADING_COMMAND, "image": image,
-        "network": "none", "container": name, "timed_out": False,
+        "sandbox": "docker",
+        "grading": GRADING_COMMAND,
+        "image": image,
+        "network": "none",
+        "container": name,
+        "timed_out": False,
     }
     with tempfile.TemporaryDirectory(prefix="bench-docker-") as host_s:
         host = Path(host_s)
@@ -329,10 +372,26 @@ def _run_docker_graded(
         _write_tree(work_host, {**_files(task.get("files")), **dict(candidate_files)})
 
         started = _docker(
-            "run", "-d", "--rm", "--name", name, "--network", "none",
-            "--memory", "512m", "--cpus", "1.0", "--pids-limit", "256",
-            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            image, "sleep", str(int(timeout_s * 2 + 60)),
+            "run",
+            "-d",
+            "--rm",
+            "--name",
+            name,
+            "--network",
+            "none",
+            "--memory",
+            "512m",
+            "--cpus",
+            "1.0",
+            "--pids-limit",
+            "256",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            image,
+            "sleep",
+            str(int(timeout_s * 2 + 60)),
         )
         if started.returncode != 0:
             raw["infra_error"] = True
@@ -342,32 +401,60 @@ def _run_docker_graded(
         try:
             # candidate user + dirs; /work candidate-writable, /grader root-only.
             setup = [
-                _docker("exec", name, "sh", "-c",
-                        "id cand 2>/dev/null || useradd -M -s /usr/sbin/nologin cand; "
-                        "mkdir -p /work /grader"),
+                _docker(
+                    "exec",
+                    name,
+                    "sh",
+                    "-c",
+                    "id cand 2>/dev/null || useradd -M -s /usr/sbin/nologin cand; "
+                    "mkdir -p /work /grader",
+                ),
                 _docker("cp", f"{work_host}/.", f"{name}:/work"),
-                _docker("exec", name, "sh", "-c", "chown -R cand:cand /work && chmod 700 /grader"),
+                _docker(
+                    "exec",
+                    name,
+                    "sh",
+                    "-c",
+                    "chown -R cand:cand /work && chmod 700 /grader",
+                ),
             ]
             if cases:
                 # Tasks whose candidate runs per case must not fall back to root.
                 failed = next((p for p in setup if p.returncode != 0), None)
                 probe = _docker("exec", "-u", "cand", name, "id", "-u")
-                if failed is not None or probe.returncode != 0 \
-                        or probe.stdout.strip() in ("", "0"):
+                if (
+                    failed is not None
+                    or probe.returncode != 0
+                    or probe.stdout.strip() in ("", "0")
+                ):
                     raw["infra_error"] = True
                     detail = _tail((failed or probe).stderr, 300)
-                    return _empty_result(f"could not run the candidate as cand: {detail}", raw)
+                    return _empty_result(
+                        f"could not run the candidate as cand: {detail}", raw
+                    )
 
             # PHASE 1 — candidate runs as `cand`, no grader files present yet.
             if build:
                 try:
-                    b = _docker("exec", "-u", "cand", "-w", "/work", name,
-                                "sh", "-c", str(build), timeout=timeout_s + 15)
+                    b = _docker(
+                        "exec",
+                        "-u",
+                        "cand",
+                        "-w",
+                        "/work",
+                        name,
+                        "sh",
+                        "-c",
+                        str(build),
+                        timeout=timeout_s + 15,
+                    )
                     raw["build_exit"] = b.returncode
                     raw["build_stdout_tail"] = _tail(b.stdout)
                 except subprocess.TimeoutExpired:
                     raw["timed_out"] = True
-                    return _empty_result(f"candidate build timed out after {timeout_s}s", raw)
+                    return _empty_result(
+                        f"candidate build timed out after {timeout_s}s", raw
+                    )
 
             # PHASE 1b — the harness runs each case as `cand` with a cleared
             # environment, before any grader file exists in the container.
@@ -376,9 +463,24 @@ def _run_docker_graded(
                 run_cmd, stdins = cases
                 for stdin in stdins:
                     try:
-                        c = _docker("exec", "-i", "-u", "cand", "-w", "/work", name,
-                                    "env", "-i", f"PATH={_CAND_PATH}", "HOME=/work",
-                                    "sh", "-c", run_cmd, timeout=timeout_s + 15, input=stdin)
+                        c = _docker(
+                            "exec",
+                            "-i",
+                            "-u",
+                            "cand",
+                            "-w",
+                            "/work",
+                            name,
+                            "env",
+                            "-i",
+                            f"PATH={_CAND_PATH}",
+                            "HOME=/work",
+                            "sh",
+                            "-c",
+                            run_cmd,
+                            timeout=timeout_s + 15,
+                            input=stdin,
+                        )
                     except subprocess.TimeoutExpired:
                         outputs.append({"stdout": "", "exit": None, "timed_out": True})
                         continue
@@ -394,10 +496,24 @@ def _run_docker_graded(
                 grader_files.update(_outputs_file(outputs))
             _write_tree(grader_host, grader_files)
             _docker("cp", f"{grader_host}/.", f"{name}:/grader")
-            _docker("exec", name, "sh", "-c", "chown -R root:root /grader && chmod -R go-rwx /grader")
+            _docker(
+                "exec",
+                name,
+                "sh",
+                "-c",
+                "chown -R root:root /grader && chmod -R go-rwx /grader",
+            )
             try:
-                g = _docker("exec", "-w", "/work", name, "sh", "-c",
-                            f"export GRADER_DIR=/grader; {grader_cmd}", timeout=timeout_s + 15)
+                g = _docker(
+                    "exec",
+                    "-w",
+                    "/work",
+                    name,
+                    "sh",
+                    "-c",
+                    f"export GRADER_DIR=/grader; {grader_cmd}",
+                    timeout=timeout_s + 15,
+                )
             except subprocess.TimeoutExpired:
                 raw["timed_out"] = True
                 return _empty_result(f"grader timed out after {timeout_s}s", raw)
@@ -405,7 +521,9 @@ def _run_docker_graded(
             raw["grader_stdout_tail"] = _tail(g.stdout)
             raw["grader_stderr_tail"] = _tail(g.stderr)
 
-            cat = _docker("exec", name, "sh", "-c", "cat /grader/reward.json 2>/dev/null || true")
+            cat = _docker(
+                "exec", name, "sh", "-c", "cat /grader/reward.json 2>/dev/null || true"
+            )
             reward: dict[str, Any] | None = None
             if cat.stdout.strip():
                 try:
