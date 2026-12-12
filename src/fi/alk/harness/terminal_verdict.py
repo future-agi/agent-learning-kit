@@ -22,8 +22,12 @@ The rules are the hosted path's, preserved deliberately:
 * A call our own door failed on leaves the trial ungraded, *unless* the world committed a
   write twice: a check may fail because of our own fault, so only the agent's duplicate
   still counts against it.
-* Off-script callers and unmeasured trials never produce a grade: the trial was not the one
-  the scenario describes.
+* An unmeasured trial never produces a grade: the trial was not the one the scenario describes.
+* An off-script caller (the simulated customer contradicted a fact fixed for them) voids only
+  what the contradiction could have caused (TH-12811). A write the world applied twice, and a
+  failed code check that does not read the scenario's fixed facts (no ``reference``), still fail
+  the trial. A failed check that reads those facts fails it too, unless the judge says the
+  contradiction caused it. With no such failure left, the trial is ungraded.
 
 Reward, per T32: a graded pass is 1, a graded failure is 0, and **anything ungraded carries
 no training label at all**. A missing grade is never coerced to zero -- that would teach a
@@ -32,16 +36,18 @@ model that correct behaviour was wrong.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Mapping, Protocol, Sequence, TypeVar
 
-from .judge import UNMEASURED
+from .judge import INCONCLUSIVE, UNMEASURED
 
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
 # every reward names the rules that scored it and two rewards are comparable only when it matches
 # (T32). The sealed releases' digests pin the checks and sub-goals; this pins the decision.
-REWARD_DEFINITION = "futureagi.reward.v1"
+# v2 (TH-12811): an off-script caller no longer erases a duplicate write or a failed check the
+# contradiction did not cause, so an off-script trial can now earn a zero.
+REWARD_DEFINITION = "futureagi.reward.v2"
 
 # A trial's outcome carries no training label unless it was actually graded.
 REWARD_PASS = 1.0
@@ -97,6 +103,69 @@ def task_results(results: Sequence[SubGoalLike]) -> list[SubGoalLike]:
     return [result for result in results if (getattr(result, "subject", "task") or "task") == "task"]
 
 
+def off_script_failures(
+    failed_checks: Mapping[str, bool], caused_by_contradiction: frozenset[str] = frozenset()
+) -> list[str]:
+    """The failed code checks that still count against the agent when the caller went off script.
+
+    ``failed_checks`` names each sub-goal whose code check failed, mapped to whether that check
+    reads the scenario's fixed facts (its ``reference``). A check that does not ("no refund over
+    the cap", "``delete_account`` never called") holds whatever the customer said, so it always
+    counts. One that does counts unless the judge said the contradiction caused it.
+    """
+    return [
+        name
+        for name, fact_based in failed_checks.items()
+        if not (fact_based and name in caused_by_contradiction)
+    ]
+
+
+_Result = TypeVar("_Result")
+
+
+def off_script_view(
+    results: Sequence[_Result],
+    *,
+    off_script: str,
+    failed_checks: Mapping[str, bool],
+    caused_by_contradiction: frozenset[str] = frozenset(),
+) -> list[_Result]:
+    """The sub-goals as an off-script trial reports them, for dataclass results like ``SubGoalResult``.
+
+    A failure that still counts (`off_script_failures`) stays failed, and a code-only check keeps
+    what it found. Everything decided from the conversation (a judged sub-goal, or the judged half
+    of a sub-goal settled by both when its code half held) and every failure the contradiction
+    caused becomes inconclusive: neither a pass nor a fail, since the conversation was not the
+    scenario's.
+    """
+    counted = set(off_script_failures(failed_checks, caused_by_contradiction))
+    view: list[_Result] = []
+    for result in results:
+        name = getattr(result, "name", "")
+        held = getattr(result, "held", None)
+        if name in counted:
+            view.append(result if held is False else replace(result, held=False))  # type: ignore[type-var]
+            continue
+        if name in failed_checks:
+            found = getattr(result, "reason", None)
+            why = f"the customer's contradiction caused this check to fail ({off_script})"
+            view.append(
+                replace(  # type: ignore[type-var]
+                    result, held=None, reason=f"{INCONCLUSIVE}{why}" + (f": {found}" if found else "")
+                )
+            )
+            continue
+        if getattr(result, "judged", False) and held is not None:
+            view.append(
+                replace(  # type: ignore[type-var]
+                    result, held=None, reason=f"{INCONCLUSIVE}the customer went off script ({off_script})"
+                )
+            )
+            continue
+        view.append(result)
+    return view
+
+
 def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) -> Decision:
     """Which fault an unsettled task sub-goal is: unreadable evidence, or an undecided judge.
 
@@ -130,6 +199,8 @@ def decide(
     duplicates: Any = None,
     off_script: str | None = None,
     lacking_evidence: frozenset[str] = frozenset(),
+    failed_checks: Mapping[str, bool] | None = None,
+    caused_by_contradiction: frozenset[str] = frozenset(),
 ) -> Decision:
     """The trial's terminal decision from its evidence.
 
@@ -137,13 +208,27 @@ def decide(
     applied, or evidence is missing); ``world_failures`` are the agent's calls our own door
     failed on; ``duplicates`` is truthy when the world applied a write
     more than once; ``off_script`` is set when the caller left the scenario;
-    ``lacking_evidence`` names sub-goals whose evidence was absent.
+    ``lacking_evidence`` names sub-goals whose evidence was absent; ``failed_checks`` names
+    each task sub-goal whose code check failed, mapped to whether the check reads the
+    scenario's fixed facts, and ``caused_by_contradiction`` those the judge said an
+    off-script caller's contradiction caused.
 
-    Order matters and is the hosted path's. A trial that was not the one the scenario
-    describes is never graded, however its sub-goals read -- so off-script and unmeasured are
-    decided before any sub-goal, and a duplicate write overrides a pass.
+    Order matters and is the hosted path's. An off-script trial is graded only on what the
+    contradiction cannot explain: a duplicate write, or a failed check it did not cause
+    (`off_script_failures`). Without one it is never graded. An unmeasured trial is never
+    graded either, and a duplicate write overrides a pass.
     """
     if off_script:
+        task = {result.name for result in task_results(results)}
+        counted = [
+            name
+            for name in off_script_failures(failed_checks or {}, caused_by_contradiction)
+            if name in task
+        ]
+        if duplicates or (counted and not unmeasured and not world_failures):
+            # What the contradiction cannot explain is the agent's failure. A failed check on a
+            # call our own door failed on, or in a trial that is otherwise unmeasured, may be ours.
+            return Decision(status=Status.FAILED)
         return Decision(
             status=Status.ERRORED, failure_code="caller_off_script", failure_detail=off_script
         )
