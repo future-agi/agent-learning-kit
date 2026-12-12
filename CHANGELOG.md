@@ -4,6 +4,25 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Pure PEP 420 `fi` namespace packaging and OpenTelemetry `SpanProcessor._on_ending` support (`fi._alk_internal`,
+  `fi.evals.errors`, `fi.evals.otel.processors.base`):
+  - Removed root `src/fi/__init__.py` and relocated ALK's internal HTTP/utility helpers from `fi.api` and `fi.utils`
+    to `fi._alk_internal` so `agent-learning-kit` coexists cleanly with `futureagi` in either wheel install order
+    with zero file overwrites.
+  - Inherited `opentelemetry.sdk.trace.SpanProcessor` on `BaseSpanProcessor` and implemented `_on_ending` delegation
+    across `FilteringSpanProcessor`, `CompositeSpanProcessor`, and `ConditionalProcessor` for OpenTelemetry SDK 1.40+.
+  - **Breaking change / Upgrade note:** Users upgrading `agent-learning-kit` in an environment that already has
+    `futureagi` (or `ai-evaluation`) installed must run `pip install --force-reinstall --no-deps futureagi` (and
+    `ai-evaluation` if installed) after upgrading, because uninstalling the previous `agent-learning-kit` removes
+    shared `fi/__init__.py`, `fi/api/*`, and `fi/utils/*` files listed in its old `RECORD`.
+  - **Breaking change:** SDK exceptions previously imported from `fi.utils.errors` (`SDKException`,
+    `MissingAuthError`, `InvalidAuthError`, `InvalidValueType`, `MissingRequiredKey`,
+    `MissingRequiredConfigForEvalTemplate`, `InvalidAdditionalHeaders`, `DatasetNotFoundError`,
+    `FileNotFoundException`, `UnsupportedFileType`, `EvaluationRefused`, `EvaluationBatchDenied`,
+    `EvaluationBadRequestError`) are now publicly exported from `fi.evals.errors` (and `fi.evals`).
+  - **Dev / hosted deploy note:** Rebuild hosted/sandbox images from this commit or later before using
+    `ALK_HOSTED_SOURCE_OVERLAY`; pre-PR images contain a site-packages `fi/__init__.py` that shadows a PEP 420
+    source overlay.
 - Agent entry from the start command (`fi.alk.harness.scan_entry`, `fi.alk.harness.agent_scan`,
   `fi.alk.harness.scan_document`, `fi.alk.harness.scan_walk`, `fi.alk.harness.job`,
   `fi.alk.harness.bundle_author_v2`, `find-agents` skill):
