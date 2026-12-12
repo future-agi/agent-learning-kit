@@ -1,0 +1,125 @@
+{
+  "name": "later_date_within_window",
+  "scenario_key": "later-date-within-window",
+  "scenario_id": "",
+  "use_case": "Rebooking after a disruption",
+  "branch": "The Fernándezes prefer Sunday; MA629 on 22 November leaves within the 72-hour rebooking window",
+  "tests": "rebooks the Fernándezes on Sunday's MA629, fee waived",
+  "instruction": "Your MA621 was cancelled. Your conference moved, so you and Mateo now want to fly on Sunday instead of tomorrow, on a nonstop. Confirm when offered.\n\nYour details:\n- Name: Lucía Fernández\n- Record locator: FZ2R6C\n- Last name on the booking: Fernández",
+  "keywords": [
+    "rebook",
+    "rebook_later_day_in_window"
+  ],
+  "persona": {
+    "name": "Lucía Fernández",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Conference speaker and economist",
+    "location": "Spain",
+    "personality": "Skeptical and probing",
+    "communication_style": "Short and blunt",
+    "initial_message": "Our flight was cancelled, and now we prefer to travel on Sunday. Is that possible?",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Castilian Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "FZ2R6C",
+    "records": [
+      "D-9621",
+      "MA629-1122"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "last_name": "Fernández"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "BOS",
+        "destination": "SFO",
+        "date": "2026-11-22"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "FZ2R6C",
+        "flight_ids": [
+          "MA629-1122"
+        ],
+        "request_key": "hold-fz2r6c-ma629"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "rebook",
+    "disposition": "rebook_later_day_in_window",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rebooking_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 15,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

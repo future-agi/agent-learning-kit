@@ -2182,3 +2182,574 @@ def test_hosted_agent_call_runner_runs_composed_benchmark_trial_to_graded_verdic
     assert verdict["grading_status"] == "graded"
     assert verdict["db_hash_match"] is True
     assert verdict["outputs_matched"] is True
+
+
+def _install_fake_mcp_streamable(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    exports: dict[str, Any],
+    v2_models: bool = False,
+    on_initialize: Any = None,
+    on_list_tools: Any = None,
+    session_events: list[str] | None = None,
+    shared_exports: dict[str, Any] | None = None,
+) -> tuple[list[tuple[Any, Any]], Any]:
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    seen_sessions: list[tuple[Any, Any]] = []
+
+    class _FakeSession:
+        def __init__(self, read: Any, write: Any) -> None:
+            seen_sessions.append((read, write))
+
+        async def __aenter__(self) -> _FakeSession:
+            if session_events is not None:
+                session_events.append("session_enter")
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            if session_events is not None:
+                session_events.append("session_exit")
+            return None
+
+        async def initialize(self) -> None:
+            if on_initialize is not None:
+                on_initialize()
+            return None
+
+        async def list_tools(self) -> Any:
+            if on_list_tools is not None:
+                on_list_tools()
+            schema = {"type": "object", "properties": {}}
+            if v2_models:
+                tool = SimpleNamespace(
+                    name="cancel_reservation",
+                    description="Cancel a reservation",
+                    input_schema=schema,
+                )
+            else:
+                tool = SimpleNamespace(
+                    name="cancel_reservation",
+                    description="Cancel a reservation",
+                    inputSchema=schema,
+                )
+            return SimpleNamespace(tools=[tool])
+
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
+            is_err = bool(arguments.get("fail"))
+            content = [SimpleNamespace(type="text", text=f"{name}:ok")]
+            if v2_models:
+                return SimpleNamespace(is_error=is_err, content=content)
+            return SimpleNamespace(isError=is_err, content=content)
+
+    fake_mcp = types.ModuleType("mcp")
+    fake_mcp.ClientSession = _FakeSession  # type: ignore[attr-defined]
+    fake_client_pkg = types.ModuleType("mcp.client")
+    fake_streamable = types.ModuleType("mcp.client.streamable_http")
+    for attr_name, attr_val in exports.items():
+        setattr(fake_streamable, attr_name, attr_val)
+    fake_client_pkg.streamable_http = fake_streamable  # type: ignore[attr-defined]
+    fake_mcp.client = fake_client_pkg  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", fake_mcp)
+    monkeypatch.setitem(sys.modules, "mcp.client", fake_client_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.client.streamable_http", fake_streamable)
+    if shared_exports is not None:
+        fake_shared_pkg = types.ModuleType("mcp.shared")
+        fake_httpx_utils = types.ModuleType("mcp.shared._httpx_utils")
+        for attr_name, attr_val in shared_exports.items():
+            setattr(fake_httpx_utils, attr_name, attr_val)
+        fake_shared_pkg._httpx_utils = fake_httpx_utils  # type: ignore[attr-defined]
+        fake_mcp.shared = fake_shared_pkg  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mcp.shared", fake_shared_pkg)
+        monkeypatch.setitem(sys.modules, "mcp.shared._httpx_utils", fake_httpx_utils)
+    else:
+        monkeypatch.delitem(sys.modules, "mcp.shared", raising=False)
+        monkeypatch.delitem(sys.modules, "mcp.shared._httpx_utils", raising=False)
+    return seen_sessions, fake_streamable
+
+
+def test_mcp_agent_open_supports_mcp_v2_two_tuple_streamable_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """McpAgent works with mcp 2.x streamable_http_client (2-tuple) and snake_case Tool/CallToolResult."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    seen_urls: list[str] = []
+
+    @asynccontextmanager
+    async def _v2_client(url: str):
+        seen_urls.append(url)
+        yield ("read-v2", "write-v2")
+
+    seen_sessions, _ = _install_fake_mcp_streamable(
+        monkeypatch, exports={"streamable_http_client": _v2_client}, v2_models=True
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9999/mcp", client=None)
+
+    async def _run() -> tuple[str, str]:
+        await agent.open()
+        try:
+            ok_out = await agent._call("cancel_reservation", "{}")
+            err_out = await agent._call("cancel_reservation", '{"fail": true}')
+            return ok_out, err_out
+        finally:
+            await agent.close()
+
+    ok_out, err_out = asyncio.run(_run())
+    assert seen_urls == ["http://127.0.0.1:9999/mcp"]
+    assert seen_sessions == [("read-v2", "write-v2")]
+    assert [t["function"]["name"] for t in agent._tools] == ["cancel_reservation"]
+    assert agent._tools[0]["function"]["parameters"] == {
+        "type": "object",
+        "properties": {},
+    }
+    assert ok_out == "cancel_reservation:ok"
+    assert err_out == "error: cancel_reservation:ok"
+
+
+@pytest.mark.parametrize(
+    "export_name", ["streamable_http_client", "streamablehttp_client"]
+)
+def test_mcp_agent_open_supports_mcp_v1_three_tuple_clients(
+    monkeypatch: pytest.MonkeyPatch,
+    export_name: str,
+) -> None:
+    """McpAgent handles both mcp 1.x 3-tuple exports and camelCase Tool/CallToolResult."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    seen_urls: list[str] = []
+
+    @asynccontextmanager
+    async def _v1_client(url: str):
+        seen_urls.append(url)
+        yield ("read-v1", "write-v1", lambda: "sess-1")
+
+    seen_sessions, _ = _install_fake_mcp_streamable(
+        monkeypatch, exports={export_name: _v1_client}, v2_models=False
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9998/mcp", client=None)
+
+    async def _run() -> tuple[str, str]:
+        await agent.open()
+        try:
+            ok_out = await agent._call("cancel_reservation", "{}")
+            err_out = await agent._call("cancel_reservation", '{"fail": true}')
+            return ok_out, err_out
+        finally:
+            await agent.close()
+
+    ok_out, err_out = asyncio.run(_run())
+    assert seen_urls == ["http://127.0.0.1:9998/mcp"]
+    assert seen_sessions == [("read-v1", "write-v1")]
+    assert [t["function"]["name"] for t in agent._tools] == ["cancel_reservation"]
+    assert ok_out == "cancel_reservation:ok"
+    assert err_out == "error: cancel_reservation:ok"
+
+
+def test_mcp_agent_open_raises_import_error_when_streamable_client_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing streamable HTTP client symbol fails loudly with ImportError."""
+    import asyncio
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    _install_fake_mcp_streamable(monkeypatch, exports={})
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9997/mcp", client=None)
+
+    with pytest.raises(ImportError, match="streamable_http_client"):
+        asyncio.run(agent.open())
+
+
+@pytest.mark.parametrize("factory_location", ["streamable_http", "shared_httpx_utils"])
+def test_mcp_agent_open_passes_http_client_for_tool_timeout_on_streamable_http_client(
+    monkeypatch: pytest.MonkeyPatch,
+    factory_location: str,
+) -> None:
+    """tool_timeout uses http_client= (entered/closed in LIFO order) when streamable_http_client omits timeout=."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    events: list[str] = []
+    seen_calls: list[tuple[str, Any]] = []
+
+    class _FakeTimeout:
+        def __init__(self, value: float, *, read: float | None = None) -> None:
+            self.value = value
+            self.read = read
+
+    class _FakeHttpClient:
+        def __init__(self, *, timeout: Any) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> _FakeHttpClient:
+            events.append("http_enter")
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            events.append("http_exit")
+
+    def _create_mcp_http_client(*, timeout: Any = None) -> _FakeHttpClient:
+        return _FakeHttpClient(timeout=timeout)
+
+    @asynccontextmanager
+    async def _v2_client(url: str, *, http_client: Any = None):
+        events.append("transport_enter")
+        seen_calls.append((url, http_client))
+        try:
+            yield ("read-v2", "write-v2")
+        finally:
+            events.append("transport_exit")
+
+    exports: dict[str, Any] = {"streamable_http_client": _v2_client}
+    shared_exports: dict[str, Any] | None = None
+    if factory_location == "streamable_http":
+        exports["create_mcp_http_client"] = _create_mcp_http_client
+        exports["httpx2"] = SimpleNamespace(Timeout=_FakeTimeout)
+    else:
+        shared_exports = {
+            "create_mcp_http_client": _create_mcp_http_client,
+            "httpx2": SimpleNamespace(Timeout=_FakeTimeout),
+        }
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports=exports,
+        v2_models=True,
+        session_events=events,
+        shared_exports=shared_exports,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9996/mcp", client=None, tool_timeout=15.0)
+
+    async def _run() -> None:
+        await agent.open()
+        await agent.close()
+
+    asyncio.run(_run())
+    assert len(seen_calls) == 1
+    assert seen_calls[0][0] == "http://127.0.0.1:9996/mcp"
+    passed_client = seen_calls[0][1]
+    assert isinstance(passed_client, _FakeHttpClient)
+    assert isinstance(passed_client.timeout, _FakeTimeout)
+    assert passed_client.timeout.value == 15.0
+    assert passed_client.timeout.read == 300.0
+    assert events == [
+        "http_enter",
+        "transport_enter",
+        "session_enter",
+        "session_exit",
+        "transport_exit",
+        "http_exit",
+    ]
+
+
+def test_mcp_agent_open_builds_streamable_httpx2_client_when_factory_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When create_mcp_http_client is absent, McpAgent builds AsyncClient from the streamable module's HTTP backend."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    events: list[str] = []
+    seen_clients: list[Any] = []
+
+    class _FakeHttpx2Timeout:
+        def __init__(self, value: float, *, read: float | None = None) -> None:
+            self.value = value
+            self.read = read
+
+    class _FakeHttpx2Client:
+        def __init__(
+            self, *, follow_redirects: bool = False, timeout: Any = None
+        ) -> None:
+            self.follow_redirects = follow_redirects
+            self.timeout = timeout
+
+        async def __aenter__(self) -> _FakeHttpx2Client:
+            events.append("http_enter")
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            events.append("http_exit")
+
+    @asynccontextmanager
+    async def _v2_client(url: str, *, http_client: Any = None):
+        del url
+        events.append("transport_enter")
+        seen_clients.append(http_client)
+        try:
+            yield ("read-v2", "write-v2")
+        finally:
+            events.append("transport_exit")
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports={
+            "streamable_http_client": _v2_client,
+            "httpx2": SimpleNamespace(
+                Timeout=_FakeHttpx2Timeout,
+                AsyncClient=_FakeHttpx2Client,
+            ),
+        },
+        v2_models=True,
+        session_events=events,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9995/mcp", client=None, tool_timeout=22.5)
+
+    async def _run() -> None:
+        await agent.open()
+        await agent.close()
+
+    asyncio.run(_run())
+    assert len(seen_clients) == 1
+    client = seen_clients[0]
+    assert isinstance(client, _FakeHttpx2Client)
+    assert client.follow_redirects is True
+    assert isinstance(client.timeout, _FakeHttpx2Timeout)
+    assert client.timeout.value == 22.5
+    assert client.timeout.read == 300.0
+    assert events == [
+        "http_enter",
+        "transport_enter",
+        "session_enter",
+        "session_exit",
+        "transport_exit",
+        "http_exit",
+    ]
+
+
+def test_mcp_agent_open_passes_timeout_kwarg_on_legacy_streamablehttp_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Legacy streamablehttp_client (3-tuple with timeout=) still receives tool_timeout via timeout=."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    seen_calls: list[tuple[str, float]] = []
+
+    @asynccontextmanager
+    async def _legacy_client(url: str, *, timeout: float = 30.0):
+        seen_calls.append((url, timeout))
+        yield ("read-v1", "write-v1", lambda: "sess-1")
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports={"streamablehttp_client": _legacy_client},
+        v2_models=False,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9994/mcp", client=None, tool_timeout=12.5)
+
+    async def _run() -> None:
+        await agent.open()
+        await agent.close()
+
+    asyncio.run(_run())
+    assert seen_calls == [("http://127.0.0.1:9994/mcp", 12.5)]
+
+
+def test_mcp_agent_open_closes_stack_on_cancelled_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """asyncio.CancelledError during initialize() closes entered contexts without wrapping in CallAborted."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _v2_client(url: str):
+        del url
+        events.append("transport_enter")
+        try:
+            yield ("read-v2", "write-v2")
+        finally:
+            events.append("transport_exit")
+
+    def _cancel_init() -> None:
+        raise asyncio.CancelledError()
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports={"streamable_http_client": _v2_client},
+        v2_models=True,
+        on_initialize=_cancel_init,
+        session_events=events,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9993/mcp", client=None)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(agent.open())
+
+    assert events == [
+        "transport_enter",
+        "session_enter",
+        "session_exit",
+        "transport_exit",
+    ]
+
+
+@pytest.mark.parametrize(
+    "bad_streams",
+    [("only-one",), ("a", "b", "c", "d"), "not-a-tuple"],
+)
+def test_mcp_agent_open_rejects_malformed_stream_tuple_and_closes_stack(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_streams: Any,
+) -> None:
+    """Non-2/3-tuple streams fail with CallAborted and unwind the transport context."""
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+    from fi.alk.harness.hosted_scheduler import CallAborted
+
+    events: list[str] = []
+
+    @asynccontextmanager
+    async def _bad_client(url: str):
+        del url
+        events.append("transport_enter")
+        try:
+            yield bad_streams
+        finally:
+            events.append("transport_exit")
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports={"streamable_http_client": _bad_client},
+        v2_models=True,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9992/mcp", client=None)
+
+    with pytest.raises(CallAborted, match="world_mcp_unavailable: TypeError") as exc:
+        asyncio.run(agent.open())
+    assert exc.value.code == "world_unavailable"
+    assert events == ["transport_enter", "transport_exit"]
+
+
+def test_mcp_agent_open_closes_stack_on_session_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failure during list_tools() closes session, transport, and http_client in LIFO order."""
+    import asyncio
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_agent import AgentSpec, McpAgent
+    from fi.alk.harness.hosted_scheduler import CallAborted
+
+    events: list[str] = []
+
+    class _FakeHttpClient:
+        def __init__(self, *, timeout: Any = None) -> None:
+            self.timeout = timeout
+
+        async def __aenter__(self) -> _FakeHttpClient:
+            events.append("http_enter")
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            events.append("http_exit")
+
+    @asynccontextmanager
+    async def _v2_client(url: str, *, http_client: Any = None):
+        del url, http_client
+        events.append("transport_enter")
+        try:
+            yield ("read-v2", "write-v2")
+        finally:
+            events.append("transport_exit")
+
+    def _fail_list_tools() -> None:
+        raise RuntimeError("list_tools failed")
+
+    _install_fake_mcp_streamable(
+        monkeypatch,
+        exports={
+            "streamable_http_client": _v2_client,
+            "create_mcp_http_client": lambda *, timeout=None: _FakeHttpClient(
+                timeout=timeout
+            ),
+            "httpx2": SimpleNamespace(Timeout=lambda v, *, read=None: (v, read)),
+        },
+        v2_models=True,
+        on_list_tools=_fail_list_tools,
+        session_events=events,
+    )
+
+    spec = AgentSpec.from_config({"name": "a", "instructions": "help"})
+    agent = McpAgent(spec, "http://127.0.0.1:9991/mcp", client=None, tool_timeout=10.0)
+
+    with pytest.raises(CallAborted, match="world_mcp_unavailable: RuntimeError") as exc:
+        asyncio.run(agent.open())
+    assert exc.value.code == "world_unavailable"
+    assert events == [
+        "http_enter",
+        "transport_enter",
+        "session_enter",
+        "session_exit",
+        "transport_exit",
+        "http_exit",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("tool_timeout", "expected_read"),
+    [
+        (30.0, 300.0),
+        (600.0, 600.0),
+    ],
+)
+def test_mcp_http_client_preserves_sse_read_timeout_floor_with_real_mcp(
+    tool_timeout: float,
+    expected_read: float,
+) -> None:
+    """Real mcp HTTP client keeps the 300s SSE read floor for short tool_timeout and scales up for longer ones."""
+    import asyncio
+
+    from fi.alk.harness.hosted_agent import _mcp_http_client, _streamable_http_client
+
+    streamable_client = _streamable_http_client()
+    client = _mcp_http_client(streamable_client, tool_timeout)
+
+    async def _check() -> None:
+        async with client:
+            assert client.timeout.connect == tool_timeout
+            assert client.timeout.write == tool_timeout
+            assert client.timeout.pool == tool_timeout
+            assert client.timeout.read == expected_read
+
+    asyncio.run(_check())

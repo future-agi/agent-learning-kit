@@ -1,0 +1,81 @@
+{
+  "name": "pass_grade_rule_answered",
+  "scenario_key": "pass-grade-rule-answered",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "Policy 3.1 counts P as C for prerequisites",
+  "tests": "answers that P counts as C, from version 3.1",
+  "instruction": "You took a course pass/fail and want to know whether a P counts toward prerequisites.\n\nYour details:\n- Name: Rahul Verma\n- Student ID: S-1018\n- Date of birth: 2006-02-22",
+  "keywords": [
+    "policy",
+    "answer_pass_grade_rule"
+  ],
+  "persona": {
+    "name": "Rahul Verma",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Computer science student and esports club captain",
+    "location": "India",
+    "personality": "Friendly and chatty",
+    "communication_style": "Asks many questions",
+    "initial_message": "Does a P grade count for prerequisites?",
+    "languages": [
+      "Hindi",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1018",
+    "records": [
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "fullText contains 'prerequisite'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_pass_grade_rule",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

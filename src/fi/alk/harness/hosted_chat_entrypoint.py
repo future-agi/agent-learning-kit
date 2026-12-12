@@ -95,6 +95,14 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+_BUILD_PARKED = (
+    "The build is paused until the person answers. End your turn now: say nothing more and "
+    "call nothing else."
+)
+_CREDENTIAL_QUESTION_REFUSAL = (
+    "A credential is never asked for in a question. Leave it unset and name the "
+    "variable in your summary: validation asks the person for missing settings itself."
+)
 # finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
 # the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
 _FINISH_REFUSALS_BEFORE_STOP = 3
@@ -1121,12 +1129,22 @@ class HostedChatRuntime:
         return stage
 
     def _hosted_prompt(self) -> str:
-        return (
+        from .input_needed import load_user_inputs, user_inputs_guidance
+
+        base = (
             "\n\n## Hosted conversation behavior\n"
             "Reply directly to the user in this conversation. First check the capability "
             "boundaries below. Refuse unsupported changes immediately. Never describe "
             "requested work as completed until a tool result proves it."
             + _HOSTED_CHAT_CAPABILITIES
+        )
+        guidance = user_inputs_guidance(load_user_inputs(None))
+        if not guidance:
+            return base
+        return (
+            base
+            + "\n\n## User inputs provided to resume this build\n"
+            + "\n".join(f"- {line}" for line in guidance)
         )
 
     def _adapting(self) -> bool:
@@ -3949,12 +3967,24 @@ class HostedChatRuntime:
             reply["is_error"] = is_error
         return reply
 
+    def _build_interactive_input_enabled(self) -> bool:
+        return os.environ.get("ALK_BUILD_INTERACTIVE_INPUT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+
     async def _ask(
         self, tool_name: str, payload: dict[str, Any], _context: Any
     ) -> Any:
         asked = [one for one in payload.get("questions") or [] if isinstance(one, dict)]
         # A design asks the person even when the platform started its turn: its approval blocks.
-        if self._from_platform and not self._designing():
+        # Build-time interactive questions are opt-in via ALK_BUILD_INTERACTIVE_INPUT.
+        if (
+            self._from_platform
+            and not self._designing()
+            and not self._build_interactive_input_enabled()
+        ):
             return self._ask_reply(
                 "Nobody answers during the build or its check. Decide it yourself from "
                 "the agent and the contract, and say what you decided in your summary.",
@@ -3976,6 +4006,18 @@ class HostedChatRuntime:
             else str(option)
             for option in (payload.get("options") or (asked[0].get("options") if asked else None) or [])
         ]
+        from .input_needed import asks_for_credential
+
+        if (
+            self._from_platform
+            and not self._designing()
+            and asks_for_credential("\n".join([question, *options]))
+        ):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=None,
+                from_the_cli=bool(asked),
+            )
         pending_path = self.workspace / _PENDING_QUESTION
         try:
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
@@ -4036,25 +4078,44 @@ class HostedChatRuntime:
         try:
             # Code reads the answer to its own question: only the model's is told how it was given.
             framed_by = {} if tool_name in _CODE_ASKED else payload
-            return await self._await_reply(message_id, asked, framed_by)
+            return await self._await_reply(
+                message_id,
+                asked,
+                framed_by,
+                question=shown_question,
+                options=shown_options,
+            )
         finally:
             self._asking = False
 
     async def _await_reply(
-        self, message_id: str, asked: list[dict[str, Any]], payload: dict[str, Any]
+        self,
+        message_id: str,
+        asked: list[dict[str, Any]],
+        payload: dict[str, Any],
+        *,
+        question: str = "",
+        options: Sequence[str] = (),
     ) -> Any:
         pending_path = self.workspace / _PENDING_QUESTION
-        # A design waits a set window for the person, then parks rather than idle the sandbox.
-        deadline = (
-            time.monotonic()
-            + float(os.environ.get("ALK_DESIGN_QUESTION_WINDOW_SECONDS") or 900)
-            if self._designing()
-            else None
-        )
+        # A design or interactive build waits a set window for the person, then parks rather
+        # than idling the sandbox.
+        if self._designing():
+            deadline: float | None = time.monotonic() + float(
+                os.environ.get("ALK_DESIGN_QUESTION_WINDOW_SECONDS") or 900
+            )
+        elif self._from_platform and self._build_interactive_input_enabled():
+            deadline = time.monotonic() + float(
+                os.environ.get("ALK_BUILD_QUESTION_WINDOW_SECONDS") or 300
+            )
+        else:
+            deadline = None
         with asking_a_person():
             while not self.stopping.is_set():
                 if deadline is not None and time.monotonic() > deadline:
-                    return await self._park_design(asked)
+                    if self._designing():
+                        return await self._park_design(asked)
+                    return await self._park_build(question, options, asked)
                 commands = await self.client.commands()
                 for command in commands:
                     command_payload = command.get("payload") or {}
@@ -4119,6 +4180,62 @@ class HostedChatRuntime:
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
         )
+
+    async def _park_build(
+        self, question: str, options: Sequence[str], asked: list[dict[str, Any]]
+    ) -> Any:
+        """Checkpoint an interactive build waiting on an answer, write the input request the
+        platform parks it on, then finish the build's turn."""
+        from .input_needed import (
+            BuildInputRequest,
+            MissingInputField,
+            MissingInputOption,
+            asks_for_credential,
+            checkpoint_resume_point,
+            write_input_needed,
+        )
+
+        if asks_for_credential("\n".join([question, *options])):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=True,
+                from_the_cli=bool(asked),
+            )
+        await self._checkpoint()
+        resume_stage, failed_stage = checkpoint_resume_point(self.workspace)
+        field_options = [
+            MissingInputOption(label=str(opt), value=str(opt))
+            for opt in options
+            if str(opt).strip()
+        ]
+        prompt_text = (question or "Provide additional information to continue the build.").strip()
+        request = BuildInputRequest(
+            reason_code="build_clarification_needed",
+            failed_stage=failed_stage,
+            resume_stage=resume_stage,
+            summary=prompt_text,
+            fields=[
+                MissingInputField(
+                    key="clarification",
+                    kind="choice" if field_options else "text",
+                    label=prompt_text,
+                    description="Your answer will be used to resume the build from where it paused.",
+                    required=True,
+                    sensitive=False,
+                    options=field_options,
+                )
+            ],
+        )
+        write_input_needed(request, self.workspace)
+        (self.workspace / _BUILD_FINISHED).write_text(
+            json.dumps({"status": "waiting", "reason_code": request.reason_code}),
+            encoding="utf-8",
+        )
+        if asked and self.backend_name == "claude":
+            from claude_agent_sdk.types import PermissionResultDeny
+
+            return PermissionResultDeny(message=_BUILD_PARKED, interrupt=True)
+        return {"content": [{"type": "text", "text": _BUILD_PARKED}], "is_error": True}
 
     async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
         """Checkpoint the design with its open question, then finish the job as waiting: the

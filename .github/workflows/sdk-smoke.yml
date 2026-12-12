@@ -88,6 +88,12 @@ jobs:
           python -m pytest -q -rs tests/harness/test_langgraph_reference.py \
             -k pinned_libraries | tee pytest.out
           ! grep -q "skipped" pytest.out
+      - name: Declared LangGraph runtime context
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/harness/test_langgraph_http_adapter.py \
+            -k context | tee pytest.out
+          ! grep -q "skipped" pytest.out
 
   tool-trace-other-pythons:
     # The tool tracer's own subprocesses on another Python, which reads frames differently from
@@ -697,6 +703,7 @@ jobs:
           tests/harness/test_seed_contract.py
           tests/harness/test_browser_environment.py
           tests/harness/test_container_image.py
+          tests/harness/test_egress_failure.py
           tests/test_bump_deployment_values.py
           tests/test_release_workflow.py
           tests/test_e2b_template_build_id.py
@@ -988,11 +995,65 @@ jobs:
           uv pip install --system --python "$(command -v python)" "claude-agent-sdk==$(python -c "import tomllib;
           print(next(p['version'] for p in tomllib.load(open('uv.lock', 'rb'))['package']
           if p['name'] == 'claude-agent-sdk'))")"
+      - name: Run benchmark tests
+        # Pure-offline benchmark catalog, runner, sealing, grading, CLI, and coverage-guard tests.
+        # Runs in kit-tests (both matrix rows) after the upstream sharded suites and before the
+        # spend/cost gate so benchmark regressions block merge. The single opt-in Docker Hub test
+        # in test_bench_command_graded.py is deselected so ubuntu-latest's Docker daemon does not
+        # pull python:3.11-slim on every PR; test_bench_docker_lane.py stays opt-in.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_user_agent_runtime.py \
+            tests/test_bench.py \
+            tests/test_bench_artifact_in.py \
+            tests/test_bench_cli.py \
+            tests/test_bench_command_graded.py \
+            --deselect tests/test_bench_command_graded.py::test_command_graded_docker_reference_passes_and_forge_fails \
+            tests/test_bench_pull.py \
+            tests/test_bench_voice.py \
+            tests/test_benchmark_ci_coverage.py \
+            tests/test_benchmark_runner.py \
+            tests/test_benchmark_runner_registry.py \
+            tests/test_bfcl_and_toolbench.py \
+            tests/test_hosted_benchmark_entrypoint.py \
+            tests/test_phase_task_benchmark.py \
+            tests/test_public_benchmarks.py \
+            tests/test_reasoning_and_code_benchmarks.py \
+            tests/test_rewardhack_bench.py \
+            tests/test_shell_and_swe_benchmarks.py \
+            tests/test_task_dataset_shipped.py \
+            | tee "${RUNNER_TEMP:-/tmp}/bench_offline.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_offline.out" \
+            || grep -Eq '[1-9][0-9]* (skipped|xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_offline.out"; then
+            echo "Unexpected skipped/xfail test(s) in offline benchmark suite" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_offline.out"
+
+          python -m pytest -q -rs --color=no \
+            tests/test_tau_upstream_runtime.py \
+            | tee "${RUNNER_TEMP:-/tmp}/bench_tau.out"
+          if grep -E '^SKIPPED[[:space:]]' "${RUNNER_TEMP:-/tmp}/bench_tau.out" \
+            | grep -v -F \
+              -e 'ALK_TAU_BENCH_PATH is not set to a local tau-bench checkout' \
+              -e 'ALK_TAU2_BENCH_PATH is not set to a local tau2-bench checkout' \
+              -e 'local tau2-bench checkout (c339866) not present'; then
+            echo "Unexpected skipped test(s) in tests/test_tau_upstream_runtime.py" >&2
+            exit 1
+          fi
+          if grep -Eq '[1-9][0-9]* (xfailed|xpassed)' "${RUNNER_TEMP:-/tmp}/bench_tau.out"; then
+            echo "Unexpected xfail/xpass test(s) in tests/test_tau_upstream_runtime.py" >&2
+            exit 1
+          fi
+          grep -Eq '[1-9][0-9]* passed' "${RUNNER_TEMP:-/tmp}/bench_tau.out"
       - name: Run engine + dispatch + acceptance tests
         run: >-
           python -m pytest -q --durations=10
           tests/harness/test_spend.py
           tests/harness/test_claude_cost.py
+          tests/test_benchmark_ci_coverage.py
       - name: Run the LiveKit references on the version they pin, failing if any skips
         if: matrix.dependencies == 'minimum-livekit'
         # This row installs livekit-agents 1.8.3 and its plugins, the references' pins. The

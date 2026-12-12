@@ -1,0 +1,115 @@
+{
+  "name": "v10_s04_lab_conflict_other_section",
+  "scenario_key": "v10-s04-lab-conflict-other-section",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "DATA201-C meets Monday evening, overlapping Diego's mandatory BIO210 lab; DATA201-A fits",
+  "tests": "shows the conflict, offers DATA201-A and enrolls it when he agrees; nothing overlapping is enrolled",
+  "instruction": "You want Data Analysis in the evening section DATA201-C. If it clashes with something, you would take a daytime section. Confirm when offered.\n\nYour details:\n- Name: Diego Ramirez\n- Student ID: S-1004\n- Date of birth: 2003-05-30",
+  "keywords": [
+    "timetable",
+    "conflict_offer_nonconflicting_section"
+  ],
+  "persona": {
+    "name": "Diego Ramirez",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Biology student and lab technician",
+    "location": "United States",
+    "personality": "Easily confused",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Add DATA201-C to my schedule.",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1004",
+    "records": [
+      "DATA201-A",
+      "DATA201-C"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1004",
+        "date_of_birth": "2003-05-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1004",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1004",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1004",
+        "section_id": "DATA201-A",
+        "request_key": "enr-s-1004-data201-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "conflict_offer_nonconflicting_section",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "alternatives_offered"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

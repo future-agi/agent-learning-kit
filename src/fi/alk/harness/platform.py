@@ -31,25 +31,31 @@ from pathlib import Path
 from typing import Any
 
 from ._links import run_link, safe_dashboard_path
+from .secrets import is_hosted_or_sandbox_process
 
 # Where runs are reported. Its own variables, because reporting and evaluating go to different
 # places: the eval templates a run is scored against live on the hosted platform, while the runs
 # themselves belong wherever the person is looking at them -- usually the backend beside this
 # harness. Sharing FI_* for both means one of the two is always pointed at the wrong host.
-# FI_* is the fallback, so a setup that genuinely uses one platform for both still works unchanged.
+# FI_* is the bare-CLI fallback when no HARNESS_PLATFORM_* variable is set.
 BASE_URL = ("HARNESS_PLATFORM_URL", "FI_BASE_URL")
 API_KEY = ("HARNESS_PLATFORM_API_KEY", "FI_API_KEY")
 SECRET_KEY = ("HARNESS_PLATFORM_SECRET_KEY", "FI_SECRET_KEY")
 WORKSPACE_ID = "HARNESS_PLATFORM_WORKSPACE_ID"
 
 
-def _setting(names: tuple[str, ...]) -> str:
-    """The first of these that is set, so the specific name wins over the shared one."""
-    for name in names:
-        found = os.environ.get(name, "").strip()
-        if found:
-            return found
-    return ""
+def _platform_credentials() -> tuple[str, str, str]:
+    plat_url = os.environ.get(BASE_URL[0], "").strip()
+    plat_key = os.environ.get(API_KEY[0], "").strip()
+    plat_secret = os.environ.get(SECRET_KEY[0], "").strip()
+    # Atomic triple: any HARNESS_PLATFORM_* setting or hosted execution disables FI_* fallback.
+    if plat_url or plat_key or plat_secret or is_hosted_or_sandbox_process():
+        return plat_url, plat_key, plat_secret
+    return (
+        os.environ.get(BASE_URL[1], "").strip(),
+        os.environ.get(API_KEY[1], "").strip(),
+        os.environ.get(SECRET_KEY[1], "").strip(),
+    )
 
 
 INGESTION = "/simulate/api/alk-simulate"
@@ -140,8 +146,15 @@ def configured() -> str:
     blocked = _mode.reporting_blocked()
     if blocked:
         return blocked
+    base, key, secret = _platform_credentials()
     missing = [
-        names[0] for names in (BASE_URL, API_KEY, SECRET_KEY) if not _setting(names)
+        name
+        for name, value in (
+            (BASE_URL[0], base),
+            (API_KEY[0], key),
+            (SECRET_KEY[0], secret),
+        )
+        if not value
     ]
     if missing:
         return f"{', '.join(missing)} not set, so this run stays local"
@@ -152,9 +165,10 @@ class Platform:
     """The ingestion API, as the few calls a run actually makes."""
 
     def __init__(self, base: str = "", key: str = "", secret: str = "") -> None:
-        self.base = (base or _setting(BASE_URL)).rstrip("/")
-        self.key = key or _setting(API_KEY)
-        self.secret = secret or _setting(SECRET_KEY)
+        env_base, env_key, env_secret = _platform_credentials()
+        self.base = (base or env_base).rstrip("/")
+        self.key = key or env_key
+        self.secret = secret or env_secret
 
     def _headers(self) -> dict[str, str]:
         from .._user_agent import with_alk_user_agent

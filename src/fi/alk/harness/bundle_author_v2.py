@@ -23,7 +23,7 @@ import sys
 import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 import yaml
@@ -123,6 +123,7 @@ from .secrets import (
     controller_name_reserved,
     process_secret_environment_names,
 )
+from .source_discovery import parse_schema_from_entries
 from .runtime_selection import (
     COMPOSE_FILE_NAMES,
     ComposeSelection,
@@ -164,9 +165,25 @@ from .node_workspace_compile import (
 )
 from .scenario_source import declared_tool_names, deterministic_names, load_one
 
+if TYPE_CHECKING:
+    from .credentials import EnvironmentObligation
+
 
 class BundleAuthorError(RuntimeError):
     """A source cannot be compiled into an honest hosted process bundle."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing_inputs: Sequence[EnvironmentObligation | str] = (),
+        reason_code: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.missing_inputs: tuple[EnvironmentObligation | str, ...] = tuple(
+            missing_inputs
+        )
+        self.reason_code: str = reason_code
 
 
 logger = logging.getLogger(__name__)
@@ -264,6 +281,49 @@ WORLD_SEED_PREFIX = (
     + _TOOL_TRACE_DDL
 )
 
+# Replay-world runtime tables created at seed time so they sit inside `world_state_digest`
+# and reset cleanly on template-database restore without lazy DDL.
+REPLAY_WORLD_SEED_PREFIX = (
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_cursors ("
+    "key text PRIMARY KEY, n integer NOT NULL);\n"
+    "CREATE TABLE IF NOT EXISTS public._alk_replay_misses ("
+    "id bigserial PRIMARY KEY, "
+    "at double precision NOT NULL, "
+    "method text NOT NULL, "
+    "origin text NOT NULL, "
+    "path text NOT NULL, "
+    "canonical_key text NOT NULL, "
+    "tier_reached integer NOT NULL, "
+    "kind text NOT NULL);\n"
+)
+
+
+def _compute_authoring_world_digest(authoring_root: Path) -> str:
+    """Compute the SHA-256 digest of a site/surface authoring directory.
+
+    Includes ``replay/manifest.json`` (which pins ``index_sha256`` and ``pack_sha256``)
+    and ``site_routes.json`` when present so certified-bundle reuse invalidates
+    whenever the replay archive or route aliases change.
+    """
+    world_digest_hash = hashlib.sha256()
+    for candidate in (
+        authoring_root / "site.json",
+        authoring_root / "world.json",
+        authoring_root / "contract.json",
+        authoring_root / "replay" / "manifest.json",
+        authoring_root / "site_routes.json",
+    ):
+        if candidate.is_file():
+            world_digest_hash.update(candidate.read_bytes())
+    site_dir_src = authoring_root / "site"
+    if site_dir_src.is_dir():
+        for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
+            world_digest_hash.update(
+                asset.relative_to(authoring_root).as_posix().encode("utf-8")
+            )
+            world_digest_hash.update(asset.read_bytes())
+    return "sha256:" + world_digest_hash.hexdigest()
+
 
 def _reuse_certified_bundle(
     *, source: Path, job: HarnessJob, authoring: Path, output: Path
@@ -338,6 +398,15 @@ def _reuse_certified_bundle(
     ):
         # The frozen bundle must seed the world.sqlite the environment is known by.
         mismatched.append("world.sqlite")
+    replay_manifest = authoring / "replay" / "manifest.json"
+    frozen_replay_manifest = (
+        frozen / "generated" / "tool-server" / "replay" / "manifest.json"
+    )
+    if replay_manifest.is_file() and (
+        not frozen_replay_manifest.is_file()
+        or frozen_replay_manifest.read_bytes() != replay_manifest.read_bytes()
+    ):
+        mismatched.append("replay/manifest.json")
     if mismatched:
         raise BundleAuthorError(
             "certified_bundle_inputs_changed: " + ", ".join(mismatched)
@@ -1045,16 +1114,22 @@ def _source_schema_paths(
             candidates.append(path)
 
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str) and candidates:
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    declared_paths: list[Path] = []
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".sql":
-                candidates.append(path)
+                declared_paths.append(path)
             elif path.is_dir():
-                candidates.extend(
+                declared_paths.extend(
                     candidate
                     for candidate in sorted(path.rglob("*.sql"))
                     if candidate.is_file() and _schema_like(candidate)
@@ -1062,11 +1137,29 @@ def _source_schema_paths(
         elif declared.lower().endswith((".sql", ".py")) and not candidates:
             raise BundleAuthorError(f"source_schema_missing: {declared}")
 
-    unique: dict[str, Path] = {}
+    candidate_map: dict[str, Path] = {}
     for path in candidates:
         relative = path.relative_to(source.resolve()).as_posix()
-        unique.setdefault(relative, path)
-    return [unique[key] for key in sorted(unique)]
+        candidate_map.setdefault(relative, path)
+    is_ordered_multi = isinstance(raw_declared, (list, tuple)) or (
+        isinstance(raw_declared, str) and "\n" in raw_declared.strip()
+    )
+    if is_ordered_multi:
+        declared_map: dict[str, Path] = {}
+        for path in declared_paths:
+            relative = path.relative_to(source.resolve()).as_posix()
+            declared_map.setdefault(relative, path)
+        ordered = [
+            candidate_map[key]
+            for key in sorted(candidate_map)
+            if key not in declared_map
+        ]
+        ordered.extend(declared_map.values())
+        return ordered
+    for path in declared_paths:
+        relative = path.relative_to(source.resolve()).as_posix()
+        candidate_map.setdefault(relative, path)
+    return [candidate_map[key] for key in sorted(candidate_map)]
 
 
 _ALEMBIC_VERSION_DIRS = ("alembic/versions", "migrations/versions")
@@ -1077,10 +1170,15 @@ def _alembic_versions_candidates(
 ) -> list[Path]:
     candidates: list[Path] = []
     store = (contract or {}).get("data_store")
-    declared = (
-        str(store.get("schema_from") or "").strip() if isinstance(store, dict) else ""
-    )
-    if declared:
+    raw_declared = store.get("schema_from") if isinstance(store, dict) else ""
+    try:
+        declared_entries = parse_schema_from_entries(raw_declared)
+    except ValueError as exc:
+        if isinstance(raw_declared, str):
+            declared_entries = [raw_declared.strip()] if raw_declared.strip() else []
+        else:
+            raise BundleAuthorError(str(exc)) from exc
+    for declared in declared_entries:
         path = _contained_source_path(source, declared)
         if path is not None:
             if path.is_file() and path.suffix.lower() == ".py":
@@ -4299,7 +4397,9 @@ WORLD_DOOR_PROCESS = "world-door"
 
 
 def in_process_door_bindings(
-    tool_entrypoints: list[dict[str, Any]] | None, language: str = "python"
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
 ) -> list[dict[str, str]]:
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
@@ -4314,7 +4414,7 @@ def in_process_door_bindings(
             entry = ToolEntry.model_validate(raw)
         except ValueError:
             continue
-        if entry.mode in {"import", "construct"} and entry.module and entry.callable:
+        if entry.mode in set(modes) and entry.module and entry.callable:
             bound.append(
                 {"name": entry.tool, "module": entry.module, "callable": entry.callable}
             )
@@ -5099,6 +5199,239 @@ def with_in_process_workers(
         for process in plan.processes
     )
     return replace(plan, processes=processes)
+
+
+def _world_served_tools(authoring: Path | None) -> set[str]:
+    """Tool names that `world-mcp` will serve for this bundle: the world's authored tools and handlers."""
+    served: set[str] = set()
+    if authoring is None:
+        return served
+    from .releases import TOOLS as RELEASE_TOOLS_FILE
+
+    tools_file = authoring / RELEASE_TOOLS_FILE
+    if tools_file.is_file():
+        try:
+            raw_tools = json.loads(tools_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_tools = []
+        if isinstance(raw_tools, list):
+            for entry in raw_tools:
+                if isinstance(entry, Mapping):
+                    name = str(entry.get("name") or "").strip()
+                    if name:
+                        served.add(name)
+    for candidate in (authoring / "world" / "handlers", authoring / "handlers"):
+        if candidate.is_dir():
+            served.update(
+                path.stem for path in candidate.glob("*.py") if path.is_file()
+            )
+            break
+    return served
+
+
+def unstartable_stdio_servers(
+    source: Path,
+    run_command: Sequence[str],
+    working_directory: str,
+    contract: Mapping[str, Any],
+    language: str,
+    *,
+    browser_only: bool = False,
+) -> tuple[Any, dict[str, dict[str, str]], list[dict[str, str]]]:
+    """The stdio servers of the agent's `.mcp.json` the sandbox can't start (`sandbox_cannot_start`), each with the
+    contract tools it serves (the name the agent sees -> the contract's), with the plan they come from and the
+    agent's door bindings. The plan is None, and nothing is listed, when there is no file to plan or it can't be
+    read. The one reading for authoring the bundle and for deciding which tools stay the agent's own."""
+    from .mcp_stdio_plan import (
+        is_browser_only,
+        mcp_dependency_tools,
+        plan_process_stdio_servers,
+        unstartable_servers,
+    )
+
+    agent_tools = [
+        str(tool.get("name") or "").strip()
+        for tool in (contract.get("tools") or [])
+        if isinstance(tool, Mapping) and str(tool.get("name") or "").strip()
+    ]
+    bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    result = plan_process_stdio_servers(
+        source,
+        run_command,
+        working_directory=working_directory,
+        agent_tools=agent_tools,
+        in_process=bound,
+        language=language,
+        browser_only=browser_only
+        or is_browser_only(contract.get("environment_needs") or (), agent_tools, bound),
+        mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
+    )
+    if result.plan is None or result.plan.unreadable:
+        return None, {}, bound
+    return (
+        result.plan,
+        {name: dict(result.plan.servers[name]) for name in unstartable_servers(result)},
+        bound,
+    )
+
+
+def _stood_in_tool(tool: Mapping[str, Any], binding: Mapping[str, str]) -> dict[str, Any]:
+    """What the stand-in is told of a tool a function of the agent's own serves: where the function is, the name
+    the world knows the tool by, and the description and arguments the contract declares for it."""
+    from .source_discovery import _json_type
+
+    arguments = [str(one) for one in tool.get("args") or []]
+    types = tool.get("arg_types") or {}
+    return {
+        "module": binding["module"],
+        "callable": binding["callable"],
+        "tool": binding["name"],
+        "description": str(tool.get("description") or ""),
+        "parameters": {
+            "type": "object",
+            "properties": {one: _json_type(str(types.get(one, ""))) for one in arguments},
+            "required": [one for one in (tool.get("arg_required") or arguments) if one in arguments],
+        },
+    }
+
+
+def with_stdio_mcp(
+    plan: EnvironmentPlanV2,
+    source: Path,
+    contract_body: dict[str, Any] | None,
+    *,
+    language: str = "python",
+    browser_only: bool = False,
+    authoring: Path | None = None,
+) -> EnvironmentPlanV2:
+    """The plan with every `.mcp.json` stdio server the sandbox can't start (`sandbox_cannot_start`: Node
+    launchers) swapped for the world's stand-in, so the agent never starts it. Each of its tools is served by a
+    function of the agent's own code where the contract binds it to one (a module-level `import` entrypoint, called
+    by the stand-in behind the world's door), by `world-mcp` where the world has a handler for it, and otherwise is
+    not listed. A server the sandbox can run (a python script, uvx, a binary) is left exactly as on dev."""
+    if not plan.control_service:
+        return plan
+    from .mcp_stdio_plan import STDIO_PLAN_ENV, WORLD_MCP_URL_ENV
+    from .releases import TOOL_SERVER_DIRECTORY, WORLD_MCP, WORLD_MCP_CAPABILITY
+
+    control = next(
+        (
+            process
+            for process in plan.processes
+            if isinstance(process, SourceProcess) and process.name == plan.control_service
+        ),
+        None,
+    )
+    if control is None or STDIO_PLAN_ENV in control.environment:
+        return plan
+    contract = contract_body or {}
+    stdio, unstartable, bound = unstartable_stdio_servers(
+        source,
+        control.run_command,
+        control.working_directory,
+        contract,
+        language,
+        browser_only=browser_only,
+    )
+    if stdio is None or not unstartable:
+        return plan
+    names = {process.name for process in plan.processes}
+    beside_door = WORLD_DOOR_PROCESS in names
+    # What world-mcp can serve: the world's authored tools, in a bundle with a database. A tool the agent runs in
+    # its own process (door-bound) has no handler world-mcp can run: its handler calls the agent's code, which
+    # never runs in a world process.
+    world_tools = (
+        _world_served_tools(authoring) - {item["name"] for item in bound} if "world-db" in names else set()
+    )
+    declared = {
+        str(tool.get("name")): tool for tool in contract.get("tools") or [] if isinstance(tool, Mapping)
+    }
+    # A module-level function of the agent's (`import`), and only behind the door: a call of it that nothing
+    # records is not served.
+    functions = {
+        item["name"]: _stood_in_tool(declared.get(item["name"], {}), item)
+        for item in in_process_door_bindings(contract.get("tool_entrypoints"), language, modes=("import",))
+        if beside_door
+    }
+    swapped_servers: dict[str, dict[str, str]] = {}
+    served_locally: dict[str, dict[str, dict[str, Any]]] = {}
+    for server_name, mapped in unstartable.items():
+        swapped_servers[server_name] = {
+            shown: tool for shown, tool in mapped.items() if tool in world_tools
+        }
+        here = {shown: functions[tool] for shown, tool in mapped.items() if tool in functions}
+        if here:
+            served_locally[server_name] = here
+        if unserved := sorted(set(mapped.values()) - set(swapped_servers[server_name].values()) - set(functions)):
+            # The server is swapped all the same, so the agent starts; these tools are just not offered to it.
+            logger.warning(
+                "stdio MCP server %s can't start in the sandbox and nothing serves these tools of it: %s",
+                server_name,
+                ", ".join(unserved),
+            )
+    # A passthrough server (the agent declares no tools, so world-mcp forwards the world's) stays one only when
+    # the world serves tools at all.
+    swapped_passthrough = (stdio.passthrough & set(unstartable)) if world_tools else frozenset()
+    filtered_plan = replace(
+        stdio,
+        servers=swapped_servers,
+        passthrough=frozenset(swapped_passthrough),
+        local=served_locally,
+    )
+    # world-mcp runs only when a swapped server has a tool it serves.
+    needs_world = bool(swapped_passthrough) or any(swapped_servers.values())
+    processes: list[ManagedProcess | SourceProcess] = []
+    for process in plan.processes:
+        if isinstance(process, SourceProcess) and process.name == plan.control_service:
+            environment = {**process.environment, STDIO_PLAN_ENV: filtered_plan.as_environment()}
+            depends = list(process.depends_on)
+            if needs_world:
+                environment[WORLD_MCP_URL_ENV] = f"{{{{{WORLD_MCP_CAPABILITY.upper()}_URL}}}}"
+                if WORLD_MCP not in depends:
+                    depends.append(WORLD_MCP)
+            process = process.model_copy(update={"environment": environment, "depends_on": depends})
+        processes.append(process)
+    capabilities = dict(plan.capabilities)
+    readiness = list(plan.readiness)
+    if needs_world and WORLD_MCP not in names:
+        # As in a prebuilt world: the tools user, with the world's own role. Beside a door that role can't write the
+        # call log (`DOOR_TABLE_RIGHTS`), so world-mcp is given the door's address and the door records each call
+        # it serves, as it does for a tool the agent runs itself (`world_mcp`).
+        processes.append(
+            SourceProcess(
+                name=WORLD_MCP,
+                working_directory=TOOL_SERVER_DIRECTORY,
+                source_origin="bundle",
+                run_command=[HARNESS_PYTHON, "-m", "fi.alk.harness.world_mcp"],
+                environment={
+                    "PORT": f"{{{{PORT_{WORLD_MCP}}}}}",
+                    "DATABASE_URL": "{{WORLD_DATABASE_URL}}",
+                    **({"ALK_WORLD_DOOR_URL": "{{ALK_WORLD_DOOR_URL}}"} if beside_door else {}),
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=180),
+                user=ProcessUser.SVC_TOOLS,
+                depends_on=["world-db", *([WORLD_DOOR_PROCESS] if beside_door else [])],
+            )
+        )
+        capabilities[WORLD_MCP_CAPABILITY] = CapabilityV2(
+            protocol=CapabilityProtocol.HTTP,
+            service=WORLD_MCP,
+            container_port=8080,
+            configuration_name=f"{WORLD_MCP_CAPABILITY.upper()}_URL",
+        )
+        readiness.append(
+            ReadinessProbeV2(
+                capability=WORLD_MCP_CAPABILITY,
+                path="/healthz",
+                timeout_seconds=180,
+            )
+        )
+    return replace(
+        plan,
+        processes=tuple(processes),
+        capabilities=capabilities,
+        readiness=tuple(readiness),
+    )
 
 
 def _mcp_toolbox_definition(root: Path) -> tuple[Path, dict[str, Any]] | None:
@@ -7151,6 +7484,14 @@ def resolve_environment_plan(
             )
         admission.require_no_missing_declarations()
     except ValueError as exc:
+        from .credentials import MissingConfigurationError
+
+        if isinstance(exc, MissingConfigurationError):
+            raise BundleAuthorError(
+                str(exc),
+                missing_inputs=exc.missing,
+                reason_code="target_runtime_configuration_missing",
+            ) from exc
         raise BundleAuthorError(str(exc)) from exc
     processes = [
         process.model_copy(
@@ -7369,7 +7710,11 @@ def _package_process_sources(
     plan: EnvironmentPlanV2,
     runtime: Runtime,
 ) -> EnvironmentPlanV2:
-    from .generated_runtime import _context_excludes, _copy_sanitized_context
+    from .generated_runtime import (
+        _context_excludes,
+        _copy_sanitized_context,
+        _required_context_paths,
+    )
 
     processes = []
     for process in plan.processes:
@@ -7535,7 +7880,24 @@ def _package_process_sources(
         context = staging / relative
         context.mkdir(parents=True)
         try:
-            _copy_sanitized_context(component, context, exclusions)
+            _copy_sanitized_context(
+                component,
+                context,
+                exclusions,
+                {
+                    *_required_context_paths(
+                        component,
+                        (prefix / "requirements.txt").as_posix(),
+                        workspace_required,
+                    ),
+                    *(
+                        prefix / path
+                        for path in _required_context_paths(
+                            declared_component, "requirements.txt", required
+                        )
+                    ),
+                },
+            )
         except GeneratedRuntimeError as exc:
             raise GeneratedRuntimeError(
                 f"{exc}; process={process.name}; component={process.working_directory}"
@@ -8078,17 +8440,27 @@ def author_bundle_v2(
                 bindings=trace_bindings,
             ),
         )
-    plan = with_in_process_door(
-        plan,
-        contract_body.get("tool_entrypoints"),
+    agent_language = (
         "node"
         if node_control
         else str(
             (runtime if isinstance(runtime, dict) else {}).get("language") or "python"
-        ),
+        )
+    )
+    plan = with_in_process_door(
+        plan,
+        contract_body.get("tool_entrypoints"),
+        agent_language,
         environment_needs=contract_body.get("environment_needs") or (),
     )
     plan = with_in_process_workers(plan, contract_body)
+    plan = with_stdio_mcp(
+        plan,
+        source_root,
+        contract_body,
+        language=agent_language,
+        authoring=authoring_root,
+    )
     if contract_body:
         contract_body = with_door_unreached(
             contract_body,
@@ -8193,12 +8565,83 @@ def author_bundle_v2(
                 encoding="utf-8",
             )
         from .releases import (
+            REPLAY as RELEASE_REPLAY_DIR,
+            SITE_ROUTES as RELEASE_SITE_ROUTES_FILE,
             TOOL_SERVER_DIRECTORY,
             TOOLS as RELEASE_TOOLS_FILE,
+            WORLD_MCP,
+            ToolDefinition,
+            _copy_replay_assets,
             _copy_site_assets,
             load_site_manifest,
             site_runtime,
         )
+
+        def _stage_tool_server(site_server_dir: Path, *, copy_site: bool) -> None:
+            site_server_dir.mkdir(parents=True, exist_ok=True)
+            if copy_site:
+                _copy_site_assets(authoring_root, site_server_dir)
+                if (authoring_root / RELEASE_REPLAY_DIR).exists() or (
+                    authoring_root / RELEASE_REPLAY_DIR
+                ).is_symlink():
+                    _copy_replay_assets(authoring_root, site_server_dir)
+                if (authoring_root / RELEASE_SITE_ROUTES_FILE).is_file():
+                    shutil.copyfile(
+                        authoring_root / RELEASE_SITE_ROUTES_FILE,
+                        site_server_dir / RELEASE_SITE_ROUTES_FILE,
+                    )
+            handlers_dest = site_server_dir / "handlers"
+            handlers_src = authoring_root / "world" / "handlers"
+            if not handlers_src.is_dir():
+                handlers_src = authoring_root / "handlers"
+            if handlers_src.is_dir():
+                shutil.copytree(handlers_src, handlers_dest, dirs_exist_ok=True)
+            else:
+                handlers_dest.mkdir(parents=True, exist_ok=True)
+            tools_src = authoring_root / RELEASE_TOOLS_FILE
+            if tools_src.is_file():
+                shutil.copyfile(tools_src, site_server_dir / RELEASE_TOOLS_FILE)
+            else:
+                handler_files = {
+                    p.stem for p in handlers_dest.glob("*.py") if p.is_file()
+                }
+                raw_tools = contract_body.get("tools") or []
+                tool_defs: list[dict[str, Any]] = []
+                seen_names: set[str] = set()
+                for t in raw_tools:
+                    if not isinstance(t, dict):
+                        continue
+                    tname = str(t.get("name") or "").strip()
+                    if not tname or tname not in handler_files:
+                        continue
+                    seen_names.add(tname)
+                    tool_defs.append(
+                        ToolDefinition(
+                            name=tname,
+                            description=str(t.get("description") or "").strip() or tname,
+                            mutates_state=bool(t.get("mutates_state", True)),
+                            parameters={
+                                "type": "object",
+                                "properties": {
+                                    str(a): {"type": "string"}
+                                    for a in (t.get("args") or [])
+                                },
+                            },
+                        ).model_dump(mode="json", exclude_none=True)
+                    )
+                for hname in sorted(handler_files - seen_names):
+                    tool_defs.append(
+                        ToolDefinition(
+                            name=hname,
+                            description=hname,
+                            mutates_state=True,
+                            parameters={"type": "object", "properties": {}},
+                        ).model_dump(mode="json", exclude_none=True)
+                    )
+                (site_server_dir / RELEASE_TOOLS_FILE).write_text(
+                    json.dumps(tool_defs, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
 
         authoring_site = load_site_manifest(authoring_root)
         surface_needs = [
@@ -8208,22 +8651,7 @@ def author_bundle_v2(
         ]
         site_rt = None
         if authoring_site is not None or surface_needs:
-            world_digest_hash = hashlib.sha256()
-            for candidate in (
-                authoring_root / "site.json",
-                authoring_root / "world.json",
-                authoring_root / "contract.json",
-            ):
-                if candidate.is_file():
-                    world_digest_hash.update(candidate.read_bytes())
-            site_dir_src = authoring_root / "site"
-            if site_dir_src.is_dir():
-                for asset in sorted(p for p in site_dir_src.rglob("*") if p.is_file()):
-                    world_digest_hash.update(
-                        asset.relative_to(authoring_root).as_posix().encode("utf-8")
-                    )
-                    world_digest_hash.update(asset.read_bytes())
-            authoring_world_digest = "sha256:" + world_digest_hash.hexdigest()
+            authoring_world_digest = _compute_authoring_world_digest(authoring_root)
             site_rt = site_runtime(
                 authoring_site,
                 interpreter=sys.executable,
@@ -8232,62 +8660,7 @@ def author_bundle_v2(
                 surface_needs=surface_needs,
             )
             if authoring_site is not None:
-                site_server_dir = temporary / TOOL_SERVER_DIRECTORY
-                site_server_dir.mkdir(parents=True, exist_ok=True)
-                _copy_site_assets(authoring_root, site_server_dir)
-                handlers_src = authoring_root / "world" / "handlers"
-                if not handlers_src.is_dir():
-                    handlers_src = authoring_root / "handlers"
-                if handlers_src.is_dir():
-                    shutil.copytree(
-                        handlers_src, site_server_dir / "handlers", dirs_exist_ok=True
-                    )
-                else:
-                    (site_server_dir / "handlers").mkdir(parents=True, exist_ok=True)
-                tools_src = authoring_root / RELEASE_TOOLS_FILE
-                if tools_src.is_file():
-                    shutil.copyfile(tools_src, site_server_dir / RELEASE_TOOLS_FILE)
-                else:
-                    handler_files = {
-                        p.stem
-                        for p in (site_server_dir / "handlers").glob("*.py")
-                        if p.is_file()
-                    }
-                    raw_tools = contract_body.get("tools") or []
-                    tool_defs: list[dict[str, Any]] = []
-                    seen_names: set[str] = set()
-                    for t in raw_tools:
-                        if not isinstance(t, dict):
-                            continue
-                        tname = str(t.get("name") or "").strip()
-                        if not tname or tname not in handler_files:
-                            continue
-                        seen_names.add(tname)
-                        tool_defs.append(
-                            {
-                                "name": tname,
-                                "description": str(t.get("description") or ""),
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        str(a): {"type": "string"}
-                                        for a in (t.get("args") or [])
-                                    },
-                                },
-                            }
-                        )
-                    for hname in sorted(handler_files - seen_names):
-                        tool_defs.append(
-                            {
-                                "name": hname,
-                                "description": hname,
-                                "parameters": {"type": "object", "properties": {}},
-                            }
-                        )
-                    (site_server_dir / RELEASE_TOOLS_FILE).write_text(
-                        json.dumps(tool_defs, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8",
-                    )
+                _stage_tool_server(temporary / TOOL_SERVER_DIRECTORY, copy_site=True)
             if (
                 site_rt.workspaces
                 and "contract.json" in adopted_chat_files
@@ -8307,6 +8680,10 @@ def author_bundle_v2(
         adopted_chat_files.extend(
             _compile_source_tool_handlers(contract_body, temporary)
         )
+        if any(process.name == WORLD_MCP for process in plan.processes) and not (
+            temporary / TOOL_SERVER_DIRECTORY / RELEASE_TOOLS_FILE
+        ).is_file():
+            _stage_tool_server(temporary / TOOL_SERVER_DIRECTORY, copy_site=False)
         if any(process.name == "tool-proxy" for process in plan.processes):
             _seal_tool_proxy(temporary / "generated" / "tool-proxy", contract_body)
         (temporary / DOOR_FILE).write_text(
@@ -8351,6 +8728,12 @@ def author_bundle_v2(
             "CREATE TABLE IF NOT EXISTS public.harness_seed_sentinel (id text PRIMARY KEY);\n"
             "INSERT INTO public.harness_seed_sentinel(id) VALUES ('ready') ON CONFLICT DO NOTHING;\n"
             + _action_log_seed(authoring_root)
+            + (
+                REPLAY_WORLD_SEED_PREFIX
+                if (authoring_root / "replay").is_dir()
+                and not (authoring_root / "replay").is_symlink()
+                else ""
+            )
         )
         suffix = (
             "".join(
@@ -8416,7 +8799,9 @@ def author_bundle_v2(
             missing = sorted(declared - supplied)
             if missing:
                 raise BundleAuthorError(
-                    "provider_lifecycle_secrets_missing: " + ", ".join(missing)
+                    "provider_lifecycle_secrets_missing: " + ", ".join(missing),
+                    missing_inputs=missing,
+                    reason_code="provider_lifecycle_secrets_missing",
                 )
         elif job.agent.mode is ProviderExecutionMode.PROVIDER_IMPORT:
             connector = job.agent.connector.strip().lower()
@@ -8424,7 +8809,9 @@ def author_bundle_v2(
             secret_name = "VAPI_API_KEY" if provider == "vapi" else "RETELL_API_KEY"
             if secret_name not in job.agent.secret_refs:
                 raise BundleAuthorError(
-                    f"provider_import_secret_missing: {secret_name}"
+                    f"provider_import_secret_missing: {secret_name}",
+                    missing_inputs=(secret_name,),
+                    reason_code="provider_import_secret_missing",
                 )
             configured_capability = str(
                 job.agent.config.get("public_capability") or ""
@@ -9159,13 +9546,31 @@ def main(argv: list[str] | None = None) -> int:
         saved_runtime(args.authoring),
     ):
         return EXIT_REFUSED
-    author_bundle_v2(
-        source=args.source,
-        job=job,
-        authoring=args.authoring,
-        output=args.output,
-        reviewed_scenarios_only=args.reviewed_scenarios_only,
-    )
+    try:
+        author_bundle_v2(
+            source=args.source,
+            job=job,
+            authoring=args.authoring,
+            output=args.output,
+            reviewed_scenarios_only=args.reviewed_scenarios_only,
+        )
+    except BundleAuthorError as exc:
+        from .input_needed import (
+            EXIT_NEEDS_INPUT,
+            missing_inputs_from_exception,
+            write_input_needed,
+        )
+
+        input_request = missing_inputs_from_exception(
+            exc,
+            failed_stage="validating_environment",
+            resume_stage="checks",
+        )
+        if input_request is not None:
+            write_input_needed(input_request, args.authoring.resolve())
+            print(f"input_needed: {input_request.summary}", file=sys.stderr, flush=True)
+            return EXIT_NEEDS_INPUT
+        raise
     return 0
 
 

@@ -2014,8 +2014,8 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "copies the suite's scenarios and the release's handlers and attached files",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "shutil.copyfile"): (
-        5,
-        "copies sub_goals.json, the simulator prompt, tools.json, servers.json and the binding",
+        6,
+        "copies sub_goals.json, the simulator prompt, tools.json, servers.json, site_routes.json and the binding",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "write_text"): (
         3,
@@ -2028,6 +2028,10 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     ("fi.alk.harness.releases", "compose_bundle", "_copy_site_assets"): (
         1,
         "copies a simulated site release's site/ assets and site.json into the tool-server dir",
+    ),
+    ("fi.alk.harness.releases", "compose_bundle", "_copy_replay_assets"): (
+        1,
+        "copies a URL-to-Gym replay/ archive into the tool-server dir without following symlinks, not the contract",
     ),
     ("fi.alk.harness.releases", "compose_bundle", "_code_agent_process"): (
         1,
@@ -2333,24 +2337,58 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     # contract.json's content: the actors file, and the kit's own door modules (world_door.py,
     # in_process_door.py, tool_trace_proxy.py) into the bundle's generated folders, so each is a copy
     # of a file that is not the contract.
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_copy_site_assets"): (
-        1,
-        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
-    ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copy2"): (
         6,
         _COPIES,
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copyfile"): (
-        1,
-        _COPIES + " (copies site_server.py into the bundle, not the contract)",
+    # The tool server's staging (world-mcp's tools.json, site assets, site_server.py) moved into
+    # _stage_tool_server, called twice (site and world-mcp). None of it is the contract.
+    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "_stage_tool_server"): (
+        2,
+        _COPIES + " (stages the tool server's files, not the contract)",
     ),
-    ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "shutil.copytree"): (
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "_copy_site_assets",
+    ): (
+        1,
+        _COPIES + " (copies simulated site/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "_copy_replay_assets",
+    ): (
+        1,
+        _COPIES + " (copies URL-to-Gym replay/ assets into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "shutil.copyfile",
+    ): (
+        2,
+        _COPIES + " (copies tools.json and site_routes.json into the bundle, not the contract)",
+    ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "shutil.copytree",
+    ): (
         1,
         _COPIES + " (copies site/ assets into the bundle, not the contract)",
     ),
+    (
+        "fi.alk.harness.bundle_author_v2",
+        "author_bundle_v2._stage_tool_server",
+        "write_text",
+    ): (
+        1,
+        _COPIES + " (writes world-mcp's tools.json from the world's tool definitions, not the contract)",
+    ),
     ("fi.alk.harness.bundle_author_v2", "author_bundle_v2", "write_text"): (
-        9,
+        8,
         _COPIES
         + " (one writes the parsed authoring body back as written; door.json is the door's "
         "sealed outcome, read from the plan and the tool modes; reviewed-source pin and site runtime files)",
@@ -2562,11 +2600,21 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "_drive_conversation",
     ): (1, _TRACE),
     ("fi.alk.harness.chat_call_runner", "handler_child_at", "start_handler_child"): (
-        1, "makes the handler child's own scratch folder and log, not the contract"),
+        1,
+        "makes the handler child's own scratch folder and log, not the contract",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "refuse_saved_contract"): (
-        1, "writes the build's failure file when the agent needs an environment the job lacks"),
+        2,
+        "writes the build's failure file when the agent needs an environment the job lacks",
+    ),
+    ("fi.alk.harness.cli", "_auto_stages", "run_website_capture_pipeline"): (
+        1,
+        "runs the URL-to-Gym capture/classify/compile stages, saving contract.json through write_contract",
+    ),
     ("fi.alk.harness.cli", "_auto_stages", "save_session"): (
-        1, "sessions.save writes the session's own record (META)"),
+        1,
+        "sessions.save writes the session's own record (META)",
+    ),
     ("fi.alk.harness.compose_integration", "compile_bundle", "select_runtime"): (
         1,
         _TEMP_COMPOSE,

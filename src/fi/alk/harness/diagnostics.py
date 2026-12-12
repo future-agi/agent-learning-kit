@@ -264,9 +264,15 @@ _POLICIES = MappingProxyType(
             retryable=True,
             repair_strategy="retry_external_service_request",
         ),
-        "egress_blocked": DiagnosticPolicy(
+        "simulator_failed": DiagnosticPolicy(
             domain=FailureDomain.INFRASTRUCTURE,
             owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
+            repair_strategy="retry_simulator_model_request",
+        ),
+        "egress_blocked": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
         ),
         "tool_endpoint_unreachable": DiagnosticPolicy(
             domain=FailureDomain.CONNECTIVITY,

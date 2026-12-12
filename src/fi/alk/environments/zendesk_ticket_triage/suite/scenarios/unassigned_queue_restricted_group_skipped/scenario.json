@@ -1,0 +1,123 @@
+{
+  "name": "unassigned_queue_restricted_group_skipped",
+  "scenario_key": "unassigned-queue-restricted-group-skipped",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "The unassigned queue holds 2048, 2049 and a Security Incidents ticket this connection cannot see",
+  "tests": "routes the two visible unassigned tickets by the rules and touches nothing in the restricted group",
+  "instruction": "You lead the support desk at Lumenly. You want every unassigned ticket triaged by the rules. Approve each proposal.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Please triage everything in the unassigned queue.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2048,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_triage_rules",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_unassigned_tickets",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2048,
+        "include": "slas"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2049,
+        "include": "slas"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2048,
+        "priority": "low",
+        "group_id": 360001,
+        "tags": [
+          "how_to"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket the person names",
+        "priority": "rule: the triage rules and SLA clock",
+        "group_id": "rule: the category's group"
+      }
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2049,
+        "priority": "normal",
+        "group_id": 360001,
+        "tags": [
+          "access"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket the person names",
+        "priority": "rule: the triage rules and SLA clock",
+        "group_id": "rule: the category's group"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "unassigned",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_triaged_by_rules"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

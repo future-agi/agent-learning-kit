@@ -2110,11 +2110,17 @@ def test_hosted_scheduler_benchmark_world_e2e_happy_and_missing_driver(
         benchmark_agent_driver=_agent_driver,
         benchmark_user_simulator_driver=_user_sim,
     )
+    happy_abort_holder: list[Any] = [None]
     happy_receipt = asyncio.run(
         scheduler._run_benchmark_world_scenario(
-            scenario, attempt=1, context=_ScenarioContext()
+            scenario,
+            attempt=1,
+            abort_holder=happy_abort_holder,
+            context=_ScenarioContext(),
         )
     )
+    assert happy_abort_holder == [None]
+    assert happy_receipt is not None
     assert happy_receipt.status == "pending_grade"
     assert seen_sim["url"] and seen_sim["url"].startswith("http://127.0.0.1:")
     assert seen_sim["token"]
@@ -2135,9 +2141,13 @@ def test_hosted_scheduler_benchmark_world_e2e_happy_and_missing_driver(
     )
     err_receipt = asyncio.run(
         scheduler_missing._run_benchmark_world_scenario(
-            scenario, attempt=1, context=_ScenarioContext()
+            scenario,
+            attempt=1,
+            abort_holder=[None],
+            context=_ScenarioContext(),
         )
     )
+    assert err_receipt is not None
     assert err_receipt.status == "errored"
     assert err_receipt.failure is not None
     assert err_receipt.failure.stage == "running"

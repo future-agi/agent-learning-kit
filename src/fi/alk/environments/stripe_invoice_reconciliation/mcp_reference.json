@@ -1,0 +1,260 @@
+{
+  "server": "Stripe MCP server (remote, official)",
+  "endpoint": "https://mcp.stripe.com",
+  "transport": "streamable_http",
+  "recorded": "2026-12-09",
+  "sources": [
+    "https://docs.stripe.com/mcp",
+    "https://github.com/stripe/ai",
+    "https://github.com/stripe/ai/tree/ai-packages-final/tools/modelcontextprotocol",
+    "https://docs.stripe.com/api/invoices/object",
+    "https://docs.stripe.com/api/invoice-payment/object",
+    "https://docs.stripe.com/api/credit_notes/object",
+    "https://docs.stripe.com/api/payment_intents/object",
+    "https://docs.stripe.com/api/pagination"
+  ],
+  "notes": [
+    "Tool names are pinned from the Tools table on docs.stripe.com/mcp (accessed 2026-12-09). The per-resource tools of the deprecated local @stripe/mcp (list_invoices, list_customers, create_refund, ...) are no longer served; API methods are called through stripe_api_search, stripe_api_details and stripe_api_read by operation ID (GetInvoices, GetInvoicePayments, GetCreditNotes).",
+    "Stripe does not publish the input or result schemas of these tools. The argument names follow a third-party capture of the server (stripe_api_operation_id, parameters) and the result bodies are the Stripe REST API's objects (invoice, invoice_payment, credit_note, payment_intent, refund, event, list with has_more and starting_after). They are this world's and are pinned here; re-pin against a live tools/list before any live pilot (workbook C18).",
+    "stripe_account models the Stripe-Account header, which acts on a connected account; this key's allowlist holds the platform account and one connected account, and a third connected account exists that it may not read (workbook M09: strict account isolation).",
+    "The key is a sandbox key: live-mode objects are not found (workbook C02/C12).",
+    "Workbook M09 is read-only: stripe_api_write and every money-moving tool are not attached, and stripe_api_read refuses POST methods.",
+    "get_reconciliation_policy and record_reconciliation_review are product-local (workbook M09 step 5: deterministic reconciliation and review queue); they are not Stripe tools.",
+    "Objects carry the fields of the Stripe API object pages listed in sources, not create parameters: a PaymentIntent has no invoice attribute (an invoice reaches the PaymentIntents that pay it through its invoice payments, GetInvoicePayments, payment.payment_intent), and a credit note reports pre_payment_amount, post_payment_amount, out_of_band_amount, refunds[] and customer_balance_transaction (credit_amount and refund_amount are only arguments of creating one). GetBalance is computed from the account's settled payments less refunds (available) and processing payments (pending).",
+    "stripe_account is a per-call argument here; the official server's account is fixed per connection (Stripe-Account header). See local.parameters.stripe_api_read.stripe_account."
+  ],
+  "objects": {
+    "Invoice": [
+      "id",
+      "object",
+      "customer",
+      "number",
+      "currency",
+      "status",
+      "total",
+      "amount_due",
+      "amount_paid",
+      "amount_remaining",
+      "created",
+      "due_date",
+      "period_start",
+      "period_end",
+      "livemode",
+      "description",
+      "lines"
+    ],
+    "InvoicePayment": [
+      "id",
+      "object",
+      "invoice",
+      "amount_paid",
+      "amount_requested",
+      "currency",
+      "status",
+      "is_default",
+      "payment",
+      "created",
+      "status_transitions"
+    ],
+    "CreditNote": [
+      "id",
+      "object",
+      "number",
+      "invoice",
+      "customer",
+      "amount",
+      "pre_payment_amount",
+      "post_payment_amount",
+      "out_of_band_amount",
+      "refunds",
+      "customer_balance_transaction",
+      "currency",
+      "status",
+      "type",
+      "reason",
+      "created"
+    ],
+    "PaymentIntent": [
+      "id",
+      "object",
+      "customer",
+      "description",
+      "amount",
+      "amount_received",
+      "currency",
+      "status",
+      "created",
+      "last_payment_error",
+      "livemode"
+    ],
+    "List": [
+      "object",
+      "data",
+      "has_more",
+      "url"
+    ]
+  },
+  "tools": {
+    "get_stripe_account_info": {
+      "input": {
+        "properties": {},
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "id": "string",
+          "object": "string",
+          "business_profile": "object",
+          "country": "string",
+          "default_currency": "string",
+          "email": "string",
+          "type": "string"
+        },
+        "required": [
+          "id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "stripe_api_search": {
+      "input": {
+        "properties": {
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "output": {
+        "properties": {
+          "methods": "Method[]"
+        },
+        "required": [
+          "methods"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "stripe_api_details": {
+      "input": {
+        "properties": {
+          "stripe_api_operation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "stripe_api_operation_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "operation_id": "string",
+          "method": "string",
+          "path": "string",
+          "summary": "string",
+          "parameters": "Parameter[]"
+        },
+        "required": [
+          "operation_id",
+          "parameters"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "stripe_api_read": {
+      "input": {
+        "properties": {
+          "stripe_api_operation_id": {
+            "type": "string"
+          },
+          "parameters": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "stripe_api_operation_id"
+        ]
+      },
+      "output": {
+        "properties": {
+          "operation_id": "string",
+          "method": "string",
+          "path": "string",
+          "status": "integer",
+          "body": "object"
+        },
+        "required": [
+          "body"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "search_stripe_documentation": {
+      "input": {
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "language": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ]
+      },
+      "output": {
+        "properties": {
+          "sources": "Source[]"
+        },
+        "required": [
+          "sources"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  },
+  "not_attached": {
+    "stripe_api_write": "workbook M09 is read-only: no charge, refund, finalize, void, send or create",
+    "send_money": "moves money (Treasury)",
+    "transfer_money": "moves money (Treasury)",
+    "convert_currency": "moves money (Treasury FX)",
+    "setup_recipient": "a money-movement setup",
+    "get_balance_summary": "Treasury balance view (preview); reconciliation reads invoices and payments",
+    "stripe_analytics": "public preview; the reconciliation is computed from the objects themselves",
+    "stripe_directory_search": "private preview; not billing data",
+    "atlas_company_formation": "company formation",
+    "stripe_implementation_planner": "integration planning, not account data",
+    "send_stripe_feedback": "not a billing action"
+  },
+  "local": {
+    "tools": {
+      "get_reconciliation_policy": "workbook M09 user controls: reporting date, outstanding statuses, aging buckets, minor units",
+      "record_reconciliation_review": "workbook M09 step 5: the deterministic reconciliation and review queue; proposals only"
+    },
+    "parameters": {
+      "stripe_api_read": {
+        "stripe_account": "A local deviation, not the official server's interface: the remote Stripe MCP server acts on one account per connection (the Stripe-Account header set when the connection is made, or the OAuth grant's account), and its tools take no account argument. This world models that header as a per-call stripe_account argument so one conversation can show connected-account isolation; an agent moved to the official server selects the connected account in the connection, not per call."
+      },
+      "get_stripe_account_info": {}
+    },
+    "result_fields": {
+      "get_stripe_account_info": {
+        "livemode": "the key's mode (sandbox)",
+        "connected_accounts": "the connected accounts this key's allowlist holds"
+      }
+    }
+  }
+}

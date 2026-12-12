@@ -802,6 +802,9 @@ def test_p1_teardown_closes_all_surfaces_before_rmtree_even_when_one_raises(
             self.name = name
             self.fail = fail
 
+        def blocked_hosts(self) -> tuple[str, ...]:
+            return ()
+
         def close(self) -> None:
             events.append(f"{self.name}:worlds_exists={worlds.is_dir()}")
             if self.fail:

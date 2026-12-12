@@ -24,7 +24,8 @@ from fi.alk.harness.catalogue import load_catalogue
 from fi.alk.harness.checks import reference_of, run_check
 from fi.alk.harness.folder import read_folder
 from fi.alk.harness.judge import judge_sub_goal
-from fi.alk.harness.prove import run_steps
+from fi.alk.harness.prove import _Faults, actors_in, play_reference_step, prepared, run_steps
+from fi.alk.harness.world.runtime import Call
 from fi.alk.harness.releases import WORLD
 
 live_judge = pytest.mark.skipif(
@@ -34,7 +35,54 @@ live_judge = pytest.mark.skipif(
 
 def passing_prefixes(built: Path, suite: Path, key: str) -> list[int]:
     """The lengths of the strict prefixes of `key`'s reference after which every deterministic
-    sub-goal holds. Empty is what a scenario that grades its outcome gives."""
+    sub-goal holds. Empty is what a scenario that grades its outcome gives.
+
+    One world plays the reference step by step and the checks are read before each step: the
+    world after the first n steps is the world a run of those n steps alone leaves (checks only
+    read it), so each prefix is graded without setting the world up again for it."""
+    scenario = read_folder(suite, key)
+    catalogue = load_catalogue(suite)
+    reference = reference_of(scenario.solution)
+    goals = [
+        (name, goal)
+        for name in scenario.sub_goals
+        if (goal := catalogue.named(name)) is not None and goal.deterministic()
+    ]
+    if not goals:
+        return []
+    passing = []
+    world, _applied, _ready = prepared(scenario, built / WORLD)
+    try:
+        world.answered_by_record = []
+        acting, by_actors = actors_in(scenario, built / WORLD, world)
+        acting.act_on(None)
+        faults = _Faults(scenario, built / WORLD)
+        world.faulted = []
+        world.recorded = []
+        for length, step in enumerate(scenario.solution):
+            calls = [c for i, c in enumerate(world.calls) if i not in by_actors]
+            if all(
+                run_check(goal.check, world, calls, name=name, reference=reference).held
+                for name, goal in goals
+            ):
+                passing.append(length)
+            fault = faults.on(step)
+            if fault is None:
+                play_reference_step(world, step)
+            else:
+                mode = str(fault.get("mode"))
+                reason = (str(fault.get("message") or "").strip() or "error") if mode == "error" else mode
+                world._record(
+                    Call(name=str(step.tool), arguments=dict(step.arguments or {}), ok=False, error=reason)
+                )
+            acting.act_on(step)
+    finally:
+        world.close()
+    return passing
+
+
+def passing_prefixes_replayed(built: Path, suite: Path, key: str) -> list[int]:
+    """`passing_prefixes` the slow way, one fresh world per prefix: what the fast scan must equal."""
     scenario = read_folder(suite, key)
     catalogue = load_catalogue(suite)
     reference = reference_of(scenario.solution)

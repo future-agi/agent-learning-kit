@@ -145,7 +145,13 @@ def test_sanitize_required_env_names_filters_reserved_os_files_and_bad_names() -
             "FI_API_KEY",
             "FI_SECRET_KEY",
             "FI_BASE_URL",
+            "HARNESS_OBSERVABILITY",
+            "HARNESS_OBSERVABILITY_API_KEY",
+            "HARNESS_OBSERVABILITY_SECRET_KEY",
+            "HARNESS_OBSERVABILITY_URL",
+            "HARNESS_OBSERVABILITY_PROJECT",
             "HARNESS_PLATFORM_API_KEY",
+            "HARNESS_PLATFORM_WORKSPACE_ID",
             "SIMULATOR_TOKEN",
             "ALK_HARNESS_MODEL",
             "PATH",
@@ -157,7 +163,13 @@ def test_sanitize_required_env_names_filters_reserved_os_files_and_bad_names() -
             "SUPPORT_DB_URL",
         ]
     )
-    assert cleaned == ("OPENAI_API_KEY", "SUPPORT_DB_URL")
+    assert cleaned == (
+        "OPENAI_API_KEY",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "SUPPORT_DB_URL",
+    )
 
 
 def test_build_prompt_is_secret_safe_and_never_includes_env_values(tmp_path: Path) -> None:
@@ -210,7 +222,7 @@ def test_classify_required_envs_submits_and_sanitizes_results(
                             "OPENAI_API_KEY",
                             "SUPPORT_DB_URL",
                             "LOG_LEVEL",
-                            "FI_API_KEY",
+                            "HARNESS_OBSERVABILITY_API_KEY",
                             "SIMULATOR_KEY",
                             "GOOGLE_APPLICATION_CREDENTIALS",
                         ],
@@ -306,7 +318,12 @@ def test_scan_ai_submit_agents_captures_required_env_names(
                     {
                         "folder": "web",
                         "entry": "web/src/agent.ts",
-                        "required_env_names": ["OPENAI_API_KEY", "FI_SECRET_KEY", "STRIPE_KEY"],
+                        "required_env_names": [
+                            "OPENAI_API_KEY",
+                            "FI_API_KEY",
+                            "HARNESS_OBSERVABILITY_SECRET_KEY",
+                            "STRIPE_KEY",
+                        ],
                     }
                 ]
             },
@@ -320,7 +337,9 @@ def test_scan_ai_submit_agents_captures_required_env_names(
     )
     assert outcome.kind == "pairs"
     assert outcome.pairs == (("web", "web/src/agent.ts"),)
-    assert outcome.required_envs == {"web/src/agent.ts": ("OPENAI_API_KEY", "STRIPE_KEY")}
+    assert outcome.required_envs == {
+        "web/src/agent.ts": ("OPENAI_API_KEY", "FI_API_KEY", "STRIPE_KEY")
+    }
 
 
 def test_scan_document_keeps_only_read_required_env_names_and_validates() -> None:
@@ -337,7 +356,7 @@ def test_scan_document_keeps_only_read_required_env_names_and_validates() -> Non
         framework={"name": "langgraph", "version": None, "label": None},
         finished=True,
         found_by_ai=False,
-        required_env_names=("OPENAI_API_KEY", "NEW_REQUIRED_KEY", "FI_API_KEY"),
+        required_env_names=("OPENAI_API_KEY", "NEW_REQUIRED_KEY", "HARNESS_OBSERVABILITY_API_KEY"),
     )
     body, dropped = finish(
         rows=[row],
@@ -581,10 +600,10 @@ def test_no_batch_starts_once_the_whole_budget_is_spent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scan_env_ai, "OPEN_SECONDS", 0.3)
-    monkeypatch.setattr(scan_env_ai, "INTERRUPT_SECONDS", 0.1)
-    monkeypatch.setattr(scan_env_ai, "SPEND_WAIT_SECONDS", 0.6)
-    monkeypatch.setattr(scan_env_ai, "CANCEL_SECONDS", 0.05)
-    monkeypatch.setattr(scan_env_ai, "EXIT_SECONDS", 0.1)
+    monkeypatch.setattr(scan_ai, "INTERRUPT_SECONDS", 0.1)
+    monkeypatch.setattr(scan_ai, "SPEND_WAIT_SECONDS", 0.6)
+    monkeypatch.setattr(scan_ai, "CANCEL_SECONDS", 0.05)
+    monkeypatch.setattr(scan_ai, "EXIT_SECONDS", 0.1)
     monkeypatch.setattr(_HungStage, "opened", 0)
     monkeypatch.setattr(scan_env_ai, "_EnvStage", _HungStage)
     _write(tmp_path, {"a.py": "x = 1\n"})
@@ -608,7 +627,12 @@ def test_no_batch_starts_once_the_whole_budget_is_spent(
 def test_every_required_env_cleaner_drops_os_and_credential_file_names(
     tmp_path: Path,
 ) -> None:
-    names = ["GOOGLE_APPLICATION_CREDENTIALS", "PATH", "FI_API_KEY", "OPENAI_API_KEY"]
+    names = [
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "PATH",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "OPENAI_API_KEY",
+    ]
     _write(tmp_path, {"app/agent.py": "x = 1\n"})
 
     from_model = scan_ai._required_envs_for_kept(

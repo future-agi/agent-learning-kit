@@ -263,3 +263,42 @@ def test_discover_source_schema_fails_closed_on_symlinked_migration(
     (tmp_path / "migrations" / "001.sql").symlink_to(outside)
     with pytest.raises(ValueError, match="source_schema_symlink"):
         discover_source_schema_and_seed_evidence(tmp_path, AgentContract(agent="ops"))
+
+
+def test_discover_source_schema_accepts_ordered_list_of_paths(tmp_path: Path) -> None:
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "01_roles.sql").write_text(
+        "CREATE ROLE reader;\n", encoding="utf-8"
+    )
+    (tmp_path / "db" / "00_schema.sql").write_text(
+        "CREATE TABLE accounts (id INT PRIMARY KEY);\n", encoding="utf-8"
+    )
+    contract = AgentContract(
+        agent="ops",
+        data_store=DataStore(
+            kind="postgres",
+            schema_from=["db/01_roles.sql", "db/00_schema.sql"],
+        ),
+    )
+    migs, seeds = discover_source_schema_and_seed_evidence(tmp_path, contract)
+    assert seeds == ()
+    assert {item.path for item in migs} == {"db/00_schema.sql", "db/01_roles.sql"}
+
+
+@pytest.mark.parametrize(
+    "bad_schema_from",
+    [
+        "db/00_schema.sql and db/01_roles.sql",
+        "db/00_schema.sql, db/01_roles.sql",
+        "db/00_schema.sql; db/01_roles.sql",
+    ],
+)
+def test_discover_source_schema_rejects_multipath_string_with_guidance(
+    tmp_path: Path, bad_schema_from: str
+) -> None:
+    contract = AgentContract(
+        agent="ops",
+        data_store=DataStore(kind="postgres", schema_from=bad_schema_from),
+    )
+    with pytest.raises(ValueError, match="one path per entry; give a list"):
+        discover_source_schema_and_seed_evidence(tmp_path, contract)
