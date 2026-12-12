@@ -33,6 +33,7 @@ def _rollout(started: list[dict[str, Any]], **kwargs: Any) -> Any:
         policy_base_url="https://tunnel.example",
         policy_api_key="k",
         poll_interval=0.0,
+        sleep_fn=lambda _s: None,
         start_run_fn=start,
         run_episodes_fn=lambda run_id: {"run_id": run_id, "state": "completed", "episodes": [EPISODE]},
         **kwargs,
@@ -62,6 +63,27 @@ def test_path_b_dataset_rows_carry_the_task_handle_as_the_prompt(monkeypatch: py
     started: list[dict[str, Any]] = []
     _rollout(started)([row["prompt"] for row in rows])
     assert started[0]["tasks"] == ["t1", "t2"]
+
+
+@pytest.mark.parametrize("interval", [0, 0.0, -1, "2", True])
+def test_a_rollout_with_the_real_sleep_refuses_a_poll_interval_that_would_spin_before_any_run(interval: Any) -> None:
+    started: list[dict[str, Any]] = []
+    with pytest.raises(ValueError, match="poll_interval"):
+        path_b_rollout_func(
+            "retail@retail_base",
+            policy_base_url="https://tunnel.example",
+            policy_api_key="k",
+            poll_interval=interval,
+            start_run_fn=lambda environment, **sent: started.append(sent) or {"run_id": "r1"},
+        )
+    assert started == []
+
+
+def test_a_caller_supplied_sleep_may_poll_without_pause() -> None:
+    started: list[dict[str, Any]] = []
+    rollout = _rollout(started)
+    rollout(["t1"])
+    assert len(started) == 1
 
 
 def test_an_unlabelled_rollout_sends_no_label() -> None:
@@ -124,6 +146,7 @@ def test_labels_reach_the_runs_route_through_the_sdk() -> None:
         policy_base_url="https://tunnel.example",
         policy_api_key="k",
         poll_interval=0.0,
+        sleep_fn=lambda _s: None,
         training_run="run-a",
         base_url="https://rl.example/v1",
         api_key="k",
@@ -200,6 +223,7 @@ def test_a_run_that_fails_ends_the_wait_and_one_that_never_ends_times_out() -> N
             policy_base_url="https://tunnel.example",
             policy_api_key="k",
             poll_interval=0.0,
+            sleep_fn=lambda _s: None,
             start_run_fn=lambda *_a, **_kw: {"run_id": "r1"},
             run_episodes_fn=lambda run_id: {"run_id": run_id, "state": state, "episodes": []},
             **kwargs,
@@ -253,6 +277,7 @@ def test_a_custom_run_reader_ends_the_wait_on_any_end_shape(ended: dict[str, Any
         policy_base_url="https://tunnel.example",
         policy_api_key="k",
         poll_interval=0.0,
+        sleep_fn=lambda _s: None,
         timeout=5.0,
         start_run_fn=start,
         run_episodes_fn=lambda run_id: {"run_id": run_id, "episodes": [EPISODE], **ended},
