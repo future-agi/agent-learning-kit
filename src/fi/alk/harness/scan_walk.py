@@ -2461,11 +2461,13 @@ def _is_project_pyproject(data: bytes) -> bool:
     as projects so a broken or stub manifest never drops a project's folder."""
     if not data.strip():
         return True
-    try:
-        import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:
+        return True
+    try:
         document = tomllib.loads(data.decode("utf-8-sig"))
-    except (ImportError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return True
     if not isinstance(document, dict) or not document:
         return True

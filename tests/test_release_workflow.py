@@ -701,6 +701,41 @@ def test_package_source_supports_python_310():
     assert not errors, "Not compatible with Python 3.10:\n" + "\n".join(errors)
 
 
+def test_release_pyproject_is_read_with_tomli_without_the_stdlib_reader(tmp_path, monkeypatch):
+    """Without the standard library's TOML reader, as on Python 3.10, the release checks read
+    pyproject.toml with tomli; it reads as empty only when neither reader is installed."""
+    import sys
+    import types
+
+    from fi.alk import trinity
+
+    try:
+        import tomli
+    except ModuleNotFoundError:  # Python 3.11+: a stand-in backed by the stdlib reader
+        import tomllib
+
+        tomli = types.ModuleType("tomli")
+        tomli.loads = tomllib.loads
+        tomli.TOMLDecodeError = tomllib.TOMLDecodeError
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "1.2.3"\n', encoding="utf-8"
+    )
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", tomli)
+
+    assert trinity._read_full_pyproject(tmp_path) == {
+        "project": {"name": "demo", "version": "1.2.3"}
+    }
+    assert trinity._read_pyproject(tmp_path) == {
+        "name": "demo",
+        "version": "1.2.3",
+        "scripts": {},
+    }
+
+    monkeypatch.setitem(sys.modules, "tomli", None)
+    assert trinity._read_full_pyproject(tmp_path) == {}
+
+
 def test_ci_runs_the_release_tests():
     smoke = (WORKFLOWS / "sdk-smoke.yml").read_text(encoding="utf-8")
     for name in (
