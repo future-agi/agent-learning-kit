@@ -2119,7 +2119,9 @@ class LiveKitEngine(BaseEngine):
         reconciled_call_ids: list[str] = []
         caller_verification: str | None = None
         audio_bridge: LiveKitAudioBridge | None = None
-        bridge_task: asyncio.Task[None] | None = None
+        bridge_task: asyncio.Task[str | None] | None = None
+        bridge_end_cause: str | None = None
+        media_connected_at: float | None = None
         announce_task: asyncio.Task[None] | None = None
         case_started_at = datetime.now(timezone.utc)
         transport = agent_definition.transport or TelephonyTransport()
@@ -2620,10 +2622,12 @@ class LiveKitEngine(BaseEngine):
                         room_name=room_name,
                         identity=bridge_identity or "fagi-provider-bridge",
                         connector=connector,
+                        source_identity=simulator_identity,
                     )
                     await asyncio.wait_for(
                         audio_bridge.connect(), timeout=connect_timeout
                     )
+                    media_connected_at = time.time()
                     provider_call_id = audio_bridge.call_id
                     bridge_task = asyncio.create_task(audio_bridge.run())
                     announce_task = _announce_in_background(provider_call_id)
@@ -2676,6 +2680,7 @@ class LiveKitEngine(BaseEngine):
                         ),
                         timeout=sip_answer_timeout,
                     )
+                    media_connected_at = time.time()
                 except asyncio.TimeoutError:
                     outcome = _failure_outcome(
                         TestCaseStatus.TIMED_OUT,
@@ -2809,6 +2814,8 @@ class LiveKitEngine(BaseEngine):
                     target_identity=effective_target_identity,
                     timeout=effective_readiness_timeout,
                 )
+            if media_connected_at is None:
+                media_connected_at = time.time()
             if (
                 runtime.room_name_verbatim
                 and profile.receives_inbound_call
@@ -3045,6 +3052,15 @@ class LiveKitEngine(BaseEngine):
                 for watcher in (opener, preamble_opener):
                     if watcher is not None and not watcher.done():
                         watcher.cancel()
+            if (
+                bridge_task is not None
+                and bridge_task.done()
+                and not bridge_task.cancelled()
+                and bridge_task.exception() is None
+            ):
+                raw_cause = bridge_task.result()
+                if isinstance(raw_cause, str) and raw_cause:
+                    bridge_end_cause = raw_cause
             logger.info(
                 "livekit_conversation_ended stop_reason=%s run=%s case=%s",
                 stop_reason,
@@ -3461,6 +3477,7 @@ class LiveKitEngine(BaseEngine):
                     messages,
                     min_turn_messages=min_turn_messages,
                     text_rehearsal=text_rehearsal,
+                    bridge_end_cause=bridge_end_cause,
                 )
             else:
                 outcome = _failure_outcome(
@@ -3469,6 +3486,8 @@ class LiveKitEngine(BaseEngine):
                     "livekit_outcome_missing",
                     "LiveKit test case ended without an outcome",
                 )
+        if bridge_end_cause is not None:
+            outcome.metadata["bridge_end_cause"] = bridge_end_cause
         call_actor_events = call_actors.events()
         messages = _final_messages(
             messages, call_actor_events, text_rehearsal=text_rehearsal
@@ -3496,6 +3515,7 @@ class LiveKitEngine(BaseEngine):
                 ),
                 case_directory=case_directory,
                 sample_rate=recorder_sample_rate,
+                media_connected_at=media_connected_at,
             )
             if caller_barge_in is not None:
                 caller_barge_in.measure_audio(
@@ -3505,6 +3525,10 @@ class LiveKitEngine(BaseEngine):
                 cleanup_errors.extend(
                     f"recording:{type(error).__name__}" for error in recorder.errors
                 )
+        elif media_connected_at is not None:
+            outcome.metadata["ttfw_ms"] = _compute_ttfw_ms(
+                outcome.messages, media_connected_at
+            )
         if agent_definition.provider_evidence is not None:
             provider_summary, provider_artifacts = await _collect_provider_evidence(
                 config=agent_definition.provider_evidence,
@@ -3527,6 +3551,12 @@ class LiveKitEngine(BaseEngine):
                         provider_call_id = str(resolved_call_id)
                 _reconcile_provider_observation(outcome, provider_summary)
                 _recover_successful_provider_end_call(outcome, provider_summary)
+                _reconcile_provider_end(
+                    outcome,
+                    provider_summary,
+                    min_turn_messages=min_turn_messages,
+                    text_rehearsal=text_rehearsal,
+                )
             outcome.provider_artifacts.extend(provider_artifacts)
         outcome.metadata.update(
             {
@@ -4276,6 +4306,26 @@ async def _wait_for_stop(check: Callable[[], bool]) -> None:
         await asyncio.sleep(_STOP_POLL_SECONDS)
 
 
+_BRIDGE_MEDIA_LOST_CAUSES = frozenset(
+    {"media_failed", "media_closed", "agent_track_ended"}
+)
+_BRIDGE_ROOM_DISCONNECT_CAUSES = frozenset(
+    {"bridge_room_disconnected", "simulator_track_ended"}
+)
+
+
+def _classify_bridge_end_cause(cause: Any) -> str:
+    if not isinstance(cause, str) or not cause:
+        return "provider_disconnected"
+    if cause.startswith("provider_ended:"):
+        return "provider_disconnected"
+    if cause in _BRIDGE_MEDIA_LOST_CAUSES:
+        return "provider_media_lost"
+    if cause in _BRIDGE_ROOM_DISCONNECT_CAUSES:
+        return "room_disconnected"
+    return "provider_disconnected"
+
+
 async def _wait_for_conversation_end(
     room: rtc.Room,
     session: AgentSession,
@@ -4285,7 +4335,7 @@ async def _wait_for_conversation_end(
     timeout: float,
     conversation_direction: str,
     agent_first_silence_timeout_seconds: float,
-    provider_task: asyncio.Task[None] | None = None,
+    provider_task: asyncio.Task[Any] | None = None,
 ) -> str:
     closed = asyncio.Event()
     target_disconnected = asyncio.Event()
@@ -4375,7 +4425,10 @@ async def _wait_for_conversation_end(
                 continue
             exc = task.exception()
             if exc is None:
-                completed.add(name)
+                if name == "provider_disconnected":
+                    completed.add(_classify_bridge_end_cause(task.result()))
+                else:
+                    completed.add(name)
             else:
                 monitor_failures[name] = exc
         for name, exc in monitor_failures.items():
@@ -4408,6 +4461,7 @@ async def _wait_for_conversation_end(
             "closing_loop",
             "conversation_silence_timeout",
             "conversation_stalled",
+            "provider_media_lost",
             "provider_disconnected",
             "provider_bridge_failed",
             "closed",
@@ -5302,8 +5356,63 @@ _AGENT_ENDED_REASONS = frozenset(
         "agent_hangup",
     }
 )
+_RETELL_OUR_SIDE_REASONS = frozenset({"user_hangup"})
 _AGENT_ENDING_TOOLS = frozenset({"endcall", "transfercall"})
 _END_CALL_TOOLS = frozenset({"endcall"})
+
+
+def _reconcile_provider_end(
+    outcome: _CaseOutcome,
+    provider_summary: EvidenceSourceSummary,
+    *,
+    min_turn_messages: int = 0,
+    text_rehearsal: bool = False,
+) -> None:
+    """Reconcile bridge-observed stop reasons with the provider's own call record."""
+    raw_reason = (
+        provider_summary.metadata.get("end_reason")
+        or provider_summary.metadata.get("ended_reason")
+    )
+    end_reason = str(raw_reason).strip() if raw_reason else None
+    outcome.metadata["provider_end_reason"] = end_reason
+    if not end_reason:
+        return
+    normalized = end_reason.lower()
+    stop_reason = str(outcome.metadata.get("stop_reason") or "")
+    if not stop_reason and outcome.failure is not None:
+        stop_reason = outcome.failure.code
+    if stop_reason == "provider_disconnected" and normalized in _RETELL_OUR_SIDE_REASONS:
+        details: dict[str, str] = {"provider_end_reason": end_reason}
+        bridge_cause = outcome.metadata.get("bridge_end_cause")
+        if isinstance(bridge_cause, str) and bridge_cause:
+            details["bridge_end_cause"] = bridge_cause
+        outcome.status = TestCaseStatus.FAILED
+        outcome.failure = SimulationFailure(
+            stage=FailureStage.RUNNING,
+            code="provider_media_lost",
+            message="Voice bridge lost the provider media link",
+            retryable=True,
+            provider="livekit",
+            details=details,
+        )
+        outcome.metadata["stop_reason"] = "provider_media_lost"
+        outcome.metadata.pop("short_terminal_exchange", None)
+        return
+    provider_ended_by_agent = normalized in _AGENT_ENDED_REASONS or (
+        "transfer" in normalized and not _caller_or_unfinished_transfer(normalized)
+    )
+    if stop_reason == "provider_media_lost" and provider_ended_by_agent:
+        recomputed = _conversation_outcome(
+            "provider_disconnected",
+            outcome.messages,
+            min_turn_messages=min_turn_messages,
+            text_rehearsal=text_rehearsal,
+        )
+        outcome.status = recomputed.status
+        outcome.failure = recomputed.failure
+        outcome.metadata.update(recomputed.metadata)
+        outcome.metadata["stop_reason"] = "provider_disconnected"
+        _recover_successful_provider_end_call(outcome, provider_summary)
 
 
 def _recover_successful_provider_end_call(
@@ -5555,6 +5664,7 @@ def _conversation_outcome(
     *,
     min_turn_messages: int,
     text_rehearsal: bool = False,
+    bridge_end_cause: str | None = None,
 ) -> _CaseOutcome:
     transcript = "\n".join(
         f"{message['role']}: {message['content']}" for message in messages
@@ -5567,6 +5677,26 @@ def _conversation_outcome(
             messages=messages,
             metadata={"stop_reason": stop_reason},
         )
+    if stop_reason == "provider_media_lost":
+        details = (
+            {"bridge_end_cause": bridge_end_cause}
+            if bridge_end_cause
+            else None
+        )
+        outcome = _failure_outcome(
+            TestCaseStatus.FAILED,
+            FailureStage.RUNNING,
+            "provider_media_lost",
+            "Voice bridge lost the provider media link",
+            transcript=transcript,
+            messages=messages,
+            retryable=True,
+            details=details,
+        )
+        outcome.metadata["stop_reason"] = stop_reason
+        if bridge_end_cause:
+            outcome.metadata["bridge_end_cause"] = bridge_end_cause
+        return outcome
     if (
         stop_reason in _TARGET_ENDED_STOP_REASONS
         and _has_role_alternation(messages)
@@ -5957,6 +6087,23 @@ def _record_simulator_setup(
         logger.warning("could not record simulator setup: %s", error)
 
 
+def _compute_ttfw_ms(
+    messages: list[dict[str, Any]],
+    media_connected_at: float,
+) -> int | None:
+    """Milliseconds from media readiness to the first published target ('assistant') turn."""
+    target_starts = [
+        float(message["started_speaking_at"])
+        for message in messages
+        if message.get("role") == "assistant"
+        and isinstance(message.get("started_speaking_at"), (int, float))
+        and not isinstance(message.get("started_speaking_at"), bool)
+    ]
+    if not target_starts:
+        return None
+    return max(0, round((min(target_starts) - media_connected_at) * 1000))
+
+
 def _attach_recordings(
     outcome: _CaseOutcome,
     recorder: RoomRecorder,
@@ -5966,6 +6113,7 @@ def _attach_recordings(
     target_track_sid: str | None,
     case_directory: Path,
     sample_rate: int,
+    media_connected_at: float | None = None,
 ) -> None:
     simulator_paths = recorder.paths_for_participant(simulator_identity)
     target_paths = (
@@ -6068,6 +6216,15 @@ def _attach_recordings(
         outcome.metadata["recording_offset_ms"] = max(
             0,
             round((min(speech_starts) - recorder.recording_started_at) * 1000),
+        )
+    if media_connected_at is not None:
+        if recorder.recording_started_at is not None:
+            outcome.metadata["media_connected_offset_ms"] = max(
+                0,
+                round((media_connected_at - recorder.recording_started_at) * 1000),
+            )
+        outcome.metadata["ttfw_ms"] = _compute_ttfw_ms(
+            outcome.messages, media_connected_at
         )
 
 
