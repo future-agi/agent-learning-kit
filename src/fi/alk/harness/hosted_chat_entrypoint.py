@@ -1801,23 +1801,36 @@ class HostedChatRuntime:
             ).model_dump()
         except ValueError:
             saved_now, submitted = held, {**held, **change}
-        saved_now, submitted = clean_scenario_document(saved_now), clean_scenario_document(submitted)
+        saved_now, submitted = (
+            clean_scenario_document(saved_now),
+            clean_scenario_document(submitted),
+        )
         if any(
             field in named and submitted.get(field) != saved_now.get(field)
             for field in fields
         ):
             return True
-        persona = clean_scenario_document({"persona": change.get("persona") or {}})["persona"]
-        before = clean_scenario_document({"persona": held.get("persona") or {}})["persona"]
+        persona = clean_scenario_document({"persona": change.get("persona") or {}})[
+            "persona"
+        ]
+        before = clean_scenario_document({"persona": held.get("persona") or {}})[
+            "persona"
+        ]
         if whole_persona:
             from .scenario import Persona
 
             def saved(one: dict[str, Any]) -> dict[str, Any]:
-                return Persona.model_validate(one).model_dump(exclude_defaults=True) if one else {}
+                return (
+                    Persona.model_validate(one).model_dump(exclude_defaults=True)
+                    if one
+                    else {}
+                )
 
             try:
                 return saved(persona) != saved(before)
-            except ValueError:  # an unreadable persona is never a safe unattended change
+            except (
+                ValueError
+            ):  # an unreadable persona is never a safe unattended change
                 return True
         return any(
             field in sent and persona.get(field) != before.get(field)
@@ -4349,7 +4362,9 @@ class HostedChatRuntime:
                     if path.is_file():
                         files[name] = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(files.get(_PENDING_QUESTION), dict):
-                    files[_PENDING_QUESTION] = cleaned_pending_question(files[_PENDING_QUESTION])
+                    files[_PENDING_QUESTION] = cleaned_pending_question(
+                        files[_PENDING_QUESTION]
+                    )
                 self._read_turn_endings()  # initialize once for a pre-existing workspace
                 new_endings = self._pending_endings.copy()
                 if new_endings:

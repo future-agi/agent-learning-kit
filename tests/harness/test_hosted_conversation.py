@@ -1388,21 +1388,38 @@ def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
 
 
 def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
-    policy_path = tmp_path / 'policy.yaml'
-    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
-    client = QuestionClient('Try repairing this mapping', 'typed')
-    runtime = HostedChatRuntime(
-        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
-        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n"
     )
-    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    client = QuestionClient("Try repairing this mapping", "typed")
+    runtime = HostedChatRuntime(
+        client=client,
+        policy=load_chat_policy(policy_path),
+        workspace=tmp_path,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    data = {
+        "kind": "adaptation_recovery",
+        "failed": [
+            {"scenario_key": "lock-only", "reason": "combined tool requires a dispute"}
+        ],
+    }
+
     def no_approval():
-        raise AssertionError('An unproved binding has no approval data.')
+        raise AssertionError("An unproved binding has no approval data.")
+
     runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
-    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
-    assert answer == 'Try repairing this mapping'
-    assert client.events[0]['payload']['data'] == data
-    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')
+    answer = asyncio.run(
+        runtime._approve(
+            "The adaptation needs your input.",
+            ["Try repairing this mapping", "Cancel adaptation"],
+        )
+    )
+    assert answer == "Try repairing this mapping"
+    assert client.events[0]["payload"]["data"] == data
+    assert not client.events[0]["payload"]["prompt"].startswith("Use this binding")
 
 
 def test_a_turn_cut_off_while_its_session_database_was_left_out_of_the_checkpoint_opens_fresh(
@@ -1417,12 +1434,17 @@ def test_a_turn_cut_off_while_its_session_database_was_left_out_of_the_checkpoin
         "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n",
         encoding="utf-8",
     )
-    (tmp_path / ".futureagi-conversation.json").write_text(json.dumps({"message-3": "started"}))
+    (tmp_path / ".futureagi-conversation.json").write_text(
+        json.dumps({"message-3": "started"})
+    )
 
     class Client:
         def __init__(self):
             self.capabilities = _capabilities()
-            self.turn_context = {**self.capabilities.turn_context, "active_invocation_id": "inv-3"}
+            self.turn_context = {
+                **self.capabilities.turn_context,
+                "active_invocation_id": "inv-3",
+            }
             self.command_watermark = 0
             self.events = []
 
@@ -1468,12 +1490,19 @@ def test_a_turn_cut_off_while_its_session_database_was_left_out_of_the_checkpoin
 
     asyncio.run(
         runtime._handle(
-            {"sequence": 3, "message_id": "message-3", "kind": "user_message", "payload": {"content": "third"}}
+            {
+                "sequence": 3,
+                "message_id": "message-3",
+                "kind": "user_message",
+                "payload": {"content": "third"},
+            }
         )
     )
 
     assert conversation.resumed == []
-    assert len(conversation.messages) == 1 and conversation.messages[0].endswith("third")
+    assert len(conversation.messages) == 1 and conversation.messages[0].endswith(
+        "third"
+    )
 
 
 # -- The transcript mirror: what leaves the sandbox is cleaned, and a resumed session still works ---
@@ -1526,7 +1555,9 @@ def _mirror(raw: list[dict], *, split: int | None = None) -> list[dict]:
 _CLI_VERSIONS = [(2, 1, 276), (2, 1, 318)]
 
 
-@pytest.mark.parametrize("cli_version", _CLI_VERSIONS, ids=lambda v: ".".join(map(str, v)))
+@pytest.mark.parametrize(
+    "cli_version", _CLI_VERSIONS, ids=lambda v: ".".join(map(str, v))
+)
 def test_a_mirrored_transcript_points_only_at_lines_it_holds(cli_version):
     raw = build_transcript("/work", cli_version)
     before = json.dumps(raw, sort_keys=True)
@@ -1537,7 +1568,9 @@ def test_a_mirrored_transcript_points_only_at_lines_it_holds(cli_version):
         assert pointer_problems(loaded) == [], f"split at {split}"
         assert thinking_blocks(loaded) == 0
         # Lines the CLI writes without a uuid for replay are not mirrored; a summary of a leaf is.
-        assert not [one for one in loaded if str(one.get("type", "")).startswith("api-request")]
+        assert not [
+            one for one in loaded if str(one.get("type", "")).startswith("api-request")
+        ]
         assert [one for one in loaded if one.get("type") == "summary"] == [
             {"type": "summary", "summary": "Ran two commands", "leafUuid": UUIDS["a6"]}
         ]
@@ -1545,11 +1578,15 @@ def test_a_mirrored_transcript_points_only_at_lines_it_holds(cli_version):
         assert [one["uuid"] for one in loaded if "uuid" in one] == [
             UUIDS[name] for name in ["u1", "a2", "u2", "a4", "u3", "b", "s1", "a6"]
         ]
-    assert json.dumps(raw, sort_keys=True) == before, "append changed the lines it was given"
+    assert json.dumps(raw, sort_keys=True) == before, (
+        "append changed the lines it was given"
+    )
 
 
 def test_a_mirrored_transcript_closes_each_gap_a_dropped_line_leaves():
-    loaded = {one.get("uuid"): one for one in _mirror(build_transcript("/work"), split=6)}
+    loaded = {
+        one.get("uuid"): one for one in _mirror(build_transcript("/work"), split=6)
+    }
 
     assert loaded[UUIDS["a2"]]["parentUuid"] == UUIDS["u1"]
     assert loaded[UUIDS["a4"]]["parentUuid"] == UUIDS["u2"]
@@ -1565,7 +1602,10 @@ def test_a_mirrored_transcript_closes_each_gap_a_dropped_line_leaves():
 
 
 def test_a_mirrored_transcript_keeps_counts_and_loses_credentials():
-    loaded = {one.get("uuid"): one for one in _mirror(build_transcript("/work", (2, 1, 318)), split=6)}
+    loaded = {
+        one.get("uuid"): one
+        for one in _mirror(build_transcript("/work", (2, 1, 318)), split=6)
+    }
 
     assert not [plant for plant in PLANTS if plant in json.dumps(list(loaded.values()))]
     result = loaded[UUIDS["u3"]]["toolUseResult"]
@@ -1619,7 +1659,9 @@ def test_a_deeply_nested_line_keeps_its_place_and_does_not_drop_the_batch(depth)
         assert kept[UUIDS["u3"]]["toolUseResult"] == expected
         assert kept[UUIDS["a4"]]["message"]["content"][0]["id"] == "toolu_01T2"
     # The caller's line is untouched (walked, not compared with ==, which is itself too deep).
-    assert _nested_depth(by_uuid[UUIDS["a4"]]["message"]["content"][0]["input"]) == depth
+    assert (
+        _nested_depth(by_uuid[UUIDS["a4"]]["message"]["content"][0]["input"]) == depth
+    )
 
 
 def test_a_line_too_deep_to_copy_keeps_its_message_and_loses_only_the_deep_payload():
@@ -1630,7 +1672,10 @@ def test_a_line_too_deep_to_copy_keeps_its_message_and_loses_only_the_deep_paylo
     raw = build_transcript("/work", (2, 1, 318))
     by_uuid = {one.get("uuid"): one for one in raw}
     use_line, result_line = by_uuid[UUIDS["a4"]], by_uuid[UUIDS["u3"]]
-    before_use, before_result = json.loads(json.dumps(use_line)), json.loads(json.dumps(result_line))
+    before_use, before_result = (
+        json.loads(json.dumps(use_line)),
+        json.loads(json.dumps(result_line)),
+    )
     use_line["message"]["content"][0]["input"] = _nested(100_000)
     result_line["toolUseResult"] = _nested(100_000)
 
@@ -1664,12 +1709,19 @@ def test_a_line_too_deep_to_clean_elsewhere_still_cleans_the_text_it_keeps():
 def test_a_batch_with_nothing_left_to_mirror_is_not_posted():
     only_replay = [
         {"type": "api-request", "id": "r", "sessionId": SESSION_ID},
-        {"type": "api-request-blob", "sessionId": SESSION_ID, "hash": "h", "message": {"role": "assistant", "content": []}},
+        {
+            "type": "api-request-blob",
+            "sessionId": SESSION_ID,
+            "hash": "h",
+            "message": {"role": "assistant", "content": []},
+        },
     ]
     client = StoringClient()
     store = PlatformSessionStore(client)  # type: ignore[arg-type]
 
-    asyncio.run(store.append({"project_key": "p", "session_id": SESSION_ID}, only_replay))
+    asyncio.run(
+        store.append({"project_key": "p", "session_id": SESSION_ID}, only_replay)
+    )
 
     assert client.posts == []
 
@@ -1704,7 +1756,9 @@ def _resume_cli() -> tuple[str, tuple[int, int, int]]:
     if not (Path(path).is_file() and os.access(path, os.X_OK)):
         unavailable(f"no CLI to resume with at {path}")
     try:
-        said = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=60).stdout
+        said = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=60
+        ).stdout
         version = tuple(int(part) for part in said.split()[0].split("."))
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         unavailable(f"{path} did not say its version")
@@ -1721,7 +1775,10 @@ def _resume_through_the_cli(cli: str, stub: StubAPI, store, cwd: Path, scratch: 
     home.mkdir()
     temp.mkdir()
     options = ClaudeAgentOptions(
-        cwd=str(cwd), resume=SESSION_ID, session_store=store, env={"CLAUDE_CONFIG_DIR": str(home / ".claude-source")}
+        cwd=str(cwd),
+        resume=SESSION_ID,
+        session_store=store,
+        env={"CLAUDE_CONFIG_DIR": str(home / ".claude-source")},
     )
     materialized = asyncio.run(materialize_resume_session(options))
     assert materialized is not None
@@ -1743,9 +1800,26 @@ def _resume_through_the_cli(cli: str, stub: StubAPI, store, cwd: Path, scratch: 
     }
     try:
         done = subprocess.run(
-            [cli, "-p", "RESUME_PROBE continue", "--resume", SESSION_ID, "--output-format", "stream-json",
-             "--verbose", "--model", "claude-sonnet-4-5", "--max-turns", "1"],
-            cwd=str(cwd), env=env, capture_output=True, text=True, timeout=240, stdin=subprocess.DEVNULL,
+            [
+                cli,
+                "-p",
+                "RESUME_PROBE continue",
+                "--resume",
+                SESSION_ID,
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "claude-sonnet-4-5",
+                "--max-turns",
+                "1",
+            ],
+            cwd=str(cwd),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=240,
+            stdin=subprocess.DEVNULL,
         )
     finally:
         asyncio.run(materialized.cleanup())
@@ -1762,7 +1836,9 @@ def test_a_real_cli_resumes_the_cleaned_transcript_and_sends_it_whole(tmp_path):
         cleaned_client = StoringClient()
         mirror = PlatformSessionStore(cleaned_client)  # type: ignore[arg-type]
         for batch in (raw[:6], raw[6:]):
-            asyncio.run(mirror.append({"project_key": "p", "session_id": SESSION_ID}, batch))
+            asyncio.run(
+                mirror.append({"project_key": "p", "session_id": SESSION_ID}, batch)
+            )
         raw_client = StoringClient()
         raw_client.stored = list(raw)
 
@@ -1795,8 +1871,16 @@ def test_a_real_cli_resumes_the_cleaned_transcript_and_sends_it_whole(tmp_path):
 
     done, request, requests = runs["cleaned"]
     assert done.returncode == 0, done.stderr[-800:]
-    results = [json.loads(one) for one in done.stdout.splitlines() if one.startswith("{") and '"type":"result"' in one.replace(" ", "")]
-    assert results and not results[-1].get("is_error") and results[-1].get("result") == "STUB_OK"
+    results = [
+        json.loads(one)
+        for one in done.stdout.splitlines()
+        if one.startswith("{") and '"type":"result"' in one.replace(" ", "")
+    ]
+    assert (
+        results
+        and not results[-1].get("is_error")
+        and results[-1].get("result") == "STUB_OK"
+    )
     assert request is not None
     messages = request["body"]["messages"]
     sent = json.dumps(request["body"])
@@ -1817,10 +1901,16 @@ def _members(archive: bytes) -> dict[str, bytes]:
     import tarfile
 
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
-        return {one.name: tar.extractfile(one).read() for one in tar.getmembers() if one.isfile()}
+        return {
+            one.name: tar.extractfile(one).read()
+            for one in tar.getmembers()
+            if one.isfile()
+        }
 
 
-def test_the_checkpoint_leaves_out_the_cli_state_and_the_files_a_database_writes_mid_transaction(tmp_path):
+def test_the_checkpoint_leaves_out_the_cli_state_and_the_files_a_database_writes_mid_transaction(
+    tmp_path,
+):
     from fi.alk.harness.hosted_conversation import _workspace_archive
 
     for name in (
@@ -1844,7 +1934,9 @@ def test_the_checkpoint_leaves_out_the_cli_state_and_the_files_a_database_writes
     ]
 
 
-def test_the_checkpoint_carries_the_pending_question_cleaned_and_leaves_the_file_as_written(tmp_path):
+def test_the_checkpoint_carries_the_pending_question_cleaned_and_leaves_the_file_as_written(
+    tmp_path,
+):
     from fi.alk.harness.hosted_conversation import _workspace_archive
 
     pending = {
@@ -1886,37 +1978,91 @@ def _adk_database(path: Path) -> None:
     from google.genai import types
 
     async def write():
-        service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{path.as_posix()}")
-        session = await service.create_session(app_name="app", user_id="u", session_id="conv-builder")
+        service = DatabaseSessionService(
+            db_url=f"sqlite+aiosqlite:///{path.as_posix()}"
+        )
+        session = await service.create_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
         call = types.Part(
             function_call=types.FunctionCall(
                 name="query_db",
-                args={"dsn": "postgres://svc:Zq9fakePw41@db.internal/app", "password": "hunter2", "limit": 5},
+                args={
+                    "dsn": "postgres://svc:Zq9fakePw41@db.internal/app",
+                    "password": "hunter2",
+                    "limit": 5,
+                },
                 id="c1",
             ),
             thought_signature=b"FAKESIGFAKESIG",
         )
-        await service.append_event(session, Event(author="model", invocation_id="i1", content=types.Content(role="model", parts=[call])))
-        reply = types.Part(
-            function_response=types.FunctionResponse(
-                name="query_db", id="c1", response={"result": {"db_password": "hunter2", "rows": ("row " * 300) + _ADK_KEY}}
-            )
-        )
-        await service.append_event(session, Event(author="user", invocation_id="i1", content=types.Content(role="user", parts=[reply])))
         await service.append_event(
             session,
-            Event(author="model", invocation_id="i1", content=types.Content(role="model", parts=[types.Part(text="Connected to postgres://svc:Pw-In-Text-77@db.internal/app")])),
+            Event(
+                author="model",
+                invocation_id="i1",
+                content=types.Content(role="model", parts=[call]),
+            ),
+        )
+        reply = types.Part(
+            function_response=types.FunctionResponse(
+                name="query_db",
+                id="c1",
+                response={
+                    "result": {
+                        "db_password": "hunter2",
+                        "rows": ("row " * 300) + _ADK_KEY,
+                    }
+                },
+            )
+        )
+        await service.append_event(
+            session,
+            Event(
+                author="user",
+                invocation_id="i1",
+                content=types.Content(role="user", parts=[reply]),
+            ),
+        )
+        await service.append_event(
+            session,
+            Event(
+                author="model",
+                invocation_id="i1",
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            text="Connected to postgres://svc:Pw-In-Text-77@db.internal/app"
+                        )
+                    ],
+                ),
+            ),
         )
         compaction = EventActions(
             compaction=EventCompaction(
                 start_timestamp=1.0,
                 end_timestamp=2.0,
-                compacted_content=types.Content(role="model", parts=[types.Part(text="Summary: new_password: Blue-Sky-42 was set")]),
+                compacted_content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(text="Summary: new_password: Blue-Sky-42 was set")
+                    ],
+                ),
             )
         )
-        await service.append_event(session, Event(author="user", invocation_id="i2", actions=compaction))
         await service.append_event(
-            session, Event(author="model", invocation_id="i3", content=types.Content(role="model", parts=[types.Part(text="DELETED-ROW-SECRET-xyz")]))
+            session, Event(author="user", invocation_id="i2", actions=compaction)
+        )
+        await service.append_event(
+            session,
+            Event(
+                author="model",
+                invocation_id="i3",
+                content=types.Content(
+                    role="model", parts=[types.Part(text="DELETED-ROW-SECRET-xyz")]
+                ),
+            ),
         )
         if hasattr(service, "close"):
             await service.close()
@@ -1929,7 +2075,9 @@ def _adk_database(path: Path) -> None:
         database.execute("DELETE FROM events WHERE invocation_id = 'i3'")
 
 
-def test_the_checkpoint_carries_the_session_database_with_no_credential_in_any_byte_of_it(tmp_path):
+def test_the_checkpoint_carries_the_session_database_with_no_credential_in_any_byte_of_it(
+    tmp_path,
+):
     import gzip
     import sqlite3
 
@@ -1940,9 +2088,13 @@ def test_the_checkpoint_carries_the_session_database_with_no_credential_in_any_b
     database = tmp_path / ".futureagi-adk.db"
     _adk_database(database)
     live = database.read_bytes()
-    assert all(plant in live for plant in _ADK_PLANTS.values()), "the plants are in the live file"
+    assert all(plant in live for plant in _ADK_PLANTS.values()), (
+        "the plants are in the live file"
+    )
     with sqlite3.connect(database) as one:
-        keys = one.execute("select id, app_name, user_id, session_id, invocation_id, timestamp from events order by rowid").fetchall()
+        keys = one.execute(
+            "select id, app_name, user_id, session_id, invocation_id, timestamp from events order by rowid"
+        ).fetchall()
         sessions = one.execute("select app_name, user_id, id from sessions").fetchall()
 
     before = sorted(tmp_path.rglob("*"))
@@ -1961,21 +2113,39 @@ def test_the_checkpoint_carries_the_session_database_with_no_credential_in_any_b
     packed.parent.mkdir()
     packed.write_bytes(members[".futureagi-adk.db"])
     with sqlite3.connect(packed) as one:
-        assert one.execute("select id, app_name, user_id, session_id, invocation_id, timestamp from events order by rowid").fetchall() == keys
-        assert one.execute("select app_name, user_id, id from sessions").fetchall() == sessions
+        assert (
+            one.execute(
+                "select id, app_name, user_id, session_id, invocation_id, timestamp from events order by rowid"
+            ).fetchall()
+            == keys
+        )
+        assert (
+            one.execute("select app_name, user_id, id from sessions").fetchall()
+            == sessions
+        )
 
     async def reload():
-        service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{packed.as_posix()}")
-        return await service.get_session(app_name="app", user_id="u", session_id="conv-builder")
+        service = DatabaseSessionService(
+            db_url=f"sqlite+aiosqlite:///{packed.as_posix()}"
+        )
+        return await service.get_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
 
     session = asyncio.run(reload())
     call = session.events[0].content.parts[0]
-    assert call.function_call.args["limit"] == 5 and call.function_call.args["password"] == "[redacted]"
+    assert (
+        call.function_call.args["limit"] == 5
+        and call.function_call.args["password"] == "[redacted]"
+    )
     assert call.function_call.name == "query_db" and call.thought_signature is None
     answer = session.events[1].content.parts[0].function_response
     assert answer.response["result"]["db_password"] == "[redacted]"
     assert len(session.events) == 4
-    assert "Summary:" in session.events[3].actions.compaction.compacted_content.parts[0].text
+    assert (
+        "Summary:"
+        in session.events[3].actions.compaction.compacted_content.parts[0].text
+    )
 
 
 def test_a_session_database_that_cannot_be_cleaned_is_left_out_loudly(tmp_path, caplog):
@@ -2007,7 +2177,9 @@ def test_a_session_database_with_a_table_the_cleaner_does_not_know_is_left_out_l
     _adk_database(database)
     with sqlite3.connect(database) as one:
         one.execute("CREATE TABLE extra_cache (v TEXT)")
-        one.execute("INSERT INTO extra_cache VALUES ('token ghp_' || 'aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5')")
+        one.execute(
+            "INSERT INTO extra_cache VALUES ('token ghp_' || 'aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5')"
+        )
     (tmp_path / "contract.json").write_text("{}")
 
     with caplog.at_level("WARNING"):
@@ -2025,8 +2197,17 @@ def test_a_session_database_with_exactly_the_known_tables_is_still_carried(tmp_p
     database = tmp_path / ".futureagi-adk.db"
     _adk_database(database)
     with sqlite3.connect(database) as one:
-        tables = {row[0] for row in one.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    assert tables == {"adk_internal_metadata", "app_states", "events", "sessions", "user_states"}
+        tables = {
+            row[0]
+            for row in one.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    assert tables == {
+        "adk_internal_metadata",
+        "app_states",
+        "events",
+        "sessions",
+        "user_states",
+    }
 
     assert ".futureagi-adk.db" in _members(_workspace_archive(tmp_path))
 
@@ -2034,7 +2215,11 @@ def test_a_session_database_with_exactly_the_known_tables_is_still_carried(tmp_p
 def test_the_checkpoint_leaves_out_the_temporary_sibling_of_a_file_it_cleans(tmp_path):
     from fi.alk.harness.hosted_conversation import _workspace_archive
 
-    for name in (".futureagi-pending-question.tmp", ".futureagi-adk.tmp", ".futureagi-adk.db.tmp"):
+    for name in (
+        ".futureagi-pending-question.tmp",
+        ".futureagi-adk.tmp",
+        ".futureagi-adk.db.tmp",
+    ):
         (tmp_path / name).write_text("DB_PASSWORD=hunter2")
     (tmp_path / "scenarios").mkdir()
     (tmp_path / "scenarios" / "keep.tmp").write_text("{}")
@@ -2060,22 +2245,57 @@ def test_the_checkpoint_cleans_the_state_the_session_database_keeps(tmp_path):
     database = tmp_path / ".futureagi-adk.db"
 
     async def write():
-        service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{database.as_posix()}")
-        session = await service.create_session(app_name="app", user_id="u", session_id="conv-builder")
-        delta = EventActions(state_delta={"db": "postgres://svc:StateDeltaPw91@db.internal/app", "turns": 3})
+        service = DatabaseSessionService(
+            db_url=f"sqlite+aiosqlite:///{database.as_posix()}"
+        )
+        session = await service.create_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
+        delta = EventActions(
+            state_delta={
+                "db": "postgres://svc:StateDeltaPw91@db.internal/app",
+                "turns": 3,
+            }
+        )
         await service.append_event(
             session,
-            Event(author="model", invocation_id="i1", actions=delta, content=types.Content(role="model", parts=[types.Part(text="ok")])),
+            Event(
+                author="model",
+                invocation_id="i1",
+                actions=delta,
+                content=types.Content(role="model", parts=[types.Part(text="ok")]),
+            ),
         )
         if hasattr(service, "close"):
             await service.close()
 
     asyncio.run(write())
     with sqlite3.connect(database) as one:
-        one.execute("INSERT OR REPLACE INTO app_states (app_name, state, update_time) VALUES ('app', ?, 0)", (json.dumps({"k": "DB_PASSWORD=AppStatePw55"}),))
-        one.execute("INSERT OR REPLACE INTO user_states (app_name, user_id, state, update_time) VALUES ('app', 'u', ?, 0)", (json.dumps({"k": "DB_PASSWORD=UserStatePw66"}),))
-        one.execute("UPDATE sessions SET state = ? ", (json.dumps({"db": "postgres://svc:StateDeltaPw91@db.internal/app", "own": "DB_PASSWORD=SessionStatePw77", "turns": 3}),))
-        keys = one.execute("select app_name, user_id, id from sessions").fetchall(), one.execute("select app_name from app_states").fetchall(), one.execute("select app_name, user_id from user_states").fetchall()
+        one.execute(
+            "INSERT OR REPLACE INTO app_states (app_name, state, update_time) VALUES ('app', ?, 0)",
+            (json.dumps({"k": "DB_PASSWORD=AppStatePw55"}),),
+        )
+        one.execute(
+            "INSERT OR REPLACE INTO user_states (app_name, user_id, state, update_time) VALUES ('app', 'u', ?, 0)",
+            (json.dumps({"k": "DB_PASSWORD=UserStatePw66"}),),
+        )
+        one.execute(
+            "UPDATE sessions SET state = ? ",
+            (
+                json.dumps(
+                    {
+                        "db": "postgres://svc:StateDeltaPw91@db.internal/app",
+                        "own": "DB_PASSWORD=SessionStatePw77",
+                        "turns": 3,
+                    }
+                ),
+            ),
+        )
+        keys = (
+            one.execute("select app_name, user_id, id from sessions").fetchall(),
+            one.execute("select app_name from app_states").fetchall(),
+            one.execute("select app_name, user_id from user_states").fetchall(),
+        )
     plants = [b"StateDeltaPw91", b"AppStatePw55", b"UserStatePw66", b"SessionStatePw77"]
     assert all(plant in database.read_bytes() for plant in plants)
 
@@ -2086,14 +2306,24 @@ def test_the_checkpoint_cleans_the_state_the_session_database_keeps(tmp_path):
     packed = tmp_path / "packed.db"
     packed.write_bytes(_members(archive)[".futureagi-adk.db"])
     with sqlite3.connect(packed) as one:
-        assert (one.execute("select app_name, user_id, id from sessions").fetchall(), one.execute("select app_name from app_states").fetchall(), one.execute("select app_name, user_id from user_states").fetchall()) == keys
+        assert (
+            one.execute("select app_name, user_id, id from sessions").fetchall(),
+            one.execute("select app_name from app_states").fetchall(),
+            one.execute("select app_name, user_id from user_states").fetchall(),
+        ) == keys
 
     async def reload():
-        service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{packed.as_posix()}")
-        return await service.get_session(app_name="app", user_id="u", session_id="conv-builder")
+        service = DatabaseSessionService(
+            db_url=f"sqlite+aiosqlite:///{packed.as_posix()}"
+        )
+        return await service.get_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
 
     session = asyncio.run(reload())
-    assert session.state["turns"] == 3 and "StateDeltaPw91" not in json.dumps(session.state)
+    assert session.state["turns"] == 3 and "StateDeltaPw91" not in json.dumps(
+        session.state
+    )
 
 
 def test_the_checkpoint_key_masks_the_state_the_session_database_keeps(tmp_path):
@@ -2110,24 +2340,51 @@ def test_the_checkpoint_key_masks_the_state_the_session_database_keeps(tmp_path)
     database = tmp_path / ".futureagi-adk.db"
 
     async def write():
-        service = DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{database.as_posix()}")
-        session = await service.create_session(app_name="app", user_id="u", session_id="conv-builder")
+        service = DatabaseSessionService(
+            db_url=f"sqlite+aiosqlite:///{database.as_posix()}"
+        )
+        session = await service.create_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
         delta = EventActions(
             state_delta={"api_key": "shapelessDeltaOne", "city": "Paris", "turns": 3}
         )
         await service.append_event(
             session,
-            Event(author="model", invocation_id="i1", actions=delta, content=types.Content(role="model", parts=[types.Part(text="ok")])),
+            Event(
+                author="model",
+                invocation_id="i1",
+                actions=delta,
+                content=types.Content(role="model", parts=[types.Part(text="ok")]),
+            ),
         )
         if hasattr(service, "close"):
             await service.close()
 
     asyncio.run(write())
     with sqlite3.connect(database) as one:
-        one.execute("INSERT OR REPLACE INTO app_states (app_name, state, update_time) VALUES ('app', ?, 0)", (json.dumps({"api_key": "shapelessAppTwo", "city": "Paris"}),))
-        one.execute("INSERT OR REPLACE INTO user_states (app_name, user_id, state, update_time) VALUES ('app', 'u', ?, 0)", (json.dumps({"api_key": "shapelessUserThree", "city": "Paris"}),))
-        one.execute("UPDATE sessions SET state = ? ", (json.dumps({"api_key": "shapelessSessionFour", "city": "Paris", "turns": 3}),))
-    plants = [b"shapelessDeltaOne", b"shapelessAppTwo", b"shapelessUserThree", b"shapelessSessionFour"]
+        one.execute(
+            "INSERT OR REPLACE INTO app_states (app_name, state, update_time) VALUES ('app', ?, 0)",
+            (json.dumps({"api_key": "shapelessAppTwo", "city": "Paris"}),),
+        )
+        one.execute(
+            "INSERT OR REPLACE INTO user_states (app_name, user_id, state, update_time) VALUES ('app', 'u', ?, 0)",
+            (json.dumps({"api_key": "shapelessUserThree", "city": "Paris"}),),
+        )
+        one.execute(
+            "UPDATE sessions SET state = ? ",
+            (
+                json.dumps(
+                    {"api_key": "shapelessSessionFour", "city": "Paris", "turns": 3}
+                ),
+            ),
+        )
+    plants = [
+        b"shapelessDeltaOne",
+        b"shapelessAppTwo",
+        b"shapelessUserThree",
+        b"shapelessSessionFour",
+    ]
     assert all(plant in database.read_bytes() for plant in plants)
 
     archive = _workspace_archive(tmp_path)
@@ -2158,7 +2415,9 @@ def test_a_line_stored_raw_before_the_mirror_cleaned_comes_back_cleaned_on_load(
     assert thinking_blocks(client.stored) > 0
     store = PlatformSessionStore(client)  # type: ignore[arg-type]
 
-    loaded = asyncio.run(store.load({"project_key": "p", "session_id": SESSION_ID})) or []
+    loaded = (
+        asyncio.run(store.load({"project_key": "p", "session_id": SESSION_ID})) or []
+    )
 
     assert not [plant for plant in PLANTS if plant in json.dumps(loaded)]
     assert thinking_blocks(loaded) == 0
@@ -2171,12 +2430,16 @@ def test_a_line_stored_raw_before_the_mirror_cleaned_comes_back_cleaned_on_load(
     second = StoringClient()
     second.stored.extend(loaded)
     again = asyncio.run(
-        PlatformSessionStore(second).load({"project_key": "p", "session_id": SESSION_ID})  # type: ignore[arg-type]
+        PlatformSessionStore(second).load(
+            {"project_key": "p", "session_id": SESSION_ID}
+        )  # type: ignore[arg-type]
     )
     assert again == loaded
 
 
-def test_a_workspace_holding_the_actor_list_and_the_simulator_prompt_packs_no_credential(tmp_path):
+def test_a_workspace_holding_the_actor_list_and_the_simulator_prompt_packs_no_credential(
+    tmp_path,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.hosted_conversation import _workspace_archive
@@ -2184,19 +2447,44 @@ def test_a_workspace_holding_the_actor_list_and_the_simulator_prompt_packs_no_cr
     from fi.alk.harness.contract import AgentContract
 
     key = "AKIA" + "IOSFODNN7EXAMPLE"
-    add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {}))
-    contract = AgentContract(agent="support", modality="chat", tools=[{"name": "lookup"}])
+    add, _drop, _note = world_actor_tools(
+        tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {})
+    )
+    contract = AgentContract(
+        agent="support", modality="chat", tools=[{"name": "lookup"}]
+    )
     server, _world = world_tools(contract, tmp_path)
     write = {one.name: one.handler for one in server.tools}["write_simulator_prompt"]
     body = "You are a caller with persona {{ persona }}. Follow {{ instruction }} and ask natural follow-up questions."
 
     # What the builder sends first holds the key; each writer refuses it, then takes the placeholder.
     assert asyncio.run(
-        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": f"You hold the shared key {key}", "identities": {"aws": key}})
+        add.handler(
+            {
+                "id": "it_desk",
+                "name": "IT desk",
+                "role": "Teammate",
+                "prompt": f"You hold the shared key {key}",
+                "identities": {"aws": key},
+            }
+        )
     ).get("is_error")
-    assert asyncio.run(write({"prompt": f"{body} The caller reads out {key}"})).get("is_error")
-    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": "You hold the shared key $AWS_KEY_ID"})).get("is_error")
-    assert not asyncio.run(write({"prompt": body + " The caller reads out $AWS_KEY_ID"})).get("is_error")
+    assert asyncio.run(write({"prompt": f"{body} The caller reads out {key}"})).get(
+        "is_error"
+    )
+    assert not asyncio.run(
+        add.handler(
+            {
+                "id": "it_desk",
+                "name": "IT desk",
+                "role": "Teammate",
+                "prompt": "You hold the shared key $AWS_KEY_ID",
+            }
+        )
+    ).get("is_error")
+    assert not asyncio.run(
+        write({"prompt": body + " The caller reads out $AWS_KEY_ID"})
+    ).get("is_error")
 
     members = _members(_workspace_archive(tmp_path))
     assert "actors.json" in members and "simulator_prompt.md" in members
@@ -2221,7 +2509,9 @@ def test_an_unexpected_failure_cleaning_the_session_database_is_logged_with_its_
 
     # Left out, so nothing raw leaves, and loud enough that a bug here is not mistaken for a damaged file.
     assert sorted(_members(archive)) == ["contract.json"]
-    unexpected = [one for one in caplog.records if "session database" in one.getMessage()]
+    unexpected = [
+        one for one in caplog.records if "session database" in one.getMessage()
+    ]
     assert len(unexpected) == 1
     assert unexpected[0].levelname == "ERROR"
     assert unexpected[0].exc_info and unexpected[0].exc_info[0] is TypeError
@@ -2251,7 +2541,9 @@ def test_a_workspace_written_by_an_older_kit_packs_without_the_actor_file_or_pro
     from fi.alk.harness.hosted_conversation import _workspace_archive
 
     key = "AKIA" + "IOSFODNN7EXAMPLE"
-    (tmp_path / "actors.json").write_text(json.dumps({"actors": [{"id": "it_desk", "prompt": f"You hold {key}"}]}))
+    (tmp_path / "actors.json").write_text(
+        json.dumps({"actors": [{"id": "it_desk", "prompt": f"You hold {key}"}]})
+    )
     (tmp_path / "simulator_prompt.md").write_text(f"The caller reads out {key}")
     (tmp_path / "contract.json").write_text("{}")
 
@@ -2261,18 +2553,25 @@ def test_a_workspace_written_by_an_older_kit_packs_without_the_actor_file_or_pro
     assert sorted(members) == ["contract.json"]
     assert not [name for name, content in members.items() if key.encode() in content]
     said = [one.getMessage() for one in caplog.records if one.levelname == "WARNING"]
-    assert any("actors.json" in one for one in said) and any("simulator_prompt.md" in one for one in said)
+    assert any("actors.json" in one for one in said) and any(
+        "simulator_prompt.md" in one for one in said
+    )
     assert not any(key in one for one in said)
 
 
 def test_an_honest_actor_file_and_simulator_prompt_pack_unchanged(tmp_path):
     from fi.alk.harness.hosted_conversation import _workspace_archive
 
-    actors = json.dumps({"actors": [{"id": "it_desk", "prompt": "You hold the shared key $AWS_KEY_ID"}]})
+    actors = json.dumps(
+        {"actors": [{"id": "it_desk", "prompt": "You hold the shared key $AWS_KEY_ID"}]}
+    )
     prompt = "You are a caller with persona {{ persona }}. Follow {{ instruction }}."
     (tmp_path / "actors.json").write_text(actors)
     (tmp_path / "simulator_prompt.md").write_text(prompt)
 
     members = _members(_workspace_archive(tmp_path))
 
-    assert members["actors.json"] == actors.encode() and members["simulator_prompt.md"] == prompt.encode()
+    assert (
+        members["actors.json"] == actors.encode()
+        and members["simulator_prompt.md"] == prompt.encode()
+    )

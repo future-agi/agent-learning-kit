@@ -304,7 +304,12 @@ def test_keyed_emit_cleans_secrets_in_string_attributes(monkeypatch) -> None:
     token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     out = _emit.keyed_emit(
         span_name="t",
-        root_attrs={"note": f"deploy with {token}", "count": 3, "ok": True, "name": "plain"},
+        root_attrs={
+            "note": f"deploy with {token}",
+            "count": 3,
+            "ok": True,
+            "name": "plain",
+        },
         children=[("child", {"detail": "api_key=hunter2hunter2"})],
         project_name="p",
         headers={"X-Api-Key": "k", "X-Secret-Key": "s"},
@@ -326,7 +331,10 @@ def test_keyed_emit_sends_the_ledger_row_attribute_byte_for_byte(monkeypatch) ->
         {
             "kind": "agent-learning.run.v1",
             "summary": {"verdict": "pass"},
-            "capture": {"redaction": {"OPENAI_API_KEY": "redact_env_values"}, "reviewed": True},
+            "capture": {
+                "redaction": {"OPENAI_API_KEY": "redact_env_values"},
+                "reviewed": True,
+            },
         }
     )
     sent = json.dumps(row, sort_keys=True, separators=(",", ":"), default=str)
@@ -338,7 +346,9 @@ def test_keyed_emit_sends_the_ledger_row_attribute_byte_for_byte(monkeypatch) ->
         headers={"X-Api-Key": "k", "X-Secret-Key": "s"},
     )
     assert sink[_sync.LEDGER_ROW_ATTR] == sent
-    assert canonical_row_address(json.loads(sink[_sync.LEDGER_ROW_ATTR])) == row["run_id"]
+    assert (
+        canonical_row_address(json.loads(sink[_sync.LEDGER_ROW_ATTR])) == row["run_id"]
+    )
 
 
 def test_a_key_shape_across_the_1024_cut_of_a_coerced_attribute_does_not_leak(
@@ -384,7 +394,9 @@ def test_sync_run_names_the_ledger_row_as_its_own_addressed_attribute(
     monkeypatch.setenv("FI_API_KEY", "k")
     monkeypatch.setenv("FI_SECRET_KEY", "s")
     monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
-    monkeypatch.setattr(_sync, "_collector_reachable", lambda base, timeout=3.0: (True, "ok"))
+    monkeypatch.setattr(
+        _sync, "_collector_reachable", lambda base, timeout=3.0: (True, "ok")
+    )
     seen: dict = {}
 
     def _emit_once(**kw):
@@ -395,8 +407,13 @@ def test_sync_run_names_the_ledger_row_as_its_own_addressed_attribute(
     from fi.alk.telemetry import build_ledger_row
 
     _sync.sync_run(
-        build_ledger_row({"status": "passed", "summary": {"verdict": "pass"},
-                          "manifest": {"name": "addressed"}})
+        build_ledger_row(
+            {
+                "status": "passed",
+                "summary": {"verdict": "pass"},
+                "manifest": {"name": "addressed"},
+            }
+        )
     )
     assert seen["addressed"] == frozenset({_sync.LEDGER_ROW_ATTR})
 

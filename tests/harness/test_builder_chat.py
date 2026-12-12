@@ -5372,7 +5372,10 @@ class KeepingClient(BuilderClient):
 
     def __init__(self):
         super().__init__()
-        self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+        self.turn_context = {
+            **self.capabilities.turn_context,
+            "capabilities": {"control_only": True},
+        }
         self.sessions: list[tuple[dict, list]] = []
         self.adjusted: list[str] = []
 
@@ -5394,13 +5397,20 @@ def _server_tool(server, name):
     return next(one for one in server.tools if one.name == name)
 
 
-def test_a_remembered_note_loses_credentials_before_the_ledger_keeps_it(tmp_path, monkeypatch):
+def test_a_remembered_note_loses_credentials_before_the_ledger_keeps_it(
+    tmp_path, monkeypatch
+):
     client = KeepingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     remember = _server_tool(runtime._builder_platform_server(), "remember")
 
     reply = asyncio.run(
-        remember.handler({"kind": "fact", "note": f"the db is {_PW_URL}; {_NAMED}; the agent is called demo"})
+        remember.handler(
+            {
+                "kind": "fact",
+                "note": f"the db is {_PW_URL}; {_NAMED}; the agent is called demo",
+            }
+        )
     )
 
     ledger = json.loads((tmp_path / ".futureagi-ledger.json").read_text())
@@ -5410,7 +5420,9 @@ def test_a_remembered_note_loses_credentials_before_the_ledger_keeps_it(tmp_path
     assert "the agent is called demo" in ledger["notes"][0]["note"]
 
 
-def test_the_note_that_finishes_a_build_loses_credentials_where_it_is_written(tmp_path, monkeypatch):
+def test_the_note_that_finishes_a_build_loses_credentials_where_it_is_written(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness import builder, scenario_tools
     from fi.alk.harness.scenario import Scenario
 
@@ -5418,11 +5430,15 @@ def test_the_note_that_finishes_a_build_loses_credentials_where_it_is_written(tm
     runtime = _runtime(tmp_path, client, monkeypatch)
     monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
     monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
-    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: [Scenario(name="one")])
+    monkeypatch.setattr(
+        scenario_tools, "load_scenarios", lambda path: [Scenario(name="one")]
+    )
     monkeypatch.setattr(builder, "suite_health", lambda *args, **kwargs: [])
     finish = _server_tool(runtime._builder_platform_server(), "finish_build")
 
-    done = asyncio.run(finish.handler({"note": f"seeded from {_PW_URL}, {_NAMED}. Ready."}))
+    done = asyncio.run(
+        finish.handler({"note": f"seeded from {_PW_URL}, {_NAMED}. Ready."})
+    )
 
     assert not done.get("is_error"), done
     written = json.loads((tmp_path / ".futureagi-build-finished.json").read_text())
@@ -5431,12 +5447,18 @@ def test_the_note_that_finishes_a_build_loses_credentials_where_it_is_written(tm
     assert written["scenarios"] == 1
 
 
-def test_an_adjustment_request_loses_credentials_before_it_is_sent(tmp_path, monkeypatch):
+def test_an_adjustment_request_loses_credentials_before_it_is_sent(
+    tmp_path, monkeypatch
+):
     client = KeepingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     adjust = _server_tool(runtime._control_server(), "request_adjustment")
 
-    asyncio.run(adjust.handler({"instruction": f"Point the fixtures at {_PW_URL} and use {_NAMED}"}))
+    asyncio.run(
+        adjust.handler(
+            {"instruction": f"Point the fixtures at {_PW_URL} and use {_NAMED}"}
+        )
+    )
 
     assert len(client.adjusted) == 1
     assert _planted_in(client.adjusted) == []
@@ -5445,10 +5467,16 @@ def test_an_adjustment_request_loses_credentials_before_it_is_sent(tmp_path, mon
 
 def _ask_once(runtime, question, options):
     runtime.stopping.set()
-    asyncio.run(runtime._ask("AskUserQuestion", {"question": question, "options": options}, None))
+    asyncio.run(
+        runtime._ask(
+            "AskUserQuestion", {"question": question, "options": options}, None
+        )
+    )
 
 
-def test_the_coordinators_saved_state_carries_the_pending_question_cleaned(tmp_path, monkeypatch):
+def test_the_coordinators_saved_state_carries_the_pending_question_cleaned(
+    tmp_path, monkeypatch
+):
     client = KeepingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     question = f"Should I keep using {_PW_URL}?"
@@ -5470,23 +5498,31 @@ def test_the_coordinators_saved_state_carries_the_pending_question_cleaned(tmp_p
     assert local["question"] == question and local["options"] == options
 
 
-def test_a_restored_pending_question_still_matches_the_question_asked_again(tmp_path, monkeypatch):
+def test_a_restored_pending_question_still_matches_the_question_asked_again(
+    tmp_path, monkeypatch
+):
     client = KeepingClient()
     (tmp_path / "one").mkdir()
     runtime = _runtime(tmp_path / "one", client, monkeypatch)
     question = f"Should I keep using {_PW_URL}?"
     options = [f"keep it ({_NAMED})", "drop it"]
     _ask_once(runtime, question, options)
-    asked = next(one for one in client.events if one["kind"] == "question_requested")["message_id"]
+    asked = next(one for one in client.events if one["kind"] == "question_requested")[
+        "message_id"
+    ]
 
     (tmp_path / "two").mkdir()
     resumed = _runtime(tmp_path / "two", client, monkeypatch)
     asyncio.run(resumed._restore_coordinator_state())
-    restored = json.loads((tmp_path / "two" / ".futureagi-pending-question.json").read_text())
+    restored = json.loads(
+        (tmp_path / "two" / ".futureagi-pending-question.json").read_text()
+    )
     assert _planted_in(restored) == []
     _ask_once(resumed, question, options)
 
-    again = [one for one in client.events if one["kind"] == "question_requested"][-1]["message_id"]
+    again = [one for one in client.events if one["kind"] == "question_requested"][-1][
+        "message_id"
+    ]
     assert restored["message_id"] == asked
     assert again == asked
 
@@ -5505,7 +5541,11 @@ def test_a_resubmitted_scenario_is_not_a_change_because_the_saved_copy_was_clean
         "scenario_key": "one",
         "instruction": f"ask for a refund, quoting {key}",
         "use_case": "refunds",
-        "persona": {"name": "Ana", "personality": f"calm, mentions {key}", "accent": "American"},
+        "persona": {
+            "name": "Ana",
+            "personality": f"calm, mentions {key}",
+            "accent": "American",
+        },
     }
     write_folder(Scenario.model_validate(raw), Catalogue(), tmp_path)
     assert key not in (tmp_path / "scenarios" / "one" / "scenario.json").read_text()

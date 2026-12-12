@@ -1117,7 +1117,9 @@ def _credentials_in_kept_fields(scenario: Scenario) -> list[str]:
     persona = scenario.persona
     kept = {
         "solution": [step.model_dump() for step in scenario.solution],
-        "alternatives": [[step.model_dump() for step in way] for way in scenario.alternatives],
+        "alternatives": [
+            [step.model_dump() for step in way] for way in scenario.alternatives
+        ],
         "variables": scenario.variables,
         "fixture": scenario.fixture,
         "persona.metadata": persona.metadata if persona else None,
@@ -1130,7 +1132,9 @@ def _credentials_in_kept_fields(scenario: Scenario) -> list[str]:
         for step, action in enumerate(actor.actions):
             kept[f"actors[{index}].actions[{step}].arguments"] = action.arguments
             if action.trigger is not None:
-                kept[f"actors[{index}].actions[{step}].trigger.where"] = action.trigger.where
+                kept[f"actors[{index}].actions[{step}].trigger.where"] = (
+                    action.trigger.where
+                )
     for index, session in enumerate(scenario.pre_run):
         for step, message in enumerate(session.thread):
             kept[f"pre_run[{index}].thread[{step}].arguments"] = message.arguments
@@ -1149,8 +1153,13 @@ def _holds_a_credential(field: str, value: Any) -> bool:
         return True
     # A where's key names the record field it matches, so a shapeless value under a credential's
     # name (`password: hunter2`) is one too.
-    return field.endswith(".where") and isinstance(value, dict) and any(
-        credential_named_arg_values_refusal(str(key), one) for key, one in value.items()
+    return (
+        field.endswith(".where")
+        and isinstance(value, dict)
+        and any(
+            credential_named_arg_values_refusal(str(key), one)
+            for key, one in value.items()
+        )
     )
 
 
@@ -1171,7 +1180,8 @@ def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> li
         f"{file} holds a credential. It is copied into the scenario as written, so give the agent "
         "the secret through its settings and use a placeholder here"
         for file, code in files.items()
-        if code and credential_in_check_code(_MARKED_PLACEHOLDER.sub("$PLACEHOLDER", code))
+        if code
+        and credential_in_check_code(_MARKED_PLACEHOLDER.sub("$PLACEHOLDER", code))
     ]
 
 

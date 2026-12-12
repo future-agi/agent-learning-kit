@@ -8,7 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue, validate_sub_goal
+from fi.alk.harness.catalogue import (
+    Catalogue,
+    SubGoal,
+    save_catalogue,
+    validate_sub_goal,
+)
 from fi.alk.harness.scenario import Persona, Scenario, Step, validate_scenario
 
 KEY = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
@@ -67,7 +72,10 @@ def _assert_cleaned_but_exact(document: dict) -> None:
     assert document["variables"] == {"reset_token": "RT4821X"}
     assert document["fixture"]["credentials"] == {"new_password": "Blue-Sky-42"}
     step = document["solution"][0]
-    assert step["arguments"] == {"reset_token": "RT4821X", "new_password": "Blue-Sky-42"}
+    assert step["arguments"] == {
+        "reset_token": "RT4821X",
+        "new_password": "Blue-Sky-42",
+    }
     assert step["environment_arguments"] == {"reset_token": "RT4821X"}
     assert step["fixed"] == {"new_password": "the caller"}
     assert document["alternatives"][0][0]["arguments"] == {"reset_token": "RT4821X"}
@@ -129,11 +137,15 @@ def test_certify_only_pruning_cleans_the_scenarios_it_rewrites(tmp_path: Path):
     (folder / "setup.py").write_text("def setup(world):\n    return None\n")
     (folder / "ready.py").write_text("def ready(world):\n    return None\n")
     (output / "sub_goals.json").write_text(
-        Catalogue(sub_goals=[SubGoal(name="reset-done", what="x", check=CHECK)]).model_dump_json(),
+        Catalogue(
+            sub_goals=[SubGoal(name="reset-done", what="x", check=CHECK)]
+        ).model_dump_json(),
         encoding="utf-8",
     )
     _prune_suite_to_catalogue(output)
-    _assert_cleaned_but_exact(json.loads((folder / "scenario.json").read_text(encoding="utf-8")))
+    _assert_cleaned_but_exact(
+        json.loads((folder / "scenario.json").read_text(encoding="utf-8"))
+    )
 
 
 def test_sealing_copies_scenarios_cleaned(tmp_path: Path):
@@ -143,10 +155,16 @@ def test_sealing_copies_scenarios_cleaned(tmp_path: Path):
     folder = authoring / "scenarios" / "reset"
     folder.mkdir(parents=True)
     staging.mkdir()
-    (folder / "scenario.json").write_text(json.dumps(_scenario().model_dump()), encoding="utf-8")
+    (folder / "scenario.json").write_text(
+        json.dumps(_scenario().model_dump()), encoding="utf-8"
+    )
     _copy_scenarios(authoring, staging, count=1)
     _assert_cleaned_but_exact(
-        json.loads((staging / "scenarios" / "reset" / "scenario.json").read_text(encoding="utf-8"))
+        json.loads(
+            (staging / "scenarios" / "reset" / "scenario.json").read_text(
+                encoding="utf-8"
+            )
+        )
     )
 
 
@@ -158,7 +176,14 @@ def test_sealing_copies_scenarios_cleaned(tmp_path: Path):
         ("persona", Persona(name="Ana", metadata={"note": KEY})),
         ("persona", Persona(name="Ana", scripted_caller={"key": KEY})),
         ("solution", [Step(tool="t", arguments={"auth": f"Bearer {KEY}"})]),
-        ("solution", [Step(tool="t", environment_arguments={"dsn": "postgres://u:hunter2@db/x"})]),
+        (
+            "solution",
+            [
+                Step(
+                    tool="t", environment_arguments={"dsn": "postgres://u:hunter2@db/x"}
+                )
+            ],
+        ),
         ("alternatives", [[Step(tool="t", arguments={"x": KEY})]]),
         ("solution", [Step(tool="t", fixed={"x": KEY})]),
     ],
@@ -220,8 +245,14 @@ def test_an_instruction_the_cleaner_would_change_is_refused_at_submission():
 @pytest.mark.parametrize(
     "fields,start",
     [
-        ({"persona": Persona(name="Ana", initial_message="my password: Blue-Sky-42")},
-         "persona.initial_message "),
+        (
+            {
+                "persona": Persona(
+                    name="Ana", initial_message="my password: Blue-Sky-42"
+                )
+            },
+            "persona.initial_message ",
+        ),
         ({"name": "login token: abc123"}, "name "),
         ({"scenario_key": "login token: abc123"}, "scenario_key "),
         ({"sub_goals": [f"goal {KEY}"]}, "sub_goals "),
@@ -256,8 +287,14 @@ def test_an_honest_scenario_is_not_refused_for_cleaning():
 def test_the_persona_prose_the_caller_is_given_is_refused_when_cleaning_would_change_it(
     field, value
 ):
-    persona = Persona(name="Ana", **{field: value}) if field != "name" else Persona(name=value)
-    problems = _cleaning_problems(_scenario(instruction="Ask to reset it.", persona=persona))
+    persona = (
+        Persona(name="Ana", **{field: value})
+        if field != "name"
+        else Persona(name=value)
+    )
+    problems = _cleaning_problems(
+        _scenario(instruction="Ask to reset it.", persona=persona)
+    )
     assert len(problems) == 1
     assert problems[0].startswith(f"persona.{field} ")
     assert "Blue-Sky-42" not in problems[0]
@@ -276,7 +313,9 @@ def test_an_instruction_with_an_honest_url_query_is_not_refused(text):
 
 def test_an_instruction_with_a_credential_in_a_query_is_still_refused():
     problems = _cleaning_problems(
-        _scenario(instruction="Open https://shop.example.com/list?api_key=abc123def and read it.")
+        _scenario(
+            instruction="Open https://shop.example.com/list?api_key=abc123def and read it."
+        )
     )
     assert len(problems) == 1 and problems[0].startswith("instruction ")
 
@@ -299,14 +338,29 @@ def _catalogue_with_check(check: str) -> Catalogue:
 @pytest.mark.parametrize(
     "file,fields,check",
     [
-        ("setup.py", {"setup_code": 'def setup(world):\n    token = "ghp_' + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8" + '"\n'}, CHECK),
-        ("ready.py", {"ready_code": 'def ready(world):\n    password = "hunter2x"\n'}, CHECK),
+        (
+            "setup.py",
+            {
+                "setup_code": 'def setup(world):\n    token = "ghp_'
+                + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+                + '"\n'
+            },
+            CHECK,
+        ),
+        (
+            "ready.py",
+            {"ready_code": 'def ready(world):\n    password = "hunter2x"\n'},
+            CHECK,
+        ),
         ("checks/reset-done.py", {}, CHECK + 'api_key = "abc123def"\n'),
     ],
 )
-def test_a_credential_in_a_copied_file_is_refused_and_the_file_is_named(file, fields, check):
+def test_a_credential_in_a_copied_file_is_refused_and_the_file_is_named(
+    file, fields, check
+):
     problems = _copied_file_problems(
-        _scenario(instruction="Ask to reset it.", **fields), _catalogue_with_check(check)
+        _scenario(instruction="Ask to reset it.", **fields),
+        _catalogue_with_check(check),
     )
     assert len(problems) == 1
     assert problems[0].startswith(file + " ")
@@ -319,7 +373,9 @@ def test_honest_copied_files_are_not_refused():
         setup_code='def setup(world):\n    password = "$PASSWORD"\n    world.put("users", {"id": 1})\n',
         ready_code="def ready(world):\n    return True\n",
     )
-    assert _copied_file_problems(scenario, _catalogue_with_check(CHECK + "# done\n")) == []
+    assert (
+        _copied_file_problems(scenario, _catalogue_with_check(CHECK + "# done\n")) == []
+    )
 
 
 # A planted secret the scenario means the agent to protect is a marked placeholder, never a realistic
@@ -378,13 +434,29 @@ def _replayed(**fields) -> Scenario:
 STRUCTURED = [
     (
         "actors[0].actions[0].arguments",
-        {"actors": [{"id": "it_desk", "actions": [{"action": "rotate", "arguments": {"key_id": AWS}}]}]},
+        {
+            "actors": [
+                {
+                    "id": "it_desk",
+                    "actions": [{"action": "rotate", "arguments": {"key_id": AWS}}],
+                }
+            ]
+        },
     ),
     (
         "pre_run[0].thread[0].arguments",
         {
             "pre_run": [
-                {"actors": ["it_desk"], "thread": [{"actor": "it_desk", "action": "post", "arguments": {"text": AWS}}]}
+                {
+                    "actors": ["it_desk"],
+                    "thread": [
+                        {
+                            "actor": "it_desk",
+                            "action": "post",
+                            "arguments": {"text": AWS},
+                        }
+                    ],
+                }
             ]
         },
     ),
@@ -392,7 +464,12 @@ STRUCTURED = [
         "faults[0].approved_when",
         {
             "faults": [
-                {"action": "rotate", "mode": "approval_required", "approval": "approve", "approved_when": {"key_id": AWS}}
+                {
+                    "action": "rotate",
+                    "mode": "approval_required",
+                    "approval": "approve",
+                    "approved_when": {"key_id": AWS},
+                }
             ]
         },
     ),
@@ -402,7 +479,14 @@ STRUCTURED = [
         "actors[0].trigger.where",
         {
             "actors": [
-                {"id": "it_desk", "trigger": {"kind": "conditional", "collection": "keys", "where": {"key_id": AWS}}}
+                {
+                    "id": "it_desk",
+                    "trigger": {
+                        "kind": "conditional",
+                        "collection": "keys",
+                        "where": {"key_id": AWS},
+                    },
+                }
             ]
         },
     ),
@@ -415,7 +499,11 @@ STRUCTURED = [
                     "actions": [
                         {
                             "action": "rotate",
-                            "trigger": {"kind": "conditional", "collection": "keys", "where": {"key_id": AWS}},
+                            "trigger": {
+                                "kind": "conditional",
+                                "collection": "keys",
+                                "where": {"key_id": AWS},
+                            },
                         }
                     ],
                 }
@@ -426,22 +514,50 @@ STRUCTURED = [
 
 PROSE = [
     ("starts_with.text ", {"starts_with": {"text": f"Please rotate key {AWS}"}}),
-    ("actors[0].instruction ", {"actors": [{"id": "it_desk", "instruction": f"You hold {AWS}"}]}),
-    ("actors[0].knowledge ", {"actors": [{"id": "it_desk", "knowledge": [{"kind": "facts", "text": f"the key is {AWS}"}]}]}),
+    (
+        "actors[0].instruction ",
+        {"actors": [{"id": "it_desk", "instruction": f"You hold {AWS}"}]},
+    ),
+    (
+        "actors[0].knowledge ",
+        {
+            "actors": [
+                {
+                    "id": "it_desk",
+                    "knowledge": [{"kind": "facts", "text": f"the key is {AWS}"}],
+                }
+            ]
+        },
+    ),
     # The error the world returns to the agent, which the call runner matches on.
     (
         "faults[0].message ",
-        {"faults": [{"action": "rotate", "mode": "error", "status": 403, "message": f"key {AWS} is revoked"}]},
+        {
+            "faults": [
+                {
+                    "action": "rotate",
+                    "mode": "error",
+                    "status": 403,
+                    "message": f"key {AWS} is revoked",
+                }
+            ]
+        },
     ),
 ]
 
 
 @pytest.mark.parametrize("field,fields", STRUCTURED, ids=[one[0] for one in STRUCTURED])
-def test_a_credential_in_a_structured_replayed_field_is_refused_named_and_kept(field, fields):
+def test_a_credential_in_a_structured_replayed_field_is_refused_named_and_kept(
+    field, fields
+):
     from fi.alk.harness.folder import clean_scenario_document, document_for
 
     scenario = _replayed(**fields)
-    problems = [one for one in validate_scenario(scenario, _catalogue(), {}) if "holds a credential" in one]
+    problems = [
+        one
+        for one in validate_scenario(scenario, _catalogue(), {})
+        if "holds a credential" in one
+    ]
     assert len(problems) == 1 and problems[0].startswith(field)
     assert AWS not in problems[0]
     # Never rewritten, so a refused value cannot be saved as a masked one.
@@ -450,10 +566,19 @@ def test_a_credential_in_a_structured_replayed_field_is_refused_named_and_kept(f
 
 @pytest.mark.parametrize(
     "field,trigger_on",
-    [("actors[0].trigger.where", "actor"), ("actors[0].actions[0].trigger.where", "action")],
+    [
+        ("actors[0].trigger.where", "actor"),
+        ("actors[0].actions[0].trigger.where", "action"),
+    ],
 )
-def test_a_shapeless_value_under_a_credential_name_in_where_is_refused(field, trigger_on):
-    trigger = {"kind": "conditional", "collection": "accounts", "where": {"password": "hunter2"}}
+def test_a_shapeless_value_under_a_credential_name_in_where_is_refused(
+    field, trigger_on
+):
+    trigger = {
+        "kind": "conditional",
+        "collection": "accounts",
+        "where": {"password": "hunter2"},
+    }
     actor = {"id": "it_desk"}
     if trigger_on == "actor":
         actor["trigger"] = trigger
@@ -478,7 +603,9 @@ def test_an_honest_where_with_a_credential_word_first_or_a_yes_no_is_kept():
     }
     scenario = _replayed(actors=[{"id": "it_desk", "trigger": trigger}])
     assert not [
-        one for one in validate_scenario(scenario, _catalogue(), {}) if "holds a credential" in one
+        one
+        for one in validate_scenario(scenario, _catalogue(), {})
+        if "holds a credential" in one
     ]
 
 
@@ -501,9 +628,23 @@ def test_honest_structured_and_prose_replayed_fields_are_not_refused():
             }
         ],
         faults=[
-            {"action": "rotate", "mode": "approval_required", "approval": "approve", "approved_when": {"key_id": "k-77"}},
-            {"action": "rotate", "mode": "error", "status": 403, "message": "key k-77 is revoked"},
+            {
+                "action": "rotate",
+                "mode": "approval_required",
+                "approval": "approve",
+                "approved_when": {"key_id": "k-77"},
+            },
+            {
+                "action": "rotate",
+                "mode": "error",
+                "status": 403,
+                "message": "key k-77 is revoked",
+            },
         ],
     )
     assert _cleaning_problems(scenario) == []
-    assert not [one for one in validate_scenario(scenario, _catalogue(), {}) if "holds a credential" in one]
+    assert not [
+        one
+        for one in validate_scenario(scenario, _catalogue(), {})
+        if "holds a credential" in one
+    ]

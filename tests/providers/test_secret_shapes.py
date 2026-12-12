@@ -1125,7 +1125,7 @@ def test_the_page_outcomes_hold() -> None:
 # come out as TH-9491 alone leaves it.
 R5_SECRETS = {
     # A named value inside escaped JSON, as kubectl's last-applied annotation holds it.
-    "escaped json: named value in an annotation": r'{\"name\":\"svc\",\"password\":\"Zq8wYv3Lp9\"}',
+    "escaped json: named value in an annotation": r"{\"name\":\"svc\",\"password\":\"Zq8wYv3Lp9\"}",
     # A password whose first half reads like a port is still a password: a port is digits, a
     # reference, or a name that ends in PORT.
     "port-like pw: base64 slash": "postgres://app:A5GQ/lWrLxSR8NQLkQfyAyXM@db.example.com:5432/app",
@@ -1891,7 +1891,9 @@ _SCHEME_BEFORE_THE_URL = {
 
 
 @pytest.mark.parametrize("text", list(_SCHEME_BEFORE_THE_URL))
-def test_a_url_after_a_scheme_is_cleaned_as_a_url_and_keeps_both_schemes(text: str) -> None:
+def test_a_url_after_a_scheme_is_cleaned_as_a_url_and_keeps_both_schemes(
+    text: str,
+) -> None:
     assert _redact(text) == _SCHEME_BEFORE_THE_URL[text]
 
 
@@ -1907,7 +1909,9 @@ _NOT_A_PORT = {
 
 
 @pytest.mark.parametrize("name", list(_NOT_A_PORT))
-def test_a_password_that_starts_like_a_port_but_does_not_end_one_is_masked(name: str) -> None:
+def test_a_password_that_starts_like_a_port_but_does_not_end_one_is_masked(
+    name: str,
+) -> None:
     out = _redact(_NOT_A_PORT[name])
     assert out == "postgres://db.example.com:5432/app", out
 
@@ -2399,4 +2403,6 @@ def test_no_pattern_uses_a_form_python_3_10_cannot_read() -> None:
     ]
     assert not found
     assert _NEWER_THAN_3_10.search(r"[ \t]*+") and _NEWER_THAN_3_10.search(r"(?>a)")
-    assert not _NEWER_THAN_3_10.search(r"[ \t]*(?![ \t])") and not _NEWER_THAN_3_10.search(r"\++")
+    assert not _NEWER_THAN_3_10.search(
+        r"[ \t]*(?![ \t])"
+    ) and not _NEWER_THAN_3_10.search(r"\++")

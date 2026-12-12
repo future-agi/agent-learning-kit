@@ -239,7 +239,9 @@ def _credential_contract(arg_values=None, endpoint=""):
     return AgentContract(
         agent="support",
         real_use_cases=["log in"],
-        tools=[ToolSpec(name="login", args=["password", "q"], arg_values=arg_values or {})],
+        tools=[
+            ToolSpec(name="login", args=["password", "q"], arg_values=arg_values or {})
+        ],
         tool_entrypoints=[
             ToolEntry(tool="login", mode="service", service="api", endpoint=endpoint)
         ],
@@ -247,7 +249,11 @@ def _credential_contract(arg_values=None, endpoint=""):
 
 
 def _credential_problems(contract):
-    return [problem for problem in validate_contract(contract) if "holds a credential" in problem]
+    return [
+        problem
+        for problem in validate_contract(contract)
+        if "holds a credential" in problem
+    ]
 
 
 @pytest.mark.parametrize(
@@ -583,7 +589,9 @@ _KEPT_FIELDS = {
         _URL_WITH_PASSWORD,
     ),
     "runtime.workspaces": (
-        lambda: {"runtime": {"language": "python", "workspaces": {"work": _GITHUB_TOKEN}}},
+        lambda: {
+            "runtime": {"language": "python", "workspaces": {"work": _GITHUB_TOKEN}}
+        },
         _GITHUB_TOKEN,
     ),
     "runtime.compose_overrides": (
@@ -600,20 +608,29 @@ _KEPT_FIELDS = {
     "dependencies[db].reached": (
         lambda: {
             "dependencies": [
-                {"name": "db", "reached": {"dsn_env": f"postgres://svc:{'Zq9fakePw41'}@db.internal/app"}}
+                {
+                    "name": "db",
+                    "reached": {
+                        "dsn_env": f"postgres://svc:{'Zq9fakePw41'}@db.internal/app"
+                    },
+                }
             ]
         },
         "Zq9fakePw41",
     ),
     "data_store": (
-        lambda: {"data_store": {"kind": "postgres", "configured_by": _URL_WITH_PASSWORD}},
+        lambda: {
+            "data_store": {"kind": "postgres", "configured_by": _URL_WITH_PASSWORD}
+        },
         _URL_WITH_PASSWORD,
     ),
 }
 
 
 @pytest.mark.parametrize("where", sorted(_KEPT_FIELDS))
-def test_a_credential_in_a_kept_runtime_dependency_or_data_store_field_is_a_problem(where):
+def test_a_credential_in_a_kept_runtime_dependency_or_data_store_field_is_a_problem(
+    where,
+):
     build, secret = _KEPT_FIELDS[where]
     contract = _kept_field_contract(**build())
     problems = _credential_problems(contract)
@@ -630,13 +647,28 @@ def test_honest_runtime_dependency_and_data_store_fields_are_not_credential_prob
             "install": "pip install -r requirements.txt",
             "workspaces": {"work": "workspace"},
         },
-        dependencies=[{"name": "db", "reached": {"dsn_env": "DATABASE_URL", "host": "db.internal", "port": 5432}}],
-        data_store={"kind": "postgres", "configured_by": "DATABASE_URL", "host": "db.internal"},
+        dependencies=[
+            {
+                "name": "db",
+                "reached": {
+                    "dsn_env": "DATABASE_URL",
+                    "host": "db.internal",
+                    "port": 5432,
+                },
+            }
+        ],
+        data_store={
+            "kind": "postgres",
+            "configured_by": "DATABASE_URL",
+            "host": "db.internal",
+        },
     )
     assert _credential_problems(contract) == []
 
 
-def test_a_sub_goal_names_the_task_or_one_worker_and_a_task_subject_is_saved_as_before(tmp_path):
+def test_a_sub_goal_names_the_task_or_one_worker_and_a_task_subject_is_saved_as_before(
+    tmp_path,
+):
     import json
 
     from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue

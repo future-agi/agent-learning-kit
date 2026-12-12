@@ -6676,7 +6676,9 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
                 f"= already synced  run {run_id}  ({result['channel']}) — "
                 "re-sync is a no-op (idempotent by content address)"
             )
-        elif result["status"] == "refused" and result.get("reason") == "row_not_cleaned":
+        elif (
+            result["status"] == "refused" and result.get("reason") == "row_not_cleaned"
+        ):
             # The metadata row itself is held back: it was written by an older kit and still
             # holds a credential today's cleaner removes. It stays queued, refused each time.
             print(f"✗ sync REFUSED  run {run_id}")

@@ -1968,7 +1968,9 @@ def test_live_environment_overrides_are_masked_by_name_and_by_content(tmp_path):
         encoding="utf-8",
     )
 
-    [environment] = [item for item in _stage_outputs(tmp_path) if item["kind"] == "environment"]
+    [environment] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "environment"
+    ]
     overrides = environment["data"]["overrides"]
 
     assert overrides["STRIPE_API_KEY"] == "[redacted]"
@@ -1996,7 +1998,9 @@ def test_live_contract_runtime_is_masked_by_key(tmp_path):
         encoding="utf-8",
     )
 
-    [contract] = [item for item in _stage_outputs(tmp_path) if item["kind"] == "contract"]
+    [contract] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "contract"
+    ]
     runtime = contract["data"]["runtime"]
 
     assert runtime["local_auth"] == {"password": "[redacted]", "name": "login"}
@@ -2011,7 +2015,11 @@ def test_sandbox_server_defines_one_stage_outputs():
     from fi.alk.harness import sandbox_server
 
     tree = ast.parse(inspect.getsource(sandbox_server))
-    defs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_stage_outputs"]
+    defs = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_stage_outputs"
+    ]
     assert len(defs) == 1
 
 

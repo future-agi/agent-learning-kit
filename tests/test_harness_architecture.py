@@ -861,7 +861,9 @@ def test_a_bundle_refuses_an_actor_file_or_prompt_that_holds_a_credential(
     session = tmp_path / "session"
     source.mkdir()
     session.mkdir()
-    (source / "docker-compose.yml").write_text("services: {tools-api: {image: busybox}}\n")
+    (source / "docker-compose.yml").write_text(
+        "services: {tools-api: {image: busybox}}\n"
+    )
     (session / "contract.json").write_text('{"agent":"ride"}\n')
     (session / artifact).write_text(f"The caller reads out {key}")
 
@@ -880,10 +882,16 @@ def test_a_bundle_with_honest_actor_and_prompt_files_still_builds_with_both(
     session = tmp_path / "session"
     source.mkdir()
     session.mkdir()
-    (source / "docker-compose.yml").write_text("services: {tools-api: {image: busybox}}\n")
+    (source / "docker-compose.yml").write_text(
+        "services: {tools-api: {image: busybox}}\n"
+    )
     (session / "contract.json").write_text('{"agent":"ride"}\n')
-    (session / "actors.json").write_text('{"actors": [{"id": "it_desk", "prompt": "You hold $AWS_KEY_ID"}]}')
-    (session / "simulator_prompt.md").write_text("You are a caller. Follow {{ instruction }}.")
+    (session / "actors.json").write_text(
+        '{"actors": [{"id": "it_desk", "prompt": "You hold $AWS_KEY_ID"}]}'
+    )
+    (session / "simulator_prompt.md").write_text(
+        "You are a caller. Follow {{ instruction }}."
+    )
 
     root, _bundle = export_session_bundle(source, session, name="ride-environment")
 

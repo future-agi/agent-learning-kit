@@ -148,7 +148,9 @@ KEPT_PERSONA_FIELDS = ("metadata", "scripted_caller")
 
 
 def _clean_except(document: dict[str, Any], kept: tuple[str, ...]) -> dict[str, Any]:
-    prose = redact_strings({key: value for key, value in document.items() if key not in kept})
+    prose = redact_strings(
+        {key: value for key, value in document.items() if key not in kept}
+    )
     return {key: document[key] if key in kept else prose[key] for key in document}
 
 
@@ -222,7 +224,9 @@ def clean_scenario_document(document: dict[str, Any]) -> dict[str, Any]:
     if "actors" in document:
         actors = document["actors"]
         cleaned["actors"] = (
-            [_clean_actor(one) for one in actors] if isinstance(actors, list) else redact_strings(actors)
+            [_clean_actor(one) for one in actors]
+            if isinstance(actors, list)
+            else redact_strings(actors)
         )
     if "pre_run" in document:
         sessions = document["pre_run"]

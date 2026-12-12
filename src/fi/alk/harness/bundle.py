@@ -396,7 +396,9 @@ def export_session_bundle(
 
     for artifact in ("actors.json", "simulator_prompt.md"):
         origin = session / artifact
-        if origin.is_file() and credential_in(origin.read_text(encoding="utf-8", errors="replace")):
+        if origin.is_file() and credential_in(
+            origin.read_text(encoding="utf-8", errors="replace")
+        ):
             raise BundleError(
                 f"bundle_credential_in_artifact: {artifact} holds a credential; "
                 "rewrite it with a placeholder"

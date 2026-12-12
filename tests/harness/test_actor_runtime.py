@@ -1405,34 +1405,67 @@ _AWS = "AKIA" + "IOSFODNN7EXAMPLE"
         ("knowledge", [{"kind": "facts", "text": f"the key is {_AWS}"}]),
     ],
 )
-def test_an_actor_holding_a_credential_is_refused_when_added_or_edited(tmp_path, field, value):
+def test_an_actor_holding_a_credential_is_refused_when_added_or_edited(
+    tmp_path, field, value
+):
     from fi.alk.harness.actors import load_actors
     from fi.alk.harness.world.tools import world_actor_tools
 
-    add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {}))
-    out = asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", field: value}))
+    add, _drop, _note = world_actor_tools(
+        tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {})
+    )
+    out = asyncio.run(
+        add.handler(
+            {"id": "it_desk", "name": "IT desk", "role": "Teammate", field: value}
+        )
+    )
     text = out["content"][0]["text"]
-    assert out.get("is_error") and f"{field} holds a credential" in text and _AWS not in text
+    assert (
+        out.get("is_error")
+        and f"{field} holds a credential" in text
+        and _AWS not in text
+    )
     assert load_actors(tmp_path).actors == []
 
-    assert not asyncio.run(add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate"})).get("is_error")
+    assert not asyncio.run(
+        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate"})
+    ).get("is_error")
     edited = asyncio.run(add.handler({"id": "it_desk", field: value}))
-    assert edited.get("is_error") and f"{field} holds a credential" in edited["content"][0]["text"]
+    assert (
+        edited.get("is_error")
+        and f"{field} holds a credential" in edited["content"][0]["text"]
+    )
     assert _AWS not in (tmp_path / "actors.json").read_text()
 
 
 def test_an_actor_with_a_placeholder_is_not_refused(tmp_path):
     from fi.alk.harness.world.tools import world_actor_tools
 
-    add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {}))
+    add, _drop, _note = world_actor_tools(
+        tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {})
+    )
     out = asyncio.run(
-        add.handler({"id": "it_desk", "name": "IT desk", "role": "Teammate", "prompt": "You hold the shared key, $AWS_KEY_ID"})
+        add.handler(
+            {
+                "id": "it_desk",
+                "name": "IT desk",
+                "role": "Teammate",
+                "prompt": "You hold the shared key, $AWS_KEY_ID",
+            }
+        )
     )
     assert not out.get("is_error")
 
 
-def test_a_call_actor_holding_a_credential_is_refused_by_the_list_and_by_its_checks(tmp_path):
-    from fi.alk.harness.call_actor import CallActor, CallActorList, entry_problems, save_call_actors
+def test_a_call_actor_holding_a_credential_is_refused_by_the_list_and_by_its_checks(
+    tmp_path,
+):
+    from fi.alk.harness.call_actor import (
+        CallActor,
+        CallActorList,
+        entry_problems,
+        save_call_actors,
+    )
 
     entry = CallActor(
         id="front_desk",
@@ -1442,7 +1475,11 @@ def test_a_call_actor_holding_a_credential_is_refused_by_the_list_and_by_its_che
         persona={"name": "Rowan", "personality": f"calm, reads out {_AWS}"},
     )
     problems = entry_problems(entry, modality="voice")
-    assert len(problems) == 1 and "persona holds a credential" in problems[0] and _AWS not in problems[0]
+    assert (
+        len(problems) == 1
+        and "persona holds a credential" in problems[0]
+        and _AWS not in problems[0]
+    )
     with pytest.raises(ValueError, match="persona holds a credential") as raised:
         save_call_actors(tmp_path, CallActorList(call_actors=[entry]))
     assert _AWS not in str(raised.value)
@@ -1450,12 +1487,16 @@ def test_a_call_actor_holding_a_credential_is_refused_by_the_list_and_by_its_che
 
 
 @pytest.mark.parametrize("server", ["world", "provision"])
-def test_a_simulator_prompt_holding_a_credential_is_refused_and_not_written(tmp_path, server):
+def test_a_simulator_prompt_holding_a_credential_is_refused_and_not_written(
+    tmp_path, server
+):
     from fi.alk.harness.contract import AgentContract
     from fi.alk.harness.world.provision import provision_tools
     from fi.alk.harness.world.tools import world_tools
 
-    contract = AgentContract(agent="support", modality="chat", tools=[{"name": "lookup"}])
+    contract = AgentContract(
+        agent="support", modality="chat", tools=[{"name": "lookup"}]
+    )
     if server == "world":
         built, _world = world_tools(contract, tmp_path)
     else:
@@ -1468,5 +1509,7 @@ def test_a_simulator_prompt_holding_a_credential_is_refused_and_not_written(tmp_
     assert refused.get("is_error") and "holds a credential" in text and _AWS not in text
     assert not (tmp_path / "simulator_prompt.md").exists()
 
-    assert not asyncio.run(write({"prompt": body + " You read out $KEY_ID."})).get("is_error")
+    assert not asyncio.run(write({"prompt": body + " You read out $KEY_ID."})).get(
+        "is_error"
+    )
     assert (tmp_path / "simulator_prompt.md").is_file()

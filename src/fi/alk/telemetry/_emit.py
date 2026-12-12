@@ -188,11 +188,17 @@ def keyed_emit(
             for child_name, child_attrs in children:
                 with tracer.start_as_current_span(str(child_name)) as child:
                     for key, value in (child_attrs or {}).items():
-                        child.set_attribute(str(key), _scalar(value, str(key), addressed))
+                        child.set_attribute(
+                            str(key), _scalar(value, str(key), addressed)
+                        )
         provider.force_flush()
         provider.shutdown()
     except BaseException as exc:  # noqa: BLE001 — degrade-to-local (R§3.5)
-        return {"status": "deferred", "trace_id": None, "reason": f"{type(exc).__name__}: {exc}"}
+        return {
+            "status": "deferred",
+            "trace_id": None,
+            "reason": f"{type(exc).__name__}: {exc}",
+        }
 
     if recorder.ok:
         return {"status": "synced", "trace_id": trace_id_hex, "reason": None}

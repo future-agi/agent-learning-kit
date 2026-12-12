@@ -1113,7 +1113,11 @@ def world_actor_tools(
         from ..call_actor import credential_problem, fields_holding_a_credential
 
         if leaked := fields_holding_a_credential(actor):
-            return _err("Not added: " + "; ".join(credential_problem(one) for one in leaked) + ".")
+            return _err(
+                "Not added: "
+                + "; ".join(credential_problem(one) for one in leaked)
+                + "."
+            )
         from ..actors import actor_models
 
         models = actor_models()

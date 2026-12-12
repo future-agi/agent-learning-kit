@@ -3855,7 +3855,8 @@ def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_t
             if "runtime_repair" not in self.spec.servers:
                 return
             (submit,) = [
-                t for t in self.spec.servers["runtime_repair"].tools
+                t
+                for t in self.spec.servers["runtime_repair"].tools
                 if t.name == "submit_runtime_plan_patch"
             ]
             answers.append(
@@ -3867,7 +3868,11 @@ def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_t
                             "install": f"pip install --index-url https://deploy:{password}"
                             "@pypi.internal.example.com/simple -e .",
                             "command": ["python", "app.py"],
-                            "interface": {"kind": "http", "port": 8080, "path": "/chat"},
+                            "interface": {
+                                "kind": "http",
+                                "port": 8080,
+                                "path": "/chat",
+                            },
                         },
                         "evidence_paths": ["service/pyproject.toml", "service/app.py"],
                         "summary": "Run the HTTP service declared by the submitted component.",
@@ -3885,7 +3890,9 @@ def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_t
 
     # Nothing was accepted, so the repair ends with no patch.
     with pytest.raises(RuntimeError, match="typed_runtime_plan_patch_not_submitted"):
-        asyncio.run(runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,)))
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,))
+        )
     assert answers, "the tool was never called"
     answer = answers[0]
     text = answer["content"][0]["text"]

@@ -2865,7 +2865,9 @@ def _credential_problems(contract: AgentContract) -> list[str]:
                     "Leave its values out, since the agent's settings carry the secret."
                 )
             elif credential_in(values):
-                problems.append(f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}")
+                problems.append(
+                    f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}"
+                )
     for entry in contract.tool_entrypoints:
         if credential_in(entry.endpoint):
             problems.append(
@@ -2878,7 +2880,9 @@ def _credential_problems(contract: AgentContract) -> list[str]:
             kept[f"runtime.{field}"] = getattr(contract.runtime, field)
     for group in ("dependencies", "runtime_dependencies"):
         for dependency in getattr(contract, group):
-            kept[f"{group}[{dependency.name}].reached"] = dependency.reached.model_dump()
+            kept[f"{group}[{dependency.name}].reached"] = (
+                dependency.reached.model_dump()
+            )
     if contract.data_store is not None:
         kept["data_store"] = contract.data_store.model_dump()
     problems.extend(

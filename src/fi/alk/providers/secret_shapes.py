@@ -1269,7 +1269,9 @@ REDACTION_MARKERS = (
 _CREDENTIAL_QUERY_NAMES = frozenset({"key", "sig", "signature", "pwd", "pass", "auth"})
 # Query names whose value is a model id: long and key-like by length alone. A key shape under
 # them is still caught by find().
-_MODEL_QUERY_NAMES = frozenset({"model", "model_id", "modelid", "model_name", "modelname"})
+_MODEL_QUERY_NAMES = frozenset(
+    {"model", "model_id", "modelid", "model_name", "modelname"}
+)
 # A query or fragment parameter of any URL or path: after ? # & or ;.
 _QUERY_PARAM = re.compile(r"[?#&;]([^=&#?;\s]*)=([^&#;\s]*)")
 _KEY_VALUE = re.compile(r"[A-Za-z0-9+/=_%\-]{16,}")
@@ -1296,9 +1298,7 @@ _WHITESPACE = re.compile(r"\s")
 # {{...}}, one after another. A lower-case $name is a literal that starts with a $, and a
 # single-brace {x} is a plain password; neither counts.
 _NAME = r"[A-Za-z_][A-Za-z0-9_]*"
-_SIMPLE_REFERENCE = (
-    rf"\$\{{{_NAME}\}}|\$[A-Z_][A-Z0-9_]*|<[^<>]*>|\{{\{{[^{{}}]*\}}\}}"
-)
+_SIMPLE_REFERENCE = rf"\$\{{{_NAME}\}}|\$[A-Z_][A-Z0-9_]*|<[^<>]*>|\{{\{{[^{{}}]*\}}\}}"
 _PASSWORD_REFERENCE = (
     rf"\$\{{{_NAME}(?::?-(?:{_SIMPLE_REFERENCE})?|:?\?[^{{}}]*)\}}|{_SIMPLE_REFERENCE}"
 )
@@ -1485,7 +1485,10 @@ _AUTH_SCHEMES = frozenset({"bearer", "basic", "token", "digest"})
 
 
 def _names_a_kind_of(name: str, literal: str) -> bool:
-    return name.lower().endswith(_KIND_SUFFIXES) and literal.strip().lower() in _AUTH_SCHEMES
+    return (
+        name.lower().endswith(_KIND_SUFFIXES)
+        and literal.strip().lower() in _AUTH_SCHEMES
+    )
 
 
 def credential_in_check_code(code: str) -> bool:

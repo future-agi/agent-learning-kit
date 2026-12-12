@@ -15,7 +15,10 @@ from typing import Any
 
 SESSION_ID = "5b0c7e4e-1f2a-4c3d-9e8f-0a1b2c3d4e5f"
 NAMES = ["u1", "a1", "a2", "u2", "a3", "a4", "u3", "b", "s1", "a5", "a6"]
-UUIDS = {name: str(_uuid.uuid5(_uuid.NAMESPACE_URL, "alk/transcript/" + name)) for name in NAMES}
+UUIDS = {
+    name: str(_uuid.uuid5(_uuid.NAMESPACE_URL, "alk/transcript/" + name))
+    for name in NAMES
+}
 PASSWORD = "hunter2"
 URL_PASSWORD = "Zq9fakePw41"
 QUERY_KEY = "t0k3nFAKEq"
@@ -33,7 +36,9 @@ POINTER_FIELDS = (
 )
 
 
-def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dict[str, Any]]:
+def build(
+    cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)
+) -> list[dict[str, Any]]:
     """The raw lines a CLI of `cli_version` writes, in the order it writes them."""
     base = {
         "isSidechain": False,
@@ -44,7 +49,11 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
         "gitBranch": "",
     }
     replay = cli_version >= REQUEST_REPLAY_FROM
-    think = {"type": "thinking", "thinking": "plan the call", "signature": "RkFLRVNJRw=="}
+    think = {
+        "type": "thinking",
+        "thinking": "plan the call",
+        "signature": "RkFLRVNJRw==",
+    }
 
     def line(name, kind, parent, second, **fields):
         body = {
@@ -66,7 +75,11 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
             "content": blocks,
             "stop_reason": stop,
             "stop_sequence": None,
-            "usage": {"input_tokens": 50, "output_tokens": 9, "cache_read_input_tokens": 0},
+            "usage": {
+                "input_tokens": 50,
+                "output_tokens": 9,
+                "cache_read_input_tokens": 0,
+            },
         }
 
     def request_lines(ref, blocks):
@@ -76,7 +89,11 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
             return []
         return [
             {"type": "api-request", "id": ref, "sessionId": SESSION_ID},
-            {"type": "api-request-shape", "sessionId": SESSION_ID, "shapeHash": "shape-" + ref},
+            {
+                "type": "api-request-shape",
+                "sessionId": SESSION_ID,
+                "shapeHash": "shape-" + ref,
+            },
             {
                 "type": "api-request-blob",
                 "sessionId": SESSION_ID,
@@ -88,7 +105,12 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
     def with_ref(ref, entry):
         return {**entry, "requestRef": ref} if replay else entry
 
-    use_one = {"type": "tool_use", "id": "toolu_01T1", "name": "Bash", "input": {"command": "echo one", "description": "first"}}
+    use_one = {
+        "type": "tool_use",
+        "id": "toolu_01T1",
+        "name": "Bash",
+        "input": {"command": "echo one", "description": "first"},
+    }
     use_two = {
         "type": "tool_use",
         "id": "toolu_01T2",
@@ -101,26 +123,104 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
     }
     out = [
         line(
-            "u1", "user", None, 1,
-            message={"role": "user", "content": "Check the db at postgres://svc:" + URL_PASSWORD + "@db.internal/app"},
+            "u1",
+            "user",
+            None,
+            1,
+            message={
+                "role": "user",
+                "content": "Check the db at postgres://svc:"
+                + URL_PASSWORD
+                + "@db.internal/app",
+            },
         ),
         *request_lines("req_A", [think]),
-        with_ref("req_A", line("a1", "assistant", "u1", 2, requestId="req_011A", message=assistant("msg_01A", [think]))),
-        with_ref("req_A", line("a2", "assistant", "a1", 3, requestId="req_011A", message=assistant("msg_01A", [use_one], "tool_use"))),
+        with_ref(
+            "req_A",
+            line(
+                "a1",
+                "assistant",
+                "u1",
+                2,
+                requestId="req_011A",
+                message=assistant("msg_01A", [think]),
+            ),
+        ),
+        with_ref(
+            "req_A",
+            line(
+                "a2",
+                "assistant",
+                "a1",
+                3,
+                requestId="req_011A",
+                message=assistant("msg_01A", [use_one], "tool_use"),
+            ),
+        ),
         line(
-            "u2", "user", "a2", 4, sourceToolAssistantUUID=UUIDS["a2"],
-            message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01T1", "content": "one", "is_error": False}]},
-            toolUseResult={"stdout": "one", "stderr": "", "interrupted": False, "isImage": False},
+            "u2",
+            "user",
+            "a2",
+            4,
+            sourceToolAssistantUUID=UUIDS["a2"],
+            message={
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01T1",
+                        "content": "one",
+                        "is_error": False,
+                    }
+                ],
+            },
+            toolUseResult={
+                "stdout": "one",
+                "stderr": "",
+                "interrupted": False,
+                "isImage": False,
+            },
         ),
         # The kept tail starts here, with a thinking-only line.
         *request_lines("req_B", [think]),
-        with_ref("req_B", line("a3", "assistant", "u2", 5, requestId="req_011B", message=assistant("msg_01B", [think]))),
-        with_ref("req_B", line("a4", "assistant", "a3", 6, requestId="req_011B", message=assistant("msg_01B", [use_two], "tool_use"))),
+        with_ref(
+            "req_B",
+            line(
+                "a3",
+                "assistant",
+                "u2",
+                5,
+                requestId="req_011B",
+                message=assistant("msg_01B", [think]),
+            ),
+        ),
+        with_ref(
+            "req_B",
+            line(
+                "a4",
+                "assistant",
+                "a3",
+                6,
+                requestId="req_011B",
+                message=assistant("msg_01B", [use_two], "tool_use"),
+            ),
+        ),
         line(
-            "u3", "user", "a4", 7, sourceToolAssistantUUID=UUIDS["a4"],
+            "u3",
+            "user",
+            "a4",
+            7,
+            sourceToolAssistantUUID=UUIDS["a4"],
             message={
                 "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": "toolu_01T2", "content": "DB_PASSWORD=" + PASSWORD + " ok", "is_error": False}],
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01T2",
+                        "content": "DB_PASSWORD=" + PASSWORD + " ok",
+                        "is_error": False,
+                    }
+                ],
             },
             toolUseResult={
                 "stdout": "DB_PASSWORD=" + PASSWORD + " ok",
@@ -147,7 +247,11 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
             "compactMetadata": {
                 "trigger": "auto",
                 "preTokens": 180000,
-                "preservedSegment": {"headUuid": UUIDS["a3"], "anchorUuid": UUIDS["s1"], "tailUuid": UUIDS["u3"]},
+                "preservedSegment": {
+                    "headUuid": UUIDS["a3"],
+                    "anchorUuid": UUIDS["s1"],
+                    "tailUuid": UUIDS["u3"],
+                },
                 "preservedMessages": {
                     "anchorUuid": UUIDS["s1"],
                     "uuids": [UUIDS["a3"], UUIDS["a4"], UUIDS["u3"]],
@@ -156,14 +260,43 @@ def build(cwd: str, cli_version: tuple[int, int, int] = (2, 1, 276)) -> list[dic
             },
         },
         line(
-            "s1", "user", "b", 9, isCompactSummary=True, isVisibleInTranscriptOnly=True,
-            message={"role": "user", "content": "This session is being continued from a previous conversation. Summary: ran echo one."},
+            "s1",
+            "user",
+            "b",
+            9,
+            isCompactSummary=True,
+            isVisibleInTranscriptOnly=True,
+            message={
+                "role": "user",
+                "content": "This session is being continued from a previous conversation. Summary: ran echo one.",
+            },
         ),
         *request_lines("req_C", [think]),
-        with_ref("req_C", line("a5", "assistant", "s1", 10, requestId="req_011C", message=assistant("msg_01C", [think]))),
         with_ref(
             "req_C",
-            line("a6", "assistant", "a5", 11, requestId="req_011C", message=assistant("msg_01C", [{"type": "text", "text": "Both commands ran."}], "end_turn")),
+            line(
+                "a5",
+                "assistant",
+                "s1",
+                10,
+                requestId="req_011C",
+                message=assistant("msg_01C", [think]),
+            ),
+        ),
+        with_ref(
+            "req_C",
+            line(
+                "a6",
+                "assistant",
+                "a5",
+                11,
+                requestId="req_011C",
+                message=assistant(
+                    "msg_01C",
+                    [{"type": "text", "text": "Both commands ran."}],
+                    "end_turn",
+                ),
+            ),
         ),
         # A summary of an earlier leaf, as a resumed session writes it.
         {"type": "summary", "summary": "Ran two commands", "leafUuid": UUIDS["a6"]},
@@ -200,7 +333,12 @@ def _thinking_in(message: Any) -> int:
     content = (message or {}).get("content")
     if not isinstance(content, list):
         return 0
-    return sum(1 for block in content if isinstance(block, dict) and block.get("type") in ("thinking", "redacted_thinking"))
+    return sum(
+        1
+        for block in content
+        if isinstance(block, dict)
+        and block.get("type") in ("thinking", "redacted_thinking")
+    )
 
 
 def thinking_blocks(entries: list[dict[str, Any]]) -> int:
@@ -218,14 +356,52 @@ def api_thinking_blocks(messages: list[dict[str, Any]]) -> int:
 
 def _stream(model: str) -> bytes:
     events = [
-        ("message_start", {"type": "message_start", "message": {"id": "msg_stub", "type": "message", "role": "assistant", "model": model, "content": [], "stop_reason": None, "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 1}}}),
-        ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-        ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "STUB_OK"}}),
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_stub",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 1},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "STUB_OK"},
+            },
+        ),
         ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-        ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 2}}),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 2},
+            },
+        ),
         ("message_stop", {"type": "message_stop"}),
     ]
-    return "".join(f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events).encode()
+    return "".join(
+        f"event: {name}\ndata: {json.dumps(data)}\n\n" for name, data in events
+    ).encode()
 
 
 class StubAPI:
@@ -245,7 +421,8 @@ class StubAPI:
                     {
                         "method": self.command,
                         "path": self.path,
-                        "dummy_key": self.headers.get("x-api-key") == "sk-ant-test-dummy",
+                        "dummy_key": self.headers.get("x-api-key")
+                        == "sk-ant-test-dummy",
                         "body": body,
                     }
                 )
@@ -259,7 +436,11 @@ class StubAPI:
 
             def do_GET(self) -> None:  # noqa: N802
                 self._record(None)
-                self._send(404, "application/json", b'{"type":"error","error":{"type":"not_found_error","message":"stub"}}')
+                self._send(
+                    404,
+                    "application/json",
+                    b'{"type":"error","error":{"type":"not_found_error","message":"stub"}}',
+                )
 
             do_HEAD = do_GET  # noqa: N815
 
@@ -281,9 +462,14 @@ class StubAPI:
                     self._send(200, "text/event-stream", _stream(model))
                     return
                 reply = {
-                    "id": "msg_stub", "type": "message", "role": "assistant", "model": model,
-                    "content": [{"type": "text", "text": "STUB_OK"}], "stop_reason": "end_turn",
-                    "stop_sequence": None, "usage": {"input_tokens": 10, "output_tokens": 2},
+                    "id": "msg_stub",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": model,
+                    "content": [{"type": "text", "text": "STUB_OK"}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
                 }
                 self._send(200, "application/json", json.dumps(reply).encode())
 
@@ -317,10 +503,24 @@ def pairing_problems(messages: list[dict[str, Any]]) -> list[str]:
         content = message.get("content")
         blocks = content if isinstance(content, list) else []
         if message.get("role") == "user":
-            results = {b.get("tool_use_id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_result"}
-            problems += [f"message {number}: tool_result {one} has no tool_use" for one in sorted(results - open_uses)]
-            problems += [f"message {number}: tool_use {one} has no result" for one in sorted(open_uses - results)]
+            results = {
+                b.get("tool_use_id")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "tool_result"
+            }
+            problems += [
+                f"message {number}: tool_result {one} has no tool_use"
+                for one in sorted(results - open_uses)
+            ]
+            problems += [
+                f"message {number}: tool_use {one} has no result"
+                for one in sorted(open_uses - results)
+            ]
             open_uses = set()
         else:
-            open_uses = {b.get("id") for b in blocks if isinstance(b, dict) and b.get("type") == "tool_use"}
+            open_uses = {
+                b.get("id")
+                for b in blocks
+                if isinstance(b, dict) and b.get("type") == "tool_use"
+            }
     return problems

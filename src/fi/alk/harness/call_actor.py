@@ -211,7 +211,9 @@ def entry_problems(actor: CallActor, *, modality: str) -> list[str]:
         problems.append(f"channel {actor.channel!r} is not one of {sorted(CHANNELS)}")
     elif modality not in channel["modalities"]:
         problems.append(f"a {modality} agent cannot be reached through {actor.channel}")
-    problems.extend(credential_problem(one) for one in fields_holding_a_credential(actor))
+    problems.extend(
+        credential_problem(one) for one in fields_holding_a_credential(actor)
+    )
     named = str(actor.persona.get("name") or "").strip()
     if named and named != actor.name:
         problems.append(

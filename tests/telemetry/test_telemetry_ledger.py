@@ -709,7 +709,9 @@ def test_a_declared_env_value_is_still_removed_from_a_key(ledger_env, monkeypatc
 def test_a_key_holding_a_key_shape_is_still_cleaned(ledger_env):
     from fi.alk.telemetry import _row
 
-    cleaned = _row._redact_value({"run ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5": 1}, ())
+    cleaned = _row._redact_value(
+        {"run ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5": 1}, ()
+    )
     assert not any("ghp_aB3" in key for key in cleaned)
 
 
@@ -724,7 +726,9 @@ def test_sync_run_refuses_a_row_written_before_cleaning_and_leaves_the_cursor(
     monkeypatch.setenv("FI_BASE_URL", stub_collector)
     sent: list[dict] = []
     monkeypatch.setattr(
-        _emit, "keyed_emit", lambda **kwargs: sent.append(kwargs) or {"status": "synced"}
+        _emit,
+        "keyed_emit",
+        lambda **kwargs: sent.append(kwargs) or {"status": "synced"},
     )
     ledger = telemetry.RunLedger()
     # A row an older kit wrote: only the declared env values were removed from it.
@@ -744,7 +748,9 @@ def test_sync_run_refuses_a_row_written_before_cleaning_and_leaves_the_cursor(
     assert len(sent) == 1
 
 
-def test_cli_runs_sync_says_why_a_row_not_cleaned_was_refused(ledger_env, capsys, monkeypatch):
+def test_cli_runs_sync_says_why_a_row_not_cleaned_was_refused(
+    ledger_env, capsys, monkeypatch
+):
     # A row an older kit left a credential in is refused before anything is sent. The CLI
     # says that, not the content-contract text, which is about transcripts and promises the
     # metadata went out.
@@ -754,7 +760,11 @@ def test_cli_runs_sync_says_why_a_row_not_cleaned_was_refused(ledger_env, capsys
     monkeypatch.setattr(
         _sync,
         "sync_run",
-        lambda row, **kwargs: {"status": "refused", "reason": "row_not_cleaned", "sent": False},
+        lambda row, **kwargs: {
+            "status": "refused",
+            "reason": "row_not_cleaned",
+            "sent": False,
+        },
     )
 
     assert main(["runs", "sync", rows[0]["run_id"][:8]]) == 0
@@ -781,7 +791,9 @@ def test_a_row_not_cleaned_is_refused_by_the_cli_and_once_forgotten_is_not_queue
     monkeypatch.setenv("FI_BASE_URL", stub_collector)
     sent: list[dict] = []
     monkeypatch.setattr(
-        _emit, "keyed_emit", lambda **kwargs: sent.append(kwargs) or {"status": "synced"}
+        _emit,
+        "keyed_emit",
+        lambda **kwargs: sent.append(kwargs) or {"status": "synced"},
     )
     ledger = telemetry.RunLedger()
     legacy = dict(telemetry.build_ledger_row(_payload()))

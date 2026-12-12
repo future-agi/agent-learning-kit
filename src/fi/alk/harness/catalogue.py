@@ -406,7 +406,9 @@ def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
             "agent's own choice; take it out of the check"
         )
     if sub_goal.output != "pass_fail":
-        problems.append(f"{sub_goal.name}: output {sub_goal.output!r}; only pass_fail is judged today")
+        problems.append(
+            f"{sub_goal.name}: output {sub_goal.output!r}; only pass_fail is judged today"
+        )
     if sub_goal.check.strip() and credential_in_check_code(sub_goal.check):
         problems.append(
             f"{sub_goal.name}: check holds a credential. A check runs and is stored as written, so "
@@ -725,22 +727,38 @@ def clean_catalogue(document: dict[str, Any]) -> dict[str, Any]:
     cleaned = redact_strings(
         {key: value for key, value in document.items() if key != "sub_goals"}
     )
-    cleaned["sub_goals"] = [_clean_sub_goal(goal) for goal in document.get("sub_goals") or []]
+    cleaned["sub_goals"] = [
+        _clean_sub_goal(goal) for goal in document.get("sub_goals") or []
+    ]
     return {key: cleaned[key] for key in document}
 
 
 def _clean_sub_goal(goal: dict[str, Any]) -> dict[str, Any]:
-    prose = redact_strings({key: value for key, value in goal.items() if key != "check"})
+    prose = redact_strings(
+        {key: value for key, value in goal.items() if key != "check"}
+    )
     return {key: goal[key] if key == "check" else prose[key] for key in goal}
 
 
 def worker_subjects_note(contract: Any) -> str:
     """For a tool that writes sub-goals: guide on separate (`worker:<id>`) vs shared (`task`) workers."""
-    workers = [one for one in getattr(contract, "workers", None) or [] if str(getattr(one, "id", "")).strip()]
+    workers = [
+        one
+        for one in getattr(contract, "workers", None) or []
+        if str(getattr(one, "id", "")).strip()
+    ]
     if not workers:
         return ""
-    separate_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") == "separate"]
-    shared_ids = [str(one.id).strip() for one in workers if getattr(one, "binding", "shared") != "separate"]
+    separate_ids = [
+        str(one.id).strip()
+        for one in workers
+        if getattr(one, "binding", "shared") == "separate"
+    ]
+    shared_ids = [
+        str(one.id).strip()
+        for one in workers
+        if getattr(one, "binding", "shared") != "separate"
+    ]
     parts = [" Every scenario must keep at least one `task` sub-goal."]
     if separate_ids:
         parts.append(

@@ -195,7 +195,9 @@ def test_credential_in_reads_strings_inside_lists_and_dicts() -> None:
     assert secret_shapes.credential_in({"a": ["/x?id=77"], "b": "plain"}) is False
 
 
-def test_a_long_query_value_is_still_refused_unless_it_reads_as_words_or_a_path() -> None:
+def test_a_long_query_value_is_still_refused_unless_it_reads_as_words_or_a_path() -> (
+    None
+):
     for text in (
         "/x?q=AbCd+EfGh/IjKl+MnOp/QrSt==",  # base64
         "/x?q=abcdefghijklmnopqrstuv",  # one long lowercase word
@@ -217,10 +219,10 @@ def test_credential_in_reads_dict_keys() -> None:
 
 def test_a_pagination_or_token_count_argument_may_list_values() -> None:
     for name in ("nextPageToken", "next_page_token", "max_tokens", "total_tokens"):
-        assert (
-            secret_shapes.credential_named_arg_values_refusal(name, ["abc"]) is False
-        )
-    assert secret_shapes.credential_named_arg_values_refusal("page_token", ["a"]) is True
+        assert secret_shapes.credential_named_arg_values_refusal(name, ["abc"]) is False
+    assert (
+        secret_shapes.credential_named_arg_values_refusal("page_token", ["a"]) is True
+    )
 
 
 # Time grows with the size, so a pattern that restarts at each position of one long run
@@ -555,7 +557,12 @@ def test_a_model_name_lifts_only_the_length_rule_not_a_key_shape() -> None:
 # of it takes about 16 times as long as 64 KiB, and the bound allows twice that and 0.5 s.
 @pytest.mark.parametrize(
     "shape",
-    ["name, padding, value", "name and padding only", "names between padding", "padding after ="],
+    [
+        "name, padding, value",
+        "name and padding only",
+        "names between padding",
+        "padding after =",
+    ],
 )
 def test_unbounded_padding_is_cleaned_in_linear_time(shape: str) -> None:
     def build(size: int) -> str:

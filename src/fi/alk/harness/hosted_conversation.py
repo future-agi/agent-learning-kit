@@ -530,7 +530,9 @@ class PlatformSessionStore:
                     self._dropped[entry["uuid"]] = entry.get("parentUuid")
                 continue
             kept.append(entry)
-        return [_clean_entry_or_payload(self._resolve_pointers(entry)) for entry in kept]
+        return [
+            _clean_entry_or_payload(self._resolve_pointers(entry)) for entry in kept
+        ]
 
     def _resolve(self, value: Any) -> Any:
         """The nearest line at or above `value` that was not dropped (None past the first line)."""
@@ -558,7 +560,9 @@ class PlatformSessionStore:
         if isinstance(messages, dict):
             for field in ("uuids", "allUuids"):
                 if isinstance(messages.get(field), list):
-                    messages[field] = [one for one in messages[field] if one not in self._dropped]
+                    messages[field] = [
+                        one for one in messages[field] if one not in self._dropped
+                    ]
             listed = messages.get("uuids") or []
         segment = metadata.get("preservedSegment")
         if isinstance(segment, dict):
@@ -598,7 +602,11 @@ def _strip_thinking(entry: dict[str, Any]) -> bool:
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, list):
         return False
-    blocks = [one for one in content if not (isinstance(one, dict) and one.get("type") in _THINKING)]
+    blocks = [
+        one
+        for one in content
+        if not (isinstance(one, dict) and one.get("type") in _THINKING)
+    ]
     if len(blocks) == len(content):
         return False
     message["content"] = blocks
@@ -689,7 +697,9 @@ def _clean_entry(entry: dict[str, Any]) -> dict[str, Any]:
             cleaned[name] = _redact(value, name, keep_scalars=True)
         elif name == "message" and isinstance(value, dict):
             cleaned[name] = {
-                field: _clean_content(item) if field == "content" else redact_strings(item)
+                field: _clean_content(item)
+                if field == "content"
+                else redact_strings(item)
                 for field, item in value.items()
             }
         else:
@@ -721,7 +731,9 @@ def _workspace_archive(workspace: Path) -> bytes:
     try:
         return _pack(workspace)
     except OSError as exc:
-        logger.warning("the workspace changed while it was packed, packing it again: %s", exc)
+        logger.warning(
+            "the workspace changed while it was packed, packing it again: %s", exc
+        )
         return _pack(workspace)
 
 
@@ -733,7 +745,9 @@ _DATABASE_SIDECARS = ("-journal", "-wal", "-shm")
 ADK_DATABASE = ".futureagi-adk.db"
 _RAW_STAGING = frozenset(
     name + ".tmp" for name in (PENDING_QUESTION, ADK_DATABASE)
-) | frozenset(str(Path(name).with_suffix(".tmp")) for name in (PENDING_QUESTION, ADK_DATABASE))
+) | frozenset(
+    str(Path(name).with_suffix(".tmp")) for name in (PENDING_QUESTION, ADK_DATABASE)
+)
 _SIGNATURES = frozenset({"thought_signature", "thoughtSignature"})
 _STATE_FIELDS = frozenset({"state_delta", "stateDelta"})
 _CALL_FIELDS = {
@@ -796,7 +810,9 @@ def _cleaned_adk_database(path: Path) -> bytes | None:
             }
             if tables - _ADK_TABLES:
                 raise ValueError("a table the cleaner does not know")
-            for rowid, data in memory.execute("SELECT rowid, event_data FROM events").fetchall():
+            for rowid, data in memory.execute(
+                "SELECT rowid, event_data FROM events"
+            ).fetchall():
                 if data is not None:
                     memory.execute(
                         "UPDATE events SET event_data = ? WHERE rowid = ?",
@@ -805,7 +821,9 @@ def _cleaned_adk_database(path: Path) -> bytes | None:
             # Session state is built from the events' state changes, so a secret cleaned in an
             # event would otherwise sit raw here.
             for table in ("sessions", "app_states", "user_states"):
-                for rowid, data in memory.execute(f"SELECT rowid, state FROM {table}").fetchall():
+                for rowid, data in memory.execute(
+                    f"SELECT rowid, state FROM {table}"
+                ).fetchall():
                     if data is not None:
                         memory.execute(
                             f"UPDATE {table} SET state = ? WHERE rowid = ?",
@@ -843,7 +861,9 @@ def _cleaned_pending_question_file(path: Path) -> bytes:
         body = None
     if not isinstance(body, dict):
         return redact_strings(raw.decode("utf-8", "replace")).encode("utf-8")
-    return json.dumps(cleaned_pending_question(body), sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return json.dumps(
+        cleaned_pending_question(body), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
 
 
 def _add_bytes(archive: tarfile.TarFile, name: str, body: bytes, source: Path) -> None:
@@ -880,10 +900,15 @@ def _pack(workspace: Path) -> bytes:
                 if (
                     not relative.parts
                     or relative.parts[0] in {"outbound-spool", "telemetry"}
-                    or any(part in {"__pycache__", *PRIVATE_SOURCE_FILES} for part in relative.parts)
+                    or any(
+                        part in {"__pycache__", *PRIVATE_SOURCE_FILES}
+                        for part in relative.parts
+                    )
                 ):
                     continue
-                if relative.parts[0] in _CLI_STATE or path.name.endswith(_DATABASE_SIDECARS):
+                if relative.parts[0] in _CLI_STATE or path.name.endswith(
+                    _DATABASE_SIDECARS
+                ):
                     continue
                 # A cleaned file's writer stages it in a sibling .tmp, raw, before renaming it.
                 if relative.as_posix() in _RAW_STAGING:
@@ -893,8 +918,17 @@ def _pack(workspace: Path) -> bytes:
                 # The model's CLI writes and removes its own files under the workspace while we pack.
                 try:
                     if relative.as_posix() == PENDING_QUESTION and path.is_file():
-                        _add_bytes(archive, PENDING_QUESTION, _cleaned_pending_question_file(path), path)
-                    elif relative.as_posix() in _REPLAYED_FILES and path.is_file() and _holds_a_credential(path):
+                        _add_bytes(
+                            archive,
+                            PENDING_QUESTION,
+                            _cleaned_pending_question_file(path),
+                            path,
+                        )
+                    elif (
+                        relative.as_posix() in _REPLAYED_FILES
+                        and path.is_file()
+                        and _holds_a_credential(path)
+                    ):
                         logger.warning(
                             "%s was left out of the workspace checkpoint, because it holds a "
                             "credential; rewrite it with a placeholder",

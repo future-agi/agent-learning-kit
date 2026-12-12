@@ -237,7 +237,11 @@ def _full_contract() -> AgentContract:
         ],
         "dependencies": [{"name": URL, "engine": URL}],
         "runtime_dependencies": [{"name": URL}],
-        "data_store": {"kind": "database", "host": "db.internal", "configured_by": CLEAN_URL},
+        "data_store": {
+            "kind": "database",
+            "host": "db.internal",
+            "configured_by": CLEAN_URL,
+        },
         "workers": [{"id": URL, "name": URL, "tools": ["post"]}],
         "system_prompt_from": [{"path": "prompt.py", "start_line": 1, "end_line": 1}],
         "amendment_records": [
@@ -3266,7 +3270,9 @@ def test_a_data_store_promotion_holding_a_credential_is_refused_and_saves_nothin
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     contract = AgentContract(agent="desk", real_use_cases=["book"])
-    (authoring / "contract.json").write_text(contract.model_dump_json(), encoding="utf-8")
+    (authoring / "contract.json").write_text(
+        contract.model_dump_json(), encoding="utf-8"
+    )
     before = (authoring / "contract.json").read_text(encoding="utf-8")
     candidate = tmp_path / "candidate"
     candidate.mkdir()
