@@ -3743,6 +3743,10 @@ class _Walk:
         if self.clock() > self.result_deadline:
             raise _ResultOutOfTime()
 
+    def _serves(self, path: str) -> bool:
+        facts = self.facts.get(path)
+        return facts is not None and facts.ast.has_server_or_chat_ui
+
     def _reached(self, start: str, candidates: dict[str, Sign]) -> list[str]:
         """The candidates ``start`` imports, through files that aren't candidates."""
         reached: list[str] = []
@@ -3948,6 +3952,7 @@ class _Walk:
                 key=lambda path: (
                     path not in coordinators,
                     -_STRENGTH[work_signs[path]],
+                    not self._serves(path),
                     len(path),
                     path,
                 ),

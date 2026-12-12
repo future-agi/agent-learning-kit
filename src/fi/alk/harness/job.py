@@ -263,7 +263,20 @@ class RepositorySource(BaseModel):
     image: str | None = None
     endpoint: str | None = None
     subfolder: str | None = None
+    entry: str | None = None
     website: WebsiteSource | None = None
+
+    @field_validator("entry", mode="before")
+    @classmethod
+    def _usable_entry_or_none(cls, value):
+        from .source_folder import _FOLDER_FORM, _FOLDER_MAX
+
+        if not isinstance(value, str):
+            return None
+        entry = value.strip()
+        if len(entry) > _FOLDER_MAX or not _FOLDER_FORM.fullmatch(entry):
+            return None
+        return entry
 
     @model_validator(mode="before")
     @classmethod
@@ -306,6 +319,16 @@ class RepositorySource(BaseModel):
         if self.kind is SourceKind.GITHUB and self.commit_sha:
             if not is_commit_sha(self.commit_sha):
                 raise ValueError("github_commit_sha_invalid")
+        return self
+
+    @model_validator(mode="after")
+    def _entry_inside_the_source(self) -> RepositorySource:
+        if self.entry and (
+            self.kind
+            not in (SourceKind.GITHUB, SourceKind.ARCHIVE, SourceKind.LOCAL_REPOSITORY)
+            or (self.subfolder and not self.entry.startswith(self.subfolder + "/"))
+        ):
+            object.__setattr__(self, "entry", None)
         return self
 
 
@@ -841,6 +864,14 @@ class HarnessJob(BaseModel):
                 "using the available execution capabilities; this standalone Dockerfile limitation "
                 "does not prohibit source-owned Compose deployment when enabled. Do not invent a replacement agent "
                 "when its required runtime is unsupported."
+            )
+        if self.source.entry:
+            instructions.append(
+                f"The person picked {self.source.entry} (a path from the source's root) as the "
+                "file that starts this agent. Read it first. The runtime you record must start "
+                "this file, with the launcher its project uses (node, tsx, bun, python, uv or the "
+                "like), even where a Dockerfile, a package.json script or another file name "
+                "suggests a different one."
             )
         names = self.available_target_environment_names()
         target_model = self.agent.config.get("target_model")

@@ -49,17 +49,24 @@ you would run, or the file that builds the agent object something else serves.
   smolagents, Strands, LiveKit, Pipecat / Pipecat Flows, and the like), calls a provider's client
   (`OpenAI(`, `Anthropic(`, `genai.Client(`, `litellm.completion(`) in a tool-calling loop, or
   serves a multi-turn conversational/voice agent (e.g. FastAPI/WebSocket/Gradio/Chainlit/LiveKit
-  with a system prompt and conversation history). Often `agent.py`, `main.py`, `app.py`,
-  `graph.py`, `crew.py`, `team.py`, or `server.py`, near a `pyproject.toml` or `requirements.txt`.
+  with a system prompt and conversation history). Often `server.py`, `app.py`, `agent.py`,
+  `graph.py`, `crew.py`, `team.py`, or `main.py`, near a `pyproject.toml` or `requirements.txt`.
 - **TypeScript and JavaScript:** a file that imports `@langchain/langgraph`, `@langchain/*`,
   `@openai/agents`, `@anthropic-ai/claude-agent-sdk`, `@anthropic-ai/claude-code`, `ai` (the
   Vercel AI SDK with `ToolLoopAgent` or `tools`/`maxSteps`/`stopWhen` or chat handler),
   `@mastra/core`, `@livekit/agents`, `@google/adk`, `@voltagent/core`, `llamaindex`,
   `@llamaindex/*`, `beeai-framework`, `@strands-agents/sdk`, `openai`, or `@anthropic-ai/sdk`
-  and runs an agent loop or conversational handler, often `index.ts`, `agent.ts`, `server.ts`, or
-  `src/main.ts`, near a `package.json`.
+  and runs an agent loop or conversational handler, often `server.ts`, `index.ts`, or `agent.ts`,
+  near a `package.json`.
 - **Notebooks:** an `.ipynb` whose cells build and run an agent counts only if nothing else in
   its folder does; prefer a `.py` or `.ts` file beside it.
+
+The agent's own start command decides its entry when there is one: the last `CMD` or
+`ENTRYPOINT` of the `Dockerfile` in its folder, else the `start` script of its `package.json`.
+Read them first and name the file they start. Without one, a file that serves requests (listens
+on `PORT`, runs an HTTP, WebSocket or chat server) is the entry over a script that runs once and
+exits: a batch runner that reads a folder and writes results, or a CLI that calls
+`process.exit`/`sys.exit` when it is done, is not the entry while a serving file sits beside it.
 
 The folder is the agent's own folder: the one holding its project file (`pyproject.toml`,
 `requirements.txt`, or `package.json`), or else the entry's own folder when multiple independent
@@ -96,9 +103,9 @@ Several entry files that run the same agent are one agent: name the one you woul
 
 ## How to work
 
-Start broad and narrow down. `glob` for project files and likely entry names, `grep` for the
-imports and client calls above, then `read` the few files that decide it. Don't read files whose
-answer you already have.
+Start broad and narrow down. `glob` for project files, `Dockerfile`s and likely entry names,
+`grep` for the imports and client calls above, then `read` the few files that decide it. Don't
+read files whose answer you already have.
 
 ## Answering
 
