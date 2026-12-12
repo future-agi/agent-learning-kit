@@ -880,6 +880,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         if warn_only_invariants
         else partial(validate_once, reuse_invariants_only=True)
     )
+    from .input_requests import AwaitingInput
+
     try:
         outcome = asyncio.run(
             validate_and_repair(
@@ -901,6 +903,8 @@ def _certify_only(args: argparse.Namespace) -> int:
                 ),
             )
         )
+    except AwaitingInput:
+        raise
     except RuntimeValidationError as exc:
         if exc.failure is not None:
             write_failure_file(exc.failure, output)
@@ -1160,12 +1164,17 @@ def build_deadline(args: argparse.Namespace, started: float) -> float:
 
 def _await_harness(output: Path) -> int:
     """Wait while the conversation's harness builds the environment in this sandbox."""
+    from . import input_requests
     from .input_needed import EXIT_NEEDS_INPUT, INPUT_NEEDED_FILE, read_input_needed
 
     finished = output / ".futureagi-build-finished.json"
     deadline = time.monotonic() + int(
         os.environ.get("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS") or 3300
     )
+    max_extension = float(
+        input_requests.MAX_QUESTIONS_PER_BUILD * input_requests.MAX_WARM_SECONDS
+    )
+    extended = 0.0
     while time.monotonic() < deadline:
         # The failure wins: a build that was refused and also finished is still refused.
         if (output / FAILURE_FILE).is_file():
@@ -1178,7 +1187,14 @@ def _await_harness(output: Path) -> int:
             return EXIT_NEEDS_INPUT
         if finished.is_file():
             return 0
+        waiting = input_requests.REQUEST_PATH.exists()
+        started = time.monotonic()
         time.sleep(5)
+        if (waiting or input_requests.REQUEST_PATH.exists()) and extended < max_extension:
+            step = max(5.0, time.monotonic() - started)
+            delta = min(step, max_extension - extended)
+            deadline += delta
+            extended += delta
     print("the harness did not finish the build in time", file=sys.stderr)
     return 1
 
@@ -1430,7 +1446,15 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
     if args.certify_only:
         if args.bundle_output is None:
             parser.error("--certify-only requires --bundle-output")
-        return _certify_only(args)
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT
+
+        input_requests.clear_request()
+        try:
+            return _certify_only(args)
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
     if args.read_agent_only:
         import logging
         from dataclasses import replace
@@ -1637,6 +1661,12 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 daemon=True,
             )
             reviewer.start()
+        from . import input_requests
+        from .input_requests import AwaitingInput, EXIT_AWAITING_INPUT, InputPolicy
+
+        if not args.await_harness:
+            input_requests.clear_request()
+
         skipped_authoring = False
         try:
             try:
@@ -1657,13 +1687,13 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                             flush=True,
                         )
                         namespace.resume_stage = fallback_stage
-                        status = asyncio.run(_auto(namespace))
+                        with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                            status = asyncio.run(_auto(namespace))
+                elif args.await_harness:
+                    status = _await_harness(output_dir)
                 else:
-                    status = (
-                        _await_harness(output_dir)
-                        if args.await_harness
-                        else asyncio.run(_auto(namespace))
-                    )
+                    with input_requests.use_input_policy(InputPolicy.from_job(job)):
+                        status = asyncio.run(_auto(namespace))
                 if status == 0 and reviewed is not None:
                     reviewed.check_complete(load_written(args.output), args.output)
             except ReleaseError as exc:
@@ -1682,6 +1712,7 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 if reviewed is None:
                     _persist_authored_scenario_count(args.job, job, args.output.resolve())
                 runtime_job = HarnessJob.model_validate_json(args.job.read_text())
+                input_requests.merge_job_input_state(job, runtime_job)
                 if profile is not None:
                     (args.output / "provider-import-profile.json").write_text(
                         json.dumps(profile) + "\n", encoding="utf-8"
@@ -1751,6 +1782,9 @@ def main(argv: list[str] | None = None, *, validate_runtime: bool = False) -> in
                 _write_rl_serve_data(
                     args.output.resolve(), getattr(outcome, "drivable", outcome)
                 )
+        except AwaitingInput as exc:
+            print(f"awaiting input {exc.request.question_id}", flush=True)
+            return EXIT_AWAITING_INPUT
         finally:
             if previous_profile_path is None:
                 os.environ.pop(PROVIDER_IMPORT_PROFILE_PATH_ENV, None)

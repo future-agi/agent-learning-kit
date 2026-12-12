@@ -976,6 +976,11 @@ class RuntimeInterface(BaseModel):
         "header set to a trusted origin cited from source. Session cookies are preserved in an "
         "isolated cookie jar.",
     )
+    content_type: Literal["application/json", "application/x-www-form-urlencoded"] | None = Field(
+        default=None,
+        description="Optional HTTP request body content type for chat turns. Omitted defaults to "
+        "application/json; application/x-www-form-urlencoded encodes flat request fields as form data.",
+    )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
     local_auth: LocalHttpAuth | None = Field(
@@ -1182,7 +1187,7 @@ class RuntimeInterface(BaseModel):
                     )
             unknown = _runtime_template_names(self.path) - available
             unknown |= _runtime_template_names(self.headers_template) - (
-                available | set(self.setup_secrets)
+                available | set(self.setup_secrets) | {"base_url"}
             )
             if unknown:
                 raise ValueError(
@@ -1244,6 +1249,8 @@ class RuntimeInterface(BaseModel):
                 data.pop(field_name, None)
         if data.get("command_input") is None:
             data.pop("command_input", None)
+        if data.get("content_type") is None:
+            data.pop("content_type", None)
         return data
 
 
