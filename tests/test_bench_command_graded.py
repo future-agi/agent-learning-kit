@@ -232,7 +232,9 @@ def test_command_starter_isolates_each_candidate_case() -> None:
         sandbox="docker",
         emit_telemetry=False,
     )
-    assert [r["verdict"] for r in res["per_task"]] == ["pass", "pass"]
+    assert [r["verdict"] for r in res["per_task"]] == ["pass", "pass"], [
+        r["result"]["explanation"] for r in res["per_task"]
+    ]
     cheat = bench.run_bench(
         COMMAND_SUITE,
         control_mode="artifact_in",
@@ -244,10 +246,10 @@ def test_command_starter_isolates_each_candidate_case() -> None:
     assert cheat["per_task"][0]["verdict"] == "fail"
 
 
-def _fake_docker(calls: list, *, cand_uid: str = "1000"):
+def _fake_docker(calls: list, *, cand_uid: str = "10001"):
     def _run(*args, timeout=30.0, input=None):
         calls.append(args)
-        if args[:3] == ("exec", "-u", "cand") and args[-2:] == ("id", "-u"):
+        if args[:3] == ("exec", "-u", _grader._CAND_USER) and args[-2:] == ("id", "-u"):
             return subprocess.CompletedProcess(args, 0, cand_uid + "\n", "")
         return subprocess.CompletedProcess(args, 0, "", "")
 
@@ -263,7 +265,9 @@ def test_docker_lane_runs_each_case_as_cand_before_grader_files(monkeypatch) -> 
     task = _coding.load_coding_suite(COMMAND_SUITE)["tasks"][0]
     run_command_graded(task, task["reference_files"], sandbox="docker")
     case_runs = [
-        i for i, c in enumerate(calls) if c[:4] == ("exec", "-i", "-u", "cand")
+        i
+        for i, c in enumerate(calls)
+        if c[:4] == ("exec", "-i", "-u", _grader._CAND_USER)
     ]
     assert len(case_runs) == len(task["cases"])
     for i in case_runs:
@@ -286,5 +290,5 @@ def test_docker_lane_voids_when_the_candidate_cannot_run_as_cand(monkeypatch) ->
     task = _coding.load_coding_suite(COMMAND_SUITE)["tasks"][0]
     out = run_command_graded(task, task["reference_files"], sandbox="docker")
     assert out["raw"].get("infra_error") is True
-    assert not any(c[:4] == ("exec", "-i", "-u", "cand") for c in calls)
+    assert not any(c[:4] == ("exec", "-i", "-u", _grader._CAND_USER) for c in calls)
     assert not any(c[0] == "cp" and str(c[-1]).endswith(":/grader") for c in calls)

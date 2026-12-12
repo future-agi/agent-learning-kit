@@ -50,6 +50,10 @@ _REWARD_FILE = "reward.json"
 _CASE_OUTPUTS_FILE = "outputs.json"
 # The environment a candidate case runs with: nothing inherited, no GRADER_DIR.
 _CAND_PATH = "/usr/local/bin:/usr/bin:/bin"
+# The unprivileged candidate user in the Docker lane, as a numeric uid:gid. The
+# container runs with --cap-drop ALL, where `useradd` cannot write /etc/shadow,
+# so no named user is created; docker exec accepts an unnamed numeric uid.
+_CAND_USER = "10001:10001"
 
 
 class UnsafeFilePathError(ValueError):
@@ -399,29 +403,23 @@ def _run_docker_graded(
                 f"docker run failed: {_tail(started.stderr, 300)}", raw
             )
         try:
-            # candidate user + dirs; /work candidate-writable, /grader root-only.
+            # dirs: /work candidate-writable, /grader root-only. chmod, not chown:
+            # without CAP_CHOWN root can change modes of its own files but not owners.
             setup = [
-                _docker(
-                    "exec",
-                    name,
-                    "sh",
-                    "-c",
-                    "id cand 2>/dev/null || useradd -M -s /usr/sbin/nologin cand; "
-                    "mkdir -p /work /grader",
-                ),
+                _docker("exec", name, "mkdir", "-p", "/work", "/grader"),
                 _docker("cp", f"{work_host}/.", f"{name}:/work"),
                 _docker(
                     "exec",
                     name,
                     "sh",
                     "-c",
-                    "chown -R cand:cand /work && chmod 700 /grader",
+                    "chmod -R a+rwX /work && chmod 700 /grader",
                 ),
             ]
             if cases:
                 # Tasks whose candidate runs per case must not fall back to root.
                 failed = next((p for p in setup if p.returncode != 0), None)
-                probe = _docker("exec", "-u", "cand", name, "id", "-u")
+                probe = _docker("exec", "-u", _CAND_USER, name, "id", "-u")
                 if (
                     failed is not None
                     or probe.returncode != 0
@@ -439,7 +437,7 @@ def _run_docker_graded(
                     b = _docker(
                         "exec",
                         "-u",
-                        "cand",
+                        _CAND_USER,
                         "-w",
                         "/work",
                         name,
@@ -467,7 +465,7 @@ def _run_docker_graded(
                             "exec",
                             "-i",
                             "-u",
-                            "cand",
+                            _CAND_USER,
                             "-w",
                             "/work",
                             name,
@@ -488,7 +486,17 @@ def _run_docker_graded(
                 raw["cases_run"] = len(outputs)
 
             # kill any lingering candidate processes before grading.
-            _docker("exec", name, "sh", "-c", "pkill -u cand 2>/dev/null || true")
+            # kill -1 as the candidate uid signals every process it owns (the
+            # slim image has no pkill).
+            _docker(
+                "exec",
+                "-u",
+                _CAND_USER,
+                name,
+                "sh",
+                "-c",
+                "kill -9 -1 2>/dev/null; true",
+            )
 
             # PHASE 2 — inject grader (root-owned, unreadable to cand), run as root.
             grader_files = _files(task.get("grader_files"))
