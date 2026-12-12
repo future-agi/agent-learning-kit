@@ -2110,6 +2110,150 @@ def _classify_build_step_failure(
     return None
 
 
+def _run_ladder_tier(
+    tier: Any,
+    *,
+    process_name: str,
+    build_dir: Path,
+    build_root: Path,
+    env: dict[str, str],
+    run: Callable[..., subprocess.CompletedProcess],
+    build_step_timeout_seconds: float,
+    build_step_network_retries: int,
+    sleep: Callable[[float], None],
+    spawn_uid: int | None,
+    spawn_gid: int | None,
+    secret_values: dict[str, str] | None,
+    retain_process_log: Callable[[Path], None] | None,
+    remaining_budget: Callable[[], float] | None = None,
+) -> bool | None:
+    """Execute one validated install ladder tier.
+
+    Returns ``True`` when every command in ``tier`` succeeds, ``False`` on a non-zero
+    exit / missing binary so the next tier can be tried, or ``None`` on a timeout or
+    exhausted budget so no further tiers run.
+    """
+
+    def _effective_timeout() -> float | None:
+        if remaining_budget is None:
+            return build_step_timeout_seconds
+        rem = remaining_budget()
+        if rem <= 0:
+            return None
+        return min(build_step_timeout_seconds, rem)
+
+    for rel_dir in tier.reset:
+        target = build_dir / rel_dir
+        _ensure_within(target, build_dir, process_name=process_name, stage="build")
+        step_timeout = _effective_timeout()
+        if step_timeout is None:
+            return None
+        reset_cmd = ["rm", "-rf", "--one-file-system", rel_dir]
+        try:
+            reset_result = run(
+                reset_cmd,
+                cwd=build_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=step_timeout,
+                user=spawn_uid,
+                group=spawn_gid,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _build_step_evidence(
+                exc.stdout,
+                exc.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return None
+        except FileNotFoundError:
+            return False
+        if reset_result.returncode != 0:
+            _build_step_evidence(
+                reset_result.stdout,
+                reset_result.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return False
+
+    for tier_cmd_tuple in tier.commands:
+        tier_cmd = list(tier_cmd_tuple)
+        tier_result: subprocess.CompletedProcess | None = None
+        for network_attempt in range(max(0, build_step_network_retries) + 1):
+            step_timeout = _effective_timeout()
+            if step_timeout is None:
+                return None
+            try:
+                tier_result = run(
+                    tier_cmd,
+                    cwd=build_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=step_timeout,
+                    user=spawn_uid,
+                    group=spawn_gid,
+                )
+            except subprocess.TimeoutExpired as exc:
+                _build_step_evidence(
+                    exc.stdout,
+                    exc.stderr,
+                    step=tier_cmd,
+                    process=process_name,
+                    attempt=network_attempt,
+                    directory=build_root.parent,
+                    secret_values=secret_values,
+                    retain_log=retain_process_log,
+                )
+                return None
+            except FileNotFoundError:
+                return False
+            if tier_result.returncode == 0:
+                break
+            _build_step_evidence(
+                tier_result.stdout,
+                tier_result.stderr,
+                step=tier_cmd,
+                process=process_name,
+                attempt=network_attempt,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            if network_attempt < max(
+                0, build_step_network_retries
+            ) and _is_transient_build_network_failure(tier_result):
+                delay = min(8.0, 2.0**network_attempt)
+                if remaining_budget is not None and remaining_budget() <= delay:
+                    return None
+                logger.warning(
+                    "transient package-network failure building %s (ladder %s); retrying %r in %.1fs (%d/%d)",
+                    process_name,
+                    tier.id,
+                    tier_cmd,
+                    delay,
+                    network_attempt + 1,
+                    build_step_network_retries,
+                )
+                sleep(delay)
+                continue
+            break
+        if tier_result is None or tier_result.returncode != 0:
+            return False
+    return True
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2125,6 +2269,7 @@ def build_process_tree(
     sleep: Callable[[float], None] = time.sleep,
     secret_values: dict[str, str] | None = None,
     retain_process_log: Callable[[Path], None] | None = None,
+    ladder: Any = None,
 ) -> Path:
     """§2b: copy `source_root/<working_directory>` to `build_root/<name>/`, chowned to the
     process's `user` (F1), then argv-exec each `build_commands` step there under that same user —
@@ -2340,8 +2485,82 @@ def build_process_tree(
                 process=process.name,
                 domain=FailureDomain.ENVIRONMENT,
             )
+        if result.returncode == 0:
+            if ladder is not None and hasattr(ladder, "silent_empty_venv_evidence"):
+                silent_evidence = ladder.silent_empty_venv_evidence(step, build_dir)
+                if silent_evidence is not None:
+                    tier_succeeded = False
+                    remaining_budget = (
+                        (lambda: ladder.remaining_seconds(process.name))
+                        if hasattr(ladder, "remaining_seconds")
+                        else None
+                    )
+                    for tier in ladder.next(process, step, silent_evidence, build_dir):
+                        outcome = _run_ladder_tier(
+                            tier,
+                            process_name=process.name,
+                            build_dir=build_dir,
+                            build_root=build_root,
+                            env=env,
+                            run=run,
+                            build_step_timeout_seconds=build_step_timeout_seconds,
+                            build_step_network_retries=build_step_network_retries,
+                            sleep=sleep,
+                            spawn_uid=spawn_uid,
+                            spawn_gid=spawn_gid,
+                            secret_values=secret_values,
+                            retain_process_log=retain_process_log,
+                            remaining_budget=remaining_budget,
+                        )
+                        if outcome is True:
+                            ladder.record(process.name, tier, step)
+                            tier_succeeded = True
+                            break
+                        if outcome is None:
+                            break
+                    if not tier_succeeded:
+                        raise ProcessRuntimeError(
+                            "build",
+                            "build_failed",
+                            f"install ladder exhausted after empty uv sync on non-PEP-621 pyproject.toml: {step!r}",
+                            process=process.name,
+                            domain=FailureDomain.AGENT,
+                        )
+            continue
         if result.returncode != 0:
             raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if ladder is not None and not _is_transient_build_network_failure(result):
+                tier_succeeded = False
+                remaining_budget = (
+                    (lambda: ladder.remaining_seconds(process.name))
+                    if hasattr(ladder, "remaining_seconds")
+                    else None
+                )
+                for tier in ladder.next(process, step, raw_build_log, build_dir):
+                    outcome = _run_ladder_tier(
+                        tier,
+                        process_name=process.name,
+                        build_dir=build_dir,
+                        build_root=build_root,
+                        env=env,
+                        run=run,
+                        build_step_timeout_seconds=build_step_timeout_seconds,
+                        build_step_network_retries=build_step_network_retries,
+                        sleep=sleep,
+                        spawn_uid=spawn_uid,
+                        spawn_gid=spawn_gid,
+                        secret_values=secret_values,
+                        retain_process_log=retain_process_log,
+                        remaining_budget=remaining_budget,
+                    )
+                    if outcome is True:
+                        ladder.record(process.name, tier, step)
+                        tier_succeeded = True
+                        break
+                    if outcome is None:
+                        break
+                if tier_succeeded:
+                    continue
             build_reason = _classify_build_step_failure(
                 build_dir, process.working_directory, raw_build_log
             )
@@ -6521,6 +6740,9 @@ class SpawnContext:
     rabbitmq_import: RabbitmqDefinitionsImporter = default_rabbitmq_definitions_importer
     bundle_dir: Path | None = None
     generic_artifact_root: Path | None = None
+    kit_root: Path | None = None
+    ladder: Any = None
+    job_metadata: Mapping[str, Any] = field(default_factory=dict, repr=False)
     retain_process_log: Callable[[Path], None] | None = None
     local_auth_values: dict[int, dict[str, str]] = field(
         default_factory=dict, repr=False
@@ -6754,6 +6976,13 @@ def build_process_trees(
     """Builds every `source` process's tree once — the caller invokes this exactly once per job,
     before the first `spawn_world` call for any world (§2b: `build_commands` run "once per
     job")."""
+    from . import install_ladder
+
+    ladder = (
+        context.ladder
+        if context.ladder is not None
+        else install_ladder.for_context(context)
+    )
     return {
         process.name: build_process_tree(
             process,
@@ -6769,6 +6998,7 @@ def build_process_trees(
             build_step_timeout_seconds=context.build_step_timeout_seconds,
             secret_values=context.secret_values,
             retain_process_log=context.retain_process_log,
+            ladder=ladder,
         )
         for process in manifest.processes
         if isinstance(process, SourceProcess)
@@ -10104,6 +10334,18 @@ def _dispatch_identity(job_id: str, attempt_id: str | None) -> str:
     return f"{job_id}-{attempt[:12]}" if attempt else job_id
 
 
+def _read_job_metadata(work_directory: Path) -> dict[str, Any]:
+    """Read raw ``metadata`` dict from ``work_directory/job.json``, or ``{}`` when absent."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    metadata = raw.get("metadata")
+    return dict(metadata) if isinstance(metadata, dict) else {}
+
+
 def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     """Return the platform's per-run environment for customer processes, or ``{}``.
 
@@ -10650,6 +10892,7 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        kit_root: Path | None = None,
         check_host_engine_binaries: bool = False,
         runtime_validation: bool = False,
         build_inputs_path: Path | None = None,
@@ -10692,6 +10935,7 @@ class ProcessRuntimeProvider:
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
+        self._kit_root = kit_root
         self._runtime_validation = runtime_validation
         self._build_inputs_path = build_inputs_path
         self._build_input_env: dict[str, str] = {}
@@ -11374,6 +11618,8 @@ class ProcessRuntimeProvider:
                 rabbitmq_import=self._rabbitmq_import,
                 bundle_dir=bundle_dir,
                 generic_artifact_root=self._generic_artifact_root,
+                kit_root=self._kit_root,
+                job_metadata=_read_job_metadata(work_directory),
                 retain_process_log=self._retain_process_log,
                 runtime_validation=self._runtime_validation,
                 build_inputs=dict(self._build_input_env),

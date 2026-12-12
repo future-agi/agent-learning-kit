@@ -981,6 +981,18 @@ class InputPolicy:
         self._pending_requests[qid] = request
         return request
 
+    def release_unasked(self, request: InputRequest) -> None:
+        """Undo reservation for a question intercepted by a kit adapter before asking the user."""
+        if request.question_id in self.answered:
+            return
+        self.asked.discard(request.question_id)
+        self._pending_requests.pop(request.question_id, None)
+        if not any(
+            isinstance(entry, Mapping) and entry.get("subject") == request.subject
+            for entry in self.answered.values()
+        ):
+            self._asked_subjects.discard(request.subject)
+
     def apply(
         self,
         answer: InputAnswer,

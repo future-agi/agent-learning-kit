@@ -24,9 +24,13 @@ ALLOWED: dict[tuple[str, str], frozenset[str]] = {
     ("bundle_author_v2.py", "_generic_postgres_seed_artifacts"): frozenset(
         {"live.captured"}
     ),
-    # ALK-5 adds: ("process_runtime.py", "build_process_trees"): {"install_ladder.for_context"},
-    #             ("bundle_author_v2.py", "author_bundle_v2"): {"install_ladder.promote"}
-    # ALK-6 adds: ("bundle_author_v2.py", "author_bundle_v2"): {"observe.promote"}
+    ("process_runtime.py", "build_process_trees"): frozenset(
+        {"install_ladder.for_context"}
+    ),
+    ("bundle_author_v2.py", "_author_bundle_v2_impl"): frozenset(
+        {"install_ladder.promote"}
+    ),
+    # ALK-6 adds: ("bundle_author_v2.py", "_author_bundle_v2_impl"): {"observe.promote"}
 }
 GUARDED_MODULES = ("kit_adapt", "source_schema.live", "install_ladder", "observe")
 RUN_TIME_FILES = (

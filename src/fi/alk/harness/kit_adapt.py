@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from . import features
+from .install_ladder import InstallLadderAdapter
 from .privilege import IsolationMode, isolation_mode
 from .source_schema.live import LiveSchemaAdapter
 
@@ -56,7 +57,7 @@ class Adapter(Protocol):
     async def __call__(self, ctx: AdaptContext) -> Adapted | None: ...
 
 
-ADAPTERS: tuple[Adapter, ...] = (LiveSchemaAdapter(),)
+ADAPTERS: tuple[Adapter, ...] = (LiveSchemaAdapter(), InstallLadderAdapter())
 
 
 def signature(adapter: Adapter, ctx: AdaptContext) -> str:
