@@ -627,8 +627,25 @@ def _install_declared_python_tools() -> None:
         except Exception:  # noqa: BLE001 - an odd module name is no match, never an error
             return False
 
+    # The tools whose function this process has found under the module the binding declares: only these are noted
+    # as traced. A tool whose module the agent loads under another name is never matched, so it is never noted.
+    found: set[str] = set()
+
+    def note_found(names: Any) -> None:
+        new = set(names) - found
+        if new:
+            found.update(new)
+            _note_armed(sorted(new))
+
     def resolve_key(frame: Any) -> str | None:
-        """The bound tool's name this frame is a call of, or None."""
+        """The bound tool's name this frame is a call of, or None; a tool is noted as traced at its first call when
+        its module's load did not show it (run as a script, or defined inside a function)."""
+        key = match_key(frame)
+        if key is not None and key not in found:
+            note_found([key])
+        return key
+
+    def match_key(frame: Any) -> str | None:
         code = frame.f_code
         key = next(
             (
@@ -1114,6 +1131,71 @@ def _install_declared_python_tools() -> None:
     else:
         install_profile()
         _TOOL_TRACE_MECHANISM = "profile"
+
+    def loaded(module: Any) -> None:
+        """Note the tools whose function is in ``module``, loaded under the name their binding declares."""
+
+        def has(path: str) -> bool:
+            target = module
+            for part in path.split("."):
+                target = getattr(target, part, None)
+                if target is None:
+                    return False
+            return True
+
+        note_found(
+            [name for (declared_in, leaf), name in declared.items() if declared_in == module.__name__ and has(leaf)]
+            + [
+                name
+                for (declared_in, _leaf, full_name), name in qualified.items()
+                if declared_in == module.__name__ and has(full_name)
+            ]
+        )
+
+    hooks: dict[str, tuple[Any, Any | None]] = {}
+    for module_name in {key[0] for key in (*declared, *qualified)}:
+        if module_name in sys.modules:
+            loaded(sys.modules[module_name])
+        else:
+            hooks[module_name] = (loaded, None)
+    if hooks:
+        sys.meta_path.insert(0, _LazyImportFinder(hooks))
+
+
+# Beside the tool trace (`call_runner._ARMED`; this module is copied into the agent's interpreter, so it cannot import
+# the name): the tools this process's tracer has found in place, so a trial with no line for them made no call of them.
+_ARMED = ".armed"
+# Set by the first process of a start to its own id, and inherited by the processes it starts.
+_ARMED_START = "ALK_TOOL_TRACE_NOTE_START"
+
+
+def _note_armed(tools: Any) -> None:
+    """Add the declared tools this process traces to the note beside the tool trace, or with None remove the note; a
+    failure is ignored, and leaves the tools read as not traced. The note speaks for the processes that write to this
+    trace: a child the agent starts without ``HARNESS_TOOL_TRACE`` runs untraced while its parent's note stands, and a
+    process the harness starts separately on the same trace (it did not inherit ``_ARMED_START``) removes what an
+    earlier one noted, so those tools read as not traced. Each record names the start that wrote it. A note of an
+    earlier start is still read only where neither the harness nor this hook could remove it: a start whose
+    interpreter never loads this hook, in a folder the harness cannot write."""
+    destination = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    if not destination:
+        return
+    try:
+        if tools is None:
+            Path(destination + _ARMED).unlink(missing_ok=True)
+            return
+        record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
+        with open(destination + _ARMED, "a", encoding="utf-8") as note:
+            note.write(json.dumps(record) + "\n")
+    except Exception:  # noqa: BLE001 - observation must never reach the agent's start
+        pass
+
+
+# A note left by an earlier start never speaks for this one, whichever tracer this start uses; a process this start
+# starts inherits the id and adds to its note.
+if not os.environ.get(_ARMED_START):
+    _note_armed(None)
+    os.environ[_ARMED_START] = str(os.getpid())
 
 
 try:

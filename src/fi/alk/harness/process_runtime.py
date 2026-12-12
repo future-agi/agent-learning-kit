@@ -4179,12 +4179,13 @@ def spawn_source_process(
             part for part in (str(world_dir), existing_pythonpath) if part
         )
     if env.get("HARNESS_TOOL_TRACE"):
-        # The mark hook notes beside the trace which framework span sources this start turned on;
-        # a note left by an earlier start never speaks for this one.
-        try:
-            Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
-        except OSError:
-            pass
+        # The mark hook notes beside the trace which framework span sources this start turned on, and the tool
+        # tracer which declared tools it is in place for; a note left by an earlier start never speaks for this one.
+        for note in (".observing", ".armed"):
+            try:
+                Path(env["HARNESS_TOOL_TRACE"] + note).unlink(missing_ok=True)
+            except OSError:
+                pass
     if env.get("ALK_WORLD_DOOR_MARK"):
         # The door's mark speaks for the start that wrote it, never for this one.
         try:

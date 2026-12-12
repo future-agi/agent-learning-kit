@@ -4028,7 +4028,8 @@ class HostedScheduler:
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
             # whether the simulator observed a turn (world-handle-interface.md "Coverage
             # guarantee": "An empty list is never handed to checks"), unless the trace this
-            # harness itself wrote was read in full (`evidence_collected`): then no call is a
+            # harness itself wrote, or the agent's own where its tracer covers every declared
+            # tool, was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
             # here when capture failed: a call nothing recorded can hold what its claim forbids.
             evidence_message = (
