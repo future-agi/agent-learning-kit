@@ -61,9 +61,15 @@ All notable release changes for Agent Learning Kit are tracked here.
   now found as entry points, and zod schemas parsed against `process.env` or built with `createEnv` are read as
   settings. Pydantic `BaseSettings` fields (v2 aliases, v1 `Field(env=...)`, an inherited `env_prefix`) are read
   as settings, `browser_use` and `mcp_agent` are named, and settings read by config modules an entry imports are
-  listed. A local `agents` package shadows `openai-agents` only when it holds the imported submodule or name, a
+  listed. A local `agents` package (with `__init__.py`) beside the importing file also shadows `openai-agents`, a
   `workflows` import counts as LlamaIndex only when the repo declares or imports LlamaIndex, and a
   `package.json` moves only a script agent's folder. Each model client the code builds still requires its own key.
+  Config modules are followed up to three imports deep and 256 files, for agents in a subfolder only.
+  `os.environ.pop` reads are listed, script comments and `import type` lines are not read as code, a script
+  check that logs before it exits or throws still makes its setting required, and a client given its key
+  through a prefixed argument (`openai_api_key=`), a `**` spread, a positional key or an `apiKey` shorthand
+  implies no model key. The `package.json` framework fallback reads the nearest `package.json`, and only for a
+  folder with script source and no Python, under the file limit.
 - Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
   made on a Mac carries next to each file. They were counted as unread Python, which marked an
   upload's scan as truncated even when it found its one agent.

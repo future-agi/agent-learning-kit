@@ -38,6 +38,10 @@ from fi.alk.harness.scan_walk import Candidate, WalkResult
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 SCRIPT_AGENT = (
+    "import { runAgentLoop } from './loop';\n"
+    "export const agent = runAgentLoop({ llm, tools: [] });\n"
+)
+LISTED_SCRIPT_AGENT = (
     "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
     "export const agent = createReactAgent({ llm, tools: [] });\n"
 )
@@ -966,6 +970,24 @@ def test_an_agent_in_any_script_suffix_beside_a_helper_is_asked_for(tmp_path, ai
 
     assert len(ai.calls) == 1
     assert _entries(_agents(output)) == ["backend/judge.py", entry]
+
+
+@pytest.mark.parametrize("helper", sorted(HELPERS))
+def test_a_script_agent_the_walk_lists_keeps_the_python_helper_beside_it(
+    tmp_path, ai, helper
+) -> None:
+    files = {
+        "web/src/agent.ts": LISTED_SCRIPT_AGENT,
+        "backend/judge.py": HELPERS[helper],
+    }
+    source = _write(tmp_path / "source", files)
+    output = tmp_path / "out"
+
+    assert _read_mode("github", source, output) == 0
+
+    document = _agents(output)
+    assert ai.calls == []
+    assert sorted(_entries(document)) == ["backend/judge.py", "web/src/agent.ts"]
 
 
 def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(tmp_path, ai) -> None:

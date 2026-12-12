@@ -1899,7 +1899,6 @@ def test_a_local_agents_package_holding_the_imported_submodule_shadows_the_sdk(
         {
             "main.py": "from agents import Agent, Runner\n"
             "Runner.run_sync(Agent(name='a'), 'hi')\n",
-            "agents/__init__.py": "",
             "agents/researcher.py": PLAIN,
         },
     )
@@ -1907,6 +1906,22 @@ def test_a_local_agents_package_holding_the_imported_submodule_shadows_the_sdk(
     assert detect_framework(local) == UNKNOWN
     assert fd._AGENTS_AMBIGUOUS in folder_findings(local).blockers
     assert detect_framework(sdk) == _named("openai_agents")
+
+
+def test_an_empty_agents_package_shadows_the_sdk(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "main.py": "from agents import Agent, Runner\n"
+            "Runner.run_sync(Agent(name='a'), 'hi')\n",
+            "agents/__init__.py": "",
+            "agents/researcher.py": PLAIN,
+        },
+    )
+
+    assert fd._local_agents_shadows_sdk(tmp_path) is True
+    assert detect_framework(tmp_path) == UNKNOWN
+    assert fd._AGENTS_AMBIGUOUS in folder_findings(tmp_path).blockers
 
 
 WORKFLOW = "from workflows import Workflow\nWorkflow()\n"
@@ -1980,3 +1995,132 @@ def test_browser_use_and_mcp_agent_are_named(
     _write(tmp_path, {"main.py": main})
 
     assert detect_framework(tmp_path) == _named("other", label)
+
+
+def test_a_local_agents_package_beside_a_subfolder_file_shadows_the_sdk(
+    tmp_path: Path,
+) -> None:
+    standalone = tmp_path / "standalone"
+    _write(
+        standalone, {"app/main.py": OPENAI_AGENT, "app/agents/__init__.py": OWN_AGENT}
+    )
+    beside_graph = tmp_path / "beside_graph"
+    _write(
+        beside_graph,
+        {"app/main.py": LANGGRAPH + OPENAI_AGENT, "app/agents/__init__.py": OWN_AGENT},
+    )
+
+    assert detect_framework(standalone) == UNKNOWN
+    assert fd._AGENTS_AMBIGUOUS in folder_findings(standalone).blockers
+    assert detect_framework(beside_graph) == _named("langgraph")
+
+
+@pytest.mark.parametrize(
+    "init_source",
+    [
+        "from .core import (\n    Agent\n)\n",
+        "from .core import (\n    LocalAgent as Agent,\n)\n",
+        "from .core import *\n",
+    ],
+    ids=["multiline", "multiline_alias", "star"],
+)
+def test_an_agents_package_reexporting_the_name_shadows_the_sdk(
+    tmp_path: Path, init_source: str
+) -> None:
+    _write(tmp_path, {"agents/__init__.py": init_source, "agents/core.py": OWN_AGENT})
+
+    assert fd._local_agents_shadows_sdk(tmp_path) is True
+
+
+AI_PACKAGE = json.dumps({"name": "x", "dependencies": {"ai": "4"}})
+
+
+def test_a_package_json_names_no_framework_over_python_conflicts_or_past_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conflict = tmp_path / "conflict"
+    _write(
+        conflict,
+        {
+            "a.py": CREW,
+            "b.py": LANGGRAPH,
+            "analysis.ipynb": "{}\n",
+            "package.json": AI_PACKAGE,
+        },
+    )
+    over = tmp_path / "over"
+    _write(
+        over,
+        {
+            "0_ui.ts": "export const x = 1;\n",
+            "a.py": CREW,
+            "b.py": CREW,
+            "package.json": AI_PACKAGE,
+        },
+    )
+
+    assert detect_framework(conflict) == UNKNOWN
+    monkeypatch.setattr(fd, "_MAX_FILES", 1)
+    assert folder_findings(over).over_limit
+    assert detect_framework(over) == UNKNOWN
+
+
+def test_a_package_json_names_the_framework_only_for_a_script_folder(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": AI_PACKAGE,
+            "docs/README.md": "# notes\n",
+            "web/agent.ts": "export const x = 1;\n",
+        },
+    )
+
+    assert detect_framework(tmp_path / "docs", repo_root=tmp_path) == UNKNOWN
+    assert detect_framework(tmp_path / "web", repo_root=tmp_path) == _named(
+        "other", "vercel_ai"
+    )
+
+
+def test_the_nearest_package_json_decides(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": AI_PACKAGE,
+            "packages/bot/package.json": json.dumps(
+                {"name": "bot", "dependencies": {"@openai/agents": "1"}}
+            ),
+            "packages/bot/a/agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'export const a = new Agent({ name: "a" });\n',
+            "packages/plain/package.json": json.dumps({"name": "plain"}),
+            "packages/plain/a/agent.ts": "export const a = 1;\n",
+        },
+    )
+
+    assert detect_framework(
+        tmp_path / "packages" / "bot" / "a", repo_root=tmp_path
+    ) == _named("openai_agents")
+    assert (
+        detect_framework(tmp_path / "packages" / "plain" / "a", repo_root=tmp_path)
+        == UNKNOWN
+    )
+
+
+@pytest.mark.parametrize(
+    "package",
+    [
+        json.dumps(
+            {"name": "@langchain/langgraph", "dependencies": {"@langchain/core": "0.3"}}
+        ),
+        "[" * 3_000 + "]" * 3_000,
+        "[]",
+    ],
+    ids=["sdk_itself", "deep", "not_an_object"],
+)
+def test_a_package_json_of_an_sdk_or_one_not_read_names_no_framework(
+    tmp_path: Path, package: str
+) -> None:
+    _write(tmp_path, {"package.json": package, "src/index.ts": "export const x = 1;\n"})
+
+    assert detect_framework(tmp_path, raise_faults=True) == UNKNOWN

@@ -927,8 +927,7 @@ class _FolderWalk:
         self.python_seen = 0
         self.bytes_read = 0
         self.has_counted_python = False
-        self.agents_in_counted_path = False
-        self.agents_names: set[str] = set()
+        self.agents_folders: set[str] = set()
         self.llama_roots: set[str] = set()
         self.over_limit = False
         self._work = _Work()
@@ -949,8 +948,6 @@ class _FolderWalk:
             return
         if counted:
             self.has_counted_python = True
-            if "agents" in relative or name == "agents.py":
-                self.agents_in_counted_path = True
         try:
             data = _read_file(
                 os.path.join(directory, name), _MAX_TOTAL_BYTES - self.bytes_read + 1
@@ -982,10 +979,8 @@ class _FolderWalk:
         if scan.imports_outside:
             self.blockers.add(_OUTSIDE_IMPORT)
         self.llama_roots |= scan.llama_roots
-        for imported in sorted(scan.agents_names):
-            if len(self.agents_names) >= _MAX_AGENTS_NAMES:
-                break
-            self.agents_names.add(imported)
+        if scan.agents_names and len(self.agents_folders) < _MAX_AGENTS_NAMES:
+            self.agents_folders.add(directory)
         file = "/".join((*relative, name))
         for (framework, strength), line in scan.found.items():
             self.found[(file, framework, strength)] = line
@@ -1022,51 +1017,44 @@ def _installed(sites: list[str], package: str) -> list[str]:
     return matches
 
 
-_SDK_AGENTS_NAMES = ("Agent", "Runner", "RealtimeAgent", "RealtimeRunner")
-_AGENTS_SOURCE_BYTES = 16_384
-
-
-def _defines(data: bytes, name: str) -> bool:
-    word = re.escape(name.encode())
-    return (
-        re.search(
-            rb"(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+" + word + rb"\b"
-            rb"|^[ \t]*" + word + rb"[ \t]*[:=,)]"
-            rb"|^[ \t]*(?:from|import)[ \t][^\n]*\b" + word + rb"\b",
-            data,
-        )
-        is not None
-    )
-
-
 def _plain_file(path: str) -> bool:
     return os.path.isfile(path) and not os.path.islink(path)
 
 
-def _local_agents_shadows_sdk(base: Path, imported: Iterable[str] = ()) -> bool:
-    """Whether ``agents`` resolves to the customer's own code under ``base``: an
-    ``agents.py``, or a package holding the imported submodule or defining the imported
-    name. With no imported name known, the SDK's names are checked."""
-    names = sorted(set(imported))[:_MAX_AGENTS_NAMES] or list(_SDK_AGENTS_NAMES)
-    package = os.path.join(os.fspath(base), "agents")
-    init_file = os.path.join(package, "__init__.py")
-    if os.path.lexists(init_file):
-        if not _plain_file(init_file):
-            return True
-        try:
-            data = _read_file(init_file, _AGENTS_SOURCE_BYTES)
-        except OSError:
-            return True
-        if any(
-            os.path.isfile(os.path.join(package, f"{name}.py"))
-            or os.path.isfile(os.path.join(package, name, "__init__.py"))
-            or _defines(data, name)
-            for name in names
-        ):
-            return True
-    return os.path.lexists(os.path.join(os.fspath(base), "agents.py"))
+def _local_agents_shadows_sdk(base: Path) -> bool:
+    """Whether ``agents`` resolves to the customer's own code under ``base``: Python
+    imports a regular ``agents`` package or an ``agents.py`` ahead of the installed SDK,
+    whatever it defines. A package reached through a link is never looked into, and
+    counts as the customer's own."""
+    root = os.fspath(base)
+    package = os.path.join(root, "agents")
+    if os.path.islink(base) or os.path.islink(package):
+        return True
+    return os.path.lexists(os.path.join(package, "__init__.py")) or os.path.lexists(
+        os.path.join(root, "agents.py")
+    )
 
 
+_JS_SDK_SELF_PACKAGES = frozenset(
+    {
+        "openai",
+        "@anthropic-ai/sdk",
+        "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "@openai/agents",
+        "@openai/agents-core",
+        "@langchain/langgraph",
+        "@langchain/core",
+        "langchain",
+        "@mastra/core",
+        "@livekit/agents",
+        "@google/adk",
+        "@google/genai",
+        "@google/generative-ai",
+        "ai",
+        "@voltagent/core",
+    }
+)
 _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
     (("@livekit/agents",), "livekit", None),
     (
@@ -1084,14 +1072,26 @@ _JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
 )
 
 
+def _package_folders(folder: Path, repo_root: Path | None) -> list[Path]:
+    folders = [folder]
+    if repo_root is None or folder == repo_root:
+        return folders
+    try:
+        parts = folder.relative_to(repo_root).parts
+    except ValueError:
+        return folders
+    for depth in range(len(parts) - 1, -1, -1):
+        folders.append(repo_root.joinpath(*parts[:depth]))
+    return folders
+
+
 def _js_framework_from_package(
     folder: Path, repo_root: Path | None
 ) -> tuple[str, str | None] | None:
-    """Identify a JS/TS agent framework from `package.json` when no Python framework was found."""
-    candidates = [folder]
-    if repo_root is not None and repo_root != folder:
-        candidates.append(repo_root)
-    for base in candidates:
+    """Identify a JS/TS agent framework from the nearest `package.json` at or above the
+    folder, when no Python framework was found. A package that is one of the SDKs is not
+    an agent of it."""
+    for base in _package_folders(folder, repo_root):
         pkg_path = base / "package.json"
         if not pkg_path.is_file() or pkg_path.is_symlink():
             continue
@@ -1099,21 +1099,22 @@ def _js_framework_from_package(
             data = json.loads(
                 _read_file(os.fspath(pkg_path), _METADATA_BYTES).decode("utf-8")
             )
-        except (OSError, ValueError, UnicodeDecodeError):
-            continue
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            return None
         if not isinstance(data, dict):
-            continue
+            return None
         pkg_name = str(data.get("name") or "").strip().lower()
+        if pkg_name in _JS_SDK_SELF_PACKAGES:
+            return None
         deps: set[str] = set()
         for section in ("dependencies", "devDependencies", "peerDependencies"):
             block = data.get(section)
             if isinstance(block, dict):
                 deps.update(str(k) for k in block)
-        if not deps:
-            continue
         for packages, fw_name, label in _JS_PACKAGE_FRAMEWORKS:
-            if any(p in deps and pkg_name != p.lower() for p in packages):
+            if any(p in deps for p in packages):
                 return fw_name, label
+        return None
     return None
 
 
@@ -1172,9 +1173,8 @@ def _agents_rule(
         bases = [folder, folder / "src"]
         if repo_root is not None:
             bases.extend([repo_root, repo_root / "src"])
-        shadowed = any(
-            _local_agents_shadows_sdk(base, walk.agents_names) for base in bases
-        )
+        bases.extend(Path(found) for found in sorted(walk.agents_folders))
+        shadowed = any(_local_agents_shadows_sdk(base) for base in bases)
         keep = not shadowed
         if not keep:
             walk.blockers.add(_AGENTS_AMBIGUOUS)
@@ -1326,8 +1326,11 @@ def detect_framework(
             result["version"] = _read_version(row, package_dir)
             if name == "other":
                 result["label"] = framework
-        elif name == "unknown" and (
-            _NO_PYTHON in found.blockers or _OTHER_SOURCE in found.blockers
+        elif (
+            name == "unknown"
+            and not found.over_limit
+            and _NO_PYTHON in found.blockers
+            and _OTHER_SOURCE in found.blockers
         ):
             js_fw = _js_framework_from_package(Path(folder), repo_root)
             if js_fw is not None:

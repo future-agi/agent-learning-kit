@@ -22,13 +22,11 @@ import math
 import os
 import posixpath
 import re
-import sys
 import time
 import tokenize
 import warnings
 from bisect import bisect_left
-from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Literal
 
@@ -40,9 +38,11 @@ from .credentials import (
 )
 from .framework_detection import (
     _ALWAYS_SKIPPED,
+    _DECLARES_LLAMA_INDEX,
+    _JS_SDK_SELF_PACKAGES,
+    _LLAMA_INDEX_MANIFESTS,
     _TOP_ONLY_SKIPS,
     _bare_workflows,
-    _declares_llama_index,
     _FileScan,
     _has_long_line,
     _is_side_file,
@@ -60,8 +60,13 @@ from .reading_entry import MaskSecrets
 from .secrets import agent_value_name_reserved, runner_name_reserved
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
 
-if sys.version_info >= (3, 11):
-    import tomllib
+try:
+    import tomllib as _tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as _tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        _tomllib = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -84,6 +89,8 @@ _MAX_HELD = 1_610_612_736
 # join's time grows with them; files that do neither don't count, so a repository of many
 # small files isn't cut by their number.
 _MAX_JOINED = 40_000
+_CONFIG_DEPTH = 3
+_CONFIG_FILES = 256
 _MAX_BYTES = 268_435_456
 _NAMES_PER_FILE = 200
 _IMPORT_DEPTH = 10
@@ -141,6 +148,9 @@ _RAW_LLM_ENDPOINT_BYTES = (
     b"bedrock-runtime",
 )
 _PYPROJECT = "pyproject.toml"
+_PYPROJECT_NAME = re.compile(
+    r"(?ms)^\[(?:project|tool\.poetry)\][^\[]*?^[ \t]*name[ \t]*=[ \t]*[\"']([^\"'\r\n]{1,214})[\"']"
+)
 _PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
 # The largest pyproject.toml inspected to tell a project manifest from a tool-only config
 # (for example `[tool.pyright]` or `[tool.ruff]` at a monorepo root), and the most bytes of
@@ -312,7 +322,16 @@ _DATA_MODEL_FOLDERS = frozenset(
     }
 )
 # A client given its key, or put in Vertex AI mode, in its call reads no key for itself.
-_KEY_ARGUMENTS = (["api_key"], ["vertexai"])
+_KEY_ARGUMENTS = (
+    ["api_key"],
+    ["vertexai"],
+    ["openai_api_key"],
+    ["anthropic_api_key"],
+    ["google_api_key"],
+    ["groq_api_key"],
+    ["mistral_api_key"],
+    ["cohere_api_key"],
+)
 # Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
 # cloud's credentials and no key.
 _VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
@@ -359,7 +378,7 @@ _TOOL_LISTS = (["tools"], ["TOOLS"])
 _TOOLS_COUNTED = 1_000
 _OPENERS = frozenset("([{")
 _CLOSERS = frozenset(")]}")
-_SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
+_SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"], ["os", "environ", "pop"])
 # Test files, and every file in a test folder: read for what they import, never an agent.
 _TEST_FOLDERS = frozenset(
     {
@@ -646,13 +665,17 @@ _KEY_END = "-----END"
 _DOUBLE_QUOTE_CLOSE = re.compile(r'(?<!\\)"')
 _BACKTICK_CLOSE = re.compile(r"(?<!\\)`")
 _PROCESS_ENV = re.compile(
-    r"(?<![\w$.])process\.env(?:\.([A-Za-z_$][\w$]*)"
+    r"(?<![\w$.])(?:(?:globalThis|global)\.)?process\.env(?:\.([A-Za-z_$][\w$]*)"
     r"|\[\s*(?:\"([^\"\\\r\n]*)\"|'([^'\\\r\n]*)')\s*\])"
 )
 _SCRIPT_FALLBACK = re.compile(r"\s*(?:\?\?|\|\|)")
 _SCRIPT_ASSERTED = re.compile(r"!(?!=)")
 _SCRIPT_NEGATED = re.compile(r"!\s*\Z")
-_SCRIPT_THROWS = re.compile(r"[^;{}]{0,400}?\)\s*\{?\s*(?:throw\b|process\.exit\s*\()")
+_SCRIPT_STOP = (
+    r"\)\s*(?:\{\s*(?:[A-Za-z_$][\w$.]{0,60}\s*\([^;{}]{0,200}\)\s*;\s*)?)?"
+    r"(?:throw\b|process\.exit\s*\()"
+)
+_SCRIPT_THROWS = re.compile(r"[^;{}]{0,400}?" + _SCRIPT_STOP)
 _SCRIPT_DESTRUCTURED = re.compile(
     r"(?<![\w$])(?:const|let|var)\s*\{([^{}]{1,4000})\}\s*=\s*process\.env(?![\w$.\[?])"
 )
@@ -669,13 +692,16 @@ _SCRIPT_EXTRA_ENV = re.compile(
 )
 _SCRIPT_TERNARY = re.compile(r"\s*\?(?!\?|\.)")
 _SCRIPT_THROW_GUARD = re.compile(
-    r"\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)(?![\w$])[^;{}]{0,120}\)\s*\{?\s*"
-    r"(?:throw\b|process\.exit\s*\()"
+    r"\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)(?![\w$])(?:(?!&&)[^;{}]){0,120}" + _SCRIPT_STOP
 )
+_SCRIPT_BRACE = re.compile(r"[{}]")
+_SCRIPT_MISSING_TEST = re.compile(r"\s*={2,3}\s*(?:undefined|null|\"\"|'')(?![\w$])")
+_SCRIPT_PRESENCE_END = re.compile(r"\s*(?:\)|&&|!==?\s*(?:undefined|null)(?![\w$]))")
 _SCRIPT_GUARD_REACH = 600
 _SCRIPT_IF_PRESENCE = re.compile(r"(?:^|[;\n{])\s*(?:else\s+)?if\s*\(\s*!?\s*\Z")
 _SCRIPT_VAR_BIND = re.compile(
-    r"(?<![\w$])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*\Z"
+    r"(?<![\w$])(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*"
+    r"(?::\s*[A-Za-z_$][\w$]*(?:\s*\|\s*[A-Za-z_$][\w$]*){0,4}\s*)?=\s*\Z"
 )
 _SCRIPT_ZOD_FIELD = re.compile(
     r"(?m)^[ \t]*([A-Z][A-Z0-9_]{2,})[ \t]*:[ \t]*z(?=\s*\.)[^\n]{0,160}"
@@ -693,7 +719,18 @@ _SCRIPT_PARSED_SCHEMA = re.compile(
 )
 _SCRIPT_PARSED_INLINE = re.compile(r"\)\s*" + _SCRIPT_ENV_PARSE)
 _SCRIPT_PARSES_ENV = re.compile(r"\s*" + _SCRIPT_ENV_PARSE)
-_SCRIPT_PAREN = re.compile(r"[()]")
+_SCRIPT_STRING = r"\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\.)*`?"
+_SCRIPT_PAREN = re.compile(_SCRIPT_STRING + r"|[()]")
+_SCRIPT_CODE_SPANS = re.compile(
+    "(" + _SCRIPT_STRING + r")|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?"
+)
+_SCRIPT_TYPE_IMPORT = re.compile(
+    r"\b(?:import|export)\s+type\b[^;'\"`]{0,400}[\"'][^\"'\n]{0,200}[\"']"
+)
+_SCRIPT_NOT_NEWLINE = re.compile(r"[^\n]")
+_SCRIPT_ARGUMENTS_REACH = 2_000
+_SCRIPT_CALLS = 16
+_SCRIPT_ALIASES = 32
 _SCRIPT_SCHEMA_REACH = 20_000
 _SCRIPT_SCHEMAS = 16
 _SCRIPT_IMPORT_SPEC = re.compile(
@@ -758,30 +795,26 @@ _JS_AGENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = (
     ),
 )
 _JS_VERCEL_STREAM_CALL = re.compile(r"\b(?:streamText|generateText)\s*\(")
-_JS_VERCEL_AGENT_SIGNAL = re.compile(
-    r"\b(?:tools|maxSteps|stopWhen)\s*:"
-    r"|\bimport\s*\{[^}]{0,400}\b(?:Experimental_Agent|Agent)\b[^}]{0,400}\}\s*from\s*[\"']ai[\"']"
-)
+_JS_VERCEL_AGENT_SIGNAL = re.compile(r"\b(?:tools|maxSteps|stopWhen)\s*:")
+_JS_VERCEL_IMPORTS = re.compile(r"\bimport\s*\{([^}]{0,800})\}\s*from\s*[\"']ai[\"']")
+_JS_VERCEL_AGENT_CLASS = re.compile(r"\b(?:Experimental_Agent|Agent)\b")
+_JS_VERCEL_AGENT_NEW = re.compile(r"\bnew\s+(?:Experimental_Agent|Agent)\s*\(")
 _JS_SDK_IMPLIED: tuple[
     tuple[re.Pattern[str], tuple[str, ...], tuple[str, ...]], ...
 ] = (
     (
-        re.compile(
-            r"\b(?:new\s+OpenAI|new\s+ChatOpenAI|createOpenAI)\s*\(([^)]{0,200})"
-        ),
+        re.compile(r"\b(?:new\s+OpenAI|new\s+ChatOpenAI|createOpenAI)\s*\("),
         ("openai", "@langchain/openai", "@ai-sdk/openai", "@openai/agents"),
         ("OPENAI_API_KEY",),
     ),
     (
-        re.compile(
-            r"\b(?:new\s+Anthropic|new\s+ChatAnthropic|createAnthropic)\s*\(([^)]{0,200})"
-        ),
+        re.compile(r"\b(?:new\s+Anthropic|new\s+ChatAnthropic|createAnthropic)\s*\("),
         ("@anthropic-ai/sdk", "@langchain/anthropic", "@ai-sdk/anthropic"),
         ("ANTHROPIC_API_KEY",),
     ),
     (
         re.compile(
-            r"\b(?:new\s+GoogleGenAI|new\s+GoogleGenerativeAI|createGoogleGenerativeAI)\s*\(([^)]{0,200})"
+            r"\b(?:new\s+GoogleGenAI|new\s+GoogleGenerativeAI|createGoogleGenerativeAI)\s*\("
         ),
         (
             "@google/genai",
@@ -792,14 +825,12 @@ _JS_SDK_IMPLIED: tuple[
         ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
     ),
     (
-        re.compile(r"\b(?:new\s+Groq|createGroq|new\s+ChatGroq)\s*\(([^)]{0,200})"),
+        re.compile(r"\b(?:new\s+Groq|createGroq|new\s+ChatGroq)\s*\("),
         ("groq-sdk", "@ai-sdk/groq", "@langchain/groq"),
         ("GROQ_API_KEY",),
     ),
     (
-        re.compile(
-            r"\b(?:new\s+Mistral|createMistral|new\s+ChatMistralAI)\s*\(([^)]{0,200})"
-        ),
+        re.compile(r"\b(?:new\s+Mistral|createMistral|new\s+ChatMistralAI)\s*\("),
         ("@mistralai/mistralai", "@ai-sdk/mistral", "@langchain/mistralai"),
         ("MISTRAL_API_KEY",),
     ),
@@ -823,34 +854,15 @@ _JS_AI_SDK_PROVIDER_CALLS: tuple[
     ("@ai-sdk/groq", "groq", re.compile(r"\bgroq\s*\("), ("GROQ_API_KEY",)),
     ("@ai-sdk/mistral", "mistral", re.compile(r"\bmistral\s*\("), ("MISTRAL_API_KEY",)),
 )
-_JS_API_KEY_OPTION = re.compile(r"\b(?:apiKey|api_key|vertexai)\s*:|\.\.\.")
+_JS_API_KEY_OPTION = re.compile(r"\b(?:apiKey|api_key|vertexai)\s*[:,}]|\.\.\.")
 _JS_PROVIDER_FACTORY = re.compile(
     r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=\s*"
-    r"create(?:OpenAI|Anthropic|GoogleGenerativeAI|Groq|Mistral)\s*\(([^)]{0,200})"
-)
-_JS_SDK_SELF_PACKAGES = frozenset(
-    {
-        "openai",
-        "@anthropic-ai/sdk",
-        "@anthropic-ai/claude-agent-sdk",
-        "@openai/agents",
-        "@openai/agents-core",
-        "@langchain/langgraph",
-        "@langchain/core",
-        "langchain",
-        "@mastra/core",
-        "@livekit/agents",
-        "@google/adk",
-        "@google/genai",
-        "@google/generative-ai",
-        "ai",
-        "@voltagent/core",
-    }
+    r"create(?:OpenAI|Anthropic|GoogleGenerativeAI|Groq|Mistral)\s*\("
 )
 
 
 def _alias_reads(aliases: set[str]) -> re.Pattern[str]:
-    bound = "|".join(re.escape(alias) for alias in sorted(aliases))
+    bound = "|".join(re.escape(alias) for alias in sorted(aliases)[:_SCRIPT_ALIASES])
     return re.compile(
         rf"(?<![\w$.])(?:{bound})(?:\?\.|\.)([A-Z_][A-Z0-9_]*)(?![\w$])"
         rf"|(?<![\w$.])(?:{bound})(?:\?\.)?\[\s*(?:\"([A-Z_][A-Z0-9_]*)\"|'([A-Z_][A-Z0-9_]*)')\s*\]"
@@ -920,7 +932,7 @@ _NO_AST = _AstSignals()
 
 @dataclass(frozen=True)
 class _Facts:
-    """What one Python file showed: small tuples, never its tokens."""
+    """What one Python or script file showed: small tuples, never its tokens."""
 
     builds: tuple[tuple[str, int], ...]
     # A chat model on its own, which the framework check already counts as its framework.
@@ -944,6 +956,7 @@ class _Facts:
     only_openai_agents: bool = False
     env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
     key_line: int = 0
+    bare_workflows: bool = False
 
 
 @dataclass(frozen=True)
@@ -1046,6 +1059,31 @@ def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
             continue
         found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
     return tuple(sorted(found, key=lambda pair: -len(pair[0])))
+
+
+def _pyproject_name(data: bytes) -> str | None:
+    text = data.decode("utf-8-sig")
+    if _tomllib is None:
+        found = _PYPROJECT_NAME.search(text)
+        name = found.group(1) if found else None
+    else:
+        document = _tomllib.loads(text)
+        tool = document.get("tool")
+        name = None
+        for table in (
+            document.get("project"),
+            tool.get("poetry") if isinstance(tool, dict) else None,
+        ):
+            if isinstance(table, dict) and isinstance(table.get("name"), str):
+                name = table["name"]
+                break
+    return re.sub(r"[-_.]+", "-", name.strip()).lower() if name else None
+
+
+def _package_name(data: bytes) -> str:
+    document = json.loads(data.decode("utf-8"))
+    name = document.get("name") if isinstance(document, dict) else None
+    return name.strip().lower() if isinstance(name, str) else ""
 
 
 def _joined(path: str, facts: _Facts) -> bool:
@@ -1477,6 +1515,13 @@ class _OwnReader:
             elif token.type == tokenize.DEDENT:
                 self._indent = max(self._indent - 1, 0)
             else:
+                if (
+                    text == "**"
+                    and prev in ("(", ",")
+                    and self._calls
+                    and self._calls[-1][0] == self._depth
+                ):
+                    self._keyed.add(self._depth)
                 self._signature_mark(text)
                 self._bracket(text)
                 prev, at_start = text, text == ";"
@@ -2036,6 +2081,53 @@ def _dotted(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
+def _leaves(statement: ast.AST) -> bool:
+    return any(
+        isinstance(part, (ast.Return, ast.Break, ast.Continue))
+        for part in ast.walk(statement)
+    )
+
+
+def _tests_name(statement: ast.AST, name: str) -> bool:
+    for part in ast.walk(statement):
+        tested: list[ast.AST] = []
+        if isinstance(part, (ast.If, ast.IfExp, ast.While)):
+            tested = [part.test]
+        elif isinstance(part, ast.BoolOp):
+            tested = part.values[:-1]
+        if any(
+            isinstance(found, ast.Name) and found.id == name
+            for test in tested
+            for found in ast.walk(test)
+        ):
+            return True
+    return False
+
+
+def _is_field(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Call) and _call_name(node) == "Field"
+
+
+def _is_class_var(annotation: ast.AST) -> bool:
+    head = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    return (isinstance(head, ast.Name) and head.id == "ClassVar") or (
+        isinstance(head, ast.Attribute) and head.attr == "ClassVar"
+    )
+
+
+def _annotated_field(annotation: ast.AST) -> ast.AST | None:
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    head = annotation.value
+    if not (
+        (isinstance(head, ast.Name) and head.id == "Annotated")
+        or (isinstance(head, ast.Attribute) and head.attr == "Annotated")
+    ):
+        return None
+    parts = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else []
+    return next((part for part in parts[1:] if _is_field(part)), None)
+
+
 def _call_name(node: ast.Call) -> str:
     if isinstance(node.func, ast.Name):
         return node.func.id
@@ -2116,7 +2208,8 @@ class _EnvReads:
         self.literals: dict[ast.AST, frozenset[str]] = {}
         self.first_mention: dict[ast.AST, dict[str, int]] = {}
         self.found: dict[str, tuple[EnvKind, int]] = {}
-        self.settings_prefixes: dict[str, str] = {}
+        self.settings_prefixes: dict[str, str | None] = {}
+        self.local_classes: set[str] = set()
         for node in ast.walk(tree):
             work.charge(1)
             for _, value in ast.iter_fields(node):
@@ -2131,6 +2224,8 @@ class _EnvReads:
                 for alias in node.names:
                     if alias.name in ("environ", "getenv"):
                         self.from_os[alias.asname or alias.name] = alias.name
+            if isinstance(node, ast.ClassDef):
+                self.local_classes.add(node.name)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 self._bind_parameters(node)
@@ -2167,27 +2262,33 @@ class _EnvReads:
                 base_names.append(base.id)
             elif isinstance(base, ast.Attribute):
                 base_names.append(base.attr)
-        if not any(b in self.settings_prefixes for b in base_names) and not (
+        parent = next((b for b in base_names if b in self.settings_prefixes), None)
+        if parent is None and not (
             "BaseSettings" in base_names
             or (
                 "Settings" in cls.name
-                and any(b.endswith("Settings") for b in base_names)
+                and any(
+                    b.endswith("Settings") and b not in self.local_classes
+                    for b in base_names
+                )
             )
         ):
             return
-        env_prefix = next(
-            (
-                self.settings_prefixes[b]
-                for b in base_names
-                if b in self.settings_prefixes
-            ),
-            "",
-        )
+        env_prefix = "" if parent is None else self.settings_prefixes[parent]
         for stmt in cls.body:
-            if isinstance(stmt, ast.Assign):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name) and target.id == "model_config":
-                        env_prefix = self._extract_env_prefix(stmt.value) or env_prefix
+            config: ast.AST | None = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == "model_config"
+                    for target in stmt.targets
+                )
+            ) or (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "model_config"
+            ):
+                config = stmt.value
             elif isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
                 for cstmt in stmt.body:
                     if isinstance(cstmt, ast.Assign):
@@ -2196,9 +2297,11 @@ class _EnvReads:
                                 isinstance(target, ast.Name)
                                 and target.id == "env_prefix"
                             ):
-                                lit = _literal(cstmt.value)
-                                if lit is not None:
-                                    env_prefix = lit
+                                env_prefix = _literal(cstmt.value)
+            if config is not None:
+                given, found = self._extract_env_prefix(config)
+                if given:
+                    env_prefix = found
         self.settings_prefixes.setdefault(cls.name, env_prefix)
         for stmt in cls.body:
             if not isinstance(stmt, ast.AnnAssign) or not isinstance(
@@ -2206,12 +2309,18 @@ class _EnvReads:
             ):
                 continue
             field_name = stmt.target.id
-            if field_name.startswith("_") or field_name == "model_config":
+            if (
+                field_name.startswith("_")
+                or field_name == "model_config"
+                or _is_class_var(stmt.annotation)
+            ):
                 continue
-            skip, alias_name = self._field_alias(stmt.value)
-            if skip:
+            field = stmt.value
+            described = field if _is_field(field) else _annotated_field(stmt.annotation)
+            skip, alias_name = self._field_alias(described)
+            if skip or (alias_name is None and env_prefix is None):
                 continue
-            env_name = (alias_name or (env_prefix + field_name)).upper()
+            env_name = (alias_name or (env_prefix or "") + field_name).upper()
             if (
                 not _good_env_name(env_name)
                 or env_name in _OS_ENVIRONMENT
@@ -2222,48 +2331,50 @@ class _EnvReads:
             if held is None and len(self.found) >= _NAMES_PER_FILE:
                 continue
             is_optional_ann = self._annotation_allows_none(stmt.annotation)
-            required_field = self._field_is_required(stmt.value) and not is_optional_ann
+            required_field = (
+                self._field_is_required(field if field is not None else described)
+                and not is_optional_ann
+            )
             kind: EnvKind = "required" if required_field else "optional"
             _keep_read(self.found, env_name, kind, getattr(stmt, "lineno", 0))
 
     @staticmethod
-    def _extract_env_prefix(node: ast.AST) -> str:
+    def _extract_env_prefix(node: ast.AST) -> tuple[bool, str | None]:
         if isinstance(node, ast.Call):
             for kw in node.keywords:
                 if kw.arg == "env_prefix":
-                    lit = _literal(kw.value)
-                    if lit is not None:
-                        return lit
+                    return True, _literal(kw.value)
         elif isinstance(node, ast.Dict):
             for k, v in zip(node.keys, node.values):
                 if k is not None and _literal(k) == "env_prefix":
-                    lit = _literal(v)
-                    if lit is not None:
-                        return lit
-        return ""
+                    return True, _literal(v)
+        return False, None
 
     @staticmethod
     def _field_alias(value: ast.AST | None) -> tuple[bool, str | None]:
-        if not isinstance(value, ast.Call):
+        if not isinstance(value, ast.Call) or not _is_field(value):
             return False, None
-        if _call_name(value) != "Field":
-            return False, None
-        given = [
-            kw.value
+        named = {
+            kw.arg: kw.value
             for kw in value.keywords
-            if kw.arg in ("validation_alias", "env", "alias")
-        ]
-        if any(
-            isinstance(alias, (ast.List, ast.Tuple, ast.Set))
-            or (isinstance(alias, ast.Call) and _call_name(alias) == "AliasChoices")
-            for alias in given
+            if kw.arg in ("env", "validation_alias", "alias")
+        }
+        alias = next(
+            (
+                named[arg]
+                for arg in ("env", "validation_alias", "alias")
+                if arg in named
+            ),
+            None,
+        )
+        if alias is None:
+            return False, None
+        if isinstance(alias, (ast.List, ast.Tuple, ast.Set)) or (
+            isinstance(alias, ast.Call) and _call_name(alias) == "AliasChoices"
         ):
             return True, None
-        return False, next(
-            (lit for lit in map(_literal, given) if lit is not None), None
-        )
+        return False, _literal(alias)
 
-    @staticmethod
     def _annotation_allows_none(ann: ast.AST) -> bool:
         for part in ast.walk(ann):
             if isinstance(part, ast.Constant) and part.value is None:
@@ -2278,7 +2389,7 @@ class _EnvReads:
             return True
         if isinstance(value, ast.Constant) and value.value is Ellipsis:
             return True
-        if isinstance(value, ast.Call) and _call_name(value) == "Field":
+        if isinstance(value, ast.Call) and _is_field(value):
             if value.args:
                 return (
                     isinstance(value.args[0], ast.Constant)
@@ -2477,6 +2588,10 @@ class _EnvReads:
                 and _missing_test(following.test, var_name)
             ):
                 return "guarded"
+            if _tests_name(following, var_name) or (
+                not isinstance(following, _SIMPLE_STATEMENTS) and _leaves(following)
+            ):
+                break
             if isinstance(following, _SIMPLE_STATEMENTS) and any(
                 isinstance(part, ast.keyword)
                 and part.arg in _SECRET_ARGUMENTS
@@ -2582,7 +2697,7 @@ def _python_env_reads(
     data: bytes, taken: Iterable[str] = (), work: _Work | None = None
 ) -> dict[str, tuple[EnvKind, int]] | None:
     """None when the file isn't parsed, so the token pass's reads stand."""
-    if b"environ" not in data and b"getenv" not in data and b"BaseSettings" not in data:
+    if b"environ" not in data and b"getenv" not in data and b"Settings" not in data:
         return {}
     if len(data) > _MAX_AST_BYTES:
         return None
@@ -2609,11 +2724,7 @@ def _file_env_reads(
     return reads
 
 
-def _python_facts(
-    data: bytes,
-    shadowed: frozenset[str],
-    workflows_declared: Callable[[], bool] | None = None,
-) -> _Facts:
+def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
     """Raises for a file that has to count as unread."""
     if _has_long_line(data):
         raise _Unread()
@@ -2621,12 +2732,6 @@ def _python_facts(
     scan = _FileScan(shadowed, frozenset(), work)
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
-    if _bare_workflows(scan.llama_roots) and not (
-        workflows_declared is not None and workflows_declared()
-    ):
-        scan.found = {
-            key: line for key, line in scan.found.items() if key[0] != "llama_index"
-        }
     own = _OwnReader(work)
     with warnings.catch_warnings():
         # On 3.12 `tokenize` and `literal_eval` warn once per `\{`, which floods stderr.
@@ -2677,7 +2782,7 @@ def _python_facts(
         if needs_ast
         else _NO_AST
     )
-    keys = own.keys if (own.provider or models or builds) else set()
+    keys = own.keys if (own.provider or scan.found) else set()
     framework_keys = any(_FRAMEWORK_KEYS.get(framework) for framework, _ in builds)
     only_openai_agents = bool(scan.found) and all(
         framework == "openai_agents" for framework, _ in scan.found
@@ -2707,6 +2812,7 @@ def _python_facts(
         ast=ast_signals,
         raw_llm_hint=raw_llm_hint,
         only_openai_agents=only_openai_agents,
+        bare_workflows=_bare_workflows(scan.llama_roots),
     )
 
 
@@ -2823,7 +2929,7 @@ def _template_names(data: bytes) -> set[str]:
 
 def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
     reads: dict[str, tuple[EnvKind, int]] = {}
-    text = data.decode("utf-8", errors="ignore")
+    text = _script_code(data.decode("utf-8", errors="ignore"))
 
     def keep(name: str, kind: EnvKind, line: int) -> None:
         if (
@@ -2845,7 +2951,11 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
                 guards.setdefault(guard.group(1), []).append(guard.start())
         starts = guards.get(var_name, [])
         at = bisect_left(starts, after)
-        return at < len(starts) and starts[at] < after + _SCRIPT_GUARD_REACH
+        return (
+            at < len(starts)
+            and starts[at] < after + _SCRIPT_GUARD_REACH
+            and _same_block(text, after, starts[at])
+        )
 
     def direct(reads_of: re.Pattern[str]) -> None:
         counted = 0
@@ -2857,10 +2967,9 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
             kind: EnvKind = "unclear"
             before = text[max(0, match.start() - 60) : match.start()]
             if _SCRIPT_NEGATED.search(text, max(0, match.start() - 8), match.start()):
-                if _SCRIPT_THROWS.match(text, match.end()):
+                stop = _SCRIPT_THROWS.match(text, match.end())
+                if stop is not None and not _either_missing(before, stop.group()):
                     kind = "required"
-                elif _SCRIPT_IF_PRESENCE.search(before):
-                    kind = "optional"
             elif (
                 _SCRIPT_FALLBACK.match(text, match.end())
                 or _SCRIPT_TERNARY.match(text, match.end())
@@ -2870,7 +2979,12 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
             elif _SCRIPT_ASSERTED.match(text, match.end()):
                 kind = "required"
             elif _SCRIPT_IF_PRESENCE.search(before):
-                kind = "optional"
+                if _SCRIPT_MISSING_TEST.match(text, match.end()):
+                    stop = _SCRIPT_THROWS.match(text, match.end())
+                    if stop is not None and not _either_missing(before, stop.group()):
+                        kind = "required"
+                elif _SCRIPT_PRESENCE_END.match(text, match.end()):
+                    kind = "optional"
             else:
                 var_m = _SCRIPT_VAR_BIND.search(before)
                 if var_m is not None and thrown_later(var_m.group(1), match.end()):
@@ -2906,16 +3020,37 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
                 z_kind: EnvKind = (
                     "optional" if _SCRIPT_ZOD_OPTIONAL.search(chain) else "required"
                 )
-                keep(match.group(1), z_kind, line)
+                held = reads.get(match.group(1))
+                if held is not None and held[0] == "unclear":
+                    reads[match.group(1)] = (z_kind, line)
+                else:
+                    keep(match.group(1), z_kind, line)
     return reads
 
 
-def _closing_paren(text: str, start: int) -> int:
+def _same_block(text: str, start: int, end: int) -> bool:
+    depth = 0
+    for brace in _SCRIPT_BRACE.finditer(text, start, end):
+        depth += 1 if brace.group() == "{" else -1
+        if depth < 0:
+            return False
+    return True
+
+
+def _either_missing(before: str, after: str) -> bool:
+    opened = before.rfind("if")
+    return "&&" in after or (opened >= 0 and "&&" in before[opened:])
+
+
+def _closing_paren(text: str, start: int, reach: int = _SCRIPT_SCHEMA_REACH) -> int:
     depth = 1
-    for paren in _SCRIPT_PAREN.finditer(text, start, start + _SCRIPT_SCHEMA_REACH):
-        depth += 1 if paren.group() == "(" else -1
-        if depth == 0:
-            return paren.start()
+    for paren in _SCRIPT_PAREN.finditer(text, start, start + reach):
+        if paren.group() == "(":
+            depth += 1
+        elif paren.group() == ")":
+            depth -= 1
+            if depth == 0:
+                return paren.start()
     return -1
 
 
@@ -2963,33 +3098,61 @@ def _ternary_branch(before: str, name: str) -> bool:
     )
 
 
+def _script_code(text: str) -> str:
+    def blank(span: re.Match[str]) -> str:
+        if span.group(1) is not None:
+            return span.group()
+        return _SCRIPT_NOT_NEWLINE.sub(" ", span.group())
+
+    code = _SCRIPT_CODE_SPANS.sub(blank, text)
+    return _SCRIPT_TYPE_IMPORT.sub(
+        lambda span: _SCRIPT_NOT_NEWLINE.sub(" ", span.group()), code
+    )
+
+
 def _script_imports(text: str) -> set[str]:
     return {m.group(1) for m in _SCRIPT_IMPORT_SPEC.finditer(text)}
 
 
+def _imports_any(imports: set[str], packages: Iterable[str]) -> bool:
+    return any(imp == p or imp.startswith(p + "/") for imp in imports for p in packages)
+
+
+def _call_arguments(text: str, start: int) -> str:
+    end = _closing_paren(text, start, _SCRIPT_ARGUMENTS_REACH)
+    return text[start : end if end >= 0 else start + _SCRIPT_ARGUMENTS_REACH]
+
+
+def _passes_key(arguments: str) -> bool:
+    head = arguments.lstrip()
+    if not head:
+        return False
+    return not head.startswith("{") or _JS_API_KEY_OPTION.search(arguments) is not None
+
+
 def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
-    """SDK model keys a JS/TS file reads implicitly when no explicit apiKey is passed."""
+    """SDK model keys a JS/TS file reads implicitly: any of its first calls of an SDK's
+    client that passes no key of its own."""
     keys: set[str] = set()
     first_line = 0
     for pattern, pkgs, implied in _JS_SDK_IMPLIED:
-        if not any(
-            imp == p or imp.startswith(p + "/") for imp in imports for p in pkgs
-        ):
+        if not _imports_any(imports, pkgs):
             continue
-        m = pattern.search(text)
-        if m is not None and not _JS_API_KEY_OPTION.search(m.group(1)):
-            keys.update(implied)
-            if not first_line:
-                first_line = text.count("\n", 0, m.start()) + 1
+        for at, m in enumerate(pattern.finditer(text)):
+            if at >= _SCRIPT_CALLS:
+                break
+            if not _passes_key(_call_arguments(text, m.end())):
+                keys.update(implied)
+                if not first_line:
+                    first_line = text.count("\n", 0, m.start()) + 1
+                break
     keyed = {
         factory.group(1)
-        for factory in _JS_PROVIDER_FACTORY.finditer(text)
-        if _JS_API_KEY_OPTION.search(factory.group(2))
+        for at, factory in enumerate(_JS_PROVIDER_FACTORY.finditer(text))
+        if at < _SCRIPT_CALLS and _passes_key(_call_arguments(text, factory.end()))
     }
     for pkg, instance, pattern, implied in _JS_AI_SDK_PROVIDER_CALLS:
-        if instance in keyed or not any(
-            imp == pkg or imp.startswith(pkg + "/") for imp in imports
-        ):
+        if instance in keyed or not _imports_any(imports, (pkg,)):
             continue
         m = pattern.search(text)
         if m is not None:
@@ -2999,24 +3162,45 @@ def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
     return keys, first_line
 
 
+_NO_SCRIPT_FACTS = _Facts(
+    builds=(),
+    models=(),
+    found_any=False,
+    openai_agents=0,
+    provider=False,
+    clients=(),
+    env=(),
+    tools=(),
+    keys=(),
+    imports=(),
+)
+
+
 def _script_facts(data: bytes) -> _Facts:
     """Bounded static facts for a JS/TS file: agent framework builds, env reads, and implied keys."""
     if _has_long_line(data):
         raise _Unread()
-    text = data.decode("utf-8", errors="ignore")
+    text = _script_code(data.decode("utf-8", errors="ignore"))
     imports = _script_imports(text)
     reads = _script_reads(data)
     builds: list[tuple[str, int]] = []
     for fw_name, pkgs, builder_re in _JS_AGENT_RULES:
-        if any(imp == p or imp.startswith(p + "/") for imp in imports for p in pkgs):
+        if _imports_any(imports, pkgs):
             m = builder_re.search(text)
             if m is not None:
                 builds.append((fw_name, text.count("\n", 0, m.start()) + 1))
-    if not any(fw == "vercel_ai" for fw, _ in builds) and any(
-        imp == "ai" or imp.startswith("ai/") for imp in imports
+    if not any(fw == "vercel_ai" for fw, _ in builds) and _imports_any(
+        imports, ("ai",)
     ):
-        m = _JS_VERCEL_STREAM_CALL.search(text)
-        if m is not None and _JS_VERCEL_AGENT_SIGNAL.search(text):
+        agent_class = any(
+            _JS_VERCEL_AGENT_CLASS.search(named.group(1))
+            for named in _JS_VERCEL_IMPORTS.finditer(text)
+        )
+        made = _JS_VERCEL_AGENT_NEW.search(text) if agent_class else None
+        m = made or _JS_VERCEL_STREAM_CALL.search(text)
+        if m is not None and (
+            made is not None or agent_class or _JS_VERCEL_AGENT_SIGNAL.search(text)
+        ):
             builds.append(("vercel_ai", text.count("\n", 0, m.start()) + 1))
     implied_keys, key_line = _script_implied_keys(text, imports)
     if builds and not key_line:
@@ -3137,24 +3321,14 @@ def _file_keys(facts: _Facts, *, shadowed_openai: bool) -> tuple[str, ...]:
     return tuple(sorted(keys))
 
 
-def _agents_imported(facts: _Facts) -> frozenset[str]:
-    return frozenset(
-        parts[1]
-        for level, parts in facts.imports
-        if level == 0 and len(parts) > 1 and parts[0] == "agents"
-    )
-
-
-def _local_agents_package(
-    top: str, project: str, folder: str, imported: frozenset[str] = frozenset()
-) -> bool:
+def _local_agents_package(top: str, project: str, folder: str) -> bool:
     bases: list[str] = [top, os.path.join(top, "src")]
     if project:
         bases.append(os.path.join(top, project))
         bases.append(os.path.join(top, project, "src"))
     if folder and folder != project:
         bases.append(os.path.join(top, folder))
-    return any(_local_agents_shadows_sdk(Path(base), imported) for base in bases)
+    return any(_local_agents_shadows_sdk(Path(base)) for base in bases)
 
 
 def _sign(
@@ -3423,7 +3597,7 @@ class _Walk:
             self.top, (*_PROJECT_FILES, _PACKAGE_FILE), self.reader.charge
         )
         self._sdk_self_packages: dict[str, bool] = {}
-        self._py_sdk_self_packages: dict[str, bool] = {}
+        self._py_sdk_self_projects: set[str] = set()
         self._llama_index_declared: dict[str, bool] = {}
         self.shadowed = _ShadowedNames(self.top, self.projects, self.reader.charge)
         # Cached per project folder: whether a local `agents/` or `agents.py` shadows openai-agents.
@@ -3488,31 +3662,15 @@ class _Walk:
             if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
                 return
             if name.endswith(".py"):
-                self._keep_facts(
-                    path,
-                    _python_facts(
-                        data,
-                        self.shadowed.for_folder(folder),
-                        lambda: self._declares_llama_index(folder),
-                    ),
-                )
+                shadowed = self.shadowed.for_folder(folder)
+                facts = _python_facts(data, shadowed)
+                if facts.bare_workflows and not self._declares_llama_index(folder):
+                    facts = _python_facts(data, shadowed | {"workflows"})
+                self._keep_facts(path, facts)
             elif is_script:
                 facts = _script_facts(data)
-                if self._is_js_sdk_self_folder(folder):
-                    facts = _Facts(
-                        builds=(),
-                        models=facts.models,
-                        found_any=False,
-                        openai_agents=0,
-                        provider=facts.provider,
-                        clients=facts.clients,
-                        env=facts.env,
-                        env_reads=facts.env_reads,
-                        key_line=facts.key_line,
-                        tools=facts.tools,
-                        keys=facts.keys,
-                        imports=facts.imports,
-                    )
+                if facts.builds and self._is_js_sdk_self_folder(folder):
+                    facts = replace(facts, builds=(), found_any=False)
                 if facts.builds or facts.env or facts.keys or path in self.graphs:
                     self._keep_facts(path, facts)
             elif name == _LANGGRAPH:
@@ -3535,72 +3693,49 @@ class _Walk:
             self.faults += 1
             self.unread += 1
 
+    def _manifest(self, path: str) -> bytes | None:
+        if not os.path.isfile(path) or os.path.islink(path):
+            return None
+        try:
+            return self.reader.read(path)
+        except _FILE_ERRORS:
+            return None
+
     def _declares_llama_index(self, folder: str) -> bool:
-        project = self.projects.nearest(folder) or ""
-        declared = self._llama_index_declared.get(project)
+        declared = self._llama_index_declared.get(folder)
         if declared is None:
-            declared = _declares_llama_index(
-                (self.top, os.path.join(self.top, project))
+            self.reader.charge(_ENTRY + _text(folder))
+            project = self.projects.nearest(folder) or ""
+            declared = any(
+                data is not None and _DECLARES_LLAMA_INDEX.search(data) is not None
+                for base in dict.fromkeys(("", project, folder))
+                for data in (
+                    self._manifest(os.path.join(self.top, base, name))
+                    for name in _LLAMA_INDEX_MANIFESTS
+                )
             )
-            self._llama_index_declared[project] = declared
+            self._llama_index_declared[folder] = declared
         return declared
 
-    def _is_py_sdk_self_folder(self, folder: str) -> bool:
-        proj = self.projects.nearest(folder) or ""
-        cached = self._py_sdk_self_packages.get(proj)
-        if cached is not None:
-            return cached
-        is_self = False
-        pyproj = (
-            os.path.join(self.top, proj, _PYPROJECT)
-            if proj
-            else os.path.join(self.top, _PYPROJECT)
-        )
-        if (
-            sys.version_info >= (3, 11)
-            and os.path.isfile(pyproj)
-            and not os.path.islink(pyproj)
-        ):
-            try:
-                doc = tomllib.loads(_read_file(pyproj, 65_536).decode("utf-8-sig"))
-                proj_table = doc.get("project") if isinstance(doc, dict) else None
-                name = proj_table.get("name") if isinstance(proj_table, dict) else None
-                if not isinstance(name, str):
-                    poetry = (
-                        (doc.get("tool") or {}).get("poetry")
-                        if isinstance(doc, dict)
-                        else None
-                    )
-                    name = poetry.get("name") if isinstance(poetry, dict) else None
-                if isinstance(name, str):
-                    norm = re.sub(r"[-_.]+", "-", name.strip()).lower()
-                    is_self = norm in _PY_SDK_SELF_PACKAGES
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-        self._py_sdk_self_packages[proj] = is_self
-        return is_self
+    def _is_py_sdk_self_project(self, entry: str) -> bool:
+        if entry.endswith(_SCRIPT_SUFFIXES):
+            return False
+        project = self.projects.nearest(posixpath.dirname(entry)) or ""
+        return project in self._py_sdk_self_projects
 
     def _is_js_sdk_self_folder(self, folder: str) -> bool:
-        proj = self.script_projects.nearest(folder) or ""
-        cached = self._sdk_self_packages.get(proj)
-        if cached is not None:
-            return cached
-        is_self = False
-        pkg = (
-            os.path.join(self.top, proj, _PACKAGE_FILE)
-            if proj
-            else os.path.join(self.top, _PACKAGE_FILE)
-        )
-        if os.path.isfile(pkg) and not os.path.islink(pkg):
+        project = self.script_projects.nearest(folder) or ""
+        cached = self._sdk_self_packages.get(project)
+        if cached is None:
+            self.reader.charge(_ENTRY + _text(project))
+            data = self._manifest(os.path.join(self.top, project, _PACKAGE_FILE))
             try:
-                doc = json.loads(_read_file(pkg, 65_536).decode("utf-8"))
-                if isinstance(doc, dict):
-                    pkg_name = str(doc.get("name") or "").strip().lower()
-                    is_self = pkg_name in _JS_SDK_SELF_PACKAGES
-            except (OSError, ValueError, UnicodeDecodeError):
-                pass
-        self._sdk_self_packages[proj] = is_self
-        return is_self
+                name = "" if data is None else _package_name(data)
+            except _FILE_ERRORS:
+                name = ""
+            cached = name in _JS_SDK_SELF_PACKAGES
+            self._sdk_self_packages[project] = cached
+        return cached
 
     def _keep_facts(self, path: str, facts: _Facts) -> None:
         joined = _joined(path, facts)
@@ -3639,7 +3774,11 @@ class _Walk:
 
     def _keep_package_dirs(self, folder: str, full: str) -> None:
         try:
-            found = _package_dirs(self.reader.read(full))
+            data = self.reader.read(full)
+            if _pyproject_name(data) in _PY_SDK_SELF_PACKAGES:
+                self.reader.charge(_ENTRY + _text(folder))
+                self._py_sdk_self_projects.add(folder)
+            found = _package_dirs(data)
             if found:
                 self.reader.charge(_held_package_dirs(folder, found))
                 self.package_dirs[folder] = found
@@ -3960,27 +4099,26 @@ class _Walk:
             for number, members in enumerate(components)
             if number not in taken
         ]
-        stronger_any: set[str] = set()
-        stronger_own: set[str] = set()
+        def lane(path: str) -> tuple[bool, str]:
+            return path.endswith(_SCRIPT_SUFFIXES), project_of(path)
+
+        stronger_any: set[tuple[bool, str]] = set()
+        stronger_own: set[tuple[bool, str]] = set()
         for path, sign in work_signs.items():
             if sign not in _WEAKEST:
-                project = project_of(path)
+                project = lane(path)
                 stronger_any.add(project)
                 if not is_side(path):
                     stronger_own.add(project)
-        outside_projects = {
-            project_of(path) for path in signs if not is_side(path)
-        }
+        outside_projects = {lane(path) for path in signs if not is_side(path)}
         kept = []
         for entry in sorted(entries):
             self._in_time()
             side = is_side(entry)
-            if self._is_py_sdk_self_folder(posixpath.dirname(entry)):
+            if self._is_py_sdk_self_project(entry):
                 continue
             if work_signs[entry] in _WEAKEST and entry not in coordinators:
-                if side and work_signs[entry] == "client":
-                    continue
-                project = project_of(entry)
+                project = lane(entry)
                 if side and project in outside_projects:
                     continue
                 if project in (stronger_any if side else stronger_own):
@@ -4024,28 +4162,25 @@ class _Walk:
         # doesn't move this agent's folder.
         return project if sharing.get(project, 0) == 1 else folder
 
-    def _openai_agents_shadowed(self, path: str, imported: frozenset[str]) -> bool:
+    def _openai_agents_shadowed(self, path: str) -> bool:
         """Mirror ``framework_detection._agents_rule``: when a local ``agents/`` package (one
         with ``__init__.py``) or ``agents.py`` sits at the repo root, the file's project (or its
-        ``src/``), or the file's own directory, and holds the submodule or defines the name the
-        file imports, ``from agents import ...`` targets local code
+        ``src/``), or the file's own directory, ``from agents import ...`` targets local code
         rather than the ``openai-agents`` SDK. An ``agents/`` folder without ``__init__.py`` is
         only a namespace portion, which an installed SDK outranks. Unrelated sibling folders
         never shadow each other."""
         folder = posixpath.dirname(path)
         project = self._project_of(path)
-        key = "\0".join((project, folder, *sorted(imported)))
+        key = f"{project}\0{folder}"
         cached = self._openai_shadowed.get(key)
         if cached is not None:
             return cached
-        shadowed = _local_agents_package(self.top, project, folder, imported)
+        shadowed = _local_agents_package(self.top, project, folder)
         self._openai_shadowed[key] = shadowed
         return shadowed
 
     def _shadows_openai(self, path: str, facts: _Facts) -> bool:
-        return bool(facts.openai_agents) and self._openai_agents_shadowed(
-            path, _agents_imported(facts)
-        )
+        return bool(facts.openai_agents) and self._openai_agents_shadowed(path)
 
     def candidate(
         self, agent: _Agent, listed: list[_Agent], *, upload: bool
@@ -4076,33 +4211,18 @@ class _Walk:
             _keep_file_reads(reads, agent.entry, facts, names)
             for key in _file_keys(facts, shadowed_openai=shadowed_openai):
                 keys.setdefault(key, (agent.entry, facts.key_line))
-        entry_proj = self._project_of(agent.entry)
-        seen_imp: set[str] = {agent.entry}
-        frontier: deque[tuple[str, int]] = deque([(agent.entry, 0)])
-        while frontier:
-            cur_path, depth = frontier.popleft()
-            if depth >= 3:
-                continue
-            for dep in self._imported(cur_path):
-                if dep in seen_imp or _is_never_agent_path(dep) or _is_side_path(dep):
-                    continue
-                if self._project_of(dep) != entry_proj:
-                    continue
-                seen_imp.add(dep)
-                dep_facts = self.facts.get(dep)
-                if dep_facts is None:
-                    continue
-                if not _under(dep, subfolder):
-                    if dep_facts.env:
-                        names = _first_names(
-                            (names, dep_facts.env), _file_rank(reads, dep_facts)
-                        )
-                        _keep_file_reads(reads, dep, dep_facts, names)
-                    for key in _file_keys(
-                        dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
-                    ):
-                        keys.setdefault(key, (dep, dep_facts.key_line))
-                frontier.append((dep, depth + 1))
+        if subfolder and agent.entry in self.facts:
+            for dep in self._config_modules(agent.entry, subfolder):
+                dep_facts = self.facts[dep]
+                if dep_facts.env:
+                    names = _first_names(
+                        (names, dep_facts.env), _file_rank(reads, dep_facts)
+                    )
+                    _keep_file_reads(reads, dep, dep_facts, names)
+                for key in _file_keys(
+                    dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
+                ):
+                    keys.setdefault(key, (dep, dep_facts.key_line))
         templates: dict[str, str] = {}
         for folder in dict.fromkeys((subfolder, "")):
             for name in sorted(self.templates.get(folder, ())):
@@ -4151,6 +4271,33 @@ class _Walk:
                 absorbed_builds=agent.absorbed_builds,
             ),
         )
+
+    def _config_modules(self, entry: str, subfolder: str) -> list[str]:
+        project = self._project_of(entry)
+        seen = {entry}
+        level = [entry]
+        found: list[str] = []
+        for _ in range(_CONFIG_DEPTH):
+            following: list[str] = []
+            for path in level:
+                self._in_time()
+                for dep in self._imported(path):
+                    if (
+                        dep in seen
+                        or dep not in self.facts
+                        or _is_never_agent_path(dep)
+                        or _is_side_path(dep)
+                        or self._project_of(dep) != project
+                    ):
+                        continue
+                    if len(seen) >= _CONFIG_FILES:
+                        return found
+                    seen.add(dep)
+                    following.append(dep)
+                    if not _under(dep, subfolder):
+                        found.append(dep)
+            level = following
+        return found
 
     def _owned(self, subfolder: str, deeper: list[str]) -> _Owned:
         """The first setting names, the distinct tool names' count and the keys clients read for
@@ -4220,21 +4367,16 @@ class _Walk:
 
     def result(self, *, upload: bool) -> WalkResult:
         for graph_path in list(self.graphs):
-            if graph_path not in self.facts and graph_path.endswith(_SCRIPT_SUFFIXES):
-                full = os.path.join(self.top, graph_path)
-                if os.path.isfile(full) and not os.path.islink(full):
-                    self.facts[graph_path] = _Facts(
-                        builds=(),
-                        models=(),
-                        found_any=False,
-                        openai_agents=0,
-                        provider=False,
-                        clients=(),
-                        env=(),
-                        tools=(),
-                        keys=(),
-                        imports=(),
-                    )
+            if (
+                graph_path in self.facts
+                or not _is_written_script(graph_path)
+                or _has_link(self.top, posixpath.dirname(graph_path))
+            ):
+                continue
+            full = os.path.join(self.top, graph_path)
+            if os.path.isfile(full) and not os.path.islink(full):
+                self.facts[graph_path] = _NO_SCRIPT_FACTS
+                self._keys[graph_path] = graph_path
         signs: dict[str, Sign] = {}
         imported = self._imported_in_project()
         for path, facts in self.facts.items():
@@ -4607,6 +4749,7 @@ class _Description:
         self.facts: dict[str, _Facts] = {}
         self.script_env: dict[str, tuple[str, EnvKind, int]] = {}
         self.script_keys: dict[str, tuple[str, int]] = {}
+        self.llama_index_declared: dict[str, bool] = {}
         self.templates: dict[str, str] = {}
         self.prompt_files = 0
         self.reader = _CappedReader(files=_DESCRIBE_FILES, total_bytes=_DESCRIBE_BYTES)
@@ -4653,10 +4796,7 @@ class _Description:
     def shadows_openai(self, path: str, facts: _Facts) -> bool:
         folder = posixpath.dirname(path)
         return bool(facts.openai_agents) and _local_agents_package(
-            self.top,
-            self.projects.nearest(folder) or "",
-            folder,
-            _agents_imported(facts),
+            self.top, self.projects.nearest(folder) or "", folder
         )
 
     def _fault(self, what: str) -> None:
@@ -4686,27 +4826,19 @@ class _Description:
             return
         try:
             if name.endswith(".py"):
-                self.facts[path] = _python_facts(
-                    data,
-                    self.shadowed.for_folder(folder),
-                    lambda: _declares_llama_index(
-                        (
-                            self.top,
-                            os.path.join(self.top, self.projects.nearest(folder) or ""),
-                        )
-                    ),
-                )
+                shadowed = self.shadowed.for_folder(folder)
+                facts = _python_facts(data, shadowed)
+                if facts.bare_workflows and not self._declares_llama_index(folder):
+                    facts = _python_facts(data, shadowed | {"workflows"})
+                self.facts[path] = facts
             else:
-                for found, (kind, line) in _script_reads(data).items():
+                script = _script_facts(data)
+                for found, kind, line in script.env_reads:
                     held = self.script_env.get(found)
                     if held is None or _KIND_RANK[kind] > _KIND_RANK[held[1]]:
                         self.script_env[found] = (path, kind, line)
-                text = data.decode("utf-8", errors="ignore")
-                implied_keys, key_line = _script_implied_keys(
-                    text, _script_imports(text)
-                )
-                for key in sorted(implied_keys):
-                    self.script_keys.setdefault(key, (path, key_line))
+                for key in _file_keys(script, shadowed_openai=False):
+                    self.script_keys.setdefault(key, (path, script.key_line))
         except _FILE_ERRORS:
             # Its facts are missing, so the row's counts are short.
             self.short = True
@@ -4714,6 +4846,25 @@ class _Description:
             raise
         except Exception:
             self._fault("a file's reader failed")
+
+    def _declares_llama_index(self, folder: str) -> bool:
+        declared = self.llama_index_declared.get(folder)
+        if declared is None:
+            project = self.projects.nearest(folder) or ""
+            declared = False
+            for base in dict.fromkeys(("", project, folder)):
+                for name in _LLAMA_INDEX_MANIFESTS:
+                    path = os.path.join(self.top, base, name)
+                    if not os.path.isfile(path) or os.path.islink(path):
+                        continue
+                    data = self._read(path)
+                    if data is not None and _DECLARES_LLAMA_INDEX.search(data):
+                        declared = True
+                        break
+                if declared or self.partial:
+                    break
+            self.llama_index_declared[folder] = declared
+        return declared
 
     def _read(self, path: str) -> bytes | None:
         """The file's bytes, or None for a file that can't or mustn't be read. Both read sites
