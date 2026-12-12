@@ -1090,6 +1090,106 @@ def test_attach_recordings_uses_unambiguous_simulator_identity_fallback(
     assert outcome.metadata["recording_diagnostics"]["simulator_track_count"] == 1
 
 
+def test_attach_recordings_stamps_media_connected_offset_and_ttfw(
+    tmp_path: Path,
+) -> None:
+    simulator = tmp_path / "sim.wav"
+    target = tmp_path / "target.wav"
+    _write_wav(simulator, np.array([100, 100], dtype=np.int16))
+    _write_wav(target, np.array([200, 200], dtype=np.int16))
+    records = (
+        RecordedTrack("sim", "p1", "sim-track", simulator),
+        RecordedTrack("target", "p2", "target-track", target),
+    )
+    recorder = SimpleNamespace(
+        records=records,
+        errors=(),
+        recording_started_at=100.0,
+        paths_for_participant=lambda identity, track_sid=None: [
+            record.path
+            for record in records
+            if record.participant_identity == identity
+            and (track_sid is None or record.track_sid == track_sid)
+        ],
+    )
+
+    # Agent speaks first at 113.5 s, 1.5 s after media connected at 112.0 s.
+    outcome = livekit._CaseOutcome(
+        status=CaseStatus.COMPLETED,
+        messages=[
+            {
+                "role": "assistant",
+                "content": "Hello, how can I help?",
+                "started_speaking_at": 113.5,
+            },
+            {
+                "role": "user",
+                "content": "Hi, I need support.",
+                "started_speaking_at": 115.0,
+            },
+        ],
+    )
+    livekit._attach_recordings(
+        outcome,
+        recorder,
+        simulator_identity="sim",
+        target_identity="target",
+        target_track_sid="target-track",
+        case_directory=tmp_path / "case-agent-first",
+        sample_rate=8000,
+        media_connected_at=112.0,
+    )
+    assert outcome.metadata["media_connected_offset_ms"] == 12000
+    assert outcome.metadata["ttfw_ms"] == 1500
+    assert outcome.metadata["recording_offset_ms"] == 13500
+
+    # Caller speaks before agent (112.5 s vs 113.5 s): TTFW still measures the agent turn,
+    # while recording_offset_ms remains anchored to the earliest turn overall.
+    caller_first = livekit._CaseOutcome(
+        status=CaseStatus.COMPLETED,
+        messages=[
+            {"role": "user", "content": "Hello?", "started_speaking_at": 112.5},
+            {
+                "role": "assistant",
+                "content": "Hi there.",
+                "started_speaking_at": 113.5,
+            },
+        ],
+    )
+    livekit._attach_recordings(
+        caller_first,
+        recorder,
+        simulator_identity="sim",
+        target_identity="target",
+        target_track_sid="target-track",
+        case_directory=tmp_path / "case-caller-first",
+        sample_rate=8000,
+        media_connected_at=112.0,
+    )
+    assert caller_first.metadata["media_connected_offset_ms"] == 12000
+    assert caller_first.metadata["ttfw_ms"] == 1500
+    assert caller_first.metadata["recording_offset_ms"] == 12500
+
+    # Agent never spoke: ttfw_ms is None.
+    silent_agent = livekit._CaseOutcome(
+        status=CaseStatus.FAILED,
+        messages=[{"role": "user", "content": "Hello?", "started_speaking_at": 112.5}],
+    )
+    livekit._attach_recordings(
+        silent_agent,
+        recorder,
+        simulator_identity="sim",
+        target_identity="target",
+        target_track_sid="target-track",
+        case_directory=tmp_path / "case-no-agent",
+        sample_rate=8000,
+        media_connected_at=112.0,
+    )
+    assert silent_agent.metadata["media_connected_offset_ms"] == 12000
+    assert silent_agent.metadata["ttfw_ms"] is None
+    assert silent_agent.metadata["recording_offset_ms"] == 12500
+
+
 def test_room_recorder_token_is_hidden_subscribe_only() -> None:
     import jwt
 
@@ -4342,6 +4442,390 @@ def test_a_crashed_provider_bridge_is_not_the_target_ending_the_call() -> None:
     assert outcome.status == CaseStatus.FAILED
     assert outcome.failure is not None
     assert outcome.failure.code == "insufficient_conversation"
+
+
+@pytest.mark.parametrize(
+    ("bridge_cause", "expected_reason"),
+    [
+        ("provider_ended:ended", "provider_disconnected"),
+        ("provider_ended:replaced", "provider_disconnected"),
+        ("media_failed", "provider_media_lost"),
+        ("media_closed", "provider_media_lost"),
+        ("agent_track_ended", "provider_media_lost"),
+        ("bridge_room_disconnected", "room_disconnected"),
+        ("simulator_track_ended", "room_disconnected"),
+        (None, "provider_disconnected"),
+    ],
+)
+def test_wait_for_conversation_end_maps_bridge_end_causes(
+    bridge_cause: str | None,
+    expected_reason: str,
+) -> None:
+    class FakeSession:
+        history = SimpleNamespace(items=[])
+
+        def on(self, _event, _callback):
+            return None
+
+    class FakeRoom:
+        def on(self, _event, _callback):
+            return None
+
+        def off(self, _event, _callback):
+            return None
+
+    async def provider_finished() -> str | None:
+        await asyncio.sleep(0.01)
+        return bridge_cause
+
+    async def run() -> str:
+        return await livekit._wait_for_conversation_end(
+            FakeRoom(),
+            FakeSession(),
+            customer_agent=SimpleNamespace(end_requested=asyncio.Event()),
+            target_identity="target-agent",
+            timeout=1,
+            conversation_direction="simulator_first",
+            agent_first_silence_timeout_seconds=30,
+            provider_task=asyncio.create_task(provider_finished()),
+        )
+
+    assert asyncio.run(run()) == expected_reason
+
+
+def test_provider_media_lost_is_failed_even_after_a_long_exchange_with_goodbye() -> None:
+    long_alternating_messages_with_goodbye = [
+        {"role": "assistant", "content": "Hello, Quillbase sales."},
+        {"role": "user", "content": "Hi, I want pricing for our team."},
+        {"role": "assistant", "content": "Sure, how many seats do you need?"},
+        {"role": "user", "content": "About forty seats."},
+        {"role": "assistant", "content": "What is the best email for the quote?"},
+        {"role": "user", "content": "It is alex@example.com, thanks, goodbye!"},
+        {"role": "assistant", "content": "Thanks, have a great day, goodbye."},
+    ]
+
+    outcome = livekit._conversation_outcome(
+        "provider_media_lost",
+        long_alternating_messages_with_goodbye,
+        min_turn_messages=6,
+        bridge_end_cause="media_closed",
+    )
+
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.stage == livekit.FailureStage.RUNNING
+    assert outcome.failure.code == "provider_media_lost"
+    assert outcome.failure.retryable is True
+    assert outcome.failure.details == {"bridge_end_cause": "media_closed"}
+    assert outcome.metadata["stop_reason"] == "provider_media_lost"
+    assert outcome.metadata["bridge_end_cause"] == "media_closed"
+
+
+def test_reconcile_provider_end_reclassifies_and_records_provider_reason() -> None:
+    messages = [
+        {"role": "assistant", "content": "Hi, how can I help?"},
+        {"role": "user", "content": "I have a question about my account."},
+        {"role": "assistant", "content": "Sure, I can help with that."},
+        {"role": "user", "content": "Thanks, goodbye."},
+    ]
+
+    # provider_disconnected + user_hangup -> reclassified to provider_media_lost.
+    our_drop = livekit._conversation_outcome(
+        "provider_disconnected", messages, min_turn_messages=4
+    )
+    our_drop.metadata["bridge_end_cause"] = "provider_ended:ended"
+    livekit._reconcile_provider_end(
+        our_drop,
+        livekit.EvidenceSourceSummary(
+            source_id="retell-call",
+            adapter="retell",
+            evidence_class="provider_reported",
+            metadata={"end_reason": "user_hangup"},
+        ),
+        min_turn_messages=4,
+    )
+    assert our_drop.status == CaseStatus.FAILED
+    assert our_drop.failure is not None
+    assert our_drop.failure.code == "provider_media_lost"
+    assert our_drop.failure.retryable is True
+    assert our_drop.metadata["stop_reason"] == "provider_media_lost"
+    assert our_drop.metadata["provider_end_reason"] == "user_hangup"
+
+    # provider_media_lost + agent_hangup -> reclassified back to provider_disconnected.
+    raced_hangup = livekit._conversation_outcome(
+        "provider_media_lost",
+        messages,
+        min_turn_messages=4,
+        bridge_end_cause="media_closed",
+    )
+    livekit._reconcile_provider_end(
+        raced_hangup,
+        livekit.EvidenceSourceSummary(
+            source_id="retell-call",
+            adapter="retell",
+            evidence_class="provider_reported",
+            metadata={"end_reason": "agent_hangup"},
+        ),
+        min_turn_messages=4,
+    )
+    assert raced_hangup.status == CaseStatus.COMPLETED
+    assert raced_hangup.failure is None
+    assert raced_hangup.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_hangup.metadata["provider_end_reason"] == "agent_hangup"
+
+    # provider_media_lost + call_transfer -> reclassified back to provider_disconnected.
+    raced_transfer = livekit._conversation_outcome(
+        "provider_media_lost",
+        messages,
+        min_turn_messages=4,
+        bridge_end_cause="agent_track_ended",
+    )
+    livekit._reconcile_provider_end(
+        raced_transfer,
+        livekit.EvidenceSourceSummary(
+            source_id="retell-call",
+            adapter="retell",
+            evidence_class="provider_reported",
+            metadata={"end_reason": "call_transfer"},
+        ),
+        min_turn_messages=4,
+    )
+    assert raced_transfer.status == CaseStatus.COMPLETED
+    assert raced_transfer.failure is None
+    assert raced_transfer.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_transfer.metadata["provider_end_reason"] == "call_transfer"
+
+    # inactivity is kept untouched and stored as provider_end_reason.
+    inactivity = livekit._conversation_outcome(
+        "provider_disconnected", messages, min_turn_messages=4
+    )
+    livekit._reconcile_provider_end(
+        inactivity,
+        livekit.EvidenceSourceSummary(
+            source_id="retell-call",
+            adapter="retell",
+            evidence_class="provider_reported",
+            metadata={"end_reason": "inactivity"},
+        ),
+        min_turn_messages=4,
+    )
+    assert inactivity.status == CaseStatus.COMPLETED
+    assert inactivity.failure is None
+    assert inactivity.metadata["stop_reason"] == "provider_disconnected"
+    assert inactivity.metadata["provider_end_reason"] == "inactivity"
+
+
+def test_reconcile_provider_end_reclassifies_short_drop_before_turn_floor() -> None:
+    short_messages = [
+        {"role": "assistant", "content": "Hi, how can I help you today?"},
+        {"role": "user", "content": "I lost my 2FA device."},
+    ]
+    # Below min_turn_messages=6, _conversation_outcome returns FAILED insufficient_conversation
+    # (retryable=False) without metadata["stop_reason"].
+    outcome = livekit._conversation_outcome(
+        "provider_disconnected", short_messages, min_turn_messages=6
+    )
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+    assert outcome.failure.retryable is False
+    assert "stop_reason" not in outcome.metadata
+
+    summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "user_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        outcome,
+        summary,
+        stop_reason="provider_disconnected",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(outcome, summary)
+    livekit._recover_successful_provider_end_call(outcome, summary)
+
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "provider_media_lost"
+    assert outcome.failure.retryable is True
+    assert outcome.metadata["stop_reason"] == "provider_media_lost"
+    assert outcome.metadata["provider_end_reason"] == "user_hangup"
+
+
+def test_reconcile_provider_end_reverse_path_preserves_target_tool_failure() -> None:
+    short_messages = [
+        {"role": "assistant", "content": "Let me look up your order."},
+        {"role": "user", "content": "Order number 12345."},
+    ]
+    # Reverse path with a failed custom tool must attribute target_agent_tool_failed,
+    # matching the provider_disconnected path instead of promoting to COMPLETED.
+    failed_tool_summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={
+            "provider": "retell",
+            "end_reason": "agent_hangup",
+            "tool_calls": [
+                {
+                    "name": "lookup_order",
+                    "type": "custom",
+                    "ok": False,
+                    "error": "upstream 500",
+                }
+            ],
+        },
+    )
+    raced_with_tool_failure = livekit._conversation_outcome(
+        "provider_media_lost",
+        short_messages,
+        min_turn_messages=6,
+        bridge_end_cause="media_closed",
+    )
+    livekit._reconcile_provider_end(
+        raced_with_tool_failure,
+        failed_tool_summary,
+        stop_reason="provider_media_lost",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(
+        raced_with_tool_failure, failed_tool_summary
+    )
+    livekit._recover_successful_provider_end_call(
+        raced_with_tool_failure, failed_tool_summary
+    )
+
+    assert raced_with_tool_failure.status == CaseStatus.FAILED
+    assert raced_with_tool_failure.failure is not None
+    assert raced_with_tool_failure.failure.code == "target_agent_tool_failed"
+    assert raced_with_tool_failure.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_with_tool_failure.metadata["provider_end_reason"] == "agent_hangup"
+
+    # Without a failed tool, a clean short agent_hangup still recovers to COMPLETED.
+    clean_summary = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"provider": "retell", "end_reason": "agent_hangup"},
+    )
+    raced_clean = livekit._conversation_outcome(
+        "provider_media_lost",
+        short_messages,
+        min_turn_messages=6,
+        bridge_end_cause="media_closed",
+    )
+    livekit._reconcile_provider_end(
+        raced_clean,
+        clean_summary,
+        stop_reason="provider_media_lost",
+        min_turn_messages=6,
+    )
+    livekit._reconcile_provider_observation(raced_clean, clean_summary)
+    livekit._recover_successful_provider_end_call(raced_clean, clean_summary)
+
+    assert raced_clean.status == CaseStatus.COMPLETED
+    assert raced_clean.failure is None
+    assert raced_clean.metadata["stop_reason"] == "provider_disconnected"
+    assert raced_clean.metadata["provider_end_reason"] == "agent_hangup"
+
+
+def test_reconcile_provider_end_does_not_override_finalization_or_engine_failures() -> (
+    None
+):
+    messages = [
+        {"role": "assistant", "content": "Hello, how can I help?"},
+        {"role": "user", "content": "Hi, checking my account."},
+    ]
+
+    # transcript_finalization_failed + agent_hangup (even if local stop_reason was provider_media_lost)
+    # must stay FAILED transcript_finalization_failed.
+    cap_fail_agent = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.FINALIZING,
+        "transcript_finalization_failed",
+        "The final call transcript could not be completely captured",
+        messages=messages,
+        retryable=True,
+    )
+    summary_agent = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "agent_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        cap_fail_agent,
+        summary_agent,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    livekit._reconcile_provider_observation(cap_fail_agent, summary_agent)
+    livekit._recover_successful_provider_end_call(cap_fail_agent, summary_agent)
+    assert cap_fail_agent.status == CaseStatus.FAILED
+    assert cap_fail_agent.failure is not None
+    assert cap_fail_agent.failure.code == "transcript_finalization_failed"
+    assert cap_fail_agent.metadata["provider_end_reason"] == "agent_hangup"
+
+    # Also verify defense-in-depth even if a caller mistakenly passes stop_reason="provider_media_lost".
+    livekit._reconcile_provider_end(
+        cap_fail_agent,
+        summary_agent,
+        stop_reason="provider_media_lost",
+        min_turn_messages=2,
+    )
+    assert cap_fail_agent.status == CaseStatus.FAILED
+    assert cap_fail_agent.failure is not None
+    assert cap_fail_agent.failure.code == "transcript_finalization_failed"
+
+    # transcript_finalization_failed + user_hangup (even if local stop_reason was provider_disconnected)
+    # must also stay FAILED transcript_finalization_failed.
+    cap_fail_user = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.FINALIZING,
+        "transcript_finalization_failed",
+        "The final call transcript could not be completely captured",
+        messages=messages,
+        retryable=True,
+    )
+    summary_user = livekit.EvidenceSourceSummary(
+        source_id="retell-call",
+        adapter="retell",
+        evidence_class="provider_reported",
+        metadata={"end_reason": "user_hangup"},
+    )
+    livekit._reconcile_provider_end(
+        cap_fail_user,
+        summary_user,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    assert cap_fail_user.status == CaseStatus.FAILED
+    assert cap_fail_user.failure is not None
+    assert cap_fail_user.failure.code == "transcript_finalization_failed"
+    assert cap_fail_user.metadata["provider_end_reason"] == "user_hangup"
+
+    # livekit_case_failed (FailureStage.RUNNING) with outcome_stop_reason=None must stay untouched.
+    case_fail = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.RUNNING,
+        "livekit_case_failed",
+        "LiveKit test case failed",
+        messages=messages,
+        details={"exception_type": "RuntimeError"},
+    )
+    livekit._reconcile_provider_end(
+        case_fail,
+        summary_user,
+        stop_reason=None,
+        min_turn_messages=2,
+    )
+    assert case_fail.status == CaseStatus.FAILED
+    assert case_fail.failure is not None
+    assert case_fail.failure.code == "livekit_case_failed"
+    assert case_fail.failure.details == {"exception_type": "RuntimeError"}
+    assert case_fail.metadata["provider_end_reason"] == "user_hangup"
 
 
 @pytest.mark.parametrize(

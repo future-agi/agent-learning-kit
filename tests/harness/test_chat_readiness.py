@@ -2224,6 +2224,8 @@ def test_native_http_200_failure_rule_unlocks_existing_setup_repair(tmp_path, pr
         # Every call stopped before the world: an unknown tool, and a tool that broke on our side.
         ([dict(ok=False, refused=True, refusal_code="unknown_tool"),
           dict(ok=False, error="TypeError: handle() missing 1 required positional argument")], False),
+        # Bare failed call with no error or refusal code must not degrade to bare "failed".
+        ([dict(ok=False)], False),
         # Refused by the door because the agent may not take that action: nothing ran either.
         ([dict(ok=False, refused=True, refusal_code="not_permitted")], False),
         # The world's own rule said no: the tool ran, so the binding works.
@@ -2274,9 +2276,266 @@ def test_private_workflow_fails_when_no_tool_call_reached_the_world(
             asyncio.run(probe)
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
         assert failure.value.retryable_probe_candidate is False
+        assert failure.value.cause is None
         assert "stopped before the world ran it" in str(failure.value)
+        if calls == [dict(ok=False)]:
+            assert "lookup_account: no error given" in str(failure.value)
+            assert ": failed" not in str(failure.value)
     _, receipt = workflow_receipt(tmp_path)
     assert receipt["status"] == ("passed" if passed else "failed")
+
+
+def test_private_workflow_names_factory_created_tool_and_sets_typed_reason(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import ReasonCode, reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.tool_binding import Binding, ToolBinding
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "src" / "tools.ts"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", handler: async () => ({ ok: false }) }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "I could not verify your identity"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Check my leave balance")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check my leave balance"),
+                Exchange("agent", answer),
+            ],
+            calls=[
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="verify_requester")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="import",
+                module="src/tools.ts",
+                callable="createTools",
+            )
+        ],
+        runtime=Runtime(
+            language="node",
+            command=["node", "dist/index.js"],
+            interface=interface(),
+        ),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is FailureCause.TOOL_NOT_BOUND
+    assert err.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert "stopped before the world ran it" in str(err)
+    assert "verify_requester: factory-created" in str(err)
+    assert "src/tools.ts:3" in str(err)
+    assert "Node/TypeScript" in str(err)
+
+    typed = reason_of(err)
+    assert typed is not None
+    assert typed.code is ReasonCode.TOOL_NOT_BOUND
+    assert typed.tools == (
+        ToolBinding(
+            tool="verify_requester",
+            code=Binding.FACTORY_CREATED,
+            path="src/tools.ts",
+            line=3,
+        ),
+    )
+    assert typed.candidates == ("src/tools.ts",)
+
+
+def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "agent" / "tools.py"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text("def lookup_account(account_id: str):\n    return {}\n", encoding="utf-8")
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Sorry, failed"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Look up A-1")
+        return Transcript(
+            exchanges=[Exchange("customer", "Look up A-1"), Exchange("agent", answer)],
+            calls=[
+                Call(
+                    name="lookup_account",
+                    arguments={"account_id": "A-1"},
+                    ok=False,
+                    error="connection refused by backend",
+                )
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="lookup_account")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_account",
+                mode="import",
+                module="agent.tools",
+                callable="lookup_account",
+            )
+        ],
+        runtime=Runtime(language="python", command=["python", "app.py"], interface=interface()),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is None
+    assert "lookup_account: connection refused by backend" in str(err)
+    assert reason_of(err) is None
+
+
+def test_tool_not_bound_failure_strips_platform_unsafe_monorepo_and_long_paths(
+    tmp_path,
+):
+    import re
+
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import (
+        Binding,
+        ReasonCode,
+        ToolBinding,
+        build_failure_cause_payload,
+    )
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    scoped_rel = "packages/@acme/hr/src/tools.ts"
+    paren_rel = "src/app/(agents)/tools.ts"
+    long_rel = f"packages/{'a' * 126}/tools.ts"  # 144 chars
+    assert len(long_rel) == 144
+
+    for rel, tool_name in (
+        (scoped_rel, "verify_requester"),
+        (paren_rel, "get_leave_balance"),
+        (long_rel, "submit_payroll"),
+    ):
+        target = source / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            f'export function createTools(ctx) {{ return [defineTool({{ name: "{tool_name}" }})]; }}\n',
+            encoding="utf-8",
+        )
+
+    contract = AgentContract(
+        runtime=Runtime(language="node", command=["node", "dist/index.js"]),
+        tools=[
+            ToolSpec(name="verify_requester"),
+            ToolSpec(name="get_leave_balance"),
+            ToolSpec(name="submit_payroll"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="unreachable",
+                module=scoped_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="get_leave_balance",
+                mode="unreachable",
+                module=paren_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="submit_payroll",
+                mode="unreachable",
+                module=long_rel,
+                callable="createTools",
+            ),
+        ],
+    )
+    calls = [
+        Call(name="verify_requester", arguments={}, ok=False),
+        Call(name="get_leave_balance", arguments={}, ok=False),
+        Call(name="submit_payroll", arguments={}, ok=False),
+    ]
+
+    _message, reason = _tool_not_bound_failure(contract, calls, source)
+
+    assert reason.code is ReasonCode.TOOL_NOT_BOUND
+    assert reason.candidates == ()
+    assert reason.evidence == ()
+    assert reason.tools == (
+        ToolBinding(tool="verify_requester", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="get_leave_balance", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="submit_payroll", code=Binding.FACTORY_CREATED),
+    )
+
+    payload = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value, reason, kit_version="0.1.0"
+    )
+    platform_safe_path = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+    assert payload["reason"]["code"] == "tool_not_bound"
+    assert payload["tools"] == [
+        {"name": "verify_requester", "binding": "factory_created"},
+        {"name": "get_leave_balance", "binding": "factory_created"},
+        {"name": "submit_payroll", "binding": "factory_created"},
+    ]
+    for cand in payload["reason"]["candidates"]:
+        assert platform_safe_path.fullmatch(cand)
+    for ev in payload["evidence"]:
+        assert platform_safe_path.fullmatch(ev["path"])
+    for item in payload["tools"]:
+        if "path" in item:
+            assert platform_safe_path.fullmatch(item["path"])
 
 
 def test_an_aborted_readiness_call_counts_its_tool_calls_not_its_hand_offs(

@@ -260,6 +260,30 @@ def test_framework_instrumentors_go_where_a_uv_run_project_s_frameworks_are(
         assert "uv sync" not in step[2] and "p=.venv/bin/python" in step[2]
 
 
+@pytest.mark.parametrize("interface", ["http", "command"])
+def test_sdk_factory_tools_are_observed_in_their_real_package(tmp_path: Path, interface: str) -> None:
+    package = tmp_path / "desk"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "chat.py").write_text(
+        "from agents import function_tool\n"
+        "def make_tools():\n"
+        "    @function_tool\n"
+        "    async def read_balance(employee: str): return employee\n"
+        "    return read_balance\n"
+    )
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="auto"),
+        contract_runtime={"language": "python", "execution": "native", "command": ["python", "-m", "desk.chat"]},
+        tool_entrypoints=[{"tool": "read_balance", "mode": "unreachable", "module": "chat", "callable": "read_balance"}],
+        contract_interface_kind=interface, contract_modality="chat",
+    )
+    process = next(p for p in plan.processes if p.name == plan.control_service)
+    assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
+        {"name": "read_balance", "module": "desk.chat", "callable": "read_balance"}
+    ]
+
+
 def test_bundle_author_carries_command_tool_trace_bindings(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -388,8 +412,9 @@ def test_reseal_binds_a_tool_added_to_a_command_agent_built_with_none(
     ]
 
 
+@pytest.mark.parametrize("trace_version", [1, _SOURCE_TOOL_TRACE_VERSION])
 def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observation(
-    tmp_path: Path,
+    tmp_path: Path, trace_version: int,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _files
     from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
@@ -423,7 +448,7 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
     author_bundle_v2(
         source=source, job=_job(connector="auto"), authoring=authoring, output=bundle
     )
-    # As the previous release sealed it: tool bindings at trace version 1, no framework observation.
+    # A bundle without framework observation can be resealed only while its tool tracer is current.
     manifest = load_bundle_v2(bundle)
     observation = framework_instrumentation_command()
     processes = [
@@ -447,7 +472,7 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
         update={
             "processes": processes,
             "files": _files(bundle),
-            "metadata": {**manifest.metadata, "source_tool_trace_version": 1},
+            "metadata": {**manifest.metadata, "source_tool_trace_version": trace_version},
         }
     )
     manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
@@ -468,8 +493,13 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
     reseal_scenarios(authoring)
 
     resealed = load_bundle_v2(bundle)
-    assert "handlers/update.py" in {file.path for file in resealed.files}
-    assert "contract_copied" not in resealed.metadata
+    if trace_version == _SOURCE_TOOL_TRACE_VERSION:
+        assert "handlers/update.py" in {file.path for file in resealed.files}
+        assert "contract_copied" not in resealed.metadata
+    else:
+        # An old tracer needs a rebuild before its edited tools can be certified.
+        assert "handlers/update.py" not in {file.path for file in resealed.files}
+        assert resealed.metadata["contract_copied"] is True
 
 
 def test_reseal_preserves_construct_only_crewai_command_trace(tmp_path: Path) -> None:

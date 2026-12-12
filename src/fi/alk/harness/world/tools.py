@@ -3026,7 +3026,7 @@ def world_tools(
                     world.handlers[tname] = handler_file.read_text(encoding="utf-8")
     kind = for_contract(contract)
     catalogue = catalogue if catalogue is not None else load_catalogue(destination)
-    scores: list[float] = []
+    check_failures: list[tuple[str, ...]] = []
     # The checks that decide whether this world is usable, written here rather than fixed in
     # advance, because what makes a world usable is a judgement about this agent.
     draft_path = destination / DRAFT
@@ -3450,6 +3450,15 @@ def world_tools(
     async def run_tool(args: dict[str, Any]) -> dict[str, Any]:
         if native_runtime:
             return _err(NATIVE_RUNTIME_HELP)
+        name = str(args["tool_name"])
+        if name in _runtime_owned():
+            return _ok(
+                f"DEFERRED: {name} runs inside the submitted agent process. This authoring "
+                "probe did not call it and proves no result or state change. Keep its real "
+                "runtime implementation; do not add a mock or a static import binding. "
+                "Write the scenario and its expected outcome, then use the live runtime "
+                "check to exercise it through the agent's conversation interface."
+            )
         call = world.call(str(args["tool_name"]), args.get("arguments") or {})
         if call.refused:
             return _ok(f"refused: {call.error}")
@@ -3513,7 +3522,11 @@ def world_tools(
             )
         name = str(args.get("name") or f"sequence-{len(sequences)}")
         calls = args.get("calls") or []
-
+        owned = _runtime_owned()
+        deferred = sorted({
+            str(step.get("tool")) for step in calls
+            if isinstance(step, dict) and step.get("tool") in owned
+        })
         # Checked here rather than at save time. A malformed sequence that only fails three
         # tools later reads as a mystery, and there is nothing to learn from it in between.
         problems: list[str] = []
@@ -3528,13 +3541,20 @@ def world_tools(
             called = str(step.get("tool") or "")
             if not called:
                 problems.append(f"call {index} has no tool name")
-            elif called not in world.handlers:
+            elif called not in world.handlers and called not in owned:
                 problems.append(
                     f"call {index} names {called!r}, which has no handler yet. Defined: "
                     f"{', '.join(sorted(world.handlers)) or 'none'}"
                 )
         if problems:
             return _err(f"{name} not declared:\n  - " + "\n  - ".join(problems))
+        if deferred:
+            return _ok(
+                f"DEFERRED: {', '.join(deferred)} run inside the submitted agent process. "
+                "No local sequence was registered or run. Put these actions in the scenario's "
+                "solution and verify the expected result through the live runtime check. "
+                "Do not create replacement handlers for runtime-owned tools."
+            )
 
         replaced = any(existing["name"] == name for existing in sequences)
         sequences[:] = [existing for existing in sequences if existing["name"] != name]
@@ -4089,18 +4109,22 @@ def world_tools(
             )
         _runtime_owned()
         report = _probed()
-        scores.append(report.score)
-        # Saying the score is going nowhere, rather than leaving it to be noticed. A stage that
-        # has misdiagnosed something will otherwise keep applying the same non-fix, and every
-        # round of that costs money and gets no closer.
+        failing, cannot_fail, survived = _verified()
+        remaining = tuple(sorted([
+            *(f"{one.kind}:{one.name}:{one.detail}" for one in report.failures),
+            *(f"check:{name}" for name in failing),
+            *(f"blind:{name}" for name in cannot_fail),
+        ]))
+        check_failures.append(remaining)
+        # An unchanged score is not a failure: all-green worlds stay at 1.00, and
+        # different failures may have the same fraction. Name only a real repeated blocker.
         stuck = ""
-        if len(scores) >= 3 and len({round(s, 2) for s in scores[-3:]}) == 1:
+        if remaining and len(check_failures) >= 3 and len(set(check_failures[-3:])) == 1:
             stuck = (
-                "\n\nThis is the third check with the same score. Whatever you are changing is "
-                "not what is failing. Read the failures above literally and fix one of them, or "
+                "\n\nThis is the third check with the same remaining failures. "
+                "Read the failures above literally and fix one of them, or "
                 "say what you are stuck on."
             )
-        failing, cannot_fail, survived = _verified()
         own = ""
         if world_checks:
             own = f"\n{len(world_checks) - len(failing)}/{len(world_checks)} of your own world checks hold"
@@ -4108,8 +4132,8 @@ def world_tools(
                 own += "\n  failing: " + ", ".join(failing)
             if cannot_fail:
                 own += (
-                    "\n  these stayed green even with the world emptied and every tool "
-                    "silenced, so they are not checking anything: "
+                    "\n  these stayed green through all world mutations (empty data, silenced "
+                    "tools, missing collections, and unexpected records): "
                     + ", ".join(cannot_fail)
                 )
             # Said out loud, because the alternative is a person rewriting checks that were right.
@@ -4133,8 +4157,9 @@ def world_tools(
             and not load_call_actors(destination).call_actors
         ):
             listed = (
-                "\nNo actor speaks on calls yet. Add who this agent's users could have around "
-                "them with add_actor and a `channel`."
+                "\nNo additional actors are configured. Add one with add_actor and a `channel` "
+                "only if the agent's source or the user's request puts that person in the "
+                "situation. Otherwise no additional actor is needed."
             )
         return _ok(f"{report.summary()}\nscore {report.score:.2f}{own}{listed}{stuck}")
 
@@ -5412,8 +5437,8 @@ def world_tools(
             )
         if cannot_fail:
             return _err(
-                "Not saved. These checks stayed green with the world emptied and every tool "
-                "silenced, so they are not verifying anything: "
+                "Not saved. These checks stayed green through all world mutations (empty "
+                "data, silenced tools, missing collections, and unexpected records): "
                 + ", ".join(cannot_fail)
                 + ".\nA check has to inspect something that could actually be wrong. Make each "
                 "of them read the part of the world it claims to be about, and fail when it is "

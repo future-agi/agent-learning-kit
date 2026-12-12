@@ -907,6 +907,7 @@ def _voice_infrastructure_failure(
         "target_disconnected",
         "target_not_found",
         "provider_disconnected",
+        "provider_media_lost",
         "room_connection_failed",
         "room_not_ready",
     }

@@ -36,6 +36,10 @@ class ProviderConnector(ABC):
     def call_id(self) -> str | None:
         return None
 
+    @property
+    def end_cause(self) -> str | None:
+        return None
+
 
 @dataclass(frozen=True)
 class ConnectorConfig:
