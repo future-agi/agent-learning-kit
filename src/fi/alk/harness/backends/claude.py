@@ -12,6 +12,7 @@ name rather than implemented here.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import sys
@@ -455,10 +456,21 @@ class ClaudeSession:
         self._so_far: dict[str, int] | None = None
         # A resumed connection's totals may carry the old process's turns on (SDK 0.2.176 on).
         self._resumed = bool(getattr(options, "resume", None))
+        # Set when a result's own counts could not be read: its turn is then unpriced, not free.
+        self._unread = False
+        self._so_far = self._carried()
+
+    def _carried(self) -> dict[str, int] | None:
+        """The last totals the resumed provider session reported, the baseline its first result's
+        totals carry on from; None for a fresh session or one whose totals were never kept."""
+        resume = getattr(self._options, "resume", None)
+        if not resume:
+            return None
+        return _kept_totals(self._options).get(str(resume))
 
     async def start(self) -> None:
-        # A new process starts its own totals, which the old baseline must not be taken from.
-        self._so_far = None
+        # A new process starts its own totals; a resumed one carries on from the kept ones.
+        self._so_far = self._carried()
         self._client = ClaudeSDKClient(options=self._options)
         # `can_use_tool` stays wired alongside `allowed_tools` so `AskUserQuestion` (omitted from
         # `allowed_tools`) reaches our ask gate while PreToolUse enforces the deny-by-default gate.
@@ -658,6 +670,7 @@ class ClaudeSession:
             # subtype alone is not the outcome. A call that failed upstream still arrives with
             # subtype "success", so the error facts ride along and Stage decides what failed.
             model_usage = getattr(received, "model_usage", None)
+            self._unread = False
             own = self._own(received)
             errors = [
                 *list(getattr(received, "errors", None) or []),
@@ -681,7 +694,9 @@ class ClaudeSession:
                     turns=received.num_turns,
                     # A turn that reported no usage cost nothing; None would read as unpriced.
                     cost_usd=(
-                        0.0
+                        None
+                        if self._unread
+                        else 0.0
                         if own is None
                         else _cost(
                             [self._reported_model]
@@ -730,13 +745,19 @@ class ClaudeSession:
             # Nothing to take a difference from, so the baseline stands for the next result.
             return None
         if self._so_far is None and self._resumed:
-            # A resumed connection's first totals may hold the earlier process's turns, and
+            # No kept baseline: the first totals may hold the earlier process's turns, and
             # `usage` reports this query alone on every SDK. It leaves out workers' tokens.
             usage = getattr(received, "usage", None)
             if not usage:
                 logger.warning(
-                    "a resumed Claude session's first result reported no usage; "
-                    "its own tokens are recorded as 0"
+                    "a resumed Claude session's first result reported no usage and no earlier "
+                    "totals were kept; its turn is recorded as unpriced"
+                )
+                self._unread = True
+            else:
+                logger.warning(
+                    "a resumed Claude session kept no earlier totals; its first turn is billed "
+                    "from usage, which leaves out workers' tokens"
                 )
             own = _tokens({"usage": usage or {}})
         elif self._so_far is None:
@@ -756,7 +777,59 @@ class ClaudeSession:
             if any(own[count] < per_query[count] for count in own):
                 own = totals
         self._so_far = totals
+        _keep_totals(self._options, getattr(received, "session_id", None), totals)
         return own
+
+
+# The last totals each provider session reported, so a resumed connection takes its first
+# result's own counts from them; kept in this process and, where the CLI has a config folder,
+# beside its sessions there so a fresh process can resume from them too.
+_TOTALS_FILE = "alk-session-totals.json"
+_kept: dict[str, dict[str, int]] = {}
+
+
+def _totals_path(options: Any) -> str | None:
+    env = getattr(options, "env", None)
+    folder = env.get("CLAUDE_CONFIG_DIR") if isinstance(env, dict) else None
+    return os.path.join(folder, _TOTALS_FILE) if folder else None
+
+
+def _kept_totals(options: Any) -> dict[str, dict[str, int]]:
+    kept = dict(_kept)
+    path = _totals_path(options)
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                stored = json.load(handle)
+        except (OSError, ValueError):
+            stored = {}
+        if isinstance(stored, dict):
+            for session_id, totals in stored.items():
+                if isinstance(totals, dict) and session_id not in kept:
+                    kept[session_id] = {
+                        count: int(totals.get(count) or 0)
+                        for count in ("tokens_in", "tokens_out", "tokens_cached")
+                    }
+    return kept
+
+
+def _keep_totals(options: Any, session_id: Any, totals: dict[str, int]) -> None:
+    if not session_id:
+        return
+    _kept[str(session_id)] = dict(totals)
+    path = _totals_path(options)
+    if not path:
+        return
+    try:
+        stored = _kept_totals(options)
+        stored[str(session_id)] = dict(totals)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(stored, handle, sort_keys=True)
+        os.replace(temporary, path)
+    except OSError:
+        logger.warning("could not keep a Claude session's totals for its resume", exc_info=True)
 
 
 def _cost(names: list[str], own: dict[str, int]) -> float | None:
