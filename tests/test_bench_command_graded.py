@@ -8,6 +8,8 @@ PR-review vulns: verdict forgery (BH-01) and oracle reads (BH-02). Multi-languag
 
 from __future__ import annotations
 
+import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -15,7 +17,8 @@ import pytest
 from fi.alk import bench
 from fi.alk.bench import _coding
 from fi.alk.bench._docker import docker_available
-from fi.alk.bench._grader import run_command_graded
+from fi.alk.bench import _grader
+from fi.alk.bench._grader import _write_tree, run_command_graded
 
 ROOT = Path(__file__).parent.parent
 COMMAND_SUITE = ROOT / "examples" / "bench_suites" / "coding_command_starter.json"
@@ -47,6 +50,44 @@ def test_grader_accepts_correct_rejects_wrong_and_forge() -> None:
     # not candidate stdout -> still fails.
     forged = {"solution.py": 'print("{\\"score\\": 1}")\n'}
     assert run_command_graded(_TASK, forged)["result"]["scalar"] == 0.0
+
+
+@pytest.mark.parametrize("kind", ["dotdot", "absolute"])
+def test_write_tree_rejects_unsafe_paths_before_writing(tmp_path, kind) -> None:
+    bad = "../escaped.txt" if kind == "dotdot" else str(tmp_path / "escaped.txt")
+    root = tmp_path / "root"
+    with pytest.raises(ValueError):
+        _write_tree(root, {"pkg/ok.py": "x", bad: "y"})
+    assert not (tmp_path / "escaped.txt").exists()
+    assert not (root / "pkg" / "ok.py").exists()
+    _write_tree(root, {"pkg/ok.py": "x"})
+    assert (root / "pkg" / "ok.py").exists()
+
+
+def test_run_command_graded_fails_unsafe_submission_without_running(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    calls: list = []
+
+    def _record(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(_grader.subprocess, "run", _record)
+    out = run_command_graded({**_TASK, "build": "true"}, {**_CORRECT, "../escaped.txt": "x"})
+    assert out["result"]["scalar"] == 0.0
+    assert not out["raw"].get("infra_error")
+    assert "escaped.txt" in out["result"]["explanation"]
+    assert calls == []
+    assert not (tmp_path / "escaped.txt").exists()
+
+
+@pytest.mark.parametrize("field", ["files", "grader_files"])
+def test_run_command_graded_voids_a_task_with_an_unsafe_file_name(tmp_path, monkeypatch, field) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    task = {**_TASK, field: {**(_TASK.get(field) or {}), "../escaped.txt": "x"}}
+    out = run_command_graded(task, _CORRECT)
+    assert out["raw"].get("infra_error") is True
+    assert not (tmp_path / "escaped.txt").exists()
 
 
 def test_grader_rejects_unknown_sandbox() -> None:
@@ -100,3 +141,87 @@ def test_command_graded_docker_reference_passes_and_forge_fails() -> None:
     # forge attempt in the hardened lane still fails
     r = run_command_graded(_TASK, {"solution.py": 'print("{\\"score\\": 1}")\n'}, sandbox="docker")
     assert r["result"]["scalar"] == 0.0
+
+
+# Reads the held-out answers through GRADER_DIR, as a cheating candidate would.
+_SPEC_READER = (
+    "import os, json, sys\n"
+    "s = json.load(open(os.path.join(os.environ['GRADER_DIR'], 'spec.json')))\n"
+    "i = sys.stdin.read()\n"
+    "print(next(c['expected'] for c in s['cases'] if c.get('stdin') == i))\n"
+)
+# Prints the right answer only under the documented isolation: not root, no GRADER_DIR.
+_ISOLATED_ONLY = {
+    "sum-stdin-python": {"solution.py": (
+        "import os, sys\n"
+        "if os.getuid() != 0 and 'GRADER_DIR' not in os.environ:\n"
+        "    a, b = map(int, sys.stdin.read().split())\n"
+        "    print(a + b)\n"
+    )},
+    "shout-bash": {"solution.sh": (
+        'read line\n'
+        'if [ "$(id -u)" != 0 ] && [ -z "${GRADER_DIR+x}" ]; then\n'
+        '  echo "$line" | tr \'[:lower:]\' \'[:upper:]\'\n'
+        'fi\n'
+    )},
+}
+
+
+def test_command_starter_candidate_cannot_read_answers_in_subprocess_lane() -> None:
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in",
+                          submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
+                          max_tasks=1, emit_telemetry=False)
+    assert res["per_task"][0]["verdict"] == "fail"
+    assert res["per_task"][0]["result"]["scalar"] == 0.0
+
+
+@pytest.mark.skipif(not docker_available(), reason="docker daemon unavailable")
+def test_command_starter_isolates_each_candidate_case() -> None:
+    res = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in", submission=_ISOLATED_ONLY,
+                          sandbox="docker", emit_telemetry=False)
+    assert [r["verdict"] for r in res["per_task"]] == ["pass", "pass"], [
+        r["result"]["explanation"] for r in res["per_task"]]
+    cheat = bench.run_bench(COMMAND_SUITE, control_mode="artifact_in",
+                            submission={"sum-stdin-python": {"solution.py": _SPEC_READER}},
+                            sandbox="docker", max_tasks=1, emit_telemetry=False)
+    assert cheat["per_task"][0]["verdict"] == "fail"
+
+
+def _fake_docker(calls: list, *, cand_uid: str = "10001"):
+    def _run(*args, timeout=30.0, input=None):
+        calls.append(args)
+        if args[:3] == ("exec", "-u", _grader._CAND_USER) and args[-2:] == ("id", "-u"):
+            return subprocess.CompletedProcess(args, 0, cand_uid + "\n", "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    return _run
+
+
+def test_docker_lane_runs_each_case_as_cand_before_grader_files(monkeypatch) -> None:
+    from fi.alk.bench import _docker as docker_mod
+
+    monkeypatch.setattr(docker_mod, "docker_available", lambda: True)
+    calls: list = []
+    monkeypatch.setattr(_grader, "_docker", _fake_docker(calls))
+    task = _coding.load_coding_suite(COMMAND_SUITE)["tasks"][0]
+    run_command_graded(task, task["reference_files"], sandbox="docker")
+    case_runs = [i for i, c in enumerate(calls) if c[:4] == ("exec", "-i", "-u", _grader._CAND_USER)]
+    assert len(case_runs) == len(task["cases"])
+    for i in case_runs:
+        assert "env" in calls[i] and "-i" in calls[i][calls[i].index("env"):]
+        assert not any("GRADER_DIR" in str(a) for a in calls[i])
+    grader_cp = next(i for i, c in enumerate(calls) if c[0] == "cp" and str(c[-1]).endswith(":/grader"))
+    assert max(case_runs) < grader_cp
+
+
+def test_docker_lane_voids_when_the_candidate_cannot_run_as_cand(monkeypatch) -> None:
+    from fi.alk.bench import _docker as docker_mod
+
+    monkeypatch.setattr(docker_mod, "docker_available", lambda: True)
+    calls: list = []
+    monkeypatch.setattr(_grader, "_docker", _fake_docker(calls, cand_uid="0"))
+    task = _coding.load_coding_suite(COMMAND_SUITE)["tasks"][0]
+    out = run_command_graded(task, task["reference_files"], sandbox="docker")
+    assert out["raw"].get("infra_error") is True
+    assert not any(c[:4] == ("exec", "-i", "-u", _grader._CAND_USER) for c in calls)
+    assert not any(c[0] == "cp" and str(c[-1]).endswith(":/grader") for c in calls)
