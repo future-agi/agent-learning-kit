@@ -137,6 +137,7 @@ DEEP = "from deepagents import create_deep_agent\ncreate_deep_agent()\n"
 LANGCHAIN = "from langchain.agents import create_agent\ncreate_agent()\n"
 CHAT_OPENAI = "from langchain_openai import ChatOpenAI\nChatOpenAI()\n"
 OPENAI_AGENT = "from agents import Agent\nAgent()\n"
+OWN_AGENT = "class Agent:\n    pass\n"
 AUTOGEN = "from autogen_agentchat.agents import AssistantAgent\nAssistantAgent()\n"
 DSPY = "import dspy\ndspy.Predict('q')\n"
 CREW_AGENT = "from crewai import Agent\n"
@@ -907,7 +908,7 @@ BLOCKER_CASES: list[tuple[str, dict[str, str], str, str]] = [
     (fd._FILE_UNREADABLE, {"agent/main.py": PLAIN, "agent/bad.py": ROT13}, "agent", ""),
     (
         fd._AGENTS_AMBIGUOUS,
-        {"agent/main.py": OPENAI_AGENT, "agent/src/agents/x.py": PLAIN},
+        {"agent/main.py": OPENAI_AGENT, "agent/src/agents/__init__.py": OWN_AGENT},
         "agent",
         "",
     ),
@@ -1138,7 +1139,18 @@ def test_agents_folder_beside_plain_code_is_none(tmp_path: Path) -> None:
         ({"main.py": OPENAI_AGENT}, "openai_agents-0.1", None, "openai_agents"),
         ({"main.py": OPENAI_AGENT}, "requests-2.0", None, "none"),
         ({"main.py": OPENAI_AGENT}, None, None, "openai_agents"),
-        ({"main.py": OPENAI_AGENT, "src/agents/x.py": PLAIN}, None, None, "unknown"),
+        (
+            {"main.py": OPENAI_AGENT, "src/agents/__init__.py": OWN_AGENT},
+            None,
+            None,
+            "unknown",
+        ),
+        (
+            {"main.py": OPENAI_AGENT, "src/agents/x.py": PLAIN},
+            None,
+            None,
+            "openai_agents",
+        ),
         ({"main.py": OPENAI_AGENT, "agents.py": PLAIN}, None, None, "unknown"),
         (
             {"main.py": OPENAI_AGENT, "agents.py": PLAIN},
@@ -1153,6 +1165,7 @@ def test_agents_folder_beside_plain_code_is_none(tmp_path: Path) -> None:
         "other_packages_installed",
         "no_tree_no_folder",
         "no_tree_own_folder",
+        "no_tree_namespace_folder",
         "no_tree_own_module",
         "own_module_with_package_installed",
         "no_tree_folder_under_repo_root",
@@ -1174,7 +1187,7 @@ def test_agents_import_rules(
     root = None
     if repo_root is not None:
         root = tmp_path / "repo"
-        (root / "agents").mkdir()
+        _write(root, {"agents/__init__.py": OWN_AGENT})
 
     result = detect_framework(folder, repo_root=root, package_dir=package_dir)
 
@@ -1866,3 +1879,104 @@ def test_an_installed_tree_adds_none_of_its_folders(tmp_path: Path, monkeypatch:
     monkeypatch.setattr(fd, "_MAX_FOLDER_BYTES", exact)
 
     assert not folder_findings(top).over_limit
+
+
+def test_a_local_agents_package_holding_the_imported_submodule_shadows_the_sdk(
+    tmp_path: Path,
+) -> None:
+    local = tmp_path / "local"
+    sdk = tmp_path / "sdk"
+    _write(
+        local,
+        {
+            "main.py": "from agents.core import Agent\nAgent(name='a')\n",
+            "agents/__init__.py": "",
+            "agents/core.py": OWN_AGENT,
+        },
+    )
+    _write(
+        sdk,
+        {
+            "main.py": "from agents import Agent, Runner\n"
+            "Runner.run_sync(Agent(name='a'), 'hi')\n",
+            "agents/__init__.py": "",
+            "agents/researcher.py": PLAIN,
+        },
+    )
+
+    assert detect_framework(local) == UNKNOWN
+    assert fd._AGENTS_AMBIGUOUS in folder_findings(local).blockers
+    assert detect_framework(sdk) == _named("openai_agents")
+
+
+WORKFLOW = "from workflows import Workflow\nWorkflow()\n"
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ({"workflows/__init__.py": "class Workflow:\n    pass\n"}, UNKNOWN),
+        (
+            {
+                "workflows/__init__.py": "",
+                "requirements.txt": "llama-index-workflows==1.0\n",
+            },
+            _named("other", "llama_index"),
+        ),
+        (
+            {
+                "workflows/__init__.py": "",
+                "app/extra.py": "from llama_index.core import Settings\n",
+            },
+            _named("other", "llama_index"),
+        ),
+    ],
+    ids=["undeclared", "declared", "imports_llama_index"],
+)
+def test_a_workflows_import_is_llama_index_only_with_llama_index_evidence(
+    tmp_path: Path, files: dict[str, Any], expected: dict[str, Any]
+) -> None:
+    _write(tmp_path, {**files, "app/main.py": WORKFLOW})
+
+    result = detect_framework(tmp_path / "app", repo_root=tmp_path)
+
+    assert result == expected
+
+
+def test_declared_llama_index_workflows_are_llama_index(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n"
+            "dependencies = ['llama-index-workflows']\n",
+            "main.py": "from workflows import Workflow, step\n"
+            "class Flow(Workflow):\n"
+            "    @step\n"
+            "    async def run(self, ev):\n"
+            "        return ev\n"
+            "Flow()\n",
+        },
+    )
+
+    assert detect_framework(tmp_path) == _named("other", "llama_index")
+
+
+@pytest.mark.parametrize(
+    ("main", "label"),
+    [
+        (
+            "from browser_use import Agent\nAgent(task='x', llm=llm)\n",
+            "browser_use",
+        ),
+        (
+            "from mcp_agent.app import MCPApp\nMCPApp(name='x')\n",
+            "mcp_agent",
+        ),
+    ],
+)
+def test_browser_use_and_mcp_agent_are_named(
+    tmp_path: Path, main: str, label: str
+) -> None:
+    _write(tmp_path, {"main.py": main})
+
+    assert detect_framework(tmp_path) == _named("other", label)

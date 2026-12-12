@@ -17,6 +17,7 @@ import re
 import stat
 import tokenize
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
@@ -34,6 +35,7 @@ _VERSION_MAX = 64
 _MAX_WORK = 100_000_000_000
 _WORK_PER_TARGET = 2_000
 _MAX_ALIASES = 10_000
+_MAX_AGENTS_NAMES = 32
 # A backslash-continued dotted name has no length limit of its own, and no real
 # name comes near this.
 _MAX_DOTTED_PARTS = 64
@@ -267,8 +269,8 @@ _ROWS = (
     _named("crewai", ("crewai",), ("Crew", "Agent", "CrewBase", "Flow"), ("crewai",)),
     _other(
         "llama_index",
-        ("llama_index",),
-        ("llama-index-core", "llama-index"),
+        ("llama_index", "workflows"),
+        ("llama-index-core", "llama-index", "llama-index-workflows"),
         builders=(
             "ReActAgent",
             "FunctionAgent",
@@ -362,6 +364,18 @@ _ROWS = (
         ("strands",),
         ("strands-agents",),
         builders=("Agent", "GraphBuilder", "Swarm", "AgentGraph"),
+    ),
+    _other(
+        "browser_use",
+        ("browser_use",),
+        ("browser-use",),
+        builders=("Agent",),
+    ),
+    _other(
+        "mcp_agent",
+        ("mcp_agent",),
+        ("mcp-agent",),
+        builders=("Agent", "MCPApp"),
     ),
 )
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
@@ -572,6 +586,8 @@ class _FileScan:
         self.found: dict[tuple[str, str], int] = {}
         self.has_row_import = False
         self.imports_outside = False
+        self.agents_names: set[str] = set()
+        self.llama_roots: set[str] = set()
 
     def read_imports(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         # Both are keywords: `import` only ever starts an import, and `_from_import`
@@ -632,12 +648,20 @@ class _FileScan:
         top = imported[0]
         if top in self._outside_names:
             self.imports_outside = True
+        if (
+            top == "agents"
+            and len(imported) > 1
+            and len(self.agents_names) < _MAX_AGENTS_NAMES
+        ):
+            self.agents_names.add(imported[1])
         if top in self._shadowed:
             return
         match = _row_match(imported)
         if match is not None:
             self.has_row_import = True
             self.found.setdefault((match[0].framework, "import"), line)
+            if match[0].framework == "llama_index":
+                self.llama_roots.add(top)
         if alias is None or target is None or not _is_row_top(top):
             return
         targets = self.aliases.setdefault(alias, set())
@@ -904,6 +928,8 @@ class _FolderWalk:
         self.bytes_read = 0
         self.has_counted_python = False
         self.agents_in_counted_path = False
+        self.agents_names: set[str] = set()
+        self.llama_roots: set[str] = set()
         self.over_limit = False
         self._work = _Work()
 
@@ -955,6 +981,11 @@ class _FolderWalk:
             self.blockers.add(_FILE_UNREADABLE)
         if scan.imports_outside:
             self.blockers.add(_OUTSIDE_IMPORT)
+        self.llama_roots |= scan.llama_roots
+        for imported in sorted(scan.agents_names):
+            if len(self.agents_names) >= _MAX_AGENTS_NAMES:
+                break
+            self.agents_names.add(imported)
         file = "/".join((*relative, name))
         for (framework, strength), line in scan.found.items():
             self.found[(file, framework, strength)] = line
@@ -991,8 +1022,144 @@ def _installed(sites: list[str], package: str) -> list[str]:
     return matches
 
 
+_SDK_AGENTS_NAMES = ("Agent", "Runner", "RealtimeAgent", "RealtimeRunner")
+_AGENTS_SOURCE_BYTES = 16_384
+
+
+def _defines(data: bytes, name: str) -> bool:
+    word = re.escape(name.encode())
+    return (
+        re.search(
+            rb"(?m)^[ \t]*(?:(?:async[ \t]+)?def|class)[ \t]+" + word + rb"\b"
+            rb"|^[ \t]*" + word + rb"[ \t]*[:=,)]"
+            rb"|^[ \t]*(?:from|import)[ \t][^\n]*\b" + word + rb"\b",
+            data,
+        )
+        is not None
+    )
+
+
+def _plain_file(path: str) -> bool:
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _local_agents_shadows_sdk(base: Path, imported: Iterable[str] = ()) -> bool:
+    """Whether ``agents`` resolves to the customer's own code under ``base``: an
+    ``agents.py``, or a package holding the imported submodule or defining the imported
+    name. With no imported name known, the SDK's names are checked."""
+    names = sorted(set(imported))[:_MAX_AGENTS_NAMES] or list(_SDK_AGENTS_NAMES)
+    package = os.path.join(os.fspath(base), "agents")
+    init_file = os.path.join(package, "__init__.py")
+    if os.path.lexists(init_file):
+        if not _plain_file(init_file):
+            return True
+        try:
+            data = _read_file(init_file, _AGENTS_SOURCE_BYTES)
+        except OSError:
+            return True
+        if any(
+            os.path.isfile(os.path.join(package, f"{name}.py"))
+            or os.path.isfile(os.path.join(package, name, "__init__.py"))
+            or _defines(data, name)
+            for name in names
+        ):
+            return True
+    return os.path.lexists(os.path.join(os.fspath(base), "agents.py"))
+
+
+_JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
+    (("@livekit/agents",), "livekit", None),
+    (
+        ("@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"),
+        "claude_agent_sdk",
+        None,
+    ),
+    (("@openai/agents", "@openai/agents-core"), "openai_agents", None),
+    (("@google/adk",), "google_adk", None),
+    (("@langchain/langgraph",), "langgraph", None),
+    (("langchain", "@langchain/core"), "langchain", None),
+    (("@mastra/core",), "other", "mastra"),
+    (("@voltagent/core",), "other", "voltagent"),
+    (("ai",), "other", "vercel_ai"),
+)
+
+
+def _js_framework_from_package(
+    folder: Path, repo_root: Path | None
+) -> tuple[str, str | None] | None:
+    """Identify a JS/TS agent framework from `package.json` when no Python framework was found."""
+    candidates = [folder]
+    if repo_root is not None and repo_root != folder:
+        candidates.append(repo_root)
+    for base in candidates:
+        pkg_path = base / "package.json"
+        if not pkg_path.is_file() or pkg_path.is_symlink():
+            continue
+        try:
+            data = json.loads(
+                _read_file(os.fspath(pkg_path), _METADATA_BYTES).decode("utf-8")
+            )
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pkg_name = str(data.get("name") or "").strip().lower()
+        deps: set[str] = set()
+        for section in ("dependencies", "devDependencies", "peerDependencies"):
+            block = data.get(section)
+            if isinstance(block, dict):
+                deps.update(str(k) for k in block)
+        if not deps:
+            continue
+        for packages, fw_name, label in _JS_PACKAGE_FRAMEWORKS:
+            if any(p in deps and pkg_name != p.lower() for p in packages):
+                return fw_name, label
+    return None
+
+
+_LLAMA_INDEX_MANIFESTS = (
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+)
+_DECLARES_LLAMA_INDEX = re.compile(rb"(?i)llama[-_.]index")
+
+
+def _declares_llama_index(bases: Iterable[Path | str | None]) -> bool:
+    for base in dict.fromkeys(os.fspath(base) for base in bases if base is not None):
+        for name in _LLAMA_INDEX_MANIFESTS:
+            path = os.path.join(base, name)
+            if not _plain_file(path):
+                continue
+            try:
+                data = _read_file(path, _METADATA_BYTES)
+            except OSError:
+                continue
+            if _DECLARES_LLAMA_INDEX.search(data):
+                return True
+    return False
+
+
+def _bare_workflows(roots: set[str]) -> bool:
+    return "workflows" in roots and "llama_index" not in roots
+
+
+def _workflows_rule(
+    walk: _FolderWalk, folder: Path, repo_root: Path | None, package_dir: Path | None
+) -> None:
+    if not _bare_workflows(walk.llama_roots) or _declares_llama_index(
+        (folder, repo_root, package_dir)
+    ):
+        return
+    walk.found = {
+        key: line for key, line in walk.found.items() if key[1] != "llama_index"
+    }
+
+
 def _agents_rule(
-    walk: _FolderWalk, repo_root: Path | None, package_dir: Path | None
+    walk: _FolderWalk, folder: Path, repo_root: Path | None, package_dir: Path | None
 ) -> None:
     """`agents` is a common name for a customer's own package, so an import of it
     only counts with evidence that the real one is meant."""
@@ -1002,13 +1169,13 @@ def _agents_rule(
     if sites:
         keep = bool(_installed(sites, "openai-agents"))
     else:
-        keep = not walk.agents_in_counted_path and not (
-            repo_root is not None
-            and (
-                os.path.lexists(repo_root / "agents")
-                or os.path.lexists(repo_root / "agents.py")
-            )
+        bases = [folder, folder / "src"]
+        if repo_root is not None:
+            bases.extend([repo_root, repo_root / "src"])
+        shadowed = any(
+            _local_agents_shadows_sdk(base, walk.agents_names) for base in bases
         )
+        keep = not shadowed
         if not keep:
             walk.blockers.add(_AGENTS_AMBIGUOUS)
     if not keep:
@@ -1067,7 +1234,8 @@ def folder_findings(
         blockers.add(_FILE_SKIPPED)
     if not walk.has_counted_python:
         blockers.add(_NO_PYTHON)
-    _agents_rule(walk, repo_root, package_dir)
+    _agents_rule(walk, folder, repo_root, package_dir)
+    _workflows_rule(walk, folder, repo_root, package_dir)
     findings = sorted(
         (
             Finding(framework, strength, file, line)  # type: ignore[arg-type]
@@ -1158,6 +1326,15 @@ def detect_framework(
             result["version"] = _read_version(row, package_dir)
             if name == "other":
                 result["label"] = framework
+        elif name == "unknown" and (
+            _NO_PYTHON in found.blockers or _OTHER_SOURCE in found.blockers
+        ):
+            js_fw = _js_framework_from_package(Path(folder), repo_root)
+            if js_fw is not None:
+                name, js_label = js_fw
+                result["name"] = name
+                if js_label is not None:
+                    result["label"] = js_label
         logger.info(
             "framework detection: name=%s blockers=%s", name, sorted(found.blockers)
         )
