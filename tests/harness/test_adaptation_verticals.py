@@ -668,6 +668,47 @@ def test_a_code_agent_with_a_tool_the_door_cant_route_is_not_composed(tmp_path):
     assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
 
 
+def test_a_code_agent_whose_two_tools_share_one_function_is_refused_with_that_reason(tmp_path):
+    """Two tools one factory builds name the same function, so the door binds neither. Compose
+    refuses with that reason and names the function, not "would run their own code"."""
+    from fi.alk.harness.job import HarnessJob
+    from fi.alk.harness.releases import _code_agent_process
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "requirements.txt").write_text("fastapi\n", encoding="utf-8")
+    (source / "app.py").write_text("", encoding="utf-8")
+    (source / "graph.py").write_text("def make_tools():\n    pass\n", encoding="utf-8")
+    (source / "tools.py").write_text("async def lookup_order(args):\n    pass\n", encoding="utf-8")
+    job = HarnessJob(
+        job_id="j",
+        run_id="r",
+        execution="hosted",
+        runtime={"isolation": "dedicated_vm"},
+        source={"kind": "archive", "archive_artifact_id": "source-id"},
+        agent={"connector": "mcp_client", "config": {"name": "n"}},
+    )
+    code_agent = {
+        "runtime": _CODE_AGENT_RUNTIME,
+        "tool_entrypoints": [
+            {"mode": "import", "tool": "lookup_order", "module": "tools", "callable": "lookup_order"},
+            {"mode": "construct", "tool": "describe_records", "module": "graph", "callable": "make_tools",
+             "factory": "from graph import make_tools; return make_tools()[0]"},
+            {"mode": "construct", "tool": "query_records", "module": "graph", "callable": "make_tools",
+             "factory": "from graph import make_tools; return make_tools()[1]"},
+        ],
+    }
+    with pytest.raises(ReleaseError) as refused:
+        _code_agent_process(source, job, code_agent, ["lookup_order", "describe_records", "query_records"])
+    assert refused.value.code == "compose_agent_tools_unbound"
+    assert "describe_records, query_records share one function (graph.make_tools)" in refused.value.detail
+    assert "lookup_order" not in refused.value.detail
+
+    # A binding that gives the agent none of the shared tools is not refused for them.
+    process, _, _ = _code_agent_process(source, job, code_agent, ["lookup_order"])
+    assert process.environment["ALK_WORLD_DOOR_ROUTE"] == "mcp"
+
+
 @pytest.mark.parametrize(
     ("command", "module", "safe_path"),
     [

@@ -4690,7 +4690,32 @@ def in_process_door_bindings(
 ) -> list[dict[str, str]]:
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
-    service already has the proxy; one with no runnable seam has nothing to wrap."""
+    service already has the proxy; one with no runnable seam has nothing to wrap. Tools that name one callable
+    between them are left out (`tools_sharing_a_callable`)."""
+    # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
+    shared = tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
+    return [item for item in in_process_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
+
+
+DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
+
+
+def tools_sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
+    """The tools whose entry names a callable another tool's entry names too (a factory that builds them both, say).
+    The door holds a callable under one tool's name, so it would record that callable's calls as one of them and
+    never record the other: none of them is bound."""
+    tools: dict[tuple[str, str], set[str]] = {}
+    for item in named:
+        tools.setdefault((item["module"], item["callable"]), set()).add(item["name"])
+    return {name for names in tools.values() if len(names) > 1 for name in names}
+
+
+def in_process_callables(
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
+) -> list[dict[str, str]]:
+    """Each in-process tool of a Python agent (of `modes`) with the module and callable its entry names."""
     if str(language or "python").strip().lower() not in {"", "python", "py"}:
         return []
     bound = []
@@ -5322,15 +5347,17 @@ def door_unreached_tools(
     ):
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
+    shared = dict.fromkeys(
+        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
+    )
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
-                item["name"]: DOOR_UNREACHED_SCRIPT
-                for item in bound
-                if item["module"] in scripts
+                **shared,
+                **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
             }
-    return {}
+    return shared
 
 
 def with_door_unreached(
@@ -5544,15 +5571,18 @@ def unstartable_stdio_servers(
         if isinstance(tool, Mapping) and str(tool.get("name") or "").strip()
     ]
     bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    # Every tool the agent runs in its own process, door-bound or not: one left off the door for sharing a callable
+    # is still the agent's own, and must not be planned onto a stdio server as well.
+    own = in_process_callables(contract.get("tool_entrypoints"), language)
     result = plan_process_stdio_servers(
         source,
         run_command,
         working_directory=working_directory,
         agent_tools=agent_tools,
-        in_process=bound,
+        in_process=own,
         language=language,
         browser_only=browser_only
-        or is_browser_only(contract.get("environment_needs") or (), agent_tools, bound),
+        or is_browser_only(contract.get("environment_needs") or (), agent_tools, own),
         mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
     )
     if result.plan is None or result.plan.unreadable:
