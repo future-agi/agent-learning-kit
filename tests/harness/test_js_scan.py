@@ -376,3 +376,195 @@ def test_is_js_test_and_built_or_config_path() -> None:
     assert js_scan.is_js_built_or_config_path("types/env.d.ts") is True
     assert js_scan.is_js_built_or_config_path("vitest.config.ts") is True
     assert js_scan.is_js_built_or_config_path("src/main.ts") is False
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_builds"),
+    [
+        (
+            "import { createSupervisor } from '@langchain/langgraph-supervisor';\n"
+            "export const sup = createSupervisor({ agents: [], llm });\n",
+            (("langgraph", 2),),
+        ),
+        (
+            "import { createSwarm } from '@langchain/langgraph-swarm';\n"
+            "export const sw = createSwarm({ agents: [], defaultActiveAgent: 'a' });\n",
+            (("langgraph", 2),),
+        ),
+        (
+            "import { createSupervisor } from '@langchain/langgraph-supervisor/prebuilt';\n"
+            "export const sup = createSupervisor({ agents: [], llm });\n",
+            (("langgraph", 2),),
+        ),
+    ],
+    ids=["langgraph_supervisor", "langgraph_swarm", "langgraph_supervisor_subpath"],
+)
+def test_langgraph_supervisor_and_swarm_packages_build_langgraph(
+    code: str, expected_builds: tuple[tuple[str, int], ...]
+) -> None:
+    result = js_scan.scan_js_file(code.encode("utf-8"), "src/agent.ts")
+    assert result.builds == expected_builds
+    assert ("langgraph", 1) in result.imports_found
+
+
+def test_regex_scan_stays_linear_charges_work_and_preserves_inner_regex() -> None:
+    # Inner valid regex after an unclosed outer `/` with `[` must still tokenize as REG.
+    tokens = js_scan._tokenize_js("/[/foo/ ]")
+    assert any(kind == "REG" for kind, _, _ in tokens)
+
+    long_prefix_tokens = js_scan._tokenize_js("/[" + "a" * 80 + " /[/foo/ ]")
+    assert any(kind == "REG" for kind, _, _ in long_prefix_tokens)
+
+    # Crafted failed regex lines must charge the work budget and trip tight limits.
+    for small_payload in (
+        "/[" * 2_000,
+        "/[" * 2_000 + "]",
+        "/[+/]" * 1_000 + "[",
+        "/[" * 2_000 + "\\\n",
+    ):
+        with pytest.raises(framework_detection._OverBudget):
+            js_scan._tokenize_js(
+                small_payload,
+                work=framework_detection._Work(len(small_payload) + 100),
+            )
+
+    # Doubling input size must scale charged work linearly, including 64 KiB adversarial shapes.
+    w1 = framework_detection._Work(10_000_000)
+    w2 = framework_detection._Work(10_000_000)
+    js_scan._tokenize_js("/[" * 4_000, work=w1)
+    js_scan._tokenize_js("/[" * 8_000, work=w2)
+    assert w1.spent > 8_000
+    assert w2.spent / w1.spent < 2.5
+
+    for full_payload in (
+        "/[" * 32_000,
+        "/[" * 32_000 + "]",
+        "/[+/]" * 13_000 + "[",
+    ):
+        work = framework_detection._Work(20_000_000)
+        js_scan._tokenize_js(full_payload, work=work)
+        assert work.spent <= 20 * len(full_payload)
+
+
+def test_unbalanced_brackets_and_inline_object_loops_stay_linear_and_charged() -> None:
+    # Unmatched inner opener must clamp tail slice rather than leaking close_paren to callers.
+    malformed_tokens = js_scan._tokenize_js("f(a, (b, c")
+    malformed_matches = js_scan._match_brackets(malformed_tokens)
+    slices = js_scan._split_top_level_args(
+        malformed_tokens, 1, len(malformed_tokens) - 1, malformed_matches
+    )
+    assert all(end <= 4 for _, end in slices)
+
+    # Helper loop itself charges work and trips a tight budget.
+    wide_call = "f(" + ",".join(["a"] * 200) + ")"
+    wide_tokens = js_scan._tokenize_js(wide_call)
+    wide_matches = js_scan._match_brackets(wide_tokens)
+    with pytest.raises(framework_detection._OverBudget):
+        js_scan._split_top_level_args(
+            wide_tokens,
+            1,
+            wide_matches[1],
+            wide_matches,
+            work=framework_detection._Work(50),
+        )
+
+    shapes = [
+        lambda n: (
+            "import { StateGraph as f } from '@langchain/langgraph';\n"
+            + "f(1, " * n
+        ),
+        lambda n: (
+            "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
+            + "createReactAgent({ a: " * n
+        ),
+        lambda n: (
+            "import { StructuredTool } from '@langchain/core/tools';\n"
+            + "class T extends StructuredTool { a = { " * n
+        ),
+        lambda n: "const { a = " + "(" * n + " } = process.env;\n",
+        lambda n: "const env = process.env;\n" + "callee({ a: " * n,
+    ]
+    for make_payload in shapes:
+        p1 = make_payload(250).encode("utf-8")
+        p2 = make_payload(500).encode("utf-8")
+        w1 = framework_detection._Work(10_000_000)
+        w2 = framework_detection._Work(10_000_000)
+        js_scan.scan_js_file(p1, "src/bad.ts", work=w1)
+        js_scan.scan_js_file(p2, "src/bad.ts", work=w2)
+        assert w2.spent / w1.spent < 2.5
+        assert w2.spent <= 200 * len(p2)
+
+
+def test_type_annotation_alias_scan_stays_linear_and_charged() -> None:
+    def obj_lt(n: int) -> str:
+        return "const o = { " + ", ".join(f"k{i}: x < y" for i in range(n)) + " };\n"
+
+    def open_type(n: int) -> str:
+        return "".join(f"a{i}: ( " for i in range(n))
+
+    tokens = js_scan._tokenize_js(obj_lt(300))
+    matches = js_scan._match_brackets(tokens)
+    with pytest.raises(framework_detection._OverBudget):
+        js_scan._collect_env_aliases(
+            tokens, matches, work=framework_detection._Work(200)
+        )
+
+    for make_payload in (obj_lt, open_type):
+        p1 = make_payload(250).encode("utf-8")
+        p2 = make_payload(500).encode("utf-8")
+        w1 = framework_detection._Work(10_000_000)
+        w2 = framework_detection._Work(10_000_000)
+        js_scan.scan_js_file(p1, "src/types.ts", work=w1)
+        js_scan.scan_js_file(p2, "src/types.ts", work=w2)
+        assert w2.spent / w1.spent < 2.5
+        assert w2.spent <= 200 * len(p2)
+
+
+def test_chained_arrows_and_nested_functions_stay_linear_and_framework_skips_scopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def empty_arrows(n: int) -> bytes:
+        return (" = () => ".join(f"a{i}" for i in range(n)) + " = () => 1").encode(
+            "utf-8"
+        )
+
+    def param_arrows(n: int) -> bytes:
+        return (" = (e) => ".join(f"a{i}" for i in range(n)) + " = (e) => e.K").encode(
+            "utf-8"
+        )
+
+    def nested_fns(n: int) -> bytes:
+        return ("".join("function f(e) { " for _ in range(n)) + "return e.K;").encode(
+            "utf-8"
+        )
+
+    for make_payload in (empty_arrows, param_arrows, nested_fns):
+        p1 = make_payload(400)
+        p2 = make_payload(800)
+        w1 = framework_detection._Work(50_000_000)
+        w2 = framework_detection._Work(50_000_000)
+        js_scan.scan_js_file(p1, "src/arrows.ts", work=w1)
+        js_scan.scan_js_file(p2, "src/arrows.ts", work=w2)
+        assert w2.spent / w1.spent < 2.5
+
+    # Tight budget trips cleanly on chained parameterized arrows.
+    with pytest.raises(framework_detection._OverBudget):
+        js_scan.scan_js_file(
+            param_arrows(400), "src/arrows.ts", work=framework_detection._Work(2_000)
+        )
+
+    # 25k nested unclosed functions stay linearly bounded.
+    big_nested = nested_fns(25_000)
+    w_big = framework_detection._Work(50_000_000)
+    js_scan.scan_js_file(big_nested, "src/deep.ts", work=w_big)
+    assert w_big.spent <= 80 * len(big_nested)
+
+    # Framework-only scanning skips function scope extraction entirely.
+    def _must_not_run(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("framework scan must skip function scope scanning")
+
+    monkeypatch.setattr(js_scan, "_scan_function_scopes", _must_not_run)
+    found = js_scan.scan_js_framework(
+        b"import { StateGraph } from '@langchain/langgraph';\nnew StateGraph(x);\n"
+    )
+    assert ("langgraph", "builds") in found

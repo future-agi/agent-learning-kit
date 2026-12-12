@@ -409,6 +409,61 @@ def test_detection_gets_all_three_folders(
     ]
 
 
+@pytest.mark.parametrize(
+    ("runtime_language", "expected_kwarg", "expected_framework"),
+    [
+        ("node", "javascript", "langgraph"),
+        ("python", "python", "crewai"),
+    ],
+    ids=["node_contract", "python_contract"],
+)
+def test_detection_passes_contract_language_for_node_and_python_contracts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_language: str,
+    expected_kwarg: str,
+    expected_framework: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "crew.py").write_text("from crewai import Crew\nCrew()\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "graph.ts").write_text(
+        "import { StateGraph } from '@langchain/langgraph';\n"
+        "export const g = new StateGraph<any>(s);\n",
+        encoding="utf-8",
+    )
+
+    bundle = tmp_path / "bundle"
+    contract = _contract("p")
+    contract["runtime"] = {"language": runtime_language}
+    _write_bundle(bundle, contract)
+
+    calls: list[dict[str, Any]] = []
+    real_detect = ss.detect_framework
+
+    def spy(folder: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return real_detect(folder, **kwargs)
+
+    monkeypatch.setattr(ss, "detect_framework", spy)
+    folders = FrameworkFolders(repo, repo, None)
+
+    payload = _provision(
+        bundle,
+        SourceKind.GITHUB,
+        ss.BundleScenarioSource(framework_folders=folders),
+    )
+
+    assert calls == [
+        {"repo_root": repo, "package_dir": None, "language": expected_kwarg}
+    ]
+    assert (
+        payload["agent"]["agent"]["extension"]["framework"]["name"]
+        == expected_framework
+    )
+
+
 def test_a_password_in_a_prompt_url_reaches_neither_the_prompt_nor_the_document(
     tmp_path: Path,
 ) -> None:

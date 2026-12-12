@@ -1277,3 +1277,19 @@ def test_detect_script_instrumentation_keeps_otel_found_before_file_cap(
     assert (
         instrumentation_evidence.detect_script_instrumentation(repo) == "opentelemetry"
     )
+
+
+def test_detect_script_instrumentation_enforces_work_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_heavy.ts": "// @traceai/\n" + "/[" * 2_000 + "\n",
+            "b_trace.ts": "import '@traceai/langchain';\n",
+        },
+    )
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "traceai"
+
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_WORK", 2_000)
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "none"

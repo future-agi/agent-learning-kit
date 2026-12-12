@@ -1910,3 +1910,153 @@ def test_upload_scan_recognises_recruiting_screener_langchain_js_without_ai(
     assert "NODE_OPTIONS" not in agent["env_names"]
     assert agent["required_env_names"] == ["AGENTCC_API_KEY"]
     assert agent["instrumentation"] == "traceai"
+
+
+def test_mixed_repo_scan_isolates_frameworks_env_tools_and_truncation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ai: FakeAi
+) -> None:
+    monkeypatch.setattr(agent_scan, "FolderChecker", scan_folders.FolderChecker)
+
+    # 1. Mixed GitHub repo: CrewAI Python + LangGraph JS in same root + >1 MiB JS file.
+    mixed = _write(
+        tmp_path / "mixed",
+        {
+            "pyproject.toml": "[project]\nname = 'mixed'\n",
+            "package.json": json.dumps({"name": "mixed"}),
+            "graph.py": (
+                "from crewai import Crew\n"
+                "import os\n"
+                "from langchain_core.tools import tool\n"
+                "Crew()\n"
+                "@tool\n"
+                "def py_tool():\n"
+                "    return os.environ['DB_URL']\n"
+            ),
+            "web/src/agent.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { tool } from '@langchain/core/tools';\n"
+                "if (!process.env.AGENTCC_API_KEY) throw new Error('missing');\n"
+                "export const t1 = tool(async () => '1', { name: 'js_one' });\n"
+                "export const t2 = tool(async () => '2', { name: 'js_two' });\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "web/big.js": "export const x = 1;\n" * 60_000,
+        },
+    )
+    out_mixed = tmp_path / "out-mixed"
+    assert _read_mode("github", mixed, out_mixed) == 0
+    doc_mixed = _agents(out_mixed)
+    assert wire_problems(doc_mixed) == []
+    by_entry = {row["entry"]: row for row in doc_mixed["agents"]}
+    assert by_entry["graph.py"]["framework"] == {
+        "name": "crewai",
+        "version": None,
+        "label": None,
+    }
+    assert by_entry["graph.py"]["confidence"] == "high"
+    assert by_entry["graph.py"]["env_names"] == ["DB_URL"]
+    assert by_entry["graph.py"]["required_env_names"] == ["DB_URL"]
+    assert by_entry["graph.py"]["estimates"]["tools"] == 1
+
+    assert by_entry["web/src/agent.ts"]["framework"] == {
+        "name": "langgraph",
+        "version": None,
+        "label": None,
+    }
+    assert by_entry["web/src/agent.ts"]["confidence"] == "high"
+    assert by_entry["web/src/agent.ts"]["env_names"] == ["AGENTCC_API_KEY"]
+    assert by_entry["web/src/agent.ts"]["estimates"]["tools"] == 2
+    assert doc_mixed["truncated"] is True
+
+    # 2. Python-only listed repo beside >1 MiB JS, symlinked JS, and capped JS imports is NOT truncated.
+    py_only = _write(
+        tmp_path / "py_only",
+        {
+            "graph.py": "from crewai import Crew\nCrew()\n",
+            "web/big.js": "export const x = 1;\n" * 60_000,
+            **{
+                f"web/m{i:02}.ts": f"import {{ v{(i + 1) % 6} }} from './m{(i + 1) % 6:02}.js';\nexport const v{i} = v{(i + 1) % 6};\n"
+                for i in range(6)
+            },
+        },
+    )
+    os.symlink("/nonexistent/target.ts", py_only / "web" / "link.ts")
+    with monkeypatch.context() as mp:
+        mp.setattr(scan_walk, "_MAX_JS_JOINED", 3)
+        out_py = tmp_path / "out-py"
+        assert _read_mode("github", py_only, out_py) == 0
+    doc_py = _agents(out_py)
+    assert wire_problems(doc_py) == []
+    assert _entries(doc_py) == ["graph.py"]
+    assert doc_py["agents"][0]["framework"]["name"] == "crewai"
+    assert doc_py["truncated"] is False
+
+    # 3. JS-listed repo hitting _MAX_JS_JOINED truthfully sets truncated=True.
+    js_capped = _write(
+        tmp_path / "js_capped",
+        {
+            "src/main.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            **{
+                f"src/m{i:02}.ts": f"import {{ v{(i + 1) % 6} }} from './m{(i + 1) % 6:02}.js';\nexport const v{i} = v{(i + 1) % 6};\n"
+                for i in range(6)
+            },
+        },
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(scan_walk, "_MAX_JS_JOINED", 3)
+        out_js_cap = tmp_path / "out-js-cap"
+        assert _read_mode("github", js_capped, out_js_cap) == 0
+    doc_js_cap = _agents(out_js_cap)
+    assert wire_problems(doc_js_cap) == []
+    assert _entries(doc_js_cap) == ["src/main.ts"]
+    assert doc_js_cap["truncated"] is True
+
+    # 4. Mixed upload prefers root agent.py over small frontend web/src/lib/suggest.ts.
+    mixed_upload = _write(
+        tmp_path / "mixed_upload",
+        {
+            "agent.py": CLIENT,
+            "web/package.json": json.dumps({"name": "web"}),
+            "web/src/lib/suggest.ts": (
+                "import { ChatOpenAI } from '@langchain/openai';\n"
+                "export const llm = new ChatOpenAI({}).bindTools([suggest]);\n"
+            ),
+        },
+    )
+    out_upload = tmp_path / "out-upload"
+    assert _read_mode("archive", mixed_upload, out_upload) == 0
+    doc_upload = _agents(out_upload)
+    assert wire_problems(doc_upload) == []
+    assert _entries(doc_upload) == ["agent.py"]
+    assert doc_upload["truncated"] is True
+
+    # 5. CrewAI Python + plain AI-found JS agent in same root: JS row gets unknown, never crewai.
+    ai_mixed = _write(
+        tmp_path / "ai_mixed",
+        {
+            "crew.py": "from crewai import Crew\nCrew()\n",
+            "web/agent.ts": SCRIPT_AGENT,
+        },
+    )
+    ai.outcome = _outcome("pairs", [("", "web/agent.ts")])
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            agent_scan,
+            "walk_repo",
+            lambda *args, **kwargs: _walk(
+                source_outside_side=True, script_outside_side=True
+            ),
+        )
+        out_ai = tmp_path / "out-ai"
+        assert _read_mode("github", ai_mixed, out_ai) == 0
+    doc_ai = _agents(out_ai)
+    assert wire_problems(doc_ai) == []
+    ai_by_entry = {row["entry"]: row for row in doc_ai["agents"]}
+    assert ai_by_entry["web/agent.ts"]["framework"] == {
+        "name": "unknown",
+        "version": None,
+        "label": None,
+    }
