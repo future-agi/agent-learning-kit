@@ -29,6 +29,7 @@ import math
 import json
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,7 @@ from fi.simulate.runtime import (
     SimulationReport,
     SimulationSpec,
 )
+from fi.simulate.runtime.report import CASE_INDEX_METADATA_KEY
 
 from .filesystem import LocalFilesystemResultSink
 
@@ -294,7 +296,17 @@ class FutureAGIResultSink:
         ``child_entrypoint`` gates job success on that field.
         """
         run_directory = self._local.run_directory
-        for index, case in enumerate(report.test_cases):
+        # A timed-out run keeps only the cases that finished, in the order they
+        # finished, so list position is not the row. Each kept case carries its
+        # dataset index; a complete report (already in dataset order) carries
+        # none and falls back to position.
+        mapping_error: str | None = None
+        try:
+            indices = _original_case_indices(report.test_cases)
+        except ValueError as exc:
+            mapping_error = str(exc)
+            indices = []
+        for index, case in zip(indices, report.test_cases):
             if index in self._streamed_indices:
                 continue
             self.submit_case(index, case)
@@ -310,6 +322,9 @@ class FutureAGIResultSink:
             and bool(self._stream_call_ids)
             and not self._streamed_indices
         )
+        # Without a trustworthy case-to-row mapping the unstreamed cases were not
+        # sent at all; guessing a row would write one caller's result onto another.
+        failed_status = all_failed or mapping_error is not None
         submission: dict[str, Any] = {
             "schema_version": "futureagi.submission.v1",
             "run_id": report.run_id,
@@ -320,13 +335,15 @@ class FutureAGIResultSink:
             "run_test_id": self._run_test_id,
             "test_execution_id": self._test_execution_id,
             "streamed": True,
-            "status": "failed" if all_failed else "submitted",
+            "status": "failed" if failed_status else "submitted",
             "allocated_call_executions": list(self._stream_call_ids),
             "submitted_call_executions": submitted,
             "failed_call_executions": failed,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
-        if all_failed:
+        if mapping_error is not None:
+            submission["reason"] = mapping_error
+        elif all_failed:
             submission["reason"] = "stream_all_cases_failed"
         if self._stream_client is not None:
             self._stream_client.close()
@@ -529,21 +546,28 @@ def _submit_via_http(
     internal_secret: str | None = None,
     test_execution_id: str | None = None,
 ) -> dict[str, Any]:
+    # Resolve each case's dataset index before claiming any row, so an
+    # unmappable report fails the submission without touching the platform.
+    indices = _original_case_indices(report.test_cases)
     with _open_client(base_url, api_key, secret_key, internal_secret) as client:
         # Hosted runs submit into a TestExecution the platform pre-created; local
         # runs create one here from the run test.
         if not test_execution_id:
             test_execution_id = _ensure_test_execution(client, run_test_id)
 
+        # The platform hands out rows in dataset order, so claim every row up to
+        # the highest kept index and write each case to the row at its own index.
+        # A timed-out run leaves the rows of unfinished cases unsubmitted.
         call_execution_ids = _allocate_call_ids(
             client,
             test_execution_id,
-            len(report.test_cases),
+            max(indices) + 1 if indices else 0,
         )
 
         submitted_ids: list[str] = []
         failed: list[dict[str, Any]] = []
-        for call_id, case in zip(call_execution_ids, report.test_cases):
+        for index, case in zip(indices, report.test_cases):
+            call_id = call_execution_ids[index]
             payload = _build_result_payload(case)
             recording_url = _maybe_upload_recording(client, call_id, case)
             if recording_url:
@@ -574,6 +598,43 @@ def _submit_via_http(
         "submitted_call_executions": submitted_ids,
         "failed_call_executions": failed,
     }
+
+
+def _saved_case_index(case: Any) -> int | None:
+    metadata = getattr(case, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return None
+    value = metadata.get(CASE_INDEX_METADATA_KEY)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"case_index_mapping_unavailable: invalid saved case index {value!r}"
+        )
+    return value
+
+
+def _original_case_indices(cases: Sequence[Any]) -> list[int]:
+    """Return the dataset index of each case, in the order given.
+
+    Cases a timed-out run kept carry their index in metadata. A report with no
+    saved index is a complete one in dataset order, so list position is the
+    index. A mix, or a repeated index, cannot be mapped to rows safely; raise
+    rather than guess which row a case belongs to.
+    """
+    saved = [_saved_case_index(case) for case in cases]
+    if all(index is None for index in saved):
+        return list(range(len(cases)))
+    if any(index is None for index in saved):
+        raise ValueError(
+            "case_index_mapping_unavailable: only some cases carry a saved index"
+        )
+    indices = [index for index in saved if index is not None]
+    if len(set(indices)) != len(indices):
+        raise ValueError(
+            "case_index_mapping_unavailable: two cases claim the same index"
+        )
+    return indices
 
 
 def _unwrap(body: Any) -> dict[str, Any]:

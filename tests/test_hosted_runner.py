@@ -372,6 +372,164 @@ def test_runner_streaming_callback_patches_by_index(tmp_path, monkeypatch):
     assert 0 in sink._streamed_indices
 
 
+@pytest.mark.parametrize(
+    "mode", ["stream_ok", "stream_first_patch_fails", "no_streaming"]
+)
+def test_voice_timeout_preserves_original_call_indices(tmp_path, monkeypatch, mode):
+    """Only case 2 finishes before the run deadline. Its result must land on
+    ``ce-2`` alone: never on ``ce-0`` (its position in the partial report), never
+    twice after a successful PATCH, and the same whether it streamed or not."""
+    from fi.simulate.runtime import RunStatus
+    from fi.simulate.simulation.models import TestCaseResult
+
+    personas = [
+        Persona(persona={"name": f"Caller {i}"}, situation="s", outcome="o")
+        for i in range(3)
+    ]
+    spec = _chat_spec("callable", {"target": "x:y"})
+    spec = spec.model_copy(
+        update={"scenario": Scenario(name="three-callers", dataset=personas)}
+    )
+    spec.execution.timeout.run_seconds = 0.5
+
+    audio = tmp_path / "case-2.wav"
+    audio.write_bytes(b"RIFF-case-two-audio")
+    marker = "case two only: refund for invoice 2222"
+    case_two = TestCaseResult(
+        persona=personas[2],
+        transcript=marker,
+        messages=[
+            {"role": "user", "content": marker},
+            {"role": "assistant", "content": "Refund issued for invoice 2222."},
+        ],
+        metadata={"status": "completed"},
+        audio_combined_path=str(audio),
+    )
+
+    class _PartialVoicePlugin:
+        async def run(self, spec, *, on_case_complete=None, **_kwargs):
+            # Case 2 finishes first; cases 0 and 1 are still mid-call when the
+            # run deadline fires.
+            await on_case_complete(2, case_two)
+            await asyncio.sleep(30)
+
+    from fi.simulate.runtime import runner as runner_module
+
+    monkeypatch.setattr(
+        runner_module.environment_registry,
+        "create",
+        lambda *_args, **_kwargs: _PartialVoicePlugin(),
+    )
+
+    hosted_ids = ["ce-0", "ce-1", "ce-2"]
+    seen: dict[str, list] = {"batch": [], "result": [], "recording": []}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/batch/"):
+            body = json.loads(request.content or b"{}")
+            seen["batch"].append(body)
+            if mode == "no_streaming" and len(seen["batch"]) == 1:
+                # begin_stream cannot allocate rows -> no streaming this run.
+                return httpx.Response(503, json={"detail": "down"})
+            count = body.get("count")
+            ids = hosted_ids if count is None else hosted_ids[:count]
+            return httpx.Response(
+                200, json={"result": {"call_execution_ids": ids, "has_more": False}}
+            )
+        call_id = path.split("/call-executions/")[-1].split("/")[0]
+        if path.endswith("/recording/"):
+            seen["recording"].append(call_id)
+            return httpx.Response(
+                200, json={"result": {"recording_url": f"https://rec/{call_id}.wav"}}
+            )
+        if path.endswith("/result/"):
+            seen["result"].append((call_id, json.loads(request.content)))
+            if mode == "stream_first_patch_fails" and len(seen["result"]) == 1:
+                return httpx.Response(500, json={"detail": "down"})
+            return httpx.Response(200, json={"result": {"status": "ingested"}})
+        return httpx.Response(404)
+
+    original_client = httpx.Client
+
+    def client_factory(**kwargs):
+        kwargs.setdefault("transport", httpx.MockTransport(handler))
+        return original_client(**kwargs)
+
+    monkeypatch.setattr(httpx, "Client", client_factory)
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+
+    sink = FutureAGIResultSink(
+        root=str(tmp_path / "runs"),
+        api_url="http://localhost:8000",
+        run_test_id="rt-1",
+        test_execution_id="te-1",
+    )
+    report = asyncio.run(SimulationRunner().run(spec, result_sink=sink))
+
+    assert report.status == RunStatus.TIMED_OUT
+    assert [case.persona.persona["name"] for case in report.test_cases] == ["Caller 2"]
+
+    expected_attempts = 2 if mode == "stream_first_patch_fails" else 1
+    patched = [call_id for call_id, _ in seen["result"]]
+    assert patched == ["ce-2"] * expected_attempts
+    assert seen["recording"] == ["ce-2"] * expected_attempts
+    for call_id, body in seen["result"]:
+        contents = [segment.get("content") for segment in body["transcript"]]
+        assert marker in contents
+        assert body["recording_url"] == f"https://rec/{call_id}.wav"
+
+    submission = json.loads((sink.run_directory / "submission.json").read_text())
+    assert submission["status"] == "submitted"
+    assert submission["submitted_call_executions"] == ["ce-2"]
+    assert submission.get("streamed", False) is (mode != "no_streaming")
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_sink_fails_submission_when_case_rows_cannot_be_mapped(
+    tmp_path, monkeypatch, streaming
+):
+    """Two kept cases claiming the same index cannot both be right. The sink
+    must report a failed submission and PATCH nothing rather than pick a row."""
+    from types import SimpleNamespace
+
+    from fi.simulate.runtime.report import CASE_INDEX_METADATA_KEY
+
+    sink = FutureAGIResultSink(
+        root=str(tmp_path / "runs"),
+        api_url="http://localhost:8000",
+        run_test_id="rt-1",
+        test_execution_id="te-1",
+    )
+    spec = _chat_spec("callable", {"target": "x:y"})
+    sink.prepare(spec)
+    seen = {"create": [], "batch": [], "result": []}
+    _mock_streaming_client(monkeypatch, seen)
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+
+    cases = [_canonical_case(1), _canonical_case(2)]
+    for case in cases:
+        case.metadata[CASE_INDEX_METADATA_KEY] = 1
+    report = SimpleNamespace(
+        run_id="r",
+        report_hash="h",
+        test_cases=cases,
+        artifacts=SimpleNamespace(entries=[]),
+    )
+
+    if streaming:
+        assert sink.begin_stream(spec) is True
+        submission = sink.finalize_stream(report)
+    else:
+        submission = sink.submit(report)
+
+    assert submission["status"] == "failed"
+    assert "case_index_mapping_unavailable" in submission["reason"]
+    assert seen["result"] == []
+
+
 def test_begin_stream_is_noop_for_local_run_without_execution(tmp_path):
     # No pre-created test_execution_id -> local/chat run keeps the batch-at-end
     # path; streaming never activates.
