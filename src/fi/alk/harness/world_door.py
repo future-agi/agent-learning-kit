@@ -2710,7 +2710,8 @@ class PostgresLog:
         with self._connect(options="-c default_transaction_read_only=on") as connection:
             if active_call_id and "call_execution_id" in self._table_columns():
                 cursor = connection.execute(
-                    "SELECT * FROM public._alk_tool_trace WHERE call_execution_id = %s ORDER BY at ASC",
+                    "SELECT * FROM public._alk_tool_trace "
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
                     (active_call_id,),
                 )
             else:
@@ -2918,7 +2919,17 @@ class MemoryLog:
         with self._lock:
             rows = logged_rows(self._rows)
         if active_call_id:
-            return [row for row in rows if row.get("call_execution_id") == active_call_id]
+            return [
+                row
+                for row in rows
+                if (
+                    row["call_execution_id"].strip()
+                    if isinstance(row.get("call_execution_id"), str)
+                    and row["call_execution_id"].strip()
+                    else None
+                )
+                in (None, active_call_id)
+            ]
         return rows
 
     def committed(

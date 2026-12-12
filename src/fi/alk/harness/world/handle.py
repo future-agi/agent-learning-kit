@@ -526,7 +526,6 @@ class HostedWorld(HttpObservationHandle):
             raise EvidenceUnavailable(
                 "the world's action log could not be read"
             ) from exc
-        has_call_column = any("call_execution_id" in row for row in rows)
         return [
             row
             for row in logged_rows(rows)
@@ -535,8 +534,13 @@ class HostedWorld(HttpObservationHandle):
             and (outcome is None or row["outcome"] == outcome)
             and (
                 active_call_id is None
-                or not has_call_column
-                or row.get("call_execution_id") == active_call_id
+                or (
+                    row["call_execution_id"].strip()
+                    if isinstance(row.get("call_execution_id"), str)
+                    and row["call_execution_id"].strip()
+                    else None
+                )
+                in (None, active_call_id)
             )
         ]
 

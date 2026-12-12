@@ -1655,8 +1655,12 @@ class HostedChatCallRunner:
         call_execution_id = _clean_call_execution_id(
             getattr(scenario, "call_execution_id", None)
         )
-        acts = DoorActs(
-            door, self._contract.model_dump(), call_execution_id=call_execution_id
+        acts = (
+            DoorActs(
+                door, self._contract.model_dump(), call_execution_id=call_execution_id
+            )
+            if call_execution_id
+            else DoorActs(door, self._contract.model_dump())
         )
         meter = ActorMeter()
         limits = actor_limits(document, self._context.bundle_dir, "chat")

@@ -40,7 +40,7 @@ AGENT = "agent"
 ORDER = (WORLD, SPAN, TRACER, AGENT)
 # The fields of a call that name its sources. They are not part of the call: no comparison, pairing or grading reads
 # them.
-FIELDS = ("source", "seen_by", "trace_mark")
+FIELDS = ("source", "seen_by", "trace_mark", "call_execution_id")
 
 
 def tagged(calls: Iterable[Call], source: str) -> list[Call]:

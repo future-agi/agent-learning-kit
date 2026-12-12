@@ -1490,25 +1490,31 @@ def _clear_tool_trace_calls(
         import psycopg
 
         with psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
-            if active_call_id is not None:
-                # Never wipe other concurrent calls' rows when an active call id is known.
-                if "call_execution_id" in _table_column_names(connection, _TOOL_TRACE_TABLE):
-                    connection.execute(
-                        f'DELETE FROM public."{_TOOL_TRACE_TABLE}" WHERE call_execution_id = %s',  # noqa: S608 - fixed identifier
-                        (active_call_id,),
-                    )
+            if active_call_id is not None and "call_execution_id" in _table_column_names(
+                connection, _TOOL_TRACE_TABLE
+            ):
+                # Keep other concurrent calls' stamped rows; clear this call's and unstamped rows.
+                connection.execute(
+                    f'DELETE FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL",
+                    (active_call_id,),
+                )
                 present = connection.execute(
                     f"SELECT to_regclass('public.{_TRACE_FAILURES_TABLE}') IS NOT NULL"
                 ).fetchone()
-                if (
-                    present
-                    and present[0]
-                    and "call_execution_id" in _table_column_names(connection, _TRACE_FAILURES_TABLE)
-                ):
-                    connection.execute(
-                        f'DELETE FROM public."{_TRACE_FAILURES_TABLE}" WHERE call_execution_id = %s',  # noqa: S608 - fixed identifier
-                        (active_call_id,),
-                    )
+                if present and present[0]:
+                    if "call_execution_id" in _table_column_names(
+                        connection, _TRACE_FAILURES_TABLE
+                    ):
+                        connection.execute(
+                            f'DELETE FROM public."{_TRACE_FAILURES_TABLE}" '  # noqa: S608 - fixed identifier
+                            "WHERE call_execution_id = %s OR call_execution_id IS NULL",
+                            (active_call_id,),
+                        )
+                    else:
+                        connection.execute(
+                            f'DELETE FROM public."{_TRACE_FAILURES_TABLE}"'  # noqa: S608 - fixed identifier
+                        )
                 return
             connection.execute(f'DELETE FROM public."{_TOOL_TRACE_TABLE}"')  # noqa: S608 - fixed identifier, no interpolated user input
             # The keys actors' actions claimed go with the rows they guard.
@@ -1868,7 +1874,8 @@ def _action_log_rows(
     elif getattr(connection, "autocommit", True):
         try:
             cursor = connection.execute(
-                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE call_execution_id = %s ORDER BY at ASC',  # noqa: S608 - fixed identifier
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
                 (active_call_id,),
             )
         except Exception as exc:  # noqa: BLE001 - fall back on old tables without call_execution_id
@@ -1880,7 +1887,8 @@ def _action_log_rows(
     else:
         if "call_execution_id" in _table_column_names(connection, _TOOL_TRACE_TABLE):
             cursor = connection.execute(
-                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" WHERE call_execution_id = %s ORDER BY at ASC',  # noqa: S608 - fixed identifier
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
                 (active_call_id,),
             )
         else:
@@ -1992,7 +2000,8 @@ def _trace_failures(dsn: str, *, call_execution_id: str | None = None) -> int:
         if active_call_id is not None:
             try:
                 row = connection.execute(
-                    f'SELECT count(*) FROM public."{_TRACE_FAILURES_TABLE}" WHERE call_execution_id = %s',  # noqa: S608 - fixed identifier
+                    f'SELECT count(*) FROM public."{_TRACE_FAILURES_TABLE}" '  # noqa: S608 - fixed identifier
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL",
                     (active_call_id,),
                 ).fetchone()
                 return int(row[0]) if row else 0
@@ -3613,6 +3622,8 @@ def _actor_dispatcher(
         if why_not is not None:
             why_not.append(("no_world_role", "no world role: an actor's record change would run as the harness"))
         return None
+    active_call_id = _clean_call_execution_id(call_execution_id)
+    call_kwargs = {"call_execution_id": active_call_id} if active_call_id else {}
     if database is not None and runtime.endpoints.get("world_door") is not None and tools is None:
         # An actor acts through record changes there; one of the agent's own tools is refused with why.
         return build_dispatcher(
@@ -3621,9 +3632,9 @@ def _actor_dispatcher(
             act=DoorActs(
                 record_door(database.address, bundle_dir, records_dsn=database.tool_address),
                 _bundle_contract(bundle_dir),
-                call_execution_id=call_execution_id,
+                **call_kwargs,
             ),
-            read_log=_ActionLog(database.address, call_execution_id=call_execution_id),
+            read_log=_ActionLog(database.address, **call_kwargs),
             records=_world_records(runtime),
             columns=_world_columns(runtime),
             trial_id=trial_id,
@@ -3641,9 +3652,9 @@ def _actor_dispatcher(
         act=DoorActs(
             runner_door(tools.address, database.address, budget, bundle_dir, records_dsn=database.tool_address),
             _bundle_contract(bundle_dir),
-            call_execution_id=call_execution_id,
+            **call_kwargs,
         ),
-        read_log=_ActionLog(database.address, call_execution_id=call_execution_id),
+        read_log=_ActionLog(database.address, **call_kwargs),
         records=_world_records(runtime),
         columns=_world_columns(runtime),
         trial_id=trial_id,

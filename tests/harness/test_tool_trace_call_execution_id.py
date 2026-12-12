@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import namedtuple
+import dataclasses
 import importlib.util
 import json
+import random
 import sys
 import threading
 import time
@@ -30,6 +32,7 @@ from fi.alk.harness import release_tool_server
 from fi.alk.harness import request_binding
 from fi.alk.harness import retell_chat_call_runner as retell
 from fi.alk.harness import site_server
+from fi.alk.harness import tool_evidence
 from fi.alk.harness import tool_trace_proxy
 from fi.alk.harness.bundle_author_v2 import _TOOL_TRACE_DDL
 from fi.alk.harness.bundle_v2 import EvidenceSeam
@@ -49,6 +52,7 @@ from fi.alk.harness.process_runtime import (
     RuntimeState,
 )
 from fi.alk.harness.run.conversation import Exchange, FINISHED, Transcript
+from fi.alk.harness.world.handle import HostedWorld
 from fi.alk.harness.world.runtime import Call, trace_row
 from fi.alk.harness.world_door import (
     AGENT,
@@ -84,8 +88,20 @@ _Column = namedtuple("_Column", ["name"])
 class _InMemoryTraceDB:
     """Thread-safe in-memory stand-in for psycopg against public._alk_tool_trace."""
 
-    def __init__(self, *, has_call_execution_id: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        has_call_execution_id: bool = True,
+        has_trace_failures: bool = False,
+        has_trace_failures_call_execution_id: bool | None = None,
+    ) -> None:
         self.has_call_execution_id = has_call_execution_id
+        self.has_trace_failures = has_trace_failures
+        self.has_trace_failures_call_execution_id = (
+            has_call_execution_id
+            if has_trace_failures_call_execution_id is None
+            else has_trace_failures_call_execution_id
+        )
         self.columns: list[str] = [
             "id",
             "name",
@@ -115,7 +131,18 @@ class _InMemoryTraceDB:
             "endpoint",
             *(["call_execution_id"] if has_call_execution_id else []),
         ]
+        self.failure_columns: list[str] = [
+            "id",
+            "agent_tool",
+            "provider_call_id",
+            "tool_call_id",
+            "error",
+            "at",
+            *(["call_execution_id"] if self.has_trace_failures_call_execution_id else []),
+        ]
         self.rows: list[dict[str, Any]] = []
+        self.trace_failures: list[dict[str, Any]] = []
+        self.action_keys: list[dict[str, Any]] = []
         self.lock = threading.Lock()
         self.next_id = 1
         self.refuse_alter = not has_call_execution_id
@@ -157,12 +184,47 @@ class _InMemoryTraceDB:
                             db.columns.append("call_execution_id")
                             db.has_call_execution_id = True
                         return _Cursor([], [])
-                    if "TO_REGCLASS" in upper:
-                        return _Cursor(["present"], [(False,)])
                     if upper.startswith("DO $$"):
+                        if "DELETE FROM PUBLIC._ALK_ACTION_KEYS" in upper:
+                            db.action_keys.clear()
+                        if "DELETE FROM PUBLIC._ALK_TRACE_FAILURES" in upper:
+                            db.trace_failures.clear()
                         return _Cursor([], [])
+                    if "TO_REGCLASS" in upper:
+                        if "_ALK_TRACE_FAILURES" in upper:
+                            return _Cursor(["present"], [(db.has_trace_failures,)])
+                        return _Cursor(["present"], [(False,)])
                     if upper.startswith("SELECT * FROM") and "LIMIT 0" in upper:
+                        if "_ALK_TRACE_FAILURES" in upper:
+                            return _Cursor(db.failure_columns, [])
                         return _Cursor(db.columns, [])
+                    if upper.startswith("SELECT COUNT(*) FROM"):
+                        is_failures = "_ALK_TRACE_FAILURES" in upper
+                        target_rows = db.trace_failures if is_failures else db.rows
+                        has_col = "call_execution_id" in (
+                            db.failure_columns if is_failures else db.columns
+                        )
+                        if "WHERE CALL_EXECUTION_ID = %S OR CALL_EXECUTION_ID IS NULL" in upper:
+                            if not has_col:
+                                raise _UndefinedColumn('column "call_execution_id" does not exist')
+                            target_id = params[0]
+                            count = sum(
+                                1
+                                for row in target_rows
+                                if row.get("call_execution_id") in (target_id, None)
+                            )
+                        elif "WHERE CALL_EXECUTION_ID = %S" in upper:
+                            if not has_col:
+                                raise _UndefinedColumn('column "call_execution_id" does not exist')
+                            target_id = params[0]
+                            count = sum(
+                                1
+                                for row in target_rows
+                                if row.get("call_execution_id") == target_id
+                            )
+                        else:
+                            count = len(target_rows)
+                        return _Cursor(["count"], [(count,)])
                     if upper.startswith("INSERT INTO"):
                         col_block = sql_text[sql_text.index("(") + 1 : sql_text.index(")")]
                         insert_cols = [part.strip() for part in col_block.split(",")]
@@ -183,20 +245,51 @@ class _InMemoryTraceDB:
                         db.rows.append(record)
                         return _Cursor([], [])
                     if upper.startswith("DELETE FROM"):
-                        if "WHERE CALL_EXECUTION_ID = %S" in upper:
+                        is_failures = "_ALK_TRACE_FAILURES" in upper
+                        has_col = "call_execution_id" in (
+                            db.failure_columns if is_failures else db.columns
+                        )
+                        target_rows = db.trace_failures if is_failures else db.rows
+                        if "WHERE CALL_EXECUTION_ID = %S OR CALL_EXECUTION_ID IS NULL" in upper:
+                            if not has_col:
+                                raise _UndefinedColumn('column "call_execution_id" does not exist')
+                            target_id = params[0]
+                            remaining = [
+                                row
+                                for row in target_rows
+                                if row.get("call_execution_id") not in (target_id, None)
+                            ]
+                            if is_failures:
+                                db.trace_failures = remaining
+                            else:
+                                db.rows = remaining
+                        elif "WHERE CALL_EXECUTION_ID = %S" in upper:
+                            if not has_col:
+                                raise _UndefinedColumn('column "call_execution_id" does not exist')
+                            target_id = params[0]
+                            remaining = [
+                                row
+                                for row in target_rows
+                                if row.get("call_execution_id") != target_id
+                            ]
+                            if is_failures:
+                                db.trace_failures = remaining
+                            else:
+                                db.rows = remaining
+                        else:
+                            target_rows.clear()
+                        return _Cursor([], [])
+                    if upper.startswith("SELECT * FROM"):
+                        if "WHERE CALL_EXECUTION_ID = %S OR CALL_EXECUTION_ID IS NULL" in upper:
                             if not db.has_call_execution_id:
                                 raise _UndefinedColumn('column "call_execution_id" does not exist')
                             target_id = params[0]
-                            db.rows = [
+                            selected = [
                                 row
                                 for row in db.rows
-                                if row.get("call_execution_id") != target_id
+                                if row.get("call_execution_id") in (target_id, None)
                             ]
-                        else:
-                            db.rows.clear()
-                        return _Cursor([], [])
-                    if upper.startswith("SELECT * FROM"):
-                        if "WHERE CALL_EXECUTION_ID = %S" in upper:
+                        elif "WHERE CALL_EXECUTION_ID = %S" in upper:
                             if not db.has_call_execution_id:
                                 raise _UndefinedColumn('column "call_execution_id" does not exist')
                             target_id = params[0]
@@ -382,16 +475,22 @@ def test_two_concurrent_calls_against_one_world_write_and_read_only_their_own_ro
         ("lookup", {"item": "B-200"}, "call-exec-b")
     ]
     assert set(forwarded_headers) == {"call-exec-a", "call-exec-b", None}
-    # Scoped reads never see untagged rows or other calls' rows.
-    assert len(cr.read_tool_trace("postgresql://unused/w0", call_execution_id="call-exec-a")) == 1
-    assert len(cr.read_tool_trace("postgresql://unused/w0", call_execution_id="call-exec-b")) == 1
+    # Scoped reads exclude other calls' stamped rows while keeping fail-open unstamped rows.
+    rows_a = cr.read_tool_trace("postgresql://unused/w0", call_execution_id="call-exec-a")
+    rows_b = cr.read_tool_trace("postgresql://unused/w0", call_execution_id="call-exec-b")
+    assert {row["arguments"]["item"] for row in rows_a} == {"A-100", "NO-ID"}
+    assert {row["arguments"]["item"] for row in rows_b} == {"B-200", "NO-ID"}
     assert len(cr.read_tool_trace("postgresql://unused/w0")) == 3
 
 
 def test_old_table_without_call_execution_id_column_still_works(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db = _InMemoryTraceDB(has_call_execution_id=False)
+    db = _InMemoryTraceDB(
+        has_call_execution_id=False,
+        has_trace_failures=True,
+        has_trace_failures_call_execution_id=False,
+    )
     monkeypatch.setitem(sys.modules, "psycopg", db.module())
     runtime = _runtime()
 
@@ -401,6 +500,25 @@ def test_old_table_without_call_execution_id_column_still_works(
         log,
         DictRoster({}),
     )
+    setup_outcome = door.enter(
+        ToolCall(
+            action="orders.setup_call",
+            name="setup_call",
+            arguments={"order_id": "0"},
+            actor=AGENT,
+        )
+    )
+    assert setup_outcome.outcome == "committed"
+    db.action_keys.append({"actor_id": "a1", "idempotency_key": "k1"})
+    db.trace_failures.append({"agent_tool": "setup_call", "error": "err", "at": 1.0})
+    assert len(db.rows) == 1
+
+    # Without call_execution_id on the table, pre-dial clear runs the legacy full clear.
+    cr._clear_tool_trace_calls("postgresql://unused/w0", call_execution_id="call-legacy-1")
+    assert db.rows == []
+    assert db.action_keys == []
+    assert db.trace_failures == []
+
     outcome = door.enter(
         ToolCall(
             action="orders.lookup",
@@ -413,15 +531,169 @@ def test_old_table_without_call_execution_id_column_still_works(
     assert outcome.outcome == "committed"
     assert len(db.rows) == 1
 
-    # Scoped clear on an old table without the column must not raise or wipe rows.
-    cr._clear_tool_trace_calls("postgresql://unused/w0", call_execution_id="call-other")
-    assert len(db.rows) == 1
-
-    # Scoped read falls back cleanly on UndefinedColumn.
+    # Scoped read falls back cleanly on UndefinedColumn and reads only the post-clear agent row.
     calls = cr.collect_tool_trace_calls(
         runtime, strict=True, call_execution_id="call-legacy-1"
     )
-    assert [(c.name, c.arguments) for c in calls] == [("lookup", {"order_id": "1"})]
+    assert [(c.name, c.arguments, c.call_execution_id) for c in calls] == [
+        ("lookup", {"order_id": "1"}, "call-legacy-1")
+    ]
+
+
+def test_migrated_table_keeps_unstamped_rows_clears_null_and_excludes_other_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = _InMemoryTraceDB(
+        has_call_execution_id=True,
+        has_trace_failures=True,
+        has_trace_failures_call_execution_id=True,
+    )
+    monkeypatch.setitem(sys.modules, "psycopg", db.module())
+    runtime = _runtime()
+    log = PostgresLog("postgresql://unused/w0")
+
+    def _row(name: str, at: float, call_id: str | None) -> dict[str, Any]:
+        return {
+            "name": name,
+            "arguments": {"step": name},
+            "result": {"ok": True},
+            "ok": True,
+            "error": "",
+            "at": at,
+            "action_id": f"act-{name}",
+            "outcome": "committed",
+            "actor_id": AGENT,
+            "call_execution_id": call_id,
+        }
+
+    log.write(_row("setup_call", 1.0, None))
+    log.write(_row("stale_own", 1.5, "call-1"))
+    log.write(_row("other_call", 2.0, "call-other"))
+    db.trace_failures.extend(
+        [
+            {"agent_tool": "setup_fail", "error": "err", "at": 1.0, "call_execution_id": None},
+            {"agent_tool": "stale_fail", "error": "err", "at": 1.5, "call_execution_id": "call-1"},
+            {"agent_tool": "other_fail", "error": "err", "at": 2.0, "call_execution_id": "call-other"},
+        ]
+    )
+
+    cr._clear_tool_trace_calls("postgresql://unused/w0", call_execution_id="call-1")
+    assert [row["name"] for row in db.rows] == ["other_call"]
+    assert [row["agent_tool"] for row in db.trace_failures] == ["other_fail"]
+
+    # An already-sealed bundle or fail-open writer inserts an unstamped row (NULL id).
+    log.write(_row("lookup", 3.0, None))
+    calls = cr.collect_tool_trace_calls(
+        runtime, strict=True, call_execution_id="call-1"
+    )
+    assert [(call.name, call.call_execution_id) for call in calls] == [
+        ("lookup", "call-1")
+    ]
+
+    log.write(_row("own_stamped", 4.0, "call-1"))
+    assert [row["name"] for row in log.rows(call_execution_id="call-1")] == [
+        "lookup",
+        "own_stamped",
+    ]
+    assert [row["name"] for row in log.rows(call_execution_id="call-other")] == [
+        "other_call",
+        "lookup",
+    ]
+
+    assert cr._trace_failures("postgresql://unused/w0", call_execution_id="call-1") == 0
+    db.trace_failures.append(
+        {"agent_tool": "unstamped_fail", "error": "err", "at": 3.5, "call_execution_id": None}
+    )
+    assert cr._trace_failures("postgresql://unused/w0", call_execution_id="call-1") == 1
+    db.trace_failures.append(
+        {"agent_tool": "own_fail", "error": "err", "at": 4.0, "call_execution_id": "call-1"}
+    )
+    assert cr._trace_failures("postgresql://unused/w0", call_execution_id="call-1") == 2
+    assert cr._trace_failures("postgresql://unused/w0", call_execution_id="call-other") == 2
+
+    memory_log = MemoryLog()
+    memory_log.write(_row("mem_null", 1.0, None))
+    memory_log.write(_row("mem_own", 2.0, "call-1"))
+    memory_log.write(_row("mem_other", 3.0, "call-other"))
+    assert [row["name"] for row in memory_log.rows(call_execution_id="call-1")] == [
+        "mem_null",
+        "mem_own",
+    ]
+
+    fake_store = SimpleNamespace(
+        read_log=lambda _sql: [
+            _row("ev_null", 1.0, None),
+            _row("ev_own", 2.0, "call-1"),
+            _row("ev_other", 3.0, "call-other"),
+        ]
+    )
+    world = HostedWorld(
+        fake_store, 0, random.Random(0), {}, _validate_baseline=False
+    )
+    assert [row["name"] for row in world.events(call_execution_id="call-1")] == [
+        "ev_null",
+        "ev_own",
+    ]
+
+
+def test_call_execution_id_is_in_tool_evidence_fields_and_ignored_by_digest() -> None:
+    assert "call_execution_id" in tool_evidence.FIELDS
+    assert set(tool_evidence.FIELDS) == {
+        field.name for field in dataclasses.fields(Call) if not field.compare
+    }
+    plain = Call(name="lookup", arguments={"id": "1"}, result={"ok": True}, at=1.0)
+    stamped = Call(
+        name="lookup",
+        arguments={"id": "1"},
+        result={"ok": True},
+        at=1.0,
+        call_execution_id="ce-digest-1",
+    )
+    assert plain == stamped
+    assert cr._digest(plain) == cr._digest(stamped)
+
+
+def test_actor_dispatcher_omits_call_execution_id_kwarg_when_absent_and_passes_when_set(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen_kwargs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        cr, "record_door", lambda dsn, bundle_dir=None, records_dsn=None: "door"
+    )
+    monkeypatch.setattr(cr, "_bundle_contract", lambda _bundle_dir: {})
+    monkeypatch.setattr(cr, "build_dispatcher", lambda *args, **kwargs: "dispatcher")
+    monkeypatch.setattr(cr, "_world_records", lambda _runtime: None)
+    monkeypatch.setattr(cr, "_world_columns", lambda _runtime: None)
+    database = SimpleNamespace(
+        protocol="postgres", address="superuser-url", tool_address="world-url"
+    )
+    runtime = SimpleNamespace(
+        endpoints={"db": database, "world_door": SimpleNamespace(protocol="http")}
+    )
+
+    monkeypatch.setattr(cr, "DoorActs", lambda door, contract: door)
+    assert (
+        cr._actor_dispatcher({"actors": [{"id": "a"}]}, tmp_path, runtime, "t1", 1.0)
+        == "dispatcher"
+    )
+
+    def _capture_door_acts(door: Any, contract: Any, **kwargs: Any) -> Any:
+        seen_kwargs.append(kwargs)
+        return door
+
+    monkeypatch.setattr(cr, "DoorActs", _capture_door_acts)
+    assert (
+        cr._actor_dispatcher(
+            {"actors": [{"id": "a"}]},
+            tmp_path,
+            runtime,
+            "t1",
+            1.0,
+            call_execution_id="ce-actor-9",
+        )
+        == "dispatcher"
+    )
+    assert seen_kwargs == [{"call_execution_id": "ce-actor-9"}]
 
 
 def test_missing_call_execution_id_falls_back_to_legacy_clear_and_read(
@@ -1050,7 +1322,7 @@ def test_in_process_door_site_server_and_mcp_toolbox_stamp_call_execution_id(
     (site_dir / "index.html").write_text("<html></html>")
     site_calls: list[tuple[str, str | None]] = []
     direct_db = _InMemoryTraceDB(has_call_execution_id=True)
-    monkeypatch.setitem(sys.modules, "psycopg", direct_db.module())
+    monkeypatch.setattr(site_server, "psycopg", direct_db.module())
 
     class _SiteWorld:
         database_url = "postgresql://unused/w0"
