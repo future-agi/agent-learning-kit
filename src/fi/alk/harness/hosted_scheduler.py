@@ -150,12 +150,17 @@ def _build_cua_t7_evidence(
                     continue
                 outcome = row.get("outcome")
                 is_committed = outcome == "committed" or (
-                    outcome is None and row.get("ok") is True and not row.get("refused")
+                    outcome is None
+                    and row.get("ok") is True
+                    and not row.get("refused")
                 )
                 if not is_committed:
                     continue
                 action_name = str(
-                    row.get("action") or row.get("name") or row.get("agent_tool") or ""
+                    row.get("action")
+                    or row.get("name")
+                    or row.get("agent_tool")
+                    or ""
                 ).strip()
                 if not action_name or action_name.startswith(("browser.", "desktop.")):
                     continue
@@ -1604,9 +1609,7 @@ class WorldPool:
     def call_file(self, world_index: int) -> Path:
         return simulation_call_file(self._work_directory, world_index)
 
-    def policy_calls(
-        self, episode: str, attempt: int | str | None = None
-    ) -> int | None:
+    def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
         """RL path B: the model calls the trainer's relay forwarded for `episode`; None when the run has none."""
         counter = getattr(self._provisioner, "policy_calls", None)
         if counter is None:
@@ -2553,11 +2556,7 @@ def _takes_keyword(fn: Any, keyword: str) -> bool:
 def _resolve_rl_attempt(rl_attempt: int | None) -> int | None:
     if rl_attempt is None:
         return None
-    if (
-        isinstance(rl_attempt, bool)
-        or not isinstance(rl_attempt, int)
-        or rl_attempt < 1
-    ):
+    if isinstance(rl_attempt, bool) or not isinstance(rl_attempt, int) or rl_attempt < 1:
         raise ValueError(f"rl_attempt must be a positive integer, got {rl_attempt!r}")
     return rl_attempt
 
@@ -3342,9 +3341,7 @@ class HostedScheduler:
             policy_calls_before = self._pool.policy_calls(episode) if episode else None
             attempted_fn = getattr(self._pool, "policy_attempted_calls", None)
             policy_attempted_before = (
-                attempted_fn(episode)
-                if (episode and attempted_fn is not None)
-                else None
+                attempted_fn(episode) if (episode and attempted_fn is not None) else None
             )
             attempt_id: str | None = (
                 f"{self._rl_attempt}.{attempt}"
@@ -3453,9 +3450,7 @@ class HostedScheduler:
             context.visual_recorder = None
 
             if isinstance(outcome, _Retry):
-                assert not world_resolved, (
-                    "deferred off-slot judging must never produce _Retry"
-                )
+                assert not world_resolved, "deferred off-slot judging must never produce _Retry"
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if outcome.mark_unhealthy:
@@ -4337,24 +4332,15 @@ class HostedScheduler:
                         check_handle,
                         allow_postgres_clone=allow_pg_clone,
                     )
-                    if (
-                        abandoned.is_set()
-                        and captured is not None
-                        and captured.cleanup is not None
-                    ):
+                    if abandoned.is_set() and captured is not None and captured.cleanup is not None:
                         try:
                             captured.cleanup()
                         except Exception as exc:  # noqa: BLE001
-                            logger.warning(
-                                "abandoned judge snapshot cleanup failed: %s",
-                                type(exc).__name__,
-                            )
+                            logger.warning("abandoned judge snapshot cleanup failed: %s", type(exc).__name__)
                         return None
                     return captured
 
-                snapshot_task = asyncio.ensure_future(
-                    asyncio.to_thread(_capture_snapshot)
-                )
+                snapshot_task = asyncio.ensure_future(asyncio.to_thread(_capture_snapshot))
                 try:
                     snapshot = await asyncio.shield(snapshot_task)
                 except BaseException:
@@ -4812,7 +4798,9 @@ class HostedScheduler:
         ):
             return outcome
         calls = (
-            self._pool.policy_calls(episode) if calls_after is _UNSET else calls_after
+            self._pool.policy_calls(episode)
+            if calls_after is _UNSET
+            else calls_after
         )
         if calls is None:
             return outcome
@@ -4941,15 +4929,11 @@ def _schedule_orphan_snapshot_cleanup(snapshot_task: asyncio.Future[Any]) -> Non
             return
         cleanup = getattr(late, "cleanup", None)
         if callable(cleanup):
-
             def _run() -> None:
                 try:
                     cleanup()
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "late orphan judge snapshot cleanup failed: %s",
-                        type(exc).__name__,
-                    )
+                    logger.warning("late orphan judge snapshot cleanup failed: %s", type(exc).__name__)
 
             threading.Thread(
                 target=_run,
