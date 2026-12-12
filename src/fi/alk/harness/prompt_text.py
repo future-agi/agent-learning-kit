@@ -144,14 +144,18 @@ def _plain_strings(tree: ast.Module) -> list[tuple[ast.expr, str]]:
             waiting.extend((operand, False) for operand in operands)
         elif not isinstance(node, ast.JoinedStr):
             # An f-string with a {} in it: its pieces are not strings of their own.
-            waiting.extend(_inside(node))
+            waiting.extend(_inside(node, stands_alone))
     return found
 
 
-def _inside(node: ast.expr) -> list[tuple[ast.AST, bool]]:
-    """What ``node`` holds, each with whether a plain string there stands as the text itself."""
+def _inside(node: ast.expr, stands_alone: bool) -> list[tuple[ast.AST, bool]]:
+    """What ``node`` holds, each with whether a plain string there stands as the text itself;
+    ``stands_alone`` is whether ``node`` itself does."""
     if isinstance(node, ast.Attribute):
         return [(node.value, False)]
+    if isinstance(node, ast.Subscript):
+        # A slice or an index takes part of the text.
+        return [(node.value, False), (node.slice, False)]
     if isinstance(node, ast.BinOp):
         # Only a ``+`` chain is read as one string (``_operands``); any other operator, ``%``
         # among them, changes the text.
@@ -162,6 +166,9 @@ def _inside(node: ast.expr) -> list[tuple[ast.AST, bool]]:
             *((argument, False) for argument in node.args),
             *((keyword, True) for keyword in node.keywords),
         ]
+    if isinstance(node, (ast.IfExp, ast.BoolOp, ast.NamedExpr)):
+        # One of its branches is the text, so it is changed when the whole is.
+        return [(child, stands_alone) for child in ast.iter_child_nodes(node)]
     return [(child, True) for child in ast.iter_child_nodes(node)]
 
 

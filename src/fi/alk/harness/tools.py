@@ -686,7 +686,12 @@ def _checked_against_source(
                     # The lines hold the quote: the prompt is kept as the text they hold, and so
                     # is each part that keeps its own copy.
                     contract.system_prompt_excerpt = as_text[0]
-                    contract.system_prompt_is_text = True
+                    # Text read out of Python strings is whole; a file of another kind (a yaml
+                    # key, a block) is kept as its lines, so the agent document unwraps it.
+                    contract.system_prompt_is_text = all(
+                        Path(where.path).suffix == ".py"
+                        for where in contract.system_prompt_from
+                    )
                     for where, text in zip(contract.system_prompt_from, part_texts):
                         if where.text:
                             where.text = text
@@ -1103,6 +1108,7 @@ def _provider_prompt_copied(
             "system_prompt_from": [],
             "unconfirmed_prompt_from": [],
             "system_prompt_copied": True,
+            "system_prompt_is_text": False,
         }
     )
 
