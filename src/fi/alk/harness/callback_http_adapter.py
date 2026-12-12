@@ -643,7 +643,9 @@ def _plain_data(node: Any, depth: int = 0) -> Any:
     if isinstance(node, Mapping):
         if any(key in node for key in _TOOL_CALL_KEYS) or (
             depth
-            and (_is_block_or_message(node) or any(key in node for key in _MESSAGE_KEYS))
+            and (
+                _is_block_or_message(node) or any(key in node for key in _MESSAGE_KEYS)
+            )
         ):
             return _MISSING
         kept: dict[str, Any] = {}
