@@ -4646,9 +4646,9 @@ def in_process_door_bindings(
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
     service already has the proxy; one with no runnable seam has nothing to wrap. Tools that name one callable
     between them are left out (`_sharing_a_callable`)."""
-    named = _named_callables(tool_entrypoints, language)
-    shared = _sharing_a_callable(named)
-    return [item for item in named if item["name"] not in shared]
+    # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
+    shared = _sharing_a_callable(_named_callables(tool_entrypoints, language))
+    return [item for item in _named_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
 
 
 DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
@@ -4665,9 +4665,11 @@ def _sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
 
 
 def _named_callables(
-    tool_entrypoints: list[dict[str, Any]] | None, language: str = "python"
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
 ) -> list[dict[str, str]]:
-    """Each in-process tool of a Python agent with the module and callable its entry names."""
+    """Each in-process tool of a Python agent (of `modes`) with the module and callable its entry names."""
     if str(language or "python").strip().lower() not in {"", "python", "py"}:
         return []
     bound = []

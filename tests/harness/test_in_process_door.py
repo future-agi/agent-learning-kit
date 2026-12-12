@@ -590,6 +590,11 @@ def test_two_tools_on_one_callable_are_not_bound_and_no_call_of_theirs_reads_as_
         {"tool": "send_note", "mode": "import", "module": "app.notes", "callable": "send_note"},
     ]
     assert in_process_door_bindings(entries) == [{"name": "send_note", "module": "app.notes", "callable": "send_note"}]
+    # Asking for module-level tools only still leaves out a shared callable, and keeps the mode filter.
+    assert in_process_door_bindings(entries, modes=("import",)) == [
+        {"name": "send_note", "module": "app.notes", "callable": "send_note"}
+    ]
+    assert in_process_door_bindings(entries, modes=("construct",)) == []
 
     agent = SourceProcess(
         name="agent", working_directory="source", run_command=["python", "-m", "app.server"], user=ProcessUser.SVC_AGENT
