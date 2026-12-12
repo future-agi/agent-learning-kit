@@ -807,6 +807,30 @@ def test_report_messages_leave_the_caller_s_delivery_cues_unsaid() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("caller_text", "expected"),
+    [
+        ('Look, I said that. <emotion value="frust', "Look, I said that."),
+        ("Look, I said that. <emo", "Look, I said that."),
+        ("Look, I said that. <", "Look, I said that."),
+        ('Hold on <break time="500', "Hold on"),
+        ('<emotion value="frust Sorry, go on.', "Sorry, go on."),
+        ('<emotion value="calm"/>Fine, [laughter] thanks.', "Fine, thanks."),
+        ("It costs x < 5 dollars.", "It costs x < 5 dollars."),
+    ],
+)
+def test_report_messages_drop_a_delivery_cue_cut_off_mid_turn(caller_text: str, expected: str) -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[SimpleNamespace(type="message", role="assistant", text_content=caller_text)]
+        )
+    )
+
+    assert _role_content(livekit._canonical_report_messages(session)) == [
+        {"role": "user", "content": expected},
+    ]
+
+
 def test_report_messages_merge_interrupted_same_role_fragments() -> None:
     session = SimpleNamespace(
         history=SimpleNamespace(

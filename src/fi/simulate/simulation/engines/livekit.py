@@ -1573,6 +1573,12 @@ def _may_not_be_speech(text: str) -> bool:
 # The one bracketed cue the voice renders is kept; see CARTESIA_DELIVERY_CUES.
 _STAGE_DIRECTION = re.compile(r"\[(?!laughter\])[^\]]*\]|\*[^*]*\*", re.IGNORECASE)
 _DELIVERY_MARKUP = re.compile(r"<[^<>]*>|\[laughter\]", re.IGNORECASE)
+# A cue cut off when the caller is interrupted or the call drops: an unclosed <emotion>/<break> in a
+# merged turn, or any tag start left at the very end. A "<" followed by a space (as in "x < 5") stays.
+_CUT_DELIVERY_MARKUP = re.compile(
+    r'<(?:emotion|break)(?:\s+(?:value|time)="[^"<>\s]*)?(?=\s|$)|<(?:[a-z][a-z]*(?:\s[^<>]*)?)?$',
+    re.IGNORECASE,
+)
 
 
 async def _spoken_words(text: AsyncIterable[Any]) -> AsyncIterable[Any]:
@@ -5092,7 +5098,8 @@ def _canonical_report_messages(session: AgentSession) -> list[dict[str, Any]]:
     for source in _session_messages(session):
         content = source["content"]
         if source["role"] == "assistant" and isinstance(content, str):
-            content = " ".join(_DELIVERY_MARKUP.sub(" ", content).split())
+            content = _DELIVERY_MARKUP.sub(" ", content)
+            content = " ".join(_CUT_DELIVERY_MARKUP.sub(" ", content).split())
         messages.append(
             {
                 "role": role_map.get(source["role"], source["role"]),
