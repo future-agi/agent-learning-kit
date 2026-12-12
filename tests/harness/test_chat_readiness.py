@@ -2061,7 +2061,7 @@ def test_private_workflow_fails_when_no_tool_call_reached_the_world(
             asyncio.run(probe)
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
         assert failure.value.retryable_probe_candidate is False
-        assert failure.value.cause is FailureCause.TOOL_NOT_BOUND
+        assert failure.value.cause is None
         assert "stopped before the world ran it" in str(failure.value)
         if calls == [dict(ok=False)]:
             assert "lookup_account: no error given" in str(failure.value)
@@ -2163,14 +2163,13 @@ export function createTools(backend: unknown, state: unknown) {
     assert typed.candidates == ("src/tools.ts",)
 
 
-def test_private_workflow_bound_tool_failure_emits_call_failed_with_error(
+def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
     tmp_path, profile_app, monkeypatch
 ):
     from fi.alk.harness import chat_call_runner
     from fi.alk.harness.contract import ToolEntry, ToolSpec
-    from fi.alk.harness.failure_reasons import ReasonCode, reason_of
+    from fi.alk.harness.failure_reasons import reason_of
     from fi.alk.harness.run.conversation import Exchange, Transcript
-    from fi.alk.harness.tool_binding import Binding
     from fi.alk.harness.world.runtime import Call
 
     source = tmp_path / "source"
@@ -2222,14 +2221,9 @@ def test_private_workflow_bound_tool_failure_emits_call_failed_with_error(
         )
 
     err = exc_info.value
-    assert err.cause is FailureCause.TOOL_NOT_BOUND
+    assert err.cause is None
     assert "lookup_account: connection refused by backend" in str(err)
-    typed = reason_of(err)
-    assert typed is not None
-    assert typed.code is ReasonCode.TOOL_NOT_BOUND
-    assert len(typed.tools) == 1
-    assert typed.tools[0].tool == "lookup_account"
-    assert typed.tools[0].code is Binding.CALL_FAILED
+    assert reason_of(err) is None
 
 
 def test_tool_not_bound_failure_strips_platform_unsafe_monorepo_and_long_paths(

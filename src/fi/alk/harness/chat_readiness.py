@@ -68,8 +68,14 @@ _MISSING_MODULE_RE = re.compile(r"ModuleNotFoundError|No module named")
 
 def _tool_not_bound_failure(
     contract: AgentContract, calls: Sequence[Call], source: Path | None
-) -> tuple[str, FailureReason]:
-    """Assemble the per-tool readiness failure message and typed ``FailureReason``."""
+) -> tuple[str, FailureReason | None]:
+    """Assemble the per-tool readiness failure message and optional typed ``FailureReason``.
+
+    Returns a typed ``TOOL_NOT_BOUND`` reason only when at least one called tool has a static
+    unbindable verdict (e.g. ``factory_created``, ``not_module_level``, ``no_entrypoint``,
+    ``started_as_script``). When every called tool is statically bindable and failed at runtime,
+    returns ``reason=None`` so callers keep ``cause=None`` while preserving non-empty error text.
+    """
     distinct: dict[str, Call] = {}
     for call in calls:
         name = call.name
@@ -132,6 +138,18 @@ def _tool_not_bound_failure(
             detail = call.refusal_code or call.error or NO_ERROR_GIVEN
             line = f"{name}: {detail}"
         parts.append(line[:200])
+
+    has_unbindable = any(
+        verdict.code not in (Binding.BOUND, Binding.CALL_FAILED)
+        for _name, _call, verdict in effective
+    )
+    if not has_unbindable:
+        message = (
+            "Every tool call stopped before the world ran it: "
+            + "; ".join(parts)
+            + ". Inspect how the agent's tools are bound to the world."
+        )
+        return message, None
 
     if javascript_runtime(contract):
         expected_shape = (
@@ -844,7 +862,11 @@ async def probe_chat_workflow(
                 raise failure(
                     "chat_tool_evidence_unverified",
                     detail_message,
-                    cause=FailureCause.TOOL_NOT_BOUND,
+                    cause=(
+                        FailureCause.TOOL_NOT_BOUND
+                        if binding_reason is not None
+                        else None
+                    ),
                     reason=binding_reason,
                 )
             receipt["tool_evidence_status"] = "never_reached_world"
