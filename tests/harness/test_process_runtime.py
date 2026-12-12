@@ -55,7 +55,7 @@ from fi.alk.harness.bundle_v2 import (
     SecretPurpose,
     SourceProcess,
 )
-from fi.alk.harness import privilege
+from fi.alk.harness import privilege, user_files
 from fi.alk.harness import process_runtime as pr
 from fi.alk.harness.job import (
     AgentConnection,
@@ -11222,6 +11222,166 @@ def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(tmp_path: Pa
         assert observer.stat().st_mode & 0o777 == 0o444
         assert captured["env"]["HARNESS_TOOL_TRACE"] == str(captured["world_dir"] / "calls.jsonl")
         assert (captured["world_dir"] / "sitecustomize.py").read_bytes() == _LIVEKIT_HOOK.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "hook",
+    [
+        "sitecustomize.py",
+        "simulation_mark_bootstrap.py",
+        "simulation_worker_events.py",
+        "simulation_measure.py",
+        "simulation_mark_node.cjs",
+    ],
+)
+def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) -> None:
+    # TH-12544: the agent's user owns world_dir and may leave a link where a hook was.
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    root = tmp_path / "root"
+    captured = _spawn(root, process, _EXPORT)
+    placed = captured["world_dir"] / hook
+    assert placed.is_file() and not placed.is_symlink()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    target = outside / "planted"
+    placed.unlink()
+    placed.symlink_to(target)
+
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        _spawn(root, process, _EXPORT)
+
+    assert raised.value.code == "spawn_failed"
+    assert not target.exists()
+    assert list(outside.iterdir()) == []
+
+
+def test_reset_reuses_existing_hook_files_unchanged(tmp_path: Path) -> None:
+    process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
+    first = _spawn(tmp_path, process, _EXPORT)
+    hook = first["world_dir"] / "sitecustomize.py"
+    before = hook.stat()
+    _spawn(tmp_path, process, _EXPORT)
+    after = hook.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    assert after.st_mode & 0o777 == 0o444
+
+
+@pytest.mark.parametrize("swapped", ["data", "data/notes.txt"])
+def test_world_copy_refuses_build_entries_swapped_for_links(
+    tmp_path: Path, monkeypatch, swapped: str
+) -> None:
+    # TH-12542: the declared user owns the build tree and can swap an entry for a link while the
+    # harness copies it into a world; the copy must never follow that link.
+    build = tmp_path / "build"
+    (build / "workspace" / "data").mkdir(parents=True)
+    (build / "workspace" / "data" / "notes.txt").write_text("notes")
+    secret = tmp_path / "secret"
+    secret.mkdir()
+    (secret / "held.json").write_text("CANARY")
+    entry = build / "workspace" / swapped
+    parent = entry.parent
+    link_target = secret if swapped == "data" else secret / "held.json"
+    swaps: list[Path] = []
+
+    def swap_after_listing(listed) -> None:
+        if swaps:
+            return
+        if isinstance(listed, int):
+            info = os.fstat(listed)
+            matches = (info.st_dev, info.st_ino) == (
+                parent.stat().st_dev,
+                parent.stat().st_ino,
+            )
+        else:
+            matches = Path(listed) == parent
+        if matches:
+            entry.rename(tmp_path / "moved-away")
+            entry.symlink_to(link_target)
+            swaps.append(entry)
+
+    real_scandir, real_listdir = os.scandir, os.listdir
+
+    def scandir(path="."):
+        entries = list(real_scandir(path))
+        swap_after_listing(path)
+
+        class _Listing:
+            def __init__(self) -> None:
+                self._entries = iter(entries)
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                return next(self._entries)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def close(self) -> None:
+                pass
+
+        return _Listing()
+
+    def listdir(path="."):
+        names = real_listdir(path)
+        swap_after_listing(path)
+        return names
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(os, "listdir", listdir)
+    process = _source_process().model_copy(
+        update={"workspaces": {"project": "workspace"}}
+    )
+    calls: list[object] = []
+
+    def runner(argv, *, cwd, env, log_path, user=None, group=None):
+        calls.append(cwd)
+        return FakeHandle()
+
+    world_dir = tmp_path / "w0"
+    with pytest.raises(pr.ProcessRuntimeError) as raised:
+        pr.spawn_source_process(
+            process,
+            build_dir=build,
+            world_dir=world_dir,
+            world_index=0,
+            port_plan=_solo_port_plan("svc"),
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=runner,
+        )
+
+    assert swaps == [entry]
+    assert raised.value.code == "spawn_failed"
+    assert calls == []
+    assert not (world_dir / "runtime").exists()
+    for path in world_dir.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            assert b"CANARY" not in path.read_bytes()
+
+
+def test_world_copy_keeps_existing_links_and_skips_generated_folders(tmp_path: Path) -> None:
+    build = tmp_path / "build"
+    (build / "pkg" / "__pycache__").mkdir(parents=True)
+    (build / "pkg" / "__pycache__" / "x.pyc").write_bytes(b"x")
+    (build / "pkg" / "mod.py").write_text("print(1)")
+    (build / "pkg" / "mod.py").chmod(0o555)
+    (build / "node_modules").mkdir()
+    (build / "link").symlink_to("pkg/mod.py")
+    runtime = tmp_path / "runtime"
+
+    user_files.copy_tree(build, runtime, ignore=pr._IGNORED_GENERATED_SOURCE_DIRECTORIES)
+
+    assert (runtime / "pkg" / "mod.py").read_text() == "print(1)"
+    assert (runtime / "pkg" / "mod.py").stat().st_mode & 0o777 == 0o755
+    assert os.readlink(runtime / "link") == "pkg/mod.py"
+    assert not (runtime / "pkg" / "__pycache__").exists()
+    assert not (runtime / "node_modules").exists()
 
 
 def _hosted_job(secret_refs: dict[str, SecretRef]) -> HarnessJob:

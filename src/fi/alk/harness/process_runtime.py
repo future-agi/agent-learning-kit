@@ -1926,9 +1926,9 @@ def _rewrite_stdio_servers(
     except OSError as exc:
         raise refuse(str(exc)) from exc
     try:
-        if not stand_in.exists():
-            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
-            stand_in.chmod(0o444)
+        user_files.place_file(
+            stand_in, Path(__file__).with_name(STDIO_STAND_IN).read_bytes(), 0o444
+        )
         # The copy may be a link into the shared build tree; replace it rather than write through it.
         target.unlink()
         target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
@@ -4047,23 +4047,20 @@ def spawn_source_process(
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
-            # so preserve an existing copy instead of overwriting a 0444 file after ownership
-            # has already moved from svc-control to svc-agent. One job's hooks never change
-            # between attempts, so a copy of the other kind is not expected here.
-            if not sitecustomize_hook.exists():
-                if livekit_hook_due:
-                    # The LiveKit file carries the mark hook's guarded import itself, so
-                    # both hooks share this one file.
-                    sitecustomize_hook.write_bytes(
-                        Path(__file__)
-                        .with_name("livekit_tool_trace_bootstrap.py")
-                        .read_bytes()
-                    )
-                else:
-                    sitecustomize_hook.write_text(
-                        _SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
-                    )
-                sitecustomize_hook.chmod(0o444)
+            # so place_file keeps an existing copy instead of overwriting a 0444 file after
+            # ownership has already moved from svc-control to svc-agent. One job's hooks never
+            # change between attempts, so a copy of the other kind is not expected here. The
+            # agent's user can leave a link at any of these names, so none is written through
+            # one (TH-12544): place_file refuses it, failing the spawn below.
+            user_files.place_file(
+                sitecustomize_hook,
+                # The LiveKit file carries the mark hook's guarded import itself, so
+                # both hooks share this one file.
+                Path(__file__).with_name("livekit_tool_trace_bootstrap.py").read_bytes()
+                if livekit_hook_due
+                else _SIMULATION_MARK_SITECUSTOMIZE.encode("utf-8"),
+                0o444,
+            )
         if (
             sitecustomize_hook is not None
             or process.environment.get("ALK_OBSERVE_FRAMEWORKS") == "1"
@@ -4076,56 +4073,42 @@ def spawn_source_process(
                 "simulation_worker_events.py",
                 "simulation_measure.py",
             ):
-                mark_module = world_dir / module_name
-                if not mark_module.exists():
-                    mark_module.write_bytes(
-                        Path(__file__).with_name(module_name).read_bytes()
-                    )
-                    mark_module.chmod(0o444)
+                user_files.place_file(
+                    world_dir / module_name,
+                    Path(__file__).with_name(module_name).read_bytes(),
+                    0o444,
+                )
         if mark_hook_due:
             # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
-            node_hook = world_dir / _NODE_MARK_HOOK
-            if not node_hook.exists():
-                node_hook.write_bytes(
-                    Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes()
-                )
-                node_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / _NODE_MARK_HOOK,
+                Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
+                0o444,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
-            door_hook = world_dir / "in_process_door_bootstrap.py"
-            if not door_hook.exists():
-                door_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("in_process_door_bootstrap.py")
-                    .read_bytes()
-                )
-                door_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "in_process_door_bootstrap.py",
+                Path(__file__).with_name("in_process_door_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if process.environment.get("ALK_CREWAI_TOOL_TRACE") == "1":
-            observer = world_dir / "crewai_runtime_observer_bootstrap.py"
-            if not observer.exists():
-                observer.write_bytes(
-                    Path(__file__)
-                    .with_name("crewai_runtime_observer_bootstrap.py")
-                    .read_bytes()
-                )
-                observer.chmod(0o444)
+            user_files.place_file(
+                world_dir / "crewai_runtime_observer_bootstrap.py",
+                Path(__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
-            lg_hook = world_dir / "langgraph_postgres_bootstrap.py"
-            if not lg_hook.exists():
-                lg_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("langgraph_postgres_bootstrap.py")
-                    .read_bytes()
-                )
-                lg_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "langgraph_postgres_bootstrap.py",
+                Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
             # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
             # before world_dir is chowned to svc-tools, so the harness can update it in-place
             # under PER_USER isolation while svc-tools reads it.
-            proxy_target = world_dir / "benchmark_world_url.txt"
-            if not proxy_target.exists():
-                proxy_target.write_text("", encoding="utf-8")
-                proxy_target.chmod(0o644)
+            user_files.place_file(world_dir / "benchmark_world_url.txt", b"", 0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -4263,10 +4246,11 @@ def spawn_source_process(
                 raise OSError("runtime directory must not be a symlink")
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
-            _copytree_preserving_symlinks(build_dir, runtime_dir)
-            for path in (runtime_dir, *runtime_dir.rglob("*")):
-                if not path.is_symlink():
-                    path.chmod(path.stat().st_mode | 0o200)
+            # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
+            # copy goes by descriptor and never follows one (TH-12542). Copies come out writable.
+            user_files.copy_tree(
+                build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
+            )
             from .runtime_files import relocate_runtime_files
 
             relocate_runtime_files(build_dir, runtime_dir)
@@ -4279,6 +4263,8 @@ def spawn_source_process(
                 )
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
+            if not runtime_dir.is_symlink():
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
