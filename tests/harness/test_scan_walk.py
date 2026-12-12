@@ -5469,9 +5469,7 @@ def test_a_settings_subclass_is_read_only_when_its_base_may_be_base_settings() -
         "    feature_api_key: str\n"
     )
     local = (
-        "import os\n"
         "from pydantic import BaseModel\n"
-        "os.getenv('REAL_ENV', 'x')\n"
         "class BaseWidgetSettings(BaseModel):\n"
         "    theme: str\n"
         "class UserWidgetSettings(BaseWidgetSettings):\n"
@@ -5482,7 +5480,7 @@ def test_a_settings_subclass_is_read_only_when_its_base_may_be_base_settings() -
     from_local = scan_walk._python_env_reads(local.encode())
 
     assert from_import is not None and from_import["FEATURE_API_KEY"][0] == "required"
-    assert from_local is not None and set(from_local) == {"REAL_ENV"}
+    assert from_local == {}
 
 
 @pytest.mark.parametrize(
