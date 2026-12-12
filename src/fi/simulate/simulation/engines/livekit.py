@@ -1573,12 +1573,28 @@ def _may_not_be_speech(text: str) -> bool:
 # The one bracketed cue the voice renders is kept; see CARTESIA_DELIVERY_CUES.
 _STAGE_DIRECTION = re.compile(r"\[(?!laughter\])[^\]]*\]|\*[^*]*\*", re.IGNORECASE)
 _DELIVERY_MARKUP = re.compile(r"<[^<>]*>|\[laughter\]", re.IGNORECASE)
-# A cue cut off when the caller is interrupted or the call drops: an unclosed <emotion>/<break> in a
-# merged turn, or any tag start left at the very end. A "<" followed by a space (as in "x < 5") stays.
-_CUT_DELIVERY_MARKUP = re.compile(
-    r'<(?:emotion|break)(?:\s+(?:value|time)="[^"<>\s]*)?(?=\s|$)|<(?:[a-z][a-z]*(?:\s[^<>]*)?)?$',
-    re.IGNORECASE,
-)
+# The two tag cues of CARTESIA_DELIVERY_CUES, as the caller writes them. A caller fragment that is cut off
+# (interrupted, or the call dropped) can end inside one, with no closing ">"; only these forms are removed.
+_CUE_OPENINGS = ('<emotion value="', '<break time="')
+_UNCLOSED_CUE = re.compile(r'<(?:emotion\s+value|break\s+time)="[^"<>\s]*"?\s*/?', re.IGNORECASE)
+
+
+def _without_cut_cue(fragment: str) -> str:
+    """The caller fragment without a delivery cue it was cut off inside."""
+    pieces: list[str] = []
+    last = 0
+    for match in _UNCLOSED_CUE.finditer(fragment):
+        if fragment[match.end() : match.end() + 1] == ">":
+            continue  # a complete cue, removed later with the others
+        pieces.append(fragment[last : match.start()])
+        last = match.end()
+    fragment = "".join(pieces) + fragment[last:]
+    start = fragment.rfind("<")
+    tail = fragment[start:].lower() if start != -1 else ""
+    # A lone "<" or at least "<emo"/"<bre": shorter starts such as "a<b" are left as written.
+    if (tail == "<" or len(tail) >= 4) and any(opening.startswith(tail) for opening in _CUE_OPENINGS):
+        fragment = fragment[:start]
+    return fragment
 
 
 async def _spoken_words(text: AsyncIterable[Any]) -> AsyncIterable[Any]:
@@ -5031,9 +5047,14 @@ def _session_messages(session: AgentSession) -> list[dict[str, Any]]:
         started_speaking_at = _maybe_float(metrics.get("started_speaking_at"))
         stopped_speaking_at = _maybe_float(metrics.get("stopped_speaking_at"))
         e2e_latency = _maybe_float(metrics.get("e2e_latency"))
+        text = str(text)
+        if role == "assistant":
+            # Our caller. A fragment's end is where it was cut off, so a cue it ends inside is removed
+            # here, before interrupted fragments are joined.
+            text = _without_cut_cue(text)
         current: dict[str, Any] = {
             "role": str(role),
-            "content": str(text),
+            "content": text,
             "created_at": created_at,
             "started_speaking_at": started_speaking_at,
             "stopped_speaking_at": stopped_speaking_at,
@@ -5098,8 +5119,7 @@ def _canonical_report_messages(session: AgentSession) -> list[dict[str, Any]]:
     for source in _session_messages(session):
         content = source["content"]
         if source["role"] == "assistant" and isinstance(content, str):
-            content = _DELIVERY_MARKUP.sub(" ", content)
-            content = " ".join(_CUT_DELIVERY_MARKUP.sub(" ", content).split())
+            content = " ".join(_DELIVERY_MARKUP.sub(" ", content).split())
         messages.append(
             {
                 "role": role_map.get(source["role"], source["role"]),

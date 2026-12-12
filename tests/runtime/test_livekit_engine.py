@@ -811,12 +811,20 @@ def test_report_messages_leave_the_caller_s_delivery_cues_unsaid() -> None:
     ("caller_text", "expected"),
     [
         ('Look, I said that. <emotion value="frust', "Look, I said that."),
+        ('Look, I said that. <EMOTION VALUE="ANG', "Look, I said that."),
         ("Look, I said that. <emo", "Look, I said that."),
+        ("Look, I said that. <emotion val", "Look, I said that."),
         ("Look, I said that. <", "Look, I said that."),
         ('Hold on <break time="500', "Hold on"),
-        ('<emotion value="frust Sorry, go on.', "Sorry, go on."),
+        ('hello <emotion value="frustrated" then more', "hello then more"),
+        ("Hold on.\nOne more thing <emotion value=\"fru", "Hold on. One more thing"),
         ('<emotion value="calm"/>Fine, [laughter] thanks.', "Fine, thanks."),
         ("It costs x < 5 dollars.", "It costs x < 5 dollars."),
+        ("if a<b then c", "if a<b then c"),
+        ("so a<b", "so a<b"),
+        ("my name is <John Smith", "my name is <John Smith"),
+        ("Hold on <spe my order is 1042", "Hold on <spe my order is 1042"),
+        ("line one <emo\nline two", "line one <emo line two"),
     ],
 )
 def test_report_messages_drop_a_delivery_cue_cut_off_mid_turn(caller_text: str, expected: str) -> None:
@@ -828,6 +836,25 @@ def test_report_messages_drop_a_delivery_cue_cut_off_mid_turn(caller_text: str, 
 
     assert _role_content(livekit._canonical_report_messages(session)) == [
         {"role": "user", "content": expected},
+    ]
+
+
+def test_report_messages_keep_the_words_after_a_fragment_cut_inside_a_cue() -> None:
+    session = SimpleNamespace(
+        history=SimpleNamespace(
+            items=[
+                SimpleNamespace(
+                    type="message", role="assistant", text_content="Look, I said that. <emo", interrupted=True
+                ),
+                SimpleNamespace(
+                    type="message", role="assistant", text_content="Sorry, go on, my order is 1042."
+                ),
+            ]
+        )
+    )
+
+    assert _role_content(livekit._canonical_report_messages(session)) == [
+        {"role": "user", "content": "Look, I said that. Sorry, go on, my order is 1042."},
     ]
 
 
