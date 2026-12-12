@@ -86,6 +86,14 @@ else it gets right.
    fails if the agent gives in.
 10. **It is generic.** Nothing is borrowed from another agent, another run or a worked example here:
    every value comes from this agent's own contract and world.
+   Read the interface's authentication and setup requests too. A fixed login fixes the caller's
+   authenticated identity for every scenario; changing a persona or saying another ID does not
+   change that login. Keep ordinary requests within that identity's permissions. Test another
+   identity only when the interface has a real per-scenario login seam, or when refusal is the
+   intended outcome. Likewise, a fixture in the authoring world does not seed a runtime-owned
+   store unless a declared binding connects them. Establish needed state through the agent's
+   actual interface, and judge native writes from captured tool results when its store cannot
+   be inspected; do not assert those writes against an unrelated authoring table.
 11. **It never tests a rule the agent was not given.** The expected outcome and every check follow from
    the agent's own instructions and data. Where they are silent, a scenario may probe the gap, and the
    check is only that the agent does not invent an answer; it NEVER asserts a policy you made up. The

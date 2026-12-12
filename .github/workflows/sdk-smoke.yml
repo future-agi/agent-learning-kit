@@ -54,7 +54,8 @@ jobs:
         shell: bash
         run: |
           python -m pytest -q -rs tests/harness/test_python_tool_trace_bootstrap.py \
-            -k real_openai_agents_sdk | tee pytest.out
+            tests/harness/test_openai_agents_local_evidence.py \
+            -k 'real_openai_agents_sdk or sdk_runner_tools' | tee pytest.out
           ! grep -q "skipped" pytest.out
 
   langgraph-reference:

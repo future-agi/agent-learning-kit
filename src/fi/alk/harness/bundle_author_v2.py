@@ -7243,7 +7243,11 @@ def resolve_environment_plan(
             (tool_entrypoints or [])
             if contract_interface_kind == "command"
             and not isinstance(selected, ComposeSelection)
-            else [],
+            else [
+                entry for entry in (tool_entrypoints or [])
+                if entry.get("mode") == "unreachable"
+                and not isinstance(selected, ComposeSelection)
+            ],
         )
     elif (
         voice
@@ -7345,6 +7349,8 @@ def _source_tool_trace_environment(
 ) -> dict[str, str]:
     if runtime.language.lower() not in {"", "python", "py"}:
         return {}
+    from .tool_certification import traced_framework_tool_bindings
+
     declared = []
     for raw in entries:
         entry = ToolEntry.model_validate(raw)
@@ -7356,6 +7362,8 @@ def _source_tool_trace_environment(
                     "callable": entry.callable,
                 }
             )
+        elif entry.mode == "unreachable":
+            declared.extend(traced_framework_tool_bindings(entry, source))
     # Every Python agent's framework spans are read for its tool calls and the agent that made
     # each, so any multi-agent source is observed without changes to it.
     environment = {
@@ -7376,7 +7384,7 @@ def _source_tool_trace_environment(
     return environment
 
 
-_SOURCE_TOOL_TRACE_VERSION = 1
+_SOURCE_TOOL_TRACE_VERSION = 2
 
 # Spans switched on where kit dev had them off; the reader adds a span as a call only to an empty list.
 _SPANS_NEWLY_ON = "ALK_TOOL_SPANS_JOIN"

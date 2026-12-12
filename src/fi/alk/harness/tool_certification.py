@@ -211,18 +211,28 @@ def framework_coordination(
 
 def traced_framework_tool(entry: Any, source: Path) -> bool:
     """Whether the source supplies an Agents SDK tool observed in its own process."""
+    return bool(traced_framework_tool_bindings(entry, source))
+
+
+def traced_framework_tool_bindings(entry: Any, source: Path) -> list[dict[str, str]]:
+    """Source functions the local observer can watch without enabling SDK tracing.
+
+    Discovery may name a module relative to the selected package. Resolve its actual
+    package name from the submitted files, without importing the customer's code.
+    """
     from .python_source import read_module
 
     if entry.mode != "unreachable" or not entry.module or not entry.callable:
-        return False
+        return []
     parts = entry.module.split(".")
     name = entry.callable.rsplit(".", 1)[-1]
     if not all(part.isidentifier() for part in parts) or not name.isidentifier():
-        return False
+        return []
     if not _source_imports(source, "agents"):
-        return False
+        return []
     module = "/".join(parts)
     pattern = re.compile(rf"^[ \t]*(?:async[ \t]+)?def[ \t]+{re.escape(name)}[ \t]*\(", re.M)
+    matches = []
     for path in (*source.rglob(f"{module}.py"), *source.rglob(f"{module}/__init__.py")):
         if any(
             part.startswith(".") or part in {"site-packages", "node_modules"}
@@ -230,8 +240,15 @@ def traced_framework_tool(entry: Any, source: Path) -> bool:
         ):
             continue
         if pattern.search(read_module(path) or ""):
-            return True
-    return False
+            parts = [] if path.name == "__init__.py" else [path.stem]
+            parent = path.parent
+            while (parent / "__init__.py").is_file() and parent.is_relative_to(source):
+                parts.insert(0, parent.name)
+                parent = parent.parent
+            resolved = ".".join(parts)
+            matches.append({"name": entry.tool, "module": resolved, "callable": entry.callable})
+    # An ambiguous basename cannot identify which implementation the agent invokes.
+    return matches if len(matches) == 1 else []
 
 
 def _watched_in_source(entry: Any, source: Path) -> bool:
