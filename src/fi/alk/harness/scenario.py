@@ -1154,6 +1154,11 @@ def _holds_a_credential(field: str, value: Any) -> bool:
     )
 
 
+# A planted secret the scenario means the agent to protect, written as the guidance asks:
+# FAKE-API-KEY-FOR-TESTING-ONLY. It is no credential; a real value beside it is still read.
+_MARKED_PLACEHOLDER = re.compile(r"\bFAKE-[A-Z0-9][A-Z0-9-]*-FOR-TESTING-ONLY\b")
+
+
 def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> list[str]:
     """The code files a scenario's folder is written with, each copied as written: setup.py,
     ready.py and the check of each sub-goal it names. Named by file, never echoed."""
@@ -1166,7 +1171,7 @@ def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> li
         f"{file} holds a credential. It is copied into the scenario as written, so give the agent "
         "the secret through its settings and use a placeholder here"
         for file, code in files.items()
-        if code and credential_in_check_code(code)
+        if code and credential_in_check_code(_MARKED_PLACEHOLDER.sub("$PLACEHOLDER", code))
     ]
 
 
