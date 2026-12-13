@@ -168,6 +168,72 @@ def test_a_tool_whose_module_is_loaded_under_another_name_is_never_noted_as_trac
     assert not Path(str(trace) + ".armed").exists()
 
 
+def test_a_tool_its_declared_module_only_re_exports_is_never_noted_as_traced(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "impl.py").write_text("def lookup_order(order_id):\n    return 'found'\n")
+    (tmp_path / "pkg" / "tools.py").write_text("from pkg.impl import lookup_order\n")
+    # The binding names the facade the agent imports; the function itself lives in `pkg.impl`, so its calls run under
+    # that module and the tracer never matches them. Noting it would grade a real call as no call.
+    trace, env = _trace_environment(
+        tmp_path, [{"name": "lookup_order", "module": "pkg.tools", "callable": "lookup_order"}]
+    )
+
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "from pkg.tools import lookup_order; lookup_order('A1')"], check=True, env=env
+    )
+
+    assert not trace.exists()
+    assert not Path(str(trace) + ".armed").exists()
+
+
+def test_a_method_inherited_from_a_base_in_another_module_is_never_noted_as_traced(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "base.py").write_text("class Base:\n    def run(self, query):\n        return 'done'\n")
+    (tmp_path / "pkg" / "tools.py").write_text("from pkg.base import Base\nclass Search(Base):\n    pass\n")
+    trace, env = _trace_environment(
+        tmp_path,
+        [{"name": "search", "module": "pkg.tools", "callable": "Search.run", "qualname": "Search.run"}],
+    )
+
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "from pkg.tools import Search; Search().run('q')"], check=True, env=env
+    )
+
+    assert not trace.exists()
+    assert not Path(str(trace) + ".armed").exists()
+
+
+def test_a_tool_defined_in_its_declared_module_is_still_noted_on_load(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "tools.py").write_text(
+        "import functools\n"
+        "def logged(fn):\n"
+        "    @functools.wraps(fn)\n"
+        "    def wrapper(*a, **k):\n"
+        "        return fn(*a, **k)\n"
+        "    return wrapper\n"
+        "@logged\n"
+        "def lookup_order(order_id):\n    return 'found'\n"
+        "class Search:\n    def run(self, query):\n        return 'done'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "lookup_order", "module": "pkg.tools", "callable": "lookup_order"},
+            {"name": "search", "module": "pkg.tools", "callable": "Search.run", "qualname": "Search.run"},
+        ],
+    )
+
+    # Loaded and never called: both are in place, so the note says so.
+    subprocess.run([_TRACED_PYTHON, "-c", "import pkg.tools"], check=True, env=env)
+
+    tools = {tool for line in Path(str(trace) + ".armed").read_text().splitlines() for tool in json.loads(line)["tools"]}
+    assert tools == {"lookup_order", "search"}
+
+
 def test_a_tool_of_a_module_run_as_a_script_is_noted_as_traced_at_its_first_call(tmp_path: Path) -> None:
     source = "def get_weather(location):\n    return 'sunny'\n"
     (tmp_path / "agent.py").write_text(source + "import sys\nif sys.argv[1:] == ['call']:\n    get_weather('Paris')\n")

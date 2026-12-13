@@ -1133,7 +1133,11 @@ def _install_declared_python_tools() -> None:
         _TOOL_TRACE_MECHANISM = "profile"
 
     def loaded(module: Any) -> None:
-        """Note the tools whose function is in ``module``, loaded under the name their binding declares."""
+        """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
+        noted only when the function found there would pass ``match_key``: defined in ``module`` itself, under the
+        leaf name. A function ``module`` re-exports from another module, or a method its class inherits from a base
+        in another module, is found here but never matched there; it waits to be noted at its first matched call, so
+        a call nothing could trace is never graded as no call."""
 
         def has(path: str) -> bool:
             target = module
@@ -1141,7 +1145,16 @@ def _install_declared_python_tools() -> None:
                 target = getattr(target, part, None)
                 if target is None:
                     return False
-            return True
+            try:
+                function = inspect.unwrap(getattr(target, "__func__", target))
+                code = getattr(function, "__code__", None)
+                return (
+                    code is not None
+                    and code.co_name == path.rsplit(".", 1)[-1]
+                    and getattr(function, "__globals__", {}).get("__name__") == module.__name__
+                )
+            except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
+                return False
 
         note_found(
             [name for (declared_in, leaf), name in declared.items() if declared_in == module.__name__ and has(leaf)]
