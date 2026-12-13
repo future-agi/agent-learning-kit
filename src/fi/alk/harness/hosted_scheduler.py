@@ -56,9 +56,10 @@ from .egress_failure import (
 )
 from .job import FailureDomain, HarnessStage
 from .checks import check_reads, reference_of, takes_reference
-from .joint_judge import OFF_SCRIPT
+from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
 from .terminal_verdict import decide as decide_terminal
+from .terminal_verdict import off_script_view
 from .world_door import (
     AGENT,
     LIMITS_UNREADABLE,
@@ -969,8 +970,10 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_call_actors_unsupported",
     }
 )
+# `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
+# fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
-    {"evidence_missing", "target_agent_stalled", "simulator_stalled"}
+    {"evidence_missing", "target_agent_stalled", "simulator_stalled", "caller_off_script"}
 )
 
 # C3 §4.5 step 5: unknown codes must never KeyError inside the `CallAborted` handler (that would
@@ -2789,14 +2792,15 @@ class HostedScheduler:
         calls: Sequence[Any],
         call_outcome: Any,
         offered: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
-        """The verdicts one conversation reached for a call's judged sub-goals, by name, and any
-        report that the customer left their side. Sub-goals it left out are judged each alone."""
+    ) -> tuple[dict[str, Any], str, frozenset[str]]:
+        """The verdicts one conversation reached for a call's judged sub-goals, by name, any
+        report that the customer left their side, and the failed checks it said that caused.
+        Sub-goals it left out are judged each alone."""
         if (
             self._joint_judge is None
             or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate"
         ):
-            return {}, ""
+            return {}, "", frozenset()
         try:
             accepted = inspect.signature(self._joint_judge).parameters
             context = {
@@ -2806,16 +2810,19 @@ class HostedScheduler:
                 goals, world, calls, messages=call_outcome.messages, **context
             )
             off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
+            caused = frozenset(str(one) for one in decided.get(OFF_SCRIPT_CAUSED) or ())
         except Exception as exc:  # noqa: BLE001 - a failed shared judge falls back, never errors the call
             logger.warning(
                 "judging %d sub-goals together failed, judging each alone: %r",
                 len(goals),
                 exc,
             )
-            return {}, ""
-        return {
-            goal.name: decided[goal.name] for goal in goals if goal.name in decided
-        }, off_script
+            return {}, "", frozenset()
+        return (
+            {goal.name: decided[goal.name] for goal in goals if goal.name in decided},
+            off_script,
+            caused if off_script else frozenset(),
+        )
 
     async def run(self, scenarios: Sequence[Scenario]) -> RunResult:
         results: list[ResultReceipt | None] = [None] * len(scenarios)
@@ -3476,16 +3483,22 @@ class HostedScheduler:
             context.visual_recorder = None
 
             if isinstance(outcome, _Retry):
-                assert not world_resolved, "deferred off-slot judging must never produce _Retry"
+                # Off-slot judging released the world before it judged, so a retry it asks for (an
+                # off-script try with no hard failure left) has no world left to hand back. It never
+                # marks one unhealthy: the world did nothing wrong.
+                assert not (world_resolved and outcome.mark_unhealthy), (
+                    "deferred off-slot judging must never mark its released world unhealthy"
+                )
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
-                if outcome.mark_unhealthy:
-                    await self._pool.mark_unhealthy(
-                        world_index, cause=outcome.failure.message
-                    )
-                else:
-                    await self._pool.release(world_index)
-                world_resolved = True
+                if not world_resolved:
+                    if outcome.mark_unhealthy:
+                        await self._pool.mark_unhealthy(
+                            world_index, cause=outcome.failure.message
+                        )
+                    else:
+                        await self._pool.release(world_index)
+                    world_resolved = True
 
                 if attempt >= 2:
                     receipt = ResultReceipt(
@@ -4476,6 +4489,23 @@ class HostedScheduler:
         judge_permit_held: bool = False,
     ) -> "ResultReceipt | _Retry":
         off_script = ""
+        caused: frozenset[str] = frozenset()
+        # Each sub-goal whose code check failed, and whether that check reads the scenario's fixed facts
+        # (`reference`). Should the customer go off script, the judge decides which of the fact-based ones
+        # the contradiction caused; the rest still count against the agent.
+        failed_checks: dict[str, bool] = {}
+        failed_said: dict[str, str] = {}
+        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results)):
+            if slot in checked:
+                if checked[slot].held:
+                    continue
+                said = _sub_goal_reason(goal, checked[slot])
+            elif result.judged or result.held is not False:
+                continue
+            else:
+                said = result.reason
+            failed_checks[goal.name] = takes_reference(goal.check)
+            failed_said[goal.name] = said or ""
         if judged_pending and evidence:
             # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
             # while early world release overlaps judging with the next scenario's reset + call.
@@ -4485,14 +4515,22 @@ class HostedScheduler:
                         self._resolve_judge_max_concurrency()
                     )
                     await judge_stack.enter_async_context(active_semaphore)
-                offered = {"scenario": scenario, "recording": call_outcome.recording}
+                offered = {
+                    "scenario": scenario,
+                    "recording": call_outcome.recording,
+                    "failed_checks": [
+                        {"name": name, "said": failed_said[name]}
+                        for name, fact_based in failed_checks.items()
+                        if fact_based
+                    ],
+                }
                 if call_outcome.call_actors or call_outcome.world_actions:
                     offered["actors"] = {
                         "summary": list(call_outcome.call_actors),
                         "actions": list(call_outcome.world_actions),
                         "briefs": dict(call_outcome.actor_briefs),
                     }
-                joint_verdicts, off_script = await self._judge_jointly(
+                joint_verdicts, off_script, caused = await self._judge_jointly(
                     [goal for _, goal in judged_pending],
                     check_handle,
                     calls,
@@ -4594,15 +4632,42 @@ class HostedScheduler:
                 reason=note,
             )
         if off_script:
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure("caller_off_script", off_script),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
+            # The customer contradicted a fact fixed for them. What the contradiction cannot explain still
+            # counts: a write applied twice, and a failed check the judge did not say it caused.
+            off_script_decision = decide_terminal(
+                sub_goal_results,
+                unmeasured=call_outcome.unmeasured,
+                world_failures=call_outcome.world_failures,
+                duplicates=call_outcome.duplicates,
+                off_script=off_script,
+                failed_checks=failed_checks,
+                caused_by_contradiction=caused,
+            )
+            if not off_script_decision.graded:
+                # Nothing is left against the agent: run the try once more on a fresh world (`_RETRYABLE_CODES`).
+                # A second off-script try stays errored, with what it found, never graded.
+                return self._fault(
+                    scenario,
+                    world_index,
+                    attempt,
+                    _failure("caller_off_script", off_script),
+                    sub_goals=tuple(sub_goal_results),
+                    call=self._call_summary(call_outcome),
+                    reason=note,
+                )
+            sub_goal_results = off_script_view(
+                sub_goal_results,
+                off_script=off_script,
+                failed_checks=failed_checks,
+                caused_by_contradiction=caused,
+            )
+            note = "; ".join(
+                one
+                for one in (
+                    note,
+                    f"The customer went off script ({off_script}); only what that cannot explain was graded.",
+                )
+                if one
             )
 
         sub_goal_results = [
@@ -4758,7 +4823,9 @@ class HostedScheduler:
             unmeasured=call_outcome.unmeasured,
             world_failures=call_outcome.world_failures,
             duplicates=call_outcome.duplicates,
-            off_script=None,  # already returned above, before per-actor evidence was attached
+            off_script=off_script or None,
+            failed_checks=failed_checks,
+            caused_by_contradiction=caused,
             lacking_evidence=frozenset(
                 goal.name
                 for goal in scenario.sub_goals
