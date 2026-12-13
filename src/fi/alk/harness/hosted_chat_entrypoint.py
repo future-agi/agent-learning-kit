@@ -844,12 +844,6 @@ class CoordinatorConversation:
             self.opened = True
         return await self.stage.say(message, on_event=on_event)
 
-    async def resume(self, invocation_id: str, on_event: Any | None = None) -> Any:
-        if not self.opened:
-            await _enter(self.stage)
-            self.opened = True
-        return await self.stage.resume_turn(invocation_id, on_event=on_event)
-
     async def interrupt_response(self) -> bool:
         return await self.stage.interrupt_response()
 
@@ -906,9 +900,6 @@ class BuilderConversation:
         self._said = True
         return said
 
-    async def resume(self, invocation_id: str, on_event: Any | None = None) -> Any:
-        return await (await self._opened()).resume_turn(invocation_id, on_event=on_event)
-
     async def interrupt_response(self) -> bool:
         return await self.stage.interrupt_response() if self.stage is not None else False
 
@@ -951,14 +942,10 @@ class HostedChatRuntime:
         backend = resolve()
         self.backend_name = backend.name
         self.event_store: Any = None
-        # Whether the checkpoint brought the session database back, read before ADK opens it. A
-        # checkpoint that left the database out cannot resume a cut-off invocation.
-        self._event_store_restored = False
         if backend.name == "vertex-gemini":
             from google.adk.sessions import DatabaseSessionService
 
             session_db = (workspace / ".futureagi-adk.db").resolve()
-            self._event_store_restored = session_db.is_file()
             self.event_store = DatabaseSessionService(
                 db_url=f"sqlite+aiosqlite:///{session_db.as_posix()}"
             )
@@ -3448,18 +3435,13 @@ class HostedChatRuntime:
             )
             self._journal_unsuccessful(journal, message_id)
             return
-        resume_invocation_id: str | None = None
         if state == "started":
-            resume_invocation_id = (
-                str(self.client.turn_context.get("active_invocation_id") or "") or None
-            )
-            if self.backend_name != "vertex-gemini" or not self._event_store_restored:
-                resume_invocation_id = None
-            if resume_invocation_id is None:
-                # Answer once more; the cut-off attempt may already have changed things.
-                journal[message_id] = "retried"
-                self._write_journal(journal)
-                await self._checkpoint()
+            # The turn is never resumed: the session database a new sandbox holds is the cleaned
+            # copy, and a resumed call would run with its masked arguments. Answer once more; the
+            # cut-off attempt may already have changed things.
+            journal[message_id] = "retried"
+            self._write_journal(journal)
+            await self._checkpoint()
         if state == "retried":
             await self.client.emit(
                 "turn_interrupted",
@@ -3490,10 +3472,10 @@ class HostedChatRuntime:
         retry_note = (
             "[Your earlier attempt at this message was cut off when the sandbox restarted. "
             "Tools it called may already have taken effect: check before repeating a change.]\n\n"
-            if state == "started" and resume_invocation_id is None
+            if state == "started"
             else ""
         )
-        invocation_id = resume_invocation_id or f"turn-{uuid.uuid4().hex}"
+        invocation_id = f"turn-{uuid.uuid4().hex}"
         assistant_message_id = str(uuid.uuid4())
         self._turn_acknowledged_through = sequence
         self._tool_names.clear()
@@ -3504,11 +3486,7 @@ class HostedChatRuntime:
         await self.client.emit(
             "turn_started",
             stage=self.conversation.stage_name,
-            invocation_id=resume_invocation_id,
-            payload={
-                "command_message_id": message_id,
-                "resumed": resume_invocation_id is not None,
-            },
+            payload={"command_message_id": message_id, "resumed": False},
         )
         emitted_text: list[str] = []
         turn_failures: list[str] = []
@@ -3537,14 +3515,11 @@ class HostedChatRuntime:
                         "stage": self.conversation.stage_name,
                         "command_message_id": message_id,
                     }
-            if resume_invocation_id is None:
-                from .amend import begin_turn
+            from .amend import begin_turn
 
-                begin_turn(self.workspace)
+            begin_turn(self.workspace)
             turn = (
-                self.conversation.resume(resume_invocation_id, receive)
-                if resume_invocation_id is not None
-                else self.conversation.say(
+                self.conversation.say(
                     str(payload.get("content") or "")
                     if str(payload.get("content") or "").lstrip().startswith("/")
                     else retry_note

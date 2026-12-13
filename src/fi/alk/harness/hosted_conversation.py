@@ -9,7 +9,7 @@ import sqlite3
 import tarfile
 import tempfile
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode, urlparse
@@ -785,6 +785,69 @@ _ADK_TABLES = frozenset(
 )
 
 
+_CUT_OFF_CALL = (
+    "cut off: the sandbox restarted before this call was answered; it may already have taken "
+    "effect"
+)
+
+
+def _close_cut_off_calls(database: sqlite3.Connection) -> None:
+    """Answer each tool call a session's history leaves open, in the copy that is checkpointed.
+    A later turn sends the whole history, and a model refuses a call with no response."""
+    columns = [row[1] for row in database.execute("PRAGMA table_info(events)")]
+    waiting: dict[tuple[str, ...], dict[str, tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for values in database.execute(
+        "SELECT * FROM events ORDER BY timestamp, rowid"
+    ).fetchall():
+        row = dict(zip(columns, values))
+        if row["event_data"] is None:
+            continue
+        content = json.loads(row["event_data"]).get("content") or {}
+        session = (row["app_name"], row["user_id"], row["session_id"])
+        calls = waiting.setdefault(session, {})
+        for part in content.get("parts") or []:
+            if call := part.get("function_call"):
+                calls[call.get("id") or ""] = (call, row)
+            elif answer := part.get("function_response"):
+                calls.pop(answer.get("id") or "", None)
+    for calls in waiting.values():
+        if not calls:
+            continue
+        row = list(calls.values())[-1][1]
+        asked = json.loads(row["event_data"])
+        event_id = uuid.uuid4().hex
+        parts = [
+            {
+                "function_response": {
+                    **({"id": call["id"]} if call.get("id") else {}),
+                    "name": call.get("name"),
+                    "response": {"error": _CUT_OFF_CALL},
+                }
+            }
+            for call, _ in calls.values()
+        ]
+        event = {
+            **{key: asked[key] for key in ("author", "branch") if key in asked},
+            "id": event_id,
+            "invocation_id": row["invocation_id"],
+            "timestamp": asked["timestamp"] + 0.001,
+            "content": {"role": "user", "parts": parts},
+        }
+        # The column is how ADK orders what it reads back, in the form SQLAlchemy stores.
+        later = datetime.fromisoformat(row["timestamp"]) + timedelta(milliseconds=1)
+        added = {
+            **row,
+            "id": event_id,
+            "timestamp": later.strftime("%Y-%m-%d %H:%M:%S.%f"),
+            "event_data": json.dumps(event),
+        }
+        database.execute(
+            f"INSERT INTO events ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' * len(columns))})",
+            [added[column] for column in columns],
+        )
+
+
 def _cleaned_adk_database(path: Path) -> bytes | None:
     """The session database as it may leave the sandbox, or None when it can't be made clean.
 
@@ -818,6 +881,7 @@ def _cleaned_adk_database(path: Path) -> bytes | None:
                         "UPDATE events SET event_data = ? WHERE rowid = ?",
                         (json.dumps(_clean_adk_event(json.loads(data))), rowid),
                     )
+            _close_cut_off_calls(memory)
             # Session state is built from the events' state changes, so a secret cleaned in an
             # event would otherwise sit raw here.
             for table in ("sessions", "app_states", "user_states"):
