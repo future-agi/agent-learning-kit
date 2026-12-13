@@ -327,3 +327,32 @@ def test_lane_releases_grade_snapshots_log_before_closing_lane():
         "sub_goal_reasons": {"rule_a": "missed the policy step"},
     }
     assert snapshot_episode_log(ep) == trial.episode_log_snapshot
+
+
+def test_an_episode_on_the_lane_catalogue_refuses_an_unreadable_amount_and_takes_a_readable_one():
+    """The hosted RL lane marks the float argument it widened to take a string, so the episode reads that string:
+    "$75.00" is refused before the world sees it, "75.00" reaches the world."""
+    from fi.alk.harness.episode_driver import Episode, ToolNotPermitted
+    from fi.alk.harness.world_door import Outcome
+
+    from lane_fixture import CONTRACT as LANE_CONTRACT
+
+    contract = AgentContract.model_validate(LANE_CONTRACT)
+    drivable = {tool.name: None for tool in contract.tools if tool.name != "add_note"}
+    catalogue = _LaneCatalogue(contract, drivable, speaks=False)
+    refund = next(tool for tool in catalogue.published() if tool.name == "issue_refund")
+    assert refund.coerced == frozenset({"amount"})
+
+    calls = []
+
+    class _Door:
+        def enter(self, call):
+            calls.append(call)
+            return Outcome(outcome="committed", status=200, result={"ok": True})
+
+    episode = Episode(episode_id="ep-lane", prompt="Refund O-100.", door=_Door(), catalogue=catalogue)
+    with pytest.raises(ToolNotPermitted, match="amount must be a number"):
+        episode.step(action_id="a1", tool="issue_refund", arguments={"order_id": "O-100", "amount": "$75.00"})
+    assert calls == []
+    episode.step(action_id="a2", tool="issue_refund", arguments={"order_id": "O-100", "amount": "75.00"})
+    assert [call.arguments["amount"] for call in calls] == ["75.00"]

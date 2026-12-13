@@ -1044,6 +1044,8 @@ def test_a_closed_checker_answers_in_this_process(
 ) -> None:
     checker, folder = _checker(tmp_path, {})
     assert asyncio.run(_scan(checker)) == FOUND
+    # The child sends the scan before the instrumentation, so the scan's answer can land first: wait for
+    # the instrumentation too, or the close races it and the in-process check is handed none.
     assert _eventually(lambda: checker._has("instrumentation"))
     checker.close()
 

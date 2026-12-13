@@ -87,7 +87,7 @@ class Person:
                 answer = await asyncio.wait_for(
                     asyncio.to_thread(input, "> "), timeout=self.window
                 )
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 self.parked = True
                 print("[parked: no answer in time]", file=sys.stderr)
                 return PARKED

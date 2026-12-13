@@ -82,11 +82,20 @@ class FakeApi:
         self.statuses: list[tuple] = []
 
     async def send_chat_message(
-        self, call_execution_id, messages=None, metrics=None, initiate_chat=False
+        self,
+        call_execution_id,
+        messages=None,
+        metrics=None,
+        initiate_chat=False,
+        final_turn=None,
     ):
         assert call_execution_id == CALL_ID
         self.sent.append(
-            {"initiate_chat": initiate_chat, "messages": copy.deepcopy(messages)}
+            {
+                "initiate_chat": initiate_chat,
+                "messages": copy.deepcopy(messages),
+                "final_turn": final_turn,
+            }
         )
         return {"result": self._results.pop(0)}
 
@@ -588,3 +597,22 @@ def test_sunset_quiet_block_restores_warnings_after_it():
         _sunset.warn_legacy_simulate(_sunset.CLOUD_TEST_RUNNER)
 
     assert len(_legacy_warnings(caught)) == 1
+
+
+def test_cloud_turn_limit_marks_only_the_last_reply():
+    """At its 50-turn limit the engine tells the platform which reply is the last.
+
+    The platform then closes the call and scores it, instead of leaving it ongoing
+    until the timeout sweep fails it.
+    """
+    results = [initiate()] + [
+        {"output_message": [customer(n)], "chat_ended": False} for n in range(2, 52)
+    ]
+    calls, api = run_conversation(results)
+
+    assert len(calls) == 50
+    assert len(api.sent) == 51
+    assert api.sent[0]["initiate_chat"] is True
+    assert [s["final_turn"] for s in api.sent[1:50]] == [None] * 49
+    assert api.sent[50]["final_turn"] is True
+    assert api.sent[0]["final_turn"] is None

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -19,6 +20,7 @@ from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
+from .actor_dispatch import PreRunWriteFailed
 from .actors import as_played
 from .egress_failure import (
     EGRESS_BLOCKED,
@@ -42,6 +44,7 @@ from .call_runner import (
     collect_seam_calls,
     contract_worker_names,
     declared_worker_ids,
+    no_call_is_a_result,
 )
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
@@ -176,7 +179,18 @@ async def _sealed_through_stop(
                     stopped_while_sealing = True
                     continue
             call.cancel()
-    outcome = call.result()
+    if sys.version_info >= (3, 11):
+        outcome = call.result()
+    elif call.cancelled():
+        # On 3.10 a cancelled task's result() raises a new CancelledError, with the one the call ended with as its
+        # __context__. That one carries the call's partial transcript, so it is the one that propagates.
+        try:
+            call.result()
+        except asyncio.CancelledError as raised:
+            ended = raised.__context__ if isinstance(raised.__context__, asyncio.CancelledError) else raised
+        raise ended
+    else:
+        outcome = call.result()
     if stopped_while_sealing:
         # Sealed like any call, then said as the person's stop.
         raise CallCancelled(partial=replace(outcome, stop_reason="user_canceled"))
@@ -905,6 +919,20 @@ def _json_type(declared: str | None, *, optional: bool) -> dict[str, Any]:
         return {}
     types = [*types, "null"] if optional else types
     return {"type": types[0] if len(types) == 1 else types}
+
+
+def coerced_arguments(contract: AgentContract) -> dict[str, frozenset[str]]:
+    """Per tool, the arguments `_tools` publishes as a number or flag that also takes the string a tool's schema
+    coerces ("5"): an episode reads only these for that string (`episode_driver.PublicTool.coerced`)."""
+    return {
+        spec.name: frozenset(
+            argument
+            for argument in spec.args
+            if len(types := _JSON_TYPES.get(str(spec.arg_types.get(argument) or "").strip().lower()) or []) == 2
+            and "string" in types
+        )
+        for spec in contract.tools
+    }
 
 
 def _tool_call(call: dict[str, Any], index: int) -> tuple[str, dict[str, Any], str]:
@@ -1810,7 +1838,11 @@ class HostedChatCallRunner:
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if dispatcher is not None:
                 # What the actors wrote before T0 is in the world before the conversation starts.
-                await dispatcher.replay()
+                try:
+                    await dispatcher.replay()
+                except PreRunWriteFailed as exc:
+                    # The world is missing the history the scenario starts from: a setup failure, never the agent's.
+                    raise CallAborted(str(exc), code="setup_crashed") from exc
                 if dispatcher.pre_run:
                     await asyncio.to_thread(
                         self._records.rebase, id(runtime), records_dsn
@@ -2051,6 +2083,23 @@ class HostedChatCallRunner:
             else []
         )
         transcript.calls[:] = one_call_per_lost_answer(transcript.calls, trial_log)
+        # An agent that answered, whose trace was read whole, and each of whose declared tools was watched this trial:
+        # no call is then a result the scenario is graded on, as it is for a voice agent (`no_call_is_a_result`).
+        collected = (
+            not is_benchmark_world
+            and not capture_failed
+            and bool(transcript.exchanges)
+            and no_call_is_a_result(
+                runtime,
+                self._context.bundle_dir,
+                self._context.evidence_seam,
+                # The proxy's own log is the world's table: this process's rows alone hold none of the agent's calls.
+                proxy_log_read=runtime.endpoints.get("tool_proxy") is not None
+                and door is not None
+                and getattr(getattr(door, "log", None), "mirror", None) is not None
+                and trial_log is not None,
+            )
+        )
         duplicates = duplicate_commits(
             trial_log or [], getattr(scenario, "solution", None) or ()
         )
@@ -2183,6 +2232,7 @@ class HostedChatCallRunner:
         outcome = CallOutcome(
             calls=calls,
             tool_capture_failed=capture_failed,
+            evidence_collected=collected,
             turns=len(transcript.exchanges),
             notices=tuple(said),
             started_at=format_rfc3339_millis(started),

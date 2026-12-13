@@ -3243,6 +3243,35 @@ def test_docker_python_respects_project_requires_python(tmp_path: Path) -> None:
     assert _docker_python(tmp_path) == "python3.12"
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def test_on_the_python310_branch_docker_python_reads_the_bound_only_with_a_toml_reader(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """On 3.10 the project's requires-python is read through tomli when it is installed; without a TOML reader the
+    pyproject is left unread and the default stands, rather than the bundle failing."""
+    from fi.alk.harness import _toml, bundle_author_v2
+
+    monkeypatch.setattr(bundle_author_v2, "sys", _Python310Sys())
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.10,<3.12'\n",
+        encoding="utf-8",
+    )
+    if _toml.tomllib is not None:
+        monkeypatch.setattr(bundle_author_v2, "tomllib", _toml.tomllib)
+        assert _docker_python(tmp_path) == "python3.11"
+    # What the module binds on 3.10 without tomli.
+    monkeypatch.setattr(bundle_author_v2, "tomllib", None)
+    assert _docker_python(tmp_path) == "python3.12"
+
+
 @pytest.mark.parametrize("version", ["3.14", "3.14.2"])
 @pytest.mark.parametrize("manifest", ["pyproject.toml", "requirements.txt", None])
 def test_native_python_provisions_source_pin(tmp_path: Path, version: str, manifest: str | None) -> None:
@@ -8337,6 +8366,21 @@ def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: 
     )
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
+@pytest.mark.parametrize("version", ["3.10+", "3.12+"])
+def test_native_runtime_reads_a_saved_plus_version_as_a_floor(tmp_path: Path, version: str) -> None:
+    """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
+    )
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="http"),
+        contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+    )
+    process = next(p for p in plan.processes if p.name == "agent")
+    command = process.build_commands[0]
+    assert command[command.index("--python") + 1] == "python3.12"
+
 @pytest.mark.parametrize("version", ["3.11.9", "nonsense", "3.12garbage"])
 def test_native_runtime_rejects_invalid_declared_python(tmp_path: Path, version: str) -> None:
     (tmp_path / "agent.py").write_text("print('agent')\n")
@@ -12899,6 +12943,45 @@ def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_p
     assert 'CREATE TABLE "user"' in ddl
     assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in ddl
     assert declared_json_columns(repo, contract=contract) == {("user", "prefs")}
+
+
+def test_declared_array_columns_keep_each_arrays_element_type(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _schema_column_types,
+        declared_array_columns,
+    )
+    from fi.alk.harness.source_model import LogicalType
+
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "schema.sql").write_text(
+        "CREATE TABLE tickets (\n"
+        "  id UUID PRIMARY KEY,\n"
+        "  scores INT[] NOT NULL DEFAULT '{}',\n"
+        "  watchers uuid[],\n"
+        "  tags VARCHAR(40)[],\n"
+        "  weights DOUBLE PRECISION ARRAY,\n"
+        "  flags BOOLEAN[],\n"
+        "  notes JSONB\n"
+        ");\n",
+        encoding="utf-8",
+    )
+    sql = (tmp_path / "db" / "schema.sql").read_text(encoding="utf-8")
+
+    assert _schema_column_types([sql]) == {
+        ("tickets", "scores"): "int[]",
+        ("tickets", "watchers"): "uuid[]",
+        ("tickets", "tags"): "varchar(40)[]",
+        ("tickets", "weights"): "double precision[]",
+        ("tickets", "flags"): "boolean[]",
+        ("tickets", "notes"): "jsonb",
+    }
+    assert declared_array_columns(tmp_path) == {
+        ("tickets", "scores"): LogicalType.INTEGER,
+        ("tickets", "watchers"): LogicalType.UUID,
+        ("tickets", "tags"): LogicalType.STRING,
+        ("tickets", "weights"): LogicalType.NUMBER,
+        ("tickets", "flags"): LogicalType.BOOLEAN,
+    }
 
 
 @pytest.mark.parametrize(

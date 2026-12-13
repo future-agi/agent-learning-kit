@@ -139,3 +139,4 @@
 - [Artifact Reference](docs/reference/artifacts.md): twin=none kind=none
 - [CLI Reference](docs/reference/cli.md): twin=none kind=none
 - [Configuration Reference](docs/reference/configure.md): twin=none kind=none
+- [Migrating from Legacy Packages (`ai-evaluation`, `agent-opt`, `agentcc`)](docs/reference/migration.md): twin=none kind=none
