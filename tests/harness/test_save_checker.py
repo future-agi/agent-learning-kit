@@ -1044,6 +1044,7 @@ def test_a_closed_checker_answers_in_this_process(
 ) -> None:
     checker, folder = _checker(tmp_path, {})
     assert asyncio.run(_scan(checker)) == FOUND
+    assert _eventually(lambda: checker._has("instrumentation"))
     checker.close()
 
     async def main() -> tuple[Any, Any]:
