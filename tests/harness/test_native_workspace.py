@@ -135,7 +135,7 @@ def test_setup_ready_and_check_reach_the_workspace_through_the_harness(tmp_path,
     assert phase(check, w.read_only(), "check") == "from child"
 
 
-# Authored phase code may not import the harness (TH-14417), so a hostile worker that skips the
+# Authored phase code may not import the harness, so a hostile worker that skips the
 # handle frames its own requests with the standard library, as below. The framing is checked
 # against isolated_process's in test_the_hand_written_framing_is_the_channel_s_own, so these tests
 # keep speaking the real protocol if it changes.
