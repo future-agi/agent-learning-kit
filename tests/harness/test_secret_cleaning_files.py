@@ -4,7 +4,9 @@ kept-exactly fields is never rewritten, and a credential in one of those is refu
 from __future__ import annotations
 
 import asyncio
+import io
 import json
+import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,6 +17,12 @@ from fi.alk.harness.catalogue import (
     SubGoal,
     save_catalogue,
     validate_sub_goal,
+)
+from fi.alk.harness.contract import (
+    AgentContract,
+    ContractCredentialRefused,
+    Runtime,
+    write_contract,
 )
 from fi.alk.harness.scenario import Persona, Scenario, Step, validate_scenario
 
@@ -1031,3 +1039,89 @@ def test_the_marked_placeholder_in_any_kept_text(text, held):
     from fi.alk.providers.secret_shapes import credential_in
 
     assert credential_in(text) is held
+
+
+# The actor list is judged the same way when it is written and when the workspace is packed.
+def test_an_actor_file_its_writer_accepts_stays_in_the_workspace_checkpoint(
+    tmp_path: Path,
+):
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    actors = json.dumps(
+        {"actors": [{"id": "it_desk", "persona": {"reset_token": "RT4821X"}}]}
+    )
+    (tmp_path / "actors.json").write_text(actors)
+
+    with tarfile.open(
+        fileobj=io.BytesIO(_workspace_archive(tmp_path)), mode="r:gz"
+    ) as archive:
+        assert archive.extractfile("actors.json").read() == actors.encode()
+
+
+# A contract saved earlier with a value that is refused today can still be changed; only what the
+# change itself adds is refused.
+_OLD_PASSWORD = "https://deploy:s3cretPass@pypi.internal.example.com/simple"
+
+
+def _older_contract() -> AgentContract:
+    return AgentContract(
+        agent="support",
+        real_use_cases=["log in"],
+        hard_constraints=["Never share a password"],
+        runtime=Runtime(
+            language="python",
+            install=f"pip install --index-url {_OLD_PASSWORD} -r requirements.txt",
+        ),
+    )
+
+
+def test_a_contract_saved_earlier_can_still_be_amended(tmp_path: Path):
+    from fi.alk.harness.amend import drop_rule
+
+    contract = _older_contract()
+    (tmp_path / "contract.json").write_text(contract.model_dump_json())
+
+    done, said = drop_rule(
+        contract,
+        tmp_path,
+        rule="Never share a password",
+        why="the agent has no such rule",
+        orphan=True,
+    )
+
+    assert done, said
+    saved = json.loads((tmp_path / "contract.json").read_text("utf-8"))
+    assert saved["hard_constraints"] == []
+    assert "s3cretPass" in saved["runtime"]["install"]
+
+
+def test_a_new_credential_in_an_older_contract_is_still_refused(tmp_path: Path):
+    contract = _older_contract()
+    (tmp_path / "contract.json").write_text(contract.model_dump_json())
+    before = (tmp_path / "contract.json").read_text("utf-8")
+    contract.runtime.install = contract.runtime.install.replace(
+        "s3cretPass", "0therPass"
+    )
+
+    with pytest.raises(ContractCredentialRefused) as refused:
+        write_contract(contract, tmp_path)
+
+    assert "runtime.install" in str(refused.value)
+    assert "0therPass" not in str(refused.value)
+    assert (tmp_path / "contract.json").read_text("utf-8") == before
+
+
+# Several short words are a list of choices, not secrets, whatever the argument is called.
+@pytest.mark.parametrize(
+    "values,refused",
+    [
+        (["ETH", "BTC"], False),
+        (["ETH"], True),
+        (["ETH", "hunter2"], True),
+        (["correcthorse", "batterystaple"], True),
+    ],
+)
+def test_a_list_of_short_words_under_a_credential_name_is_kept(values, refused):
+    from fi.alk.providers.secret_shapes import credential_named_arg_values_refusal
+
+    assert credential_named_arg_values_refusal("token", values) is refused
