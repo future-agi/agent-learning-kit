@@ -235,7 +235,10 @@ def _replayed(document: dict[str, Any]):
     starts_with = document.get("starts_with")
     if isinstance(starts_with, dict):
         yield "starts_with.text", starts_with, "text"
-    for name, keys in (("faults", ("message",)), ("actors", ("instruction", "knowledge"))):
+    for name, keys in (
+        ("faults", ("message",)),
+        ("actors", ("instruction", "knowledge")),
+    ):
         entries = document.get(name)
         for index, entry in enumerate(entries if isinstance(entries, list) else []):
             if isinstance(entry, dict):

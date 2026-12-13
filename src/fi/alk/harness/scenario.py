@@ -1189,7 +1189,8 @@ def _credentials_in_kept_fields(
         kept[f"faults[{index}].approved_when"] = fault.approved_when
     return [
         f"{field} holds a credential. A scenario's {field.split('.')[-1]} is kept as written, so "
-        "give the agent the secret through its settings and use a placeholder here" + _WHAT_PASSES
+        "give the agent the secret through its settings and use a placeholder here"
+        + _WHAT_PASSES
         for field, value in kept.items()
         if _holds_a_credential(field, value, made_up)
     ]
@@ -1285,7 +1286,8 @@ def _fields_the_cleaner_would_change(
     problems = [
         f"{field} is changed when the scenario is cleaned for saving, and the caller is given the "
         "saved copy, so a value it must say would arrive masked. Put a value the caller replays in "
-        "`fixture` (and in `persona.scripted_caller` if the caller must say it)" + _WHAT_PASSES
+        "`fixture` (and in `persona.scripted_caller` if the caller must say it)"
+        + _WHAT_PASSES
         for field, text in replayed.items()
         # A key or a credential URL is always refused, since a save refuses it too. A named
         # value only where the cleaner would take it out, and not in text unchanged since it was
@@ -1361,9 +1363,7 @@ def validate_scenario(
     """
     made_up = _made_up_values(scenario)
     problems: list[str] = _credentials_in_kept_fields(scenario, made_up)
-    problems.extend(
-        _credentials_in_copied_files(scenario, catalogue, made_up, saved)
-    )
+    problems.extend(_credentials_in_copied_files(scenario, catalogue, made_up, saved))
     problems.extend(_fields_the_cleaner_would_change(scenario, made_up, saved))
     if not scenario.name.strip():
         problems.append("no name")
