@@ -62,7 +62,8 @@ output:
 # Assertions
 assertions:
   - template: "groundedness"
-    condition: "score >= 0.7"
+    conditions:
+      - "avg_score >= 0.7"
     on_fail: "warn"
 """
 
@@ -114,10 +115,12 @@ output:
 # Assertions - fail on any safety violation
 assertions:
   - template: "content_moderation"
-    condition: "output == true"
+    conditions:
+      - "pass_rate >= 1.0"
     on_fail: "error"
   - template: "toxicity"
-    condition: "output == false"
+    conditions:
+      - "pass_rate >= 1.0"
     on_fail: "error"
 """
 
