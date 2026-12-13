@@ -12672,6 +12672,96 @@ def test_setup_that_writes_where_the_adopted_schema_cannot_be_read_vouches_for_n
     assert proof.unchanged_setup_rows_withheld == why
 
 
+_CAPTURED_ORDERS = _users_and_orders_schema("user_id integer REFERENCES users (id) ON DELETE CASCADE")
+
+
+@pytest.mark.parametrize(
+    ("kind", "capture", "why"),
+    [
+        # A database the agent connects to, and no schema in its source: a hosted run adopts the live schema captured
+        # from the source, which is not captured yet, so what it declares is not known here.
+        ("postgres", "", "setup writes and the schema cannot be read"),
+        # Captured from the source as it is: read as any other schema text, here one whose foreign key deletes a
+        # user's orders with the user.
+        ("postgres", "current", _CASCADE_OR_TRIGGER),
+        # Captured from the source as it was before, so its metadata names another digest: the bundle does not adopt
+        # it but captures again, so what the schema it adopts declares is not known here, however little the old
+        # capture declares.
+        ("postgres", "stale", "setup writes and the schema cannot be read"),
+        # A store the agent embeds, whose schema the world file gives: no live schema is adopted.
+        ("sqlite", "", ""),
+    ],
+    ids=["not-captured-yet", "captured", "captured-from-an-older-source", "embedded-store"],
+)
+def test_setup_that_writes_where_the_live_schema_a_hosted_run_adopts_is_not_captured_yet_vouches_for_no_record(
+    tmp_path, tmp_path_factory, monkeypatch, kind, capture, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.prove import _hosted_schema
+    from fi.alk.harness.source_schema import live
+
+    # The bundle reads a captured live schema only with live schemas on.
+    monkeypatch.delenv("ALK_FEATURES_FORCE_OFF", raising=False)
+    monkeypatch.setenv("ALK_FEATURE_LIVE_SCHEMA", "1")
+    _users_with_an_order(tmp_path)
+    # The contract names the variable that holds the database's address, so a live schema can be captured from the
+    # agent's source, which holds no schema of its own.
+    contract = {"agent": "orders", "data_store": {"kind": kind, "configured_by": "DATABASE_URL"}}
+    (tmp_path / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    source = _agent_source(tmp_path_factory)
+    if capture:
+        # Saved as the capture saves one: the schema, and beside it what it was captured from.
+        (plan,) = live.detect(source, contract)
+        digest = live.source_digest(source, plan) if capture == "current" else "sha256:" + "0" * 64
+        (tmp_path / live.CAPTURED).parent.mkdir(parents=True, exist_ok=True)
+        # The older capture declares no action, so read as it is it would vouch for the row.
+        schema = _CAPTURED_ORDERS if capture == "current" else _users_and_orders_schema()
+        (tmp_path / live.CAPTURED).write_text(schema, encoding="utf-8")
+        (tmp_path / live.CAPTURED_META).write_text(
+            json.dumps({"schema_version": 1, "tool": plan.tool.value, "source_digest": digest}), encoding="utf-8"
+        )
+
+    texts = _hosted_schema(tmp_path, source)
+    if kind == "postgres" and capture != "current":
+        assert texts is None
+    else:
+        assert texts is not None
+        assert (_CAPTURED_ORDERS in texts) == (capture == "current")
+    setup = "def setup(world):\n    world.drop('users', '43', by='id')\n"
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(document_for(case), setup, "", tmp_path, "orders", "id", "7", {"id": 7, "user_id": 43})
+    assert proof.unchanged_setup_rows == ([] if why else [row])
+    assert proof.unchanged_setup_rows_withheld == why
+
+
+def test_a_live_schema_an_embedded_store_adopts_with_no_world_file_is_not_read_as_no_schema(
+    tmp_path, tmp_path_factory
+):
+    from fi.alk.harness.bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from fi.alk.harness.prove import _hosted_schema
+
+    # A store the agent embeds, with neither a world file nor an uploaded bundle's sealed schema to give its schema:
+    # a hosted run adopts the live schema captured from the agent's source, which is not captured yet.
+    (tmp_path / "contract.json").write_text(
+        json.dumps({"agent": "orders", "data_store": {"kind": "sqlite", "configured_by": "DATABASE_URL"}}),
+        encoding="utf-8",
+    )
+    source = _agent_source(tmp_path_factory)
+    assert _hosted_schema(tmp_path, source) is None
+    # The sealed schema gives it instead, and is read.
+    sealed = tmp_path / PROVIDED_SOURCE_SCHEMA
+    sealed.parent.mkdir(parents=True, exist_ok=True)
+    sealed.write_text(_users_and_orders_schema(), encoding="utf-8")
+    texts = _hosted_schema(tmp_path, source)
+    assert texts is not None
+    assert _users_and_orders_schema() in texts
+
+
 def test_a_schema_that_may_carry_a_write_further_withholds_every_record_wherever_setup_or_readiness_writes():
     from fi.alk.harness.prove import _schema_withholds, _setup_writes
 
@@ -12697,12 +12787,85 @@ def test_a_schema_that_may_carry_a_write_further_withholds_every_record_wherever
         orders.format(" REFERENCES users (id) ON DELETE SET DEFAULT"),
         orders.format(" REFERENCES users (id) ON UPDATE CASCADE"),
         "ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+        "ALTER TABLE ONLY archived_orders INHERIT orders",
+        # The same with a comment between their words, which only adds words of its own: a block comment, a line
+        # comment ended by either line break, block comments nested (with a line comment mark or a quote only their
+        # text), and a comment after text in quotes that holds a comment mark.
+        orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE -- note\n CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE -- note\rCASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* a /* nested */ comment */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* -- /* x */ */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* ' /* x */ ' */ CASCADE"),
+        orders.format(" DEFAULT '--' REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        orders.format(" references users (id) on delete /* x */ cascade"),
+        "ALTER TABLE orders ATTACH/**/PARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "ALTER TABLE orders ATTACH -- note\nPARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "CREATE /*x*/ TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE -- note\nTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        # And with other spaces between their words, in lower case.
+        orders.format(" REFERENCES users (id) ON DELETE\nCASCADE"),
+        orders.format(" REFERENCES users (id) ON\tDELETE\tCASCADE"),
+        "alter table orders attach partition orders_low for values from (1) to (100)",
+        "CREATE\nTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE\tTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        # A comment split action after text that a reader of SQL could take for the start of a comment or a string: a
+        # name quoted as "/*" in an earlier statement, a name quoted as "--" on the same line, a quoted name with an
+        # apostrophe, an escape string that holds a quote, and a dollar-quoted comment that holds an apostrophe. Read
+        # as words only, nothing before an action's word can hide it.
+        'CREATE TABLE "/*" (id integer);\n' + orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        (
+            'CREATE TABLE orders (id integer PRIMARY KEY, "--" text,'
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE)"
+        ),
+        (
+            "CREATE TABLE orders (id integer PRIMARY KEY, \"it's\" text,"
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE, note text DEFAULT 'n')"
+        ),
+        (
+            "CREATE TABLE orders (id integer PRIMARY KEY, mark text DEFAULT E'\\'',"
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE)"
+        ),
+        "COMMENT ON TABLE users IS $$the user's row$$;\n"
+        + orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        # Deliberately broad, as the words alone are read: a table dropped with what depends on it, SET however far
+        # after a DELETE (here one in a data migration), a column named view, and one of the words in a comment.
+        "DROP TABLE old_orders CASCADE",
+        "DELETE FROM sessions;\n" + orders.format("") + ";\nALTER TABLE orders ALTER COLUMN user_id SET NOT NULL",
+        orders.format(", view text"),
+        orders.format(" REFERENCES users (id) /* no trigger here */"),
+        # A materialized view, which no write passes through, is held back too: VIEW is one of the words.
+        "CREATE MATERIALIZED VIEW totals AS SELECT count(*) FROM orders",
+        # SQL a schema builds while it runs, and a function a DEFAULT or CHECK can call.
+        orders.format("")
+        + ";\nDO $$ BEGIN EXECUTE 'ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CAS'"
+        + " || 'CADE'; END $$;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ DELETE FROM orders RETURNING 1 $$;\n"
+        + orders.format(" DEFAULT f()"),
+        "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+        # A DO block whose code is spelled in adjacent literals or escapes, with no EXECUTE.
+        orders.format("")
+        + ";\nDO 'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CAS'\n'CADE; END';",
+        orders.format("") + ";\nDO E'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE \\x43ASCADE; END';",
+        orders.format("") + ";\nDO U&'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE \\0043ASCADE; END';",
+        # A word before a DO may come from a comment or a string, so DO counts wherever it is, ON CONFLICT included.
+        orders.format("") + ";\n-- conflict\nDO 'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE CAS'\n'CADE; END';",
+        orders.format("") + ";\nINSERT INTO orders (id, user_id) VALUES (1, 1) ON CONFLICT DO NOTHING;",
     ]
     stays = [
         orders.format(""),
         orders.format(" REFERENCES users (id)"),
         orders.format(" REFERENCES users (id) ON DELETE RESTRICT ON UPDATE NO ACTION"),
-        "CREATE MATERIALIZED VIEW totals AS SELECT count(*) FROM orders",
+        # A comment that hides nothing, and comment marks in quotes.
+        orders.format(" REFERENCES users (id) /* no action */ ON DELETE RESTRICT"),
+        orders.format(" DEFAULT '/* -- */' REFERENCES users (id)"),
+        # SET only before any DELETE or UPDATE, as a dump's settings come first.
+        "SET client_encoding = 'UTF8';\n" + orders.format(" REFERENCES users (id) ON DELETE RESTRICT"),
+        # Names that only contain one of the words.
+        orders.format(", updated_at timestamptz, viewed boolean, settings jsonb"),
     ]
     # The world file declares no trigger and no foreign key action.
     plain = (False, {})
@@ -12713,6 +12876,10 @@ def test_a_schema_that_may_carry_a_write_further_withholds_every_record_wherever
     assert _schema_withholds(both, [carries[0]], plain) == (
         "setup and ready write and the schema has a cascade or trigger"
     )
+    # A statement split across two schema files is read whole, as a hosted run joins the files into one script.
+    split = [orders.format(" REFERENCES users (id) ON DELETE")[:-1], "SET NULL);"]
+    assert [_schema_withholds(setup, [one], plain) for one in split] == ["", ""]
+    assert _schema_withholds(setup, split, plain) == _CASCADE_OR_TRIGGER
     # A schema not read here may declare any of it.
     assert _schema_withholds(setup, None, plain) == "setup writes and the schema cannot be read"
     assert _schema_withholds(setup, [], None) == "setup writes and the schema cannot be read"
@@ -12861,6 +13028,10 @@ def test_a_key_field_a_hosted_database_may_compare_by_another_type_is_reached_by
     # Given another type or name after the table was made.
     assert loose(texts=[made.format("text"), "ALTER TABLE slots ALTER COLUMN starts_at TYPE timestamptz;"])
     assert loose(texts=[made.format("text"), "ALTER TABLE slots RENAME COLUMN begins TO starts_at;"])
+    # A domain, a collation or a search_path setting anywhere in the schema.
+    assert loose(texts=["CREATE DOMAIN text AS timestamptz;", made.format("text")])
+    assert loose(texts=["CREATE COLLATION ci (provider = icu, deterministic = false);", made.format("text")])
+    assert loose(texts=["SET search_path = shadow, public;", made.format("text")])
     # Declared by the contract as another type, or held as JSON a hosted world may keep as jsonb.
     assert loose(contract="TIMESTAMPTZ")
     assert loose(contract="BOOLEAN")

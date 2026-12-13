@@ -2471,17 +2471,49 @@ def _may_equal(value: Any, held: Any) -> bool:
 
 # What a schema may declare that lets a write reach rows it does not name: a trigger, a rule, a view a write passes
 # through, a table that inherits another's rows or is a partition of one, and a foreign key that deletes, nulls or
-# defaults the rows citing a row the write changes. Matched anywhere in the text, comments included.
-_SCHEMA_ACTIONS = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:CONSTRAINT\s+)?TRIGGER\b"
-    r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?RULE\b"
-    r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:TEMP|TEMPORARY)\s+)?(?:RECURSIVE\s+)?VIEW\b"
-    r"|\bINHERITS?\b"
-    r"|\bPARTITION\s+(?:OF|BY)\b"
-    r"|\bATTACH\s+PARTITION\b"
-    r"|\bON\s+(?:DELETE|UPDATE)\s+(?:CASCADE|SET)\b",
-    re.IGNORECASE,
+# defaults the rows citing a row the write changes. Read as words only (`_declares_an_action`): each run of letters,
+# digits and "_" in the whole text, in any case, with comments, text in quotes, quoted names and dollar-quoted bodies
+# read as words too. A word a database reads as a keyword ends at marks no word here holds, so it is one of these words
+# whatever comments and quotes are around it: comments and quotes add words around a keyword written out in the
+# text. Code whose own text is a string (a DO block, EXECUTE of a joined or escaped string) and functions or
+# procedures a DEFAULT, CHECK or trigger calls are counted by those words, DO, EXECUTE, FUNCTION and PROCEDURE, as
+# what such code runs may be spelled in pieces or escapes no word here reads. Deliberately broad: DROP ... CASCADE,
+# UPDATE ... SET in a data migration, a column named view, PARTITION BY in a window function, INHERIT in a role's
+# grant, any function definition, DO in a comment, and any of these words in a comment all count. A match only ever
+# withholds more.
+_SCHEMA_WORD = re.compile(r"[A-Za-z0-9_]+")
+# Any of these words, anywhere in the text.
+_ACTION_WORDS = frozenset(
+    {
+        "TRIGGER",
+        "RULE",
+        "VIEW",
+        "INHERIT",
+        "INHERITS",
+        "PARTITION",
+        "CASCADE",
+        "DO",
+        "EXECUTE",
+        "FUNCTION",
+        "PROCEDURE",
+    }
 )
+# SET anywhere after either of these words, however far, as ON DELETE SET NULL and ON UPDATE SET DEFAULT have it.
+_WRITE_WORDS = frozenset({"DELETE", "UPDATE"})
+
+
+def _declares_an_action(text: str) -> bool:
+    """Whether a schema text holds a word of `_ACTION_WORDS`, or SET anywhere after a word of `_WRITE_WORDS`, its
+    words read as `_SCHEMA_WORD` finds them, in any case."""
+    written = False
+    for found in _SCHEMA_WORD.finditer(text):
+        word = found.group(0).upper()
+        # Every word counts on its own: a word before it may come from a comment or a string, so no neighbouring word
+        # excuses one (ON CONFLICT DO NOTHING counts too).
+        if word in _ACTION_WORDS or (written and word == "SET"):
+            return True
+        written = written or word in _WRITE_WORDS
+    return False
 
 
 def _contract_body(world_root: Path) -> dict[str, Any] | None:
@@ -2506,22 +2538,56 @@ def _schema_texts(value: Any) -> list[str]:
     return []
 
 
+# The store kinds the bundle reads as one the agent embeds (`_generic_postgres_seed_artifacts`), spelled as it
+# compares them: in lower case, with "_" for each "-" and space.
+_EMBEDDED_STORES = ("none", "in_process", "in_memory", "memory", "sqlite", "filesystem", "file_store", "local_state")
+
+
+def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any] | None) -> bool:
+    """Whether the bundle adopts a live schema captured from the agent's source when that source holds no schema of
+    its own, as `_generic_postgres_seed_artifacts` does: a capture can be made, as `live.detect` finds how the source
+    makes its database, and either the store is not one the agent embeds (`_EMBEDDED_STORES`), or neither
+    `world.sqlite` nor an uploaded bundle's sealed schema gives the schema instead. Read broadly: a contract that
+    declares no tools, or a run that may keep a schema of its own, is not set apart, which only withholds more."""
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _store_kind
+    from .source_schema import live
+
+    if not live.detect(source_root, contract):
+        return False
+    kind = _store_kind(contract).strip().lower().replace("-", "_").replace(" ", "_")
+    if not any(marker in kind for marker in _EMBEDDED_STORES):
+        return True
+    return not (root / "world.sqlite").is_file() and not (root / PROVIDED_SOURCE_SCHEMA).is_file()
+
+
 def _hosted_schema(world_root: Path, source_root: Path | None) -> list[str] | None:
     """Every schema text a hosted run's database may be made from for this world: the agent's own source schema as
     the bundle reads it (`_source_schema_artifacts`: its SQL files, its migrations, the DDL its README documents), the
     schema files the authoring tree holds (`schema.sql`, a captured live schema, an uploaded bundle's sealed one), the
     scripts a saved store was made with, and every text the contract's `data_schema` holds. None when any of them
-    cannot be read here, or the agent's source is not known here: the bundle always reads one."""
+    cannot be read here, or the agent's source is not known here: the bundle always reads one. None too when the
+    source holds no schema of its own, the bundle adopts a live schema captured from it (`_captures_live_schema`), and
+    no capture the bundle accepts is here (`live.captured`, the reader it uses): none is captured yet, or the one
+    here is a link, has no metadata, or was captured from the source as it was before, and the bundle captures again
+    after this proof, so what the schema it adopts declares is not known here. With live schemas off for this process
+    `live.captured` accepts none, which only withholds more."""
     if source_root is None or not Path(source_root).is_dir():
         return None
     root = Path(world_root)
     try:
         from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _source_schema_artifacts
-        from .source_schema.live import CAPTURED
+        from .source_schema import live
 
         contract = _contract_body(root)
-        texts = [one.sql for one in _source_schema_artifacts(Path(source_root), contract=contract)]
-        for name in ("schema.sql", CAPTURED, PROVIDED_SOURCE_SCHEMA):
+        artifacts = _source_schema_artifacts(Path(source_root), contract=contract)
+        if (
+            not artifacts
+            and _captures_live_schema(root, Path(source_root), contract)
+            and not live.captured(root, Path(source_root))
+        ):
+            return None
+        texts = [one.sql for one in artifacts]
+        for name in ("schema.sql", live.CAPTURED, PROVIDED_SOURCE_SCHEMA):
             if (root / name).is_file():
                 texts.append((root / name).read_text(encoding="utf-8"))
         store = root / "store.json"
@@ -2576,15 +2642,17 @@ def _schema_withholds(
     held: tuple[bool, Mapping[str, Mapping[str, str]]] | None,
 ) -> str:
     """Why no record is vouched for at all when setup or readiness writes: a hosted run's database may carry a write
-    to rows it does not name, through what the schema it adopts declares (`_SCHEMA_ACTIONS` in `texts`, the schema
-    texts `_hosted_schema` reads, or `world.sqlite`'s own triggers and foreign key actions, `held`), and a schema that
-    cannot be read here (None) may declare any of it. "" when there is no write, or the schema is read and declares
-    none of it."""
+    to rows it does not name, through what the schema it adopts declares (the words `_declares_an_action` finds in
+    `texts`, the schema texts `_hosted_schema` reads, or `world.sqlite`'s own triggers and foreign key actions,
+    `held`), and a schema that cannot be read here (None) may declare any of it. "" when there is no write, or the
+    schema is read and declares none of it."""
     if not writes:
         return ""
     if texts is None or held is None:
         return f"{_writers(writes)} and the schema cannot be read"
-    if held[0] or any(_SCHEMA_ACTIONS.search(one) for one in texts):
+    # Each text alone, and all of them joined in order as a hosted run joins its schema files into one script, so a
+    # statement split across two files is read whole.
+    if held[0] or any(_declares_an_action(one) for one in [*texts, "\n".join(texts)]):
         return f"{_writers(writes)} and the schema has a cascade or trigger"
     return ""
 
@@ -2646,6 +2714,8 @@ def _ddl_columns(texts: Sequence[str]) -> dict[str, dict[str, list[str]]]:
 _TABLE_DDL = re.compile(r"\b(?:CREATE|ALTER)\s+(?:\w+\s+){0,4}?TABLE\b", re.IGNORECASE)
 # A statement that may give a column another type or name than the CREATE TABLE that made it.
 _RETYPED = re.compile(r"\bALTER\s+TABLE\b[^;]*?\b(?:TYPE|RENAME)\b", re.IGNORECASE)
+# Words in a schema text after which no key field's type or comparison is taken from its name alone.
+_SHADOW_WORDS = frozenset({"DOMAIN", "COLLATION", "COLLATE", "SEARCH_PATH"})
 
 # The column types whose comparison `_may_equal` covers: text, integers, numerics and UUIDs, none of them an array.
 _PLAIN_KEY_TYPE = re.compile(
@@ -2694,7 +2764,11 @@ def _loose_keys(
     # Where the texts make tables, the hosted run's tables are theirs, so a field their column lists do not define
     # (added by ALTER TABLE, copied by LIKE, made by AS) has a type read nowhere here.
     made = any(_TABLE_DDL.search(one) for one in texts)
-    retyped = any(_RETYPED.search(one) for one in texts)
+    # A domain, a collation or a search_path setting may give a column a type or comparison its own name does not
+    # show (a domain over timestamptz, a nondeterministic collation, a table of the same name in another schema).
+    retyped = any(_RETYPED.search(one) for one in texts) or any(
+        _SHADOW_WORDS.intersection(found.group(0).upper() for found in _SCHEMA_WORD.finditer(one)) for one in texts
+    )
     declarations = _contract_column_declarations(contract or {})
     loose = set()
     for record, row in records.items():
