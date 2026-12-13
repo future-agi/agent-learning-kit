@@ -518,11 +518,15 @@ async def scenario_file(name: str, path: str):
     Resolved and then checked to be inside that scenario's own folder: the path comes from a
     query string, and a page is not a trustworthy source of one.
     """
-    from fi.alk.harness.folder import folder_for
+    from fi.alk.harness.folder import folder_for, plain_name
 
     out = current.path if current else None
     if not out:
         return JSONResponse({"error": "no agent open"}, status_code=404)
+    # The name picks the folder the path is checked against, so it must be one plain folder name
+    # itself: "..", "a/b" or an absolute path would move that folder anywhere on disk.
+    if not plain_name(name):
+        return JSONResponse({"error": "no such file"}, status_code=404)
     here = folder_for(out, name).resolve()
     asked = (here / path).resolve()
     if not asked.is_relative_to(here) or not asked.is_file():
