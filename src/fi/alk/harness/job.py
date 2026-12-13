@@ -41,7 +41,7 @@ MAX_WEBSITE_EXTRA_ORIGINS = 10
 MIN_WEBSITE_MAX_STATES = 5
 MAX_WEBSITE_MAX_STATES = 50
 MAX_WEBSITE_OPENAPI_BYTES = 1_048_576
-_E164_PHONE = re.compile(r"^\+[1-9]\d{1,14}$")
+_E164_PHONE = re.compile(r"^\+[1-9]\d{6,14}$")
 _WEBSITE_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
 _PLATFORM_BROWSER_PROVIDER_KEYS: dict[str, frozenset[str]] = {
     "browserbase": frozenset({"ALK_BROWSERBASE_API_KEY", "BROWSERBASE_API_KEY"}),
