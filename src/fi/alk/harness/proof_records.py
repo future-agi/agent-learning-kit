@@ -138,6 +138,11 @@ class ProofEntry(_ProofFields, total=False):
 
     reviewed_source_digest: str
     trial: dict[str, Any]
+    unchanged_setup_rows: list[str]
+    # Why no setup row is vouched for, in a few plain words: setup or readiness that is not plain seeding, that drops
+    # from and puts into one table, that writes where the schema a hosted run adopts has a cascade or trigger or cannot
+    # be read, or whose writes may reach every starting record. Written only when rows were withheld for that.
+    unchanged_setup_rows_withheld: str
     # Whether the case was played on the live runtime (a certification's proving).
     live: bool
     # Whether a submit refuses a case with this proof (`prove.refuses_keeping`): the one rule, so no reader copies it.

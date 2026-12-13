@@ -2930,6 +2930,70 @@ def _delta(**overrides):
     return payload
 
 
+def _platform_setup_row(document, setup, ready, world_root, table, key_field, key, row):
+    """One setup row's digest as the platform's setup check computes it: the saved index entry without its index
+    fields, code, search labels and (keyed) name; setup and readiness as hashed; the world files present, by sha256."""
+    import hashlib
+
+    def digest(value):
+        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    bound = {
+        name: value
+        for name, value in document.items()
+        if name not in ("folder", "steps", "setup_code", "ready_code", "keywords")
+        and not (document.get("scenario_key") and name == "name")
+    }
+    seeds = {
+        name: hashlib.sha256((Path(world_root) / name).read_bytes()).hexdigest()
+        for name in ("store.json", "world.sqlite", "state.json")
+        if (Path(world_root) / name).is_file()
+    }
+    return digest([digest([bound, setup, ready, seeds]), table, key_field, key, row])
+
+
+def _agent_source(tmp_path_factory, schema=""):
+    """The agent's own source, outside the world: the schema a hosted run adopts is read from it, so a proof whose
+    setup writes vouches for a row only when it is known. It holds `schema` as its schema.sql when one is given."""
+    source = tmp_path_factory.mktemp("agent-source")
+    if schema:
+        (source / "schema.sql").write_text(schema, encoding="utf-8")
+    return source
+
+
+def _setup_also_runs(monkeypatch, after_setup=None, after_ready=None):
+    """Make a proof's setup and readiness each change the world as `after_setup` and `after_ready` do, right after
+    their own code runs. The code itself writes nothing, so no rule about its writes leaves a row out: a row these
+    change is found only by observing the rows after setup and again after readiness."""
+    from fi.alk.harness import prove as module
+
+    setup, ready = module.apply_setup, module.check_ready
+
+    def applied(scenario, world):
+        outcome = setup(scenario, world)
+        if after_setup is not None:
+            after_setup(world)
+        return outcome
+
+    def checked(scenario, world):
+        outcome = ready(scenario, world)
+        if after_ready is not None:
+            after_ready(world)
+        return outcome
+
+    monkeypatch.setattr(module, "apply_setup", applied)
+    monkeypatch.setattr(module, "check_ready", checked)
+
+
+def _index_entry(root, key):
+    return next(
+        one
+        for one in json.loads((Path(root) / "scenarios.json").read_text(encoding="utf-8"))
+        if one["scenario_key"] == key
+    )
+
+
 def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(
     tmp_path, monkeypatch
 ):
@@ -3556,10 +3620,13 @@ def test_a_renamed_scenario_keeps_its_key_and_replaces_the_old_one(tmp_path):
     assert not (root / "scenarios" / "adds-a-big-mac").exists()
 
 
-def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path):
+def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path, tmp_path_factory, monkeypatch):
+    from fi.alk.harness.proofs import load_proofs
     from fi.alk.harness.scenario_tools import accept_scenario
 
     root, _contract, catalogue = _built_environment(tmp_path)
+    # The agent's source, whose schema the setup row evidence reads.
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
     kept = []
     accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept)
     key = kept[0].scenario_key
@@ -3569,15 +3636,158 @@ def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path):
         catalogue=catalogue,
         kept=kept,
     )
-    accept_scenario(
-        _delta(name="orders-one-big-mac", instruction="Order one Big Mac, please."),
+    said = accept_scenario(
+        _delta(
+            name="orders-one-big-mac",
+            instruction="Order one Big Mac, please.",
+            setup_code="def setup(world):\n    world.put('menu', {'id': 'fries'})\n",
+        ),
         world_root=root,
         catalogue=catalogue,
         kept=kept,
     )
+    assert not said.get("is_error"), said
     assert [(one.name, one.scenario_key) for one in kept] == [
         ("orders-one-big-mac", key)
     ]
+    setup = (root / "scenarios" / "orders-one-big-mac" / "setup.py").read_text(encoding="utf-8")
+    row = _platform_setup_row(
+        _index_entry(root, key), setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"}
+    )
+    assert row in load_proofs(root)[key]["unchanged_setup_rows"]
+
+
+def test_a_key_another_writer_claims_during_the_proof_is_proved_again_under_the_next_one(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    used = set()
+    proved = scenario_tools.prove
+    proved_under = []
+
+    def beside(scenario, *args, **kwargs):
+        proved_under.append(scenario.scenario_key)
+        # A writer sharing this environment's used keys keeps its own case under this key meanwhile.
+        used.add("adds-a-big-mac")
+        return proved(scenario, *args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "prove", beside)
+    kept = []
+    said = accept_scenario(
+        _delta(setup_code="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
+    assert not said.get("is_error"), said
+    assert proved_under == ["adds-a-big-mac", "adds-a-big-mac-2"]
+    assert [one.scenario_key for one in kept] == ["adds-a-big-mac-2"]
+    assert "adds-a-big-mac-2" in used
+    assert set(load_proofs(root)) == {"adds-a-big-mac-2"}
+    entry = _index_entry(root, "adds-a-big-mac-2")
+    assert entry["name"] == "adds-a-big-mac"
+    setup = (root / "scenarios" / "adds-a-big-mac" / "setup.py").read_text(encoding="utf-8")
+    row = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert row in load_proofs(root)["adds-a-big-mac-2"]["unchanged_setup_rows"]
+
+
+def test_a_keyed_rename_keeps_its_setup_row_evidence_which_still_holds_for_the_renamed_case(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    kept = []
+    setup = "def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    said = accept_scenario(
+        _delta(setup_code=setup), world_root=root, catalogue=catalogue, kept=kept
+    )
+    assert not said.get("is_error"), said
+    key = kept[0].scenario_key
+    before = load_proofs(root)[key]
+    assert before["unchanged_setup_rows"]
+
+    def not_again(*args, **kwargs):
+        raise AssertionError("a rename is not proved again")
+
+    monkeypatch.setattr(scenario_tools, "prove", not_again)
+    said = accept_scenario(
+        {**kept[0].model_dump(), "name": "orders-one-big-mac"},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        renaming=True,
+    )
+    assert not said.get("is_error"), said
+    assert [(one.name, one.scenario_key) for one in kept] == [("orders-one-big-mac", key)]
+    assert load_proofs(root)[key] == before
+    # Recomputed from the suite as saved under the new name: a keyed case's digests leave its name out.
+    entry = _index_entry(root, key)
+    assert entry["name"] == "orders-one-big-mac"
+    row = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert row in load_proofs(root)[key]["unchanged_setup_rows"]
+
+
+def test_setup_row_evidence_forgotten_for_a_case_is_gone_from_both_files_its_shown_proof_is_read_from(tmp_path):
+    from fi.alk.harness.proofs import (
+        PROOFS,
+        VALIDATED_PROOFS,
+        forget_setup_rows,
+        load_proofs,
+        load_shown_proofs,
+    )
+
+    rows = {"unchanged_setup_rows": ["sha256:" + "a" * 64]}
+    local = {"format": 2, "proved": True, "proved_at": "2026-01-01T00:00:00Z"}
+    validated = {"format": 2, "proved": True, "proved_at": "2026-01-02T00:00:00Z", "live": False}
+    (tmp_path / PROOFS).write_text(
+        json.dumps({"case": {**local, **rows}, "other": {**local, **rows}}), encoding="utf-8"
+    )
+    (tmp_path / VALIDATED_PROOFS).write_text(
+        json.dumps({"case": {**validated, **rows}, "other": {**validated, **rows}}), encoding="utf-8"
+    )
+
+    forget_setup_rows(tmp_path, "case")
+
+    assert load_proofs(tmp_path) == {"case": local, "other": {**local, **rows}}
+    # The validated proof is the newer, so it is the one shown: its verdict and time stay, its digests go.
+    assert load_shown_proofs(tmp_path) == {"case": validated, "other": {**validated, **rows}}
+
+
+def test_a_case_dropped_while_another_is_proved_stays_dropped(tmp_path, monkeypatch):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+    for name in ("adds-a-big-mac", "adds-two-big-macs"):
+        said = accept_scenario(
+            _delta(name=name), world_root=root, catalogue=catalogue, kept=kept
+        )
+        assert not said.get("is_error"), said
+    proved = scenario_tools.prove
+
+    def dropped_meanwhile(*args, **kwargs):
+        # The suite's own drop shares this list and runs while a submission is proved in a worker thread.
+        kept[:] = [one for one in kept if one.name != "adds-a-big-mac"]
+        return proved(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "prove", dropped_meanwhile)
+    said = accept_scenario(
+        _delta(name="adds-three-big-macs"), world_root=root, catalogue=catalogue, kept=kept
+    )
+    assert not said.get("is_error"), said
+    assert [one.name for one in kept] == ["adds-two-big-macs", "adds-three-big-macs"]
+    assert not (root / "scenarios" / "adds-a-big-mac").exists()
 
 
 def test_a_new_scenario_never_takes_a_key_another_one_holds_or_one_it_made_up(tmp_path):
@@ -11169,6 +11379,1492 @@ def test_proofs_merge_by_key_and_survive_a_bad_file(tmp_path):
     assert set(proofs) == {"one", "two"}
     assert proofs["one"]["holds"] is False and proofs["one"]["why"] == "RuntimeError"
     assert not list(tmp_path.glob(".proofs-*"))
+
+
+def test_setup_evidence_keeps_only_unique_unchanged_fixture_rows(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    riders = ["changed", "duplicated", "collated", "ambiguous", "restored", "ready_only", "kept"]
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (rider_id TEXT COLLATE NOCASE, first_name TEXT)")
+        for key in [*riders, "AMBIGUOUS", "unrelated"]:
+            world.put("users", {"rider_id": key, "first_name": "Sam"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    # The rows change beside setup and readiness, which write nothing themselves: a row changed, a second row
+    # under one key, a row in another case the column's collation matches, a row changed by setup and changed back
+    # by readiness, and a row readiness alone changes. Only observing the rows after each of them finds every one.
+    def after_setup(world):
+        world.change("users", "changed", {"first_name": "Other"}, by="rider_id")
+        world.put("users", {"rider_id": "duplicated", "first_name": "Sam"})
+        world.put("users", {"rider_id": "COLLATED", "first_name": "Sam"})
+        world.change("users", "restored", {"first_name": "Other"}, by="rider_id")
+
+    def after_ready(world):
+        world.change("users", "restored", {"first_name": "Sam"}, by="rider_id")
+        world.change("users", "ready_only", {"first_name": "Other"}, by="rider_id")
+
+    _setup_also_runs(monkeypatch, after_setup, after_ready)
+    case = Scenario(
+        name="riders",
+        fixture={"identity": {"rider_ids": riders}},
+        setup_code="def setup(world):\n    return None\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+
+    row = {"rider_id": "kept", "first_name": "Sam"}
+    assert saved["unchanged_setup_rows"] == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, case.ready_code, tmp_path, "users", "rider_id", "kept", row
+        )
+    ]
+
+
+def test_setup_evidence_reads_only_tables_in_a_world_that_also_keeps_collections_in_memory(tmp_path, tmp_path_factory):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (rider_id TEXT, first_name TEXT)")
+        world.put("users", {"rider_id": "kept", "first_name": "Sam"})
+        # The agent's own code keeps a list in memory that names the same rider.
+        world.state_object = {"history": [{"rider_id": "kept", "event": "joined"}]}
+        save(world, tmp_path)
+    finally:
+        world.close()
+    case = Scenario(
+        name="riders",
+        fixture={"identity": {"rider_ids": ["kept"]}},
+        setup_code="def setup(world):\n    world.put('users', {'rider_id': 'other', 'first_name': 'Ana'})\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    row = {"rider_id": "kept", "first_name": "Sam"}
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, case.ready_code, tmp_path, "users", "rider_id", "kept", row
+        )
+    ]
+
+
+def test_setup_row_evidence_is_the_digest_the_platform_computes_from_the_saved_suite(tmp_path):
+    import hashlib
+    import sqlite3
+
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.scenario_tools import write_scenarios
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        # The platform starts a case only from a record its table keys: a primary key, or a unique one.
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, card BLOB)")
+        world.put("users", {"id": 42, "name": "Zoë", "card": b"x"})
+        world.state_object = {"visits": []}
+        save(world, tmp_path)
+    finally:
+        world.close()
+    case = Scenario(
+        name="parity-case",
+        fixture={"user_id": 42},
+        setup_code="def setup(world):\n    return None\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+    write_scenarios([case], tmp_path, Catalogue())
+
+    # The suite as saved: the index entry and the folder's own setup and readiness, which the platform reads.
+    (entry,) = json.loads((tmp_path / "scenarios.json").read_text(encoding="utf-8"))
+    assert (entry["name"], entry["folder"], entry["steps"]) == ("parity-case", "scenarios/parity-case", 0)
+    folder = tmp_path / "scenarios" / "parity-case"
+    assert (folder / "setup.py").read_text(encoding="utf-8") == "def setup(world):\n    return None\n"
+    assert (folder / "ready.py").read_text(encoding="utf-8") == "def ready(world):\n    return None\n"
+    # Keyed, so the name is left out with the index fields, the code and the search labels.
+    document = (
+        '{"alternatives":[],"answered_by":"","background_noise":true,"branch":"","call_direction":"",'
+        '"caller_awareness":"","coverage":{},"faults":[],"fixture":{"user_id":42},"instruction":"","limits":null,'
+        '"max_turns":10,"negative_controls":[],"persona":null,"pre_run":[],"scenario_id":"",'
+        '"scenario_key":"parity-case","solution":[],"sources":[],"starts_with":null,"sub_goals":[],"tests":"",'
+        '"use_case":"","variables":{},"voicemail_style":""}'
+    )
+    bound = {
+        name: value
+        for name, value in entry.items()
+        if name not in ("folder", "steps", "setup_code", "ready_code", "keywords", "name")
+    }
+    assert json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) == document
+    sqlite = hashlib.sha256((tmp_path / "world.sqlite").read_bytes()).hexdigest()
+    state = hashlib.sha256((tmp_path / "state.json").read_bytes()).hexdigest()
+    assert not (tmp_path / "store.json").exists()
+    # The fixture's user_id names users.id, the one key the saved world gives that table, so (users, id, "42") is the
+    # record the platform selects for this case.
+    held = sqlite3.connect(f"{(tmp_path / 'world.sqlite').resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert [row[1] for row in held.execute("PRAGMA table_info(users)") if row[5]] == ["id"]
+    finally:
+        held.close()
+    inputs_json = (
+        "["
+        + document
+        + r',"def setup(world):\n    return None\n","def ready(world):\n    return None\n",'
+        + '{"state.json":"'
+        + state
+        + '","world.sqlite":"'
+        + sqlite
+        + '"}]'
+    )
+    inputs = "sha256:" + hashlib.sha256(inputs_json.encode("utf-8")).hexdigest()
+    # The key as text, the BLOB as str(bytes), every other value as SQLite holds it.
+    row_json = '["' + inputs + '","users","id","42",{"card":"b\'x\'","id":42,"name":"Zoë"}]'
+    assert proof.unchanged_setup_rows == ["sha256:" + hashlib.sha256(row_json.encode("utf-8")).hexdigest()]
+
+
+def test_setup_evidence_counts_a_blob_rewritten_as_its_text_as_changed(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE cards (card_id TEXT, secret BLOB)")
+        world.put("cards", {"card_id": "rewritten", "secret": b"x"})
+        world.put("cards", {"card_id": "retyped", "secret": 1})
+        world.put("cards", {"card_id": "kept", "secret": b"x"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    # Changed beside setup, which writes nothing itself: the BLOB to the same characters the platform hashes it as,
+    # now held as text, and the integer to a float of the same value, which Python counts as equal to it. The first
+    # reads as unchanged as the platform hashes it and the second as Python compares it; the observation counts both
+    # as changed, as it compares each value as the world holds it, with its type.
+    def after_setup(world):
+        world.change("cards", "rewritten", {"secret": "b'x'"}, by="card_id")
+        world.change("cards", "retyped", {"secret": 1.0}, by="card_id")
+
+    _setup_also_runs(monkeypatch, after_setup)
+    case = Scenario(
+        name="cards",
+        fixture={"identity": {"card_ids": ["rewritten", "retyped", "kept"]}},
+        setup_code="def setup(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    row = {"card_id": "kept", "secret": "b'x'"}
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(document_for(case), case.setup_code, "", tmp_path, "cards", "card_id", "kept", row)
+    ]
+
+
+def test_setup_row_evidence_covers_each_record_the_platform_matches_by_the_column_s_own_comparison(
+    tmp_path, tmp_path_factory
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        # Each key field is one the platform offers (a primary or unique key), and each compares in its own way: a
+        # REAL value, a case-blind text and an integer key.
+        world.connection.execute("CREATE TABLE rates (rate REAL UNIQUE, label TEXT)")
+        world.connection.execute("CREATE TABLE vouchers (code TEXT COLLATE NOCASE UNIQUE, label TEXT)")
+        world.connection.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, label TEXT)")
+        world.put("rates", {"rate": 2.5, "label": "standard"})
+        world.put("vouchers", {"code": "SPRING", "label": "spring sale"})
+        world.put("accounts", {"id": 42, "label": "main"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    # Each fact names its table's key field as the platform reads names (rate, code, account_id), in a spelling only
+    # the column's own comparison matches: the text of a REAL, another case, and an integer with a leading zero.
+    case = Scenario(
+        name="spelled-otherwise",
+        fixture={"rate": "2.5", "code": "spring", "account_id": "042"},
+        setup_code="def setup(world):\n    world.put('accounts', {'id': 7, 'label': 'other'})\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    # Each keyed by the fixture's own spelling, each row as the world holds it.
+    expected = [
+        _platform_setup_row(document_for(case), case.setup_code, "", tmp_path, table, key_field, key, row)
+        for table, key_field, key, row in (
+            ("rates", "rate", "2.5", {"rate": 2.5, "label": "standard"}),
+            ("vouchers", "code", "spring", {"code": "SPRING", "label": "spring sale"}),
+            ("accounts", "id", "042", {"id": 42, "label": "main"}),
+        )
+    ]
+    assert proof.unchanged_setup_rows == sorted(expected)
+
+
+def test_setup_row_evidence_covers_a_key_field_the_contract_names_in_its_own_spelling(tmp_path, tmp_path_factory):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE members (Email TEXT, name TEXT)")
+        world.put("members", {"Email": "ana@example.com", "name": "Ana"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    # The database keys nothing; the contract declares the table's unique field, spelled its own way, and the platform
+    # offers that field under the contract's name.
+    (tmp_path / "contract.json").write_text(
+        json.dumps({"agent": "members", "data_schema": {"members": {"email": "TEXT UNIQUE", "name": "TEXT"}}}),
+        encoding="utf-8",
+    )
+    case = Scenario(
+        name="contract-key",
+        fixture={"email": "ana@example.com"},
+        setup_code="def setup(world):\n    world.put('members', {'Email': 'bo@example.com', 'name': 'Bo'})\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    row = {"Email": "ana@example.com", "name": "Ana"}
+    assert _platform_setup_row(
+        document_for(case), case.setup_code, "", tmp_path, "members", "email", "ana@example.com", row
+    ) in proof.unchanged_setup_rows
+
+
+def test_setup_row_evidence_binds_the_document_the_suite_saves_and_a_re_proof_of_the_case_read_back_agrees(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.scenario_tools import _no_longer_hold, load_scenarios, write_scenarios
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    # The agent's source, whose schema the setup row evidence reads, for this proof and the re-proof alike.
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    setup ="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    case = Scenario.model_validate(
+        _delta(setup_code=setup, persona={"name": "Lucia Gomez", "languages": ["Spanish"]})
+    )
+    # As a chat submission keeps it: no accent, which reading the case back settles for a caller who speaks no English.
+    case.persona.accent = ""
+    record_proof(root, case.scenario_key, module.prove(case, catalogue, root), solution_steps=len(case.solution))
+    write_scenarios([case], root, catalogue)
+
+    entry = _index_entry(root, case.scenario_key)
+    folder = json.loads((root / "scenarios" / case.name / "scenario.json").read_text(encoding="utf-8"))
+    assert entry["persona"]["accent"] == folder["persona"]["accent"] == "Neutral"
+    saved = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert saved in load_proofs(root)[case.scenario_key]["unchanged_setup_rows"]
+
+    # A rewritten check proves the case again as its folder reads back, without saving the suite.
+    (again,) = load_scenarios(root)
+    assert again.persona.accent == "Neutral"
+    _no_longer_hold(root, catalogue, [case.name], root)
+    assert _index_entry(root, case.scenario_key) == entry
+    assert saved in load_proofs(root)[case.scenario_key]["unchanged_setup_rows"]
+
+    # Saving the case read back writes the same entry again.
+    write_scenarios([again], root, catalogue)
+    assert _index_entry(root, case.scenario_key) == entry
+
+
+def test_a_rename_that_settles_a_field_its_setup_rows_bind_keeps_its_proof_without_them(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.scenario_tools import accept_scenario, write_scenarios
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    setup ="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    # Noise on with no place named, as a case saved before its place was settled holds it.
+    held = Scenario.model_validate(_delta(setup_code=setup))
+    assert held.background_noise is True
+    record_proof(root, held.scenario_key, module.prove(held, catalogue, root), solution_steps=len(held.solution))
+    write_scenarios([held], root, catalogue)
+    key = held.scenario_key
+    before = load_proofs(root)[key]
+    entry = _index_entry(root, key)
+    assert entry["background_noise"] is True
+    assert _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"}) in before[
+        "unchanged_setup_rows"
+    ]
+
+    def not_again(*args, **kwargs):
+        raise AssertionError("a rename is not proved again")
+
+    monkeypatch.setattr(scenario_tools, "prove", not_again)
+    kept = [held]
+    said = accept_scenario(
+        {**held.model_dump(), "name": "orders-one-big-mac"},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        renaming=True,
+    )
+    assert not said.get("is_error"), said
+    assert [(one.name, one.scenario_key) for one in kept] == [("orders-one-big-mac", key)]
+    # Renaming settled the noise to a place, a field the digests bind, so they no longer describe the saved case.
+    assert isinstance(_index_entry(root, key)["background_noise"], str)
+    after = load_proofs(root)[key]
+    assert "unchanged_setup_rows" not in after
+    assert after == {name: value for name, value in before.items() if name != "unchanged_setup_rows"}
+
+
+@pytest.mark.parametrize("template", [False, True], ids=["blank-setup", "template-setup"])
+def test_a_chat_case_without_setup_is_saved_as_it_is_held_and_restoring_it_as_saved_changes_nothing(
+    tmp_path, template
+):
+    from fi.alk.harness.folder import EMPTY_SETUP, document_for
+    from fi.alk.harness.scenario_tools import accept_scenario, remember_removed, restored_changes
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    persona = {
+        "name": "Lucia Gomez",
+        "personality": "Friendly and cooperative",
+        "communication_style": "Direct and concise",
+        "initial_message": "Hi, I want a Big Mac.",
+        "languages": ["Spanish"],
+    }
+    kept = []
+    said = accept_scenario(
+        _delta(setup_code=EMPTY_SETUP if template else "", persona=persona),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        spoken=False,
+    )
+    assert not said.get("is_error"), said
+    (case,) = kept
+    # A chat case is kept with no accent, whatever language its caller speaks.
+    assert case.persona.languages == ["Spanish"] and case.persona.accent == ""
+
+    # With no setup, the folder and the index entry hold the case exactly as it is held.
+    held = json.loads(json.dumps(document_for(case), ensure_ascii=False))
+    folder = json.loads((root / "scenarios" / case.name / "scenario.json").read_text(encoding="utf-8"))
+    entry = _index_entry(root, case.scenario_key)
+    assert folder == held
+    assert {name: value for name, value in entry.items() if name not in ("steps", "folder")} == held
+    assert folder["persona"]["accent"] == entry["persona"]["accent"] == ""
+
+    # The case restored as it was saved reads as restored exactly as it was.
+    remember_removed(root, [{"scenario_key": case.scenario_key, "content": folder}])
+    assert restored_changes(root, case) == []
+
+
+def test_setup_row_evidence_counts_a_store_row_saved_as_other_text_as_changed(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world import stores
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    class Amounts(stores.Held):
+        """A store that saves itself as `store.json` and holds `amount` as an unconstrained PostgreSQL NUMERIC does:
+        a Decimal, at the scale it was written with."""
+
+        engine = "amounts_at_scale"
+
+        def __init__(self, **_options):
+            self.held = {}
+
+        @staticmethod
+        def _stored(record):
+            return {name: Decimal(str(value)) if name == "amount" else value for name, value in dict(record).items()}
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+        def dsn(self):
+            return "amounts://"
+
+        def apply(self, script):
+            return None
+
+        def state(self):
+            return {name: [dict(row) for row in rows] for name, rows in self.held.items()}
+
+        def add(self, collection, record):
+            self.held.setdefault(collection, []).append(self._stored(record))
+            return 1
+
+        def amend(self, collection, key, changes, *, by=""):
+            matched = [row for row in self.held.get(collection, []) if str(row.get(by)) == key]
+            for row in matched:
+                row.update(self._stored(changes))
+            return len(matched)
+
+        def freeze(self):
+            return stores.Snapshot(rows=self.state())
+
+        def restore(self, snapshot):
+            self.held = {name: [self._stored(row) for row in rows] for name, rows in snapshot.rows.items()}
+
+    monkeypatch.setitem(stores._REGISTRY, Amounts.engine, Amounts)
+    world = GeneratedWorld(kind=Amounts.engine)
+    try:
+        world.store.add("payments", {"id": "p1", "amount": "10.00"})
+        world.store.add("payments", {"id": "p2", "amount": "5.00"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    assert json.loads((tmp_path / "store.json").read_text(encoding="utf-8"))["rows"] == {
+        "payments": [{"id": "p1", "amount": "10.00"}, {"id": "p2", "amount": "5.00"}]
+    }
+    assert not (tmp_path / "world.sqlite").exists()
+
+    # Changed beside setup, which writes nothing itself: the same amount without its scale, equal as a Decimal and of
+    # the same type, but saved as other text, so only comparing the row as store.json saves it finds the change.
+    def after_setup(world):
+        world.change("payments", "p1", {"amount": 10}, by="id")
+
+    _setup_also_runs(monkeypatch, after_setup)
+    case = Scenario(
+        name="payments",
+        fixture={"payment_ids": ["p1", "p2"]},
+        setup_code="def setup(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    assert proof.ready
+    # Only the row setup left as it was saved is vouched for, by the row as store.json saves it.
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, "", tmp_path, "payments", "id", "p2", {"id": "p2", "amount": "5.00"}
+        )
+    ]
+
+
+def _users_and_orders(tmp_path):
+    """A saved world of users 42, 43 and 44, each with no last order, and no orders or notes yet. A case whose fixture
+    names user 42 starts from users.id 42, which the platform hashes as `{"id": 42, "last_order": ""}`."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER)")
+        world.connection.execute("CREATE TABLE notes (topic TEXT)")
+        for user in (42, 43, 44):
+            world.put("users", {"id": user, "last_order": ""})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+_USER_42 = {"id": 42, "last_order": ""}
+
+
+@pytest.mark.parametrize(
+    "ready",
+    [
+        "",
+        "template",
+        'def ready(world):\n    """Nothing more is presumed."""\n    return None\n',
+        "def ready(world):\n    world.change('users', '43', {'last_order': '7'}, by='id')\n",
+    ],
+    ids=["no-readiness", "readiness-template", "readiness-no-op", "readiness-seeds-literals"],
+)
+def test_setup_row_evidence_vouches_for_plain_literal_seeding(tmp_path, tmp_path_factory, ready):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import EMPTY_READY, document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_orders(tmp_path)
+    ready = EMPTY_READY if ready == "template" else ready
+    # Every write a literal one, made as a statement of its own: a change and drops that name their column, inserts in
+    # a loop over a literal list, and text that merely spells the name of another world method, matched in a text
+    # column of a table nothing is put into. No write reaches user 42: each names another user by the users key, or
+    # another table.
+    setup = (
+        "def setup(world):\n"
+        '    """Another user\'s orders, and one user fewer."""\n'
+        "    world.change('users', '43', {'last_order': '8'}, by='id')\n"
+        "    world.drop('users', '44', by='id')\n"
+        "    world.drop('notes', 'call', by='topic')\n"
+        "    world.put('orders', {'id': 6, 'user_id': -1})\n"
+        "    for order_id in [7, 8]:\n"
+        "        world.put('orders', {'id': order_id, 'user_id': 43})\n"
+    )
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    assert proof.ready
+    hashed_ready ="" if ready in ("", EMPTY_READY) else ready
+    row = _platform_setup_row(document_for(case), setup, hashed_ready, tmp_path, "users", "id", "42", _USER_42)
+    assert proof.unchanged_setup_rows == [row]
+    assert proof.unchanged_setup_rows_withheld == ""
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert saved["unchanged_setup_rows"] == [row]
+    assert "unchanged_setup_rows_withheld" not in saved
+
+
+@pytest.mark.parametrize(
+    ("setup", "vouched"),
+    [
+        ("", False),
+        ("template", False),
+        ("template-crlf", False),
+        ("def setup(world):\n    pass\n", True),
+        ('def setup(world):\n    """The base world as it is."""\n    return\n', True),
+        ("def setup(world):\n    return None\n", True),
+    ],
+    ids=["blank", "template", "template-crlf", "pass", "docstring-and-return", "return-none"],
+)
+def test_setup_that_changes_nothing_counts_as_no_setup_only_where_the_platform_counts_it_so(tmp_path, setup, vouched):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import EMPTY_SETUP, document_for
+
+    _users_and_orders(tmp_path)
+    setup = {"template": EMPTY_SETUP, "template-crlf": EMPTY_SETUP.replace("\n", "\r\n")}.get(setup, setup)
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    assert proof.ready
+    # The platform reads blank setup and the folder writer's template as no setup, which needs no row evidence; any
+    # other setup needs it, so a no-op written otherwise vouches for the rows it leaves as they were.
+    expected = (
+        [_platform_setup_row(document_for(case), setup, "", tmp_path, "users", "id", "42", _USER_42)] if vouched else []
+    )
+    assert proof.unchanged_setup_rows == expected
+    # Either way nothing is withheld.
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "runs", "why"),
+    [
+        (
+            # Here a change without `by` is refused and the refusal caught, so user 42 stays as it was; a hosted run's
+            # world takes the table's primary key for `by` and changes it.
+            "def setup(world):\n"
+            "    try:\n"
+            "        world.change('users', '42', {'last_order': '7'})\n"
+            "    except Exception:\n"
+            "        pass\n",
+            "",
+            True,
+            "setup uses try",
+        ),
+        (
+            "def setup(world):\n    world.change('users', '42', {'last_order': '7'})\n",
+            "",
+            False,
+            "setup calls world.change without by=",
+        ),
+        (
+            "def setup(world):\n    if world.calls:\n        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup uses if",
+        ),
+        (
+            "def setup(world):\n"
+            "    if world.state().get('payments'):\n"
+            "        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup uses if",
+        ),
+        (
+            "def setup(world):\n"
+            "    made = world.put('orders', {'id': 7, 'user_id': 42})\n"
+            "    if made:\n"
+            "        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup keeps what world.put answers",
+        ),
+        (
+            "def setup(world):\n    world.add_order({'id': 7, 'user_id': 42})\n",
+            "",
+            False,
+            "setup calls world.add_order",
+        ),
+        (
+            "def setup(world):\n    world.state()['users'][0]['last_order'] = '7'\n",
+            "",
+            True,
+            "setup assigns an item",
+        ),
+        (
+            "def setup(world):\n    world.put('orders', {'id': 7, 'user_id': 43})\n",
+            "def ready(world):\n    if not world.state().get('orders'):\n        return 'the order is missing'\n",
+            True,
+            "ready uses if",
+        ),
+        (
+            # Here the dict is saved as JSON text, which spells the key True as text; a hosted world hands it on as it is.
+            "def setup(world):\n    world.change('users', '43', {'last_order': {True: 'yes'}}, by='id')\n",
+            "",
+            True,
+            "setup calls world.change with a dict key that is not text",
+        ),
+        (
+            # Here the list is saved as JSON text; a hosted column may store it as another type.
+            "def setup(world):\n    world.change('users', '43', {'last_order': ['7']}, by='id')\n",
+            "",
+            True,
+            "setup calls world.change with a list, dict or tuple as a column value",
+        ),
+        (
+            # A record dropped and put back may take other defaults on a hosted run, and no observation sees it gone.
+            "def setup(world):\n"
+            "    world.drop('users', '44', by='id')\n"
+            "    world.put('users', {'id': 44, 'last_order': ''})\n",
+            "",
+            True,
+            "setup drops and puts users",
+        ),
+        (
+            "def setup(world):\n    world.drop('users', '44', by='id')\n",
+            "def ready(world):\n    world.put('users', {'id': 44, 'last_order': ''})\n",
+            True,
+            "setup and ready drop and put users",
+        ),
+    ],
+    ids=[
+        "try-around-a-change-without-by",
+        "change-without-by",
+        "branches-on-calls",
+        "branches-on-state",
+        "keeps-what-put-answers",
+        "calls-a-domain-helper",
+        "assigns-an-item",
+        "readiness-branches-on-state",
+        "dict-key-that-is-not-text",
+        "list-as-a-column-value",
+        "drops-and-puts-one-table",
+        "drops-in-setup-and-puts-in-readiness",
+    ],
+)
+def test_setup_row_evidence_is_withheld_with_a_reason_unless_setup_and_readiness_are_plain_seeding(
+    tmp_path, setup, ready, runs, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_orders(tmp_path)
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    # Where the code runs here it leaves user 42 as it was, so only the rule keeps that row from being vouched for.
+    assert proof.ready is runs
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert "unchanged_setup_rows" not in saved
+    assert saved["unchanged_setup_rows_withheld"] == why
+
+
+def test_only_a_no_op_or_plain_literal_seeding_qualifies_setup_or_readiness_for_row_evidence():
+    from fi.alk.harness.prove import _not_plain_seeding
+
+    plain = [
+        "",
+        "def setup(world):\n    pass\n",
+        "def setup(world):\n    return\n",
+        "def setup(world):\n    return None\n",
+        'def setup(world):\n    """Nothing changes."""\n',
+        'def setup(world):\n    """Nothing changes."""\n    pass\n    return None\n',
+        '"""Seeds one order."""\ndef setup(world):\n    world.put(\'orders\', {\'id\': 7})\n',
+        "def setup(w):\n"
+        "    w.put('orders', {'id': 7, 'tag': 'a', 'count': 1, 'rate': 2.5, 'open': True, 'note': None, 'credit': -3}, key='id')\n",
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'}, by='id')\n    world.drop('orders', '7', by='id')\n",
+        "def setup(world):\n    world.change(collection='users', key=42, changes={'name': 'x'}, by='id')\n",
+        "def setup(world):\n    world.drop('orders', key=7.5, by='id')\n    world.drop('orders', by='id')\n",
+        "def setup(world):\n    for one in [7, 8]:\n        world.put('orders', {'id': one, 'line': one})\n",
+        "def setup(world):\n    for one in ('a', 'b'):\n        world.change('users', one, {'name': one}, by='id')\n",
+        "def setup(world):\n    for row in [{'id': 7}, {'id': 8, 'note': None}]:\n        world.put('orders', row)\n",
+        "def setup(world):\n    for table in ['orders', 'carts']:\n        world.drop(table, '7', by='id')\n",
+        "def setup(world: 'World') -> None:\n    world.put('orders', {'id': 7})\n",
+    ]
+    assert [one for one in plain if _not_plain_seeding(one, "setup")] == []
+    assert _not_plain_seeding("def ready(world):\n    return None\n", "ready") == ""
+
+    withheld = {
+        # Code that does not run as setup(world) does here and there alike.
+        "def setup(world:\n": "setup does not parse",
+        "def other(world):\n    pass\n": "setup defines no setup(world)",
+        "import json\n\ndef setup(world):\n    pass\n": "setup holds code beside setup(world)",
+        "def helper():\n    pass\n\ndef setup(world):\n    pass\n": "setup holds code beside setup(world)",
+        "async def setup(world):\n    pass\n": "setup is async",
+        "@staticmethod\ndef setup(world):\n    pass\n": "setup is decorated",
+        "def setup(world, extra=1):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(world, /):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(*world):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(world: print('x')):\n    pass\n": "setup has an annotation that is not a literal",
+        # Anything the world answers, raises or shows otherwise on a hosted run, and anything else.
+        "def setup(world):\n    try:\n        world.change('users', '42', {'name': 'x'})\n    except Exception:\n        pass\n": (
+            "setup uses try"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'})\n": "setup calls world.change without by=",
+        "def setup(world):\n    world.drop('orders', '7')\n": "setup calls world.drop without by=",
+        "def setup(world):\n    world.drop('orders', '7', by='')\n": "setup calls world.drop with a by= that is not literal text",
+        "def setup(world):\n    if world.calls:\n        world.put('orders', {'id': 7})\n": "setup uses if",
+        "def setup(world):\n    if world.state():\n        world.put('orders', {'id': 7})\n": "setup uses if",
+        "def setup(world):\n    while False:\n        pass\n": "setup uses while",
+        "def setup(world):\n    with open('x') as held:\n        pass\n": "setup uses with",
+        "def setup(world):\n    made = world.put('orders', {'id': 7})\n": "setup keeps what world.put answers",
+        "def setup(world):\n    add = world.put\n": "setup assigns a value",
+        "def setup(world):\n    return world.put('orders', {'id': 7})\n": "setup returns a value",
+        "def setup(world):\n    world.put('orders', {'id': 7})\n    return\n": "setup uses return",
+        "def setup(world):\n    world.add_order({'id': 7})\n": "setup calls world.add_order",
+        "def setup(world):\n    world.seed_orders(2)\n": "setup calls world.seed_orders",
+        "def setup(world):\n    world.call('add', {})\n": "setup calls world.call",
+        "def setup(world):\n    world.state()['users'][0]['name'] = 'x'\n": "setup assigns an item",
+        "def setup(world):\n    world.store = None\n": "setup assigns an attribute",
+        "def setup(world):\n    getattr(world, 'put')('orders', {'id': 7})\n": (
+            "setup calls something other than world.put, world.change or world.drop"
+        ),
+        "def setup(world):\n    exec(\"world.put('orders', {'id': 7})\")\n": "setup calls exec",
+        "def setup(world):\n    eval('1')\n": "setup calls eval",
+        "def setup(world):\n    other.put('orders', {'id': 7})\n": "setup calls other.put",
+        "def setup(world):\n    world.put('orders', {'id': len('x')})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    world.put('orders', {'id': f'{7}'})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put('orders', {**{'id': 7}})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put('orders', {'id': b'7'})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put(*['orders', {'id': 7}])\n": "setup unpacks the arguments of world.put",
+        "def setup(world):\n    world.put('orders', {'id': 7}, key=world)\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    [world.put('orders', {'id': one}) for one in [7]]\n": (
+            "setup holds an expression that is not a world write"
+        ),
+        "def setup(world):\n    def inner():\n        pass\n": "setup defines a function",
+        "def setup(world):\n    world.put('orders', {'id': 7})\n    pass\n": "setup uses pass",
+        "def setup(world):\n    for one in range(2):\n        world.put('orders', {'id': one})\n": (
+            "setup loops over something other than a literal list"
+        ),
+        "def setup(world):\n    for one in [7, len('x')]:\n        world.put('orders', {'id': one})\n": (
+            "setup loops over something other than a literal list"
+        ),
+        "def setup(world):\n    for one, two in [(7, 8)]:\n        world.put('orders', {'id': one})\n": (
+            "setup unpacks a loop variable"
+        ),
+        "def setup(world):\n    for world in [7]:\n        pass\n": "setup loops with world as its variable",
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one})\n    else:\n        pass\n": (
+            "setup uses for with else"
+        ),
+        "def setup(world):\n    for one in [7]:\n        if one:\n            world.put('orders', {'id': one})\n": (
+            "setup uses if"
+        ),
+        "def setup(world):\n    for one in [7]:\n        for two in [8]:\n            world.put('orders', {'id': two})\n": (
+            "setup uses a loop inside a loop"
+        ),
+        # The loop's variable is a literal only inside its loop.
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one})\n    world.put('orders', {'id': one})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': two})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        # Values the worlds may store otherwise: a dict key that is not text, a list, dict or tuple as a column value.
+        "def setup(world):\n    world.put('orders', {1: 7})\n": "setup calls world.put with a dict key that is not text",
+        "def setup(world):\n    world.change('users', 'rider-2', {'flags': {True: 'yes'}}, by='id')\n": (
+            "setup calls world.change with a dict key that is not text"
+        ),
+        "def setup(world):\n    for one in [1]:\n        world.put('orders', {one: 7})\n": (
+            "setup calls world.put with a dict key that is not text"
+        ),
+        "def setup(world):\n    for one in [{None: 7}]:\n        world.put('orders', {'id': 7})\n": (
+            "setup loops over a dict key that is not text"
+        ),
+        "def setup(w):\n    w.put('orders', {'id': 7, 'tags': ['a', 1]})\n": (
+            "setup calls w.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    world.put('orders', {'id': 7, 'at': (1, 2)})\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'flags': {'vip': True}}, by='id')\n": (
+            "setup calls world.change with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one, 'lines': [one]})\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    for row in [{'id': 7, 'lines': [1]}]:\n        world.put('orders', row)\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        # A table other than literal text, a key other than literal text or a number, columns other than a dict.
+        "def setup(world):\n    world.put(7, {'id': 7})\n": "setup calls world.put with a table that is not literal text",
+        "def setup(world):\n    for one in ['orders', 7]:\n        world.drop(one, '7', by='id')\n": (
+            "setup calls world.drop with a table that is not literal text"
+        ),
+        "def setup(world):\n    world.change('users', None, {'name': 'x'}, by='id')\n": (
+            "setup calls world.change with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.drop('orders', True, by='id')\n": (
+            "setup calls world.drop with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.drop('orders', ['7'], by='id')\n": (
+            "setup calls world.drop with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.put('orders', [7])\n": "setup calls world.put with columns that are not a dict",
+        # Arguments neither world takes.
+        "def setup(world):\n    world.put('orders')\n": "setup calls world.put with arguments it does not take",
+        "def setup(world):\n    world.put('orders', {'id': 7}, row={'id': 8})\n": (
+            "setup calls world.put with arguments it does not take"
+        ),
+        "def setup(world):\n    world.drop('orders', '7', '8', by='id')\n": (
+            "setup calls world.drop with arguments it does not take"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'}, key='43', by='id')\n": (
+            "setup calls world.change with arguments it does not take"
+        ),
+    }
+    assert {one: _not_plain_seeding(one, "setup") for one in withheld} == withheld
+    assert _not_plain_seeding("def ready(world):\n    if world.calls:\n        return 'x'\n", "ready") == "ready uses if"
+    # Readiness is read as readiness: a file that defines only setup(world) is not one.
+    assert _not_plain_seeding("def setup(world):\n    pass\n", "ready") == "ready defines no ready(world)"
+
+
+def _users_and_vouchers(tmp_path):
+    """A saved world of users 42 and 43, each with no last order, and voucher "abc". A case whose fixture names them
+    starts from users.id 42 or 43, an integer key, or from vouchers.code "abc", a text key compared exactly."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute("CREATE TABLE vouchers (code TEXT PRIMARY KEY, label TEXT)")
+        for user in (42, 43):
+            world.put("users", {"id": user, "last_order": ""})
+        world.put("vouchers", {"code": "abc", "label": "spring"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+# Each starting record of `_users_and_vouchers` by its key: its table, key field and key, and its row as hashed.
+_STARTING_RECORDS = {
+    "42": ("users", "id", "42", {"id": 42, "last_order": ""}),
+    "43": ("users", "id", "43", {"id": 43, "last_order": ""}),
+    "abc": ("vouchers", "code", "abc", {"code": "abc", "label": "spring"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "kept"),
+    [
+        # The chosen record by its key, given the value it holds: unchanged here, but a hosted column of another type
+        # may store the value otherwise.
+        ("def setup(world):\n    world.change('users', '42', {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        # By a column other than the key field, which another database may compare otherwise: here nothing matches.
+        (
+            "def setup(world):\n    world.change('users', 'nobody', {'last_order': '7'}, by='last_order')\n",
+            "",
+            ["abc"],
+        ),
+        ("def setup(world):\n    world.drop('users', 'nobody', by='last_order')\n", "", ["abc"]),
+        # By the key field, in a spelling only some comparisons match: a leading zero, a float, another case.
+        ("def setup(world):\n    world.change('users', '042', {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        ("def setup(world):\n    world.change('users', 42.0, {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        ("def setup(world):\n    world.drop('vouchers', 'ABC', by='code')\n", "", ["42", "43"]),
+        # A put of the record's key in another case, which this exact text key keeps apart from it here.
+        ("def setup(world):\n    world.put('vouchers', {'code': 'ABC', 'label': 'other'})\n", "", ["42", "43"]),
+        # A put that gives no key, which the world fills: here a new user.
+        ("def setup(world):\n    world.put('users', {'last_order': '9'})\n", "", ["abc"]),
+        # Readiness writes count as setup's do, and a put of another key reaches no record.
+        (
+            "def setup(world):\n    world.put('users', {'id': 45, 'last_order': ''})\n",
+            "def ready(world):\n    world.change('vouchers', 'abc', {'label': 'spring'}, by='code')\n",
+            ["42", "43"],
+        ),
+    ],
+    ids=[
+        "the-chosen-record-by-its-key",
+        "change-by-another-column",
+        "drop-by-another-column",
+        "a-key-with-a-leading-zero",
+        "a-key-as-a-float",
+        "a-key-in-another-case",
+        "a-put-of-the-key-in-another-case",
+        "a-put-without-the-key",
+        "readiness-writes-the-record",
+    ],
+)
+def test_setup_row_evidence_leaves_out_each_record_a_write_may_reach_and_keeps_the_others(
+    tmp_path, tmp_path_factory, setup, ready, kept
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _users_and_vouchers(tmp_path)
+    case = Scenario(
+        name="writes", fixture={"user_ids": [42, 43], "voucher": "abc"}, setup_code=setup, ready_code=ready
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    # Every record is left as it was here, so only the writes keep the ones they may reach from being vouched for.
+    assert proof.ready
+    assert proof.unchanged_setup_rows == sorted(
+        _platform_setup_row(document_for(case), setup, ready, tmp_path, *_STARTING_RECORDS[one]) for one in kept
+    )
+    # Some records are kept, so nothing is withheld.
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "why"),
+    [
+        (
+            "def setup(world):\n    world.change('users', 'nobody', {'last_order': '7'}, by='last_order')\n",
+            "",
+            "setup writes the chosen record",
+        ),
+        (
+            "def setup(world):\n    world.put('vouchers', {'code': 'new', 'label': 'x'})\n",
+            "def ready(world):\n    world.drop('users', 'nobody', by='last_order')\n",
+            "ready writes the chosen record",
+        ),
+        (
+            "def setup(world):\n    world.change('users', '42', {'last_order': ''}, by='id')\n",
+            "def ready(world):\n    world.change('users', '43', {'last_order': ''}, by='id')\n",
+            "setup and ready write the chosen record",
+        ),
+    ],
+    ids=["setup", "readiness", "setup-and-readiness"],
+)
+def test_setup_row_evidence_that_its_writes_may_reach_every_record_of_is_withheld_with_a_reason(
+    tmp_path, tmp_path_factory, setup, ready, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_vouchers(tmp_path)
+    # Users 42 and 43 are the case's only starting records.
+    case = Scenario(name="writes", fixture={"user_ids": [42, 43]}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    assert proof.ready
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert "unchanged_setup_rows" not in saved
+    assert saved["unchanged_setup_rows_withheld"] == why
+
+
+def test_a_write_reaches_a_starting_record_wherever_a_database_may_match_it():
+    from fi.alk.harness.prove import _setup_writes, _written_records
+
+    token = "550e8400-e29b-41d4-a716-446655440000"
+    records = {
+        ("users", "id", "42"): {"id": 42, "last_order": ""},
+        ("vouchers", "code", "abc"): {"code": "abc", "label": "spring"},
+        ("tokens", "id", token): {"id": token},
+    }
+
+    def reached(setup):
+        why, writes = _setup_writes("def setup(world):\n" + setup, "")
+        assert why == ""
+        return sorted(key for _table, _field, key in _written_records(writes, records))
+
+    cases = {
+        # The users key, spelled as the platform spells it, as a number, or as text a number is spelled in.
+        "    world.change('users', '42', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', 42, {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', ' 42 ', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', '+4.2e1', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', '0x2A', {'last_order': ''}, by='id')\n": ["42"],
+        # The table in another case; the key field in another case, which is another column for a hosted table.
+        "    world.change('Users', '42', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', 'x', {'last_order': ''}, by='ID')\n": ["42"],
+        # Another user's key, unless the change gives that user the record's key.
+        "    world.change('users', '43', {'last_order': ''}, by='id')\n": [],
+        "    world.change('users', '43', {'id': '042'}, by='id')\n": ["42"],
+        # A drop with no key empties the table.
+        "    world.drop('users', '', by='id')\n": ["42"],
+        "    world.drop('users', 0, by='id')\n": ["42"],
+        "    world.drop('users', by='id')\n": ["42"],
+        "    world.drop('vouchers', 'Abc ', by='code')\n": ["abc"],
+        "    world.drop('vouchers', 'abd', by='code')\n": [],
+        "    world.drop('tokens', '{550E8400E29B41D4A716446655440000}', by='id')\n": [token],
+        # A put of the key in any spelling, of no key, or with a `key` equal to it.
+        "    world.put('users', {'id': 42})\n": ["42"],
+        "    world.put('vouchers', {'code': 'abc'})\n": ["abc"],
+        "    world.put('users', {'id': 43})\n": [],
+        "    world.put('users', {'id': True})\n": [],
+        "    world.put('users', {'id': None})\n": ["42"],
+        "    world.put('users', {'ID': '42'})\n": ["42"],
+        "    world.put('vouchers', {'label': 'x'})\n": ["abc"],
+        "    world.put('vouchers', {'code': 'ABC'})\n": ["abc"],
+        "    world.put('vouchers', {'code': 'new'}, key='abc')\n": ["abc"],
+        "    for one in ['a', 'ABC']:\n        world.put('vouchers', {'code': one})\n": ["abc"],
+        # Another table.
+        "    world.put('orders', {'id': 42})\n": [],
+        "    world.drop('orders', by='id')\n": [],
+    }
+    assert {setup: reached(setup) for setup in cases} == cases
+
+
+def test_setup_and_readiness_that_drop_from_and_put_into_one_table_vouch_for_no_record():
+    from fi.alk.harness.prove import _setup_writes
+
+    def why(setup, ready=""):
+        return _setup_writes(setup, ready)[0]
+
+    # The table matched whatever its case, named as the drop names it.
+    assert (
+        why("def setup(world):\n    world.drop('Users', '44', by='id')\n    world.put('users', {'id': 44})\n")
+        == "setup drops and puts Users"
+    )
+    # In either order, and across setup and readiness.
+    assert (
+        why(
+            "def setup(world):\n    world.put('users', {'id': 44})\n",
+            "def ready(world):\n    world.drop('users', '44', by='id')\n",
+        )
+        == "setup and ready drop and put users"
+    )
+    assert (
+        why(
+            "def setup(world):\n    pass\n",
+            "def ready(world):\n    world.put('users', {'id': 44})\n    world.drop('users', '44', by='id')\n",
+        )
+        == "ready drops and puts users"
+    )
+    # A loop's writes count, each with its own table.
+    assert (
+        why(
+            "def setup(world):\n"
+            "    for one in ['orders', 'users']:\n"
+            "        world.drop(one, '7', by='id')\n"
+            "    world.put('users', {'id': 7})\n"
+        )
+        == "setup drops and puts users"
+    )
+    # A drop and a put in other tables, or a change beside a put, are plain seeding.
+    assert why("def setup(world):\n    world.drop('orders', '7', by='id')\n    world.put('users', {'id': 44})\n") == ""
+    assert (
+        why("def setup(world):\n    world.put('users', {'id': 44})\n    world.change('users', '43', {'name': 'x'}, by='id')\n")
+        == ""
+    )
+    # Code that is not plain seeding is named first.
+    assert why("def setup(world):\n    world.drop('users', '44')\n    world.put('users', {'id': 44})\n") == (
+        "setup calls world.drop without by="
+    )
+
+
+def _users_with_an_order(tmp_path, orders="user_id INTEGER", trigger=""):
+    """A saved world of users 42 and 43, each with no last order, and order 7 of user 43, whose user the world file
+    declares as `orders` does, with `trigger` added to the world file when given. A case whose fixture names order 7
+    starts from orders.id 7, and one that names user 42 from users.id 42."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute(f"CREATE TABLE orders (id INTEGER PRIMARY KEY, {orders})")
+        for user in (42, 43):
+            world.put("users", {"id": user, "last_order": ""})
+        world.put("orders", {"id": 7, "user_id": 43})
+        if trigger:
+            world.connection.execute(trigger)
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+def _users_and_orders_schema(orders="user_id integer", more=""):
+    """The agent's own schema for `_users_with_an_order`: its users and orders tables, each order's user declared as
+    `orders` does, and `more` after them."""
+    return (
+        "CREATE TABLE users (id integer PRIMARY KEY, last_order text);\n"
+        f"CREATE TABLE orders (id integer PRIMARY KEY, {orders});\n" + more
+    )
+
+
+_CASCADE_OR_TRIGGER = "setup writes and the schema has a cascade or trigger"
+
+
+@pytest.mark.parametrize(
+    ("source_orders", "world_orders", "vouched"),
+    [
+        # The agent's schema deletes, nulls or rekeys a user's orders with the user, and the world file declares no
+        # foreign key: dropping user 43 leaves order 7 here, and changes it on a hosted run.
+        ("user_id integer REFERENCES users (id) ON DELETE CASCADE", "user_id INTEGER", False),
+        ("user_id integer REFERENCES users (id) ON DELETE SET NULL", "user_id INTEGER", False),
+        ("user_id integer REFERENCES users (id) ON UPDATE CASCADE", "user_id INTEGER", False),
+        # The world file's own cascade.
+        ("user_id integer", "user_id INTEGER REFERENCES users (id) ON DELETE CASCADE", False),
+        # A foreign key that only refuses, or none: no write reaches order 7 on either world.
+        ("user_id integer REFERENCES users (id) ON DELETE RESTRICT", "user_id INTEGER", True),
+        ("user_id integer", "user_id INTEGER", True),
+    ],
+    ids=[
+        "source-on-delete-cascade",
+        "source-on-delete-set-null",
+        "source-on-update-cascade",
+        "world-file-on-delete-cascade",
+        "source-on-delete-restrict",
+        "no-foreign-key",
+    ],
+)
+def test_setup_that_writes_where_a_foreign_key_action_may_carry_the_write_further_vouches_for_no_record(
+    tmp_path, tmp_path_factory, source_orders, world_orders, vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_with_an_order(tmp_path, orders=world_orders)
+    source = _agent_source(tmp_path_factory, _users_and_orders_schema(source_orders))
+    # The write names another table, so the rule for the records a write may reach keeps order 7.
+    setup = "def setup(world):\n    world.drop('users', '43', by='id')\n"
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(document_for(case), setup, "", tmp_path, "orders", "id", "7", {"id": 7, "user_id": 43})
+    assert proof.unchanged_setup_rows == ([row] if vouched else [])
+    assert proof.unchanged_setup_rows_withheld == ("" if vouched else _CASCADE_OR_TRIGGER)
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert saved.get("unchanged_setup_rows_withheld", "") == ("" if vouched else _CASCADE_OR_TRIGGER)
+
+
+_NOTE_ORDER_FUNCTION = (
+    "CREATE FUNCTION note_order() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+    "BEGIN\n"
+    "    UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id;\n"
+    "    RETURN NEW;\n"
+    "END $$;\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source_more", "world_trigger", "vouched"),
+    [
+        # Each order put notes itself on its user: in the agent's schema, so on a hosted run only.
+        (
+            _NOTE_ORDER_FUNCTION
+            + "CREATE TRIGGER note_order AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION note_order();\n",
+            "",
+            False,
+        ),
+        (
+            "CREATE RULE note_order AS ON INSERT TO orders DO ALSO\n"
+            "    UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id;\n",
+            "",
+            False,
+        ),
+        # A view a write may pass through to the table under it.
+        ("CREATE VIEW open_orders AS SELECT * FROM orders;\n", "", False),
+        # The same note in the world file's own trigger.
+        (
+            "",
+            "CREATE TRIGGER note_order AFTER INSERT ON orders BEGIN "
+            "UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id; END",
+            False,
+        ),
+        # Neither: the put reaches no user.
+        ("", "", True),
+    ],
+    ids=["source-trigger", "source-rule", "source-view", "world-file-trigger", "neither"],
+)
+def test_setup_that_writes_where_a_trigger_or_rule_may_carry_the_write_further_vouches_for_no_record(
+    tmp_path, tmp_path_factory, source_more, world_trigger, vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _users_with_an_order(tmp_path, trigger=world_trigger)
+    source = _agent_source(tmp_path_factory, _users_and_orders_schema(more=source_more))
+    # A put into orders, which the rule for the records a write may reach never counts against user 42.
+    setup = "def setup(world):\n    world.put('orders', {'id': 9, 'user_id': 42})\n"
+    case = Scenario(name="an-order-for-user-42", fixture={"user_id": 42}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(
+        document_for(case), setup, "", tmp_path, "users", "id", "42", {"id": 42, "last_order": ""}
+    )
+    assert proof.unchanged_setup_rows == ([row] if vouched else [])
+    assert proof.unchanged_setup_rows_withheld == ("" if vouched else _CASCADE_OR_TRIGGER)
+
+
+@pytest.mark.parametrize(
+    ("source", "setup", "ready", "why"),
+    [
+        (
+            "unknown",
+            "def setup(world):\n    world.drop('users', '43', by='id')\n",
+            "",
+            "setup writes and the schema cannot be read",
+        ),
+        (
+            "missing",
+            "def setup(world):\n    world.drop('users', '43', by='id')\n",
+            "",
+            "setup writes and the schema cannot be read",
+        ),
+        (
+            "unknown",
+            "def setup(world):\n    return None\n",
+            "def ready(world):\n    world.drop('users', '43', by='id')\n",
+            "ready writes and the schema cannot be read",
+        ),
+    ],
+    ids=["source-unknown", "source-missing", "readiness-writes"],
+)
+def test_setup_that_writes_where_the_adopted_schema_cannot_be_read_vouches_for_no_record(
+    tmp_path, monkeypatch, source, setup, ready, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+
+    # Neither given to this process nor recorded beside the world, or given and not there.
+    monkeypatch.delenv("ALK_HARNESS_SOURCE_ROOT", raising=False)
+    _users_with_an_order(tmp_path)
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup, ready_code=ready)
+    given = None if source == "unknown" else tmp_path / "no-such-source"
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=given)
+
+    assert proof.ready
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+
+
+def test_a_schema_that_may_carry_a_write_further_withholds_every_record_wherever_setup_or_readiness_writes():
+    from fi.alk.harness.prove import _schema_withholds, _setup_writes
+
+    _why, setup = _setup_writes("def setup(world):\n    world.drop('users', '43', by='id')\n", "")
+    _why, both = _setup_writes(
+        "def setup(world):\n    world.drop('users', '43', by='id')\n",
+        "def ready(world):\n    world.put('orders', {'id': 9})\n",
+    )
+    orders = "CREATE TABLE orders (id integer PRIMARY KEY, user_id integer{})"
+    carries = [
+        "CREATE TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "create or replace trigger t after delete on users for each row execute function f()",
+        "CREATE CONSTRAINT TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE RULE r AS ON DELETE TO users DO ALSO DELETE FROM orders",
+        "CREATE VIEW open_orders AS SELECT * FROM orders",
+        "CREATE TABLE archived_orders () INHERITS (orders)",
+        "CREATE TABLE orders_low PARTITION OF orders FOR VALUES FROM (1) TO (100)",
+        "ALTER TABLE archived_orders INHERIT orders",
+        "ALTER TABLE orders ATTACH PARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "CREATE TABLE orders (id integer, user_id integer) PARTITION BY RANGE (id)",
+        orders.format(" REFERENCES users (id) ON DELETE CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE SET NULL"),
+        orders.format(" REFERENCES users (id) ON DELETE SET DEFAULT"),
+        orders.format(" REFERENCES users (id) ON UPDATE CASCADE"),
+        "ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+    ]
+    stays = [
+        orders.format(""),
+        orders.format(" REFERENCES users (id)"),
+        orders.format(" REFERENCES users (id) ON DELETE RESTRICT ON UPDATE NO ACTION"),
+        "CREATE MATERIALIZED VIEW totals AS SELECT count(*) FROM orders",
+    ]
+    # The world file declares no trigger and no foreign key action.
+    plain = (False, {})
+    assert [_schema_withholds(setup, [one], plain) for one in carries] == [_CASCADE_OR_TRIGGER] * len(carries)
+    assert [_schema_withholds(setup, [one], plain) for one in stays] == [""] * len(stays)
+    # The world file's own trigger or foreign key action.
+    assert _schema_withholds(setup, [], (True, {})) == _CASCADE_OR_TRIGGER
+    assert _schema_withholds(both, [carries[0]], plain) == (
+        "setup and ready write and the schema has a cascade or trigger"
+    )
+    # A schema not read here may declare any of it.
+    assert _schema_withholds(setup, None, plain) == "setup writes and the schema cannot be read"
+    assert _schema_withholds(setup, [], None) == "setup writes and the schema cannot be read"
+    # Code that writes nothing is not withheld for the schema.
+    assert _schema_withholds([], [carries[0]], (True, {})) == ""
+    assert _schema_withholds([], None, None) == ""
+
+
+def _slots_and_rooms(tmp_path, starts_at):
+    """A saved world of the slot starting at 2024-06-01 10:00:00, booked by nobody, its start declared in the world
+    file as `starts_at` and keying the table, and room "r1", keyed by its text code."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute(f"CREATE TABLE slots (starts_at {starts_at} PRIMARY KEY, booked_by TEXT)")
+        world.connection.execute("CREATE TABLE rooms (code TEXT PRIMARY KEY, label TEXT)")
+        world.put("slots", {"starts_at": "2024-06-01 10:00:00", "booked_by": ""})
+        world.put("rooms", {"code": "r1", "label": "Main"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+_ROOMS_SCHEMA = "CREATE TABLE rooms (code text PRIMARY KEY, label text);\n"
+
+
+@pytest.mark.parametrize(
+    ("world_type", "contract_type", "schema", "written", "slot_vouched"),
+    [
+        # A timestamp key, as the world file and the contract declare it: here the change's other spelling of the
+        # slot's start matches nothing, while a hosted timestamp column reads both as the same instant.
+        ("TIMESTAMP", "TIMESTAMP PRIMARY KEY", "", "2024-06-01T10:00", False),
+        # Text here, a timestamp with a time zone on a hosted run, as the contract declares.
+        ("TEXT", "TIMESTAMPTZ PRIMARY KEY", "", "2024-06-01T10:00:00Z", False),
+        # A timestamp in the agent's own schema.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (starts_at timestamptz PRIMARY KEY, booked_by text);\n" + _ROOMS_SCHEMA,
+            "2024-06-01 10:00:00+00",
+            False,
+        ),
+        # Made as text in the agent's schema, then given another type.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (starts_at text PRIMARY KEY, booked_by text);\n"
+            + _ROOMS_SCHEMA
+            + "ALTER TABLE slots ALTER COLUMN starts_at TYPE timestamp USING starts_at::timestamp;\n",
+            "20240601 10:00",
+            False,
+        ),
+        # Added to the table after the agent's schema made it, so no column list here says its type.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (booked_by text);\n"
+            + _ROOMS_SCHEMA
+            + "ALTER TABLE slots ADD COLUMN starts_at timestamp PRIMARY KEY;\n",
+            "2024-06-01T10:00",
+            False,
+        ),
+        # Text everywhere: no database reads the other spelling as the slot's start, so the slot keeps its digest.
+        ("TEXT", "", "", "2024-06-01T10:00", True),
+    ],
+    ids=[
+        "timestamp-key",
+        "contract-timestamptz-over-text",
+        "source-timestamptz",
+        "source-retyped-to-timestamp",
+        "source-adds-the-column",
+        "text-key",
+    ],
+)
+def test_a_write_by_a_key_a_hosted_database_compares_as_a_timestamp_reaches_the_record_in_any_spelling(
+    tmp_path, tmp_path_factory, world_type, contract_type, schema, written, slot_vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _slots_and_rooms(tmp_path, world_type)
+    if contract_type:
+        (tmp_path / "contract.json").write_text(
+            json.dumps(
+                {"agent": "slots", "data_schema": {"slots": {"starts_at": contract_type, "booked_by": "TEXT"}}}
+            ),
+            encoding="utf-8",
+        )
+    setup = f"def setup(world):\n    world.change('slots', '{written}', {{'booked_by': 'ana'}}, by='starts_at')\n"
+    case = Scenario(
+        name="a-booked-slot",
+        fixture={"slot": {"starts_at": "2024-06-01 10:00:00"}, "room": "r1"},
+        setup_code=setup,
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory, schema))
+
+    # Nothing here matches the change, so only the rule keeps the slot from being vouched for; the room, in a table
+    # nothing writes, keeps its digest either way.
+    assert proof.ready
+    slot = ("slots", "starts_at", "2024-06-01 10:00:00", {"starts_at": "2024-06-01 10:00:00", "booked_by": ""})
+    room = ("rooms", "code", "r1", {"code": "r1", "label": "Main"})
+    assert proof.unchanged_setup_rows == sorted(
+        _platform_setup_row(document_for(case), setup, "", tmp_path, *one)
+        for one in ([slot, room] if slot_vouched else [room])
+    )
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+def test_a_key_field_a_hosted_database_may_compare_by_another_type_is_reached_by_any_write_in_its_table():
+    from fi.alk.harness.prove import _loose_keys
+
+    record = ("slots", "starts_at", "2024-06-01 10:00:00")
+
+    def loose(texts=(), world="TEXT", contract="", held="2024-06-01 10:00:00"):
+        columns = {"slots": {"starts_at": world}} if world is not None else {}
+        body = {"data_schema": {"slots": {"starts_at": contract}}} if contract else None
+        return record in _loose_keys({record: {"starts_at": held}}, list(texts), columns, body)
+
+    made = "CREATE TABLE slots (starts_at {} PRIMARY KEY, booked_by text);"
+    # Text, a number or a UUID, as each schema that defines the key field gives it.
+    assert not loose()
+    assert not loose(world="VARCHAR(20)")
+    assert not loose(world="INTEGER")
+    assert not loose(texts=[made.format("text")])
+    assert not loose(texts=[made.format("uuid")], world=None)
+    assert not loose(contract="TEXT")
+    # Defined nowhere, or with no type, or with one another database compares otherwise.
+    assert loose(world=None)
+    assert loose(world="")
+    assert loose(world="TIMESTAMP")
+    assert loose(world="BOOLEAN")
+    assert loose(texts=[made.format("timestamptz")])
+    assert loose(texts=[made.format("date")])
+    assert loose(texts=[made.format("citext")])
+    assert loose(texts=[made.format("text[]")])
+    assert loose(texts=[made.format('varchar(20) COLLATE "C"')])
+    # The agent's schema makes tables, but no column list in it gives the key field.
+    assert loose(texts=["CREATE TABLE rooms (code text PRIMARY KEY);"])
+    assert loose(texts=["CREATE TABLE slots (LIKE templates INCLUDING ALL);"])
+    assert loose(texts=["CREATE TABLE slots AS SELECT * FROM templates;"])
+    assert loose(texts=["CREATE TABLE slots (booked_by text);", "ALTER TABLE slots ADD COLUMN starts_at text;"])
+    # Given another type or name after the table was made.
+    assert loose(texts=[made.format("text"), "ALTER TABLE slots ALTER COLUMN starts_at TYPE timestamptz;"])
+    assert loose(texts=[made.format("text"), "ALTER TABLE slots RENAME COLUMN begins TO starts_at;"])
+    # Declared by the contract as another type, or held as JSON a hosted world may keep as jsonb.
+    assert loose(contract="TIMESTAMPTZ")
+    assert loose(contract="BOOLEAN")
+    assert loose(held='{"at": "10:00"}')
 
 
 @pytest.mark.parametrize("store", ["filesystem", "none", ""])
