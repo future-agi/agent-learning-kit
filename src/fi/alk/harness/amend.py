@@ -28,8 +28,10 @@ from .contract import (
     CONTRACT_FILE,
     AgentContract,
     AmendmentRecord,
+    Dependency,
     RecordRefusal,
     RuleSource,
+    ToolEntry,
     rule_id,
     known_modalities,
     validate_contract,
@@ -850,11 +852,19 @@ def bind_in_process(contract: AgentContract, destination: Path, *, tool_name: st
     """Record that a module-level function of the agent's own code serves a tool, as an `import` entrypoint, and
     persist it. A tool of a stdio MCP server the sandbox can't start is then served by that function inside the
     agent's process, where its code imports, rather than by a world handler that calls the agent's code from a
-    world process, where it does not."""
-    from .contract import ToolEntry
+    world process, where it does not.
 
+    The tool is also listed under the contract's `mcp` dependency (`mcp_dependency_tools`), which keeps it on that
+    server in the stdio plan: an agent function no server runs is otherwise taken for a tool the agent calls
+    directly, and the server the agent starts would no longer list it."""
     kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
     contract.tool_entrypoints = [*kept, ToolEntry(tool=tool_name, mode="import", module=module, callable=called)]
+    reached = next((one for one in contract.dependencies if one.engine.strip().lower() == "mcp"), None)
+    if reached is None:
+        reached = Dependency(name="mcp", kind="service", what="the MCP server the agent starts", engine="mcp")
+        contract.dependencies.append(reached)
+    if tool_name not in reached.used_by:
+        reached.used_by.append(tool_name)
     _persist(contract, destination)
 
 

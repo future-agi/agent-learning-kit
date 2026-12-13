@@ -3425,6 +3425,25 @@ def world_tools(
                     "it from the agent's process, which takes a module-level function: give its module and "
                     "callable with style 'function'."
                 )
+            shared = next(
+                (
+                    entry.tool
+                    for entry in contract.tool_entrypoints
+                    if entry.tool != name
+                    and entry.mode in ("import", "construct")
+                    and (entry.module, entry.callable) == (str(args["module"]), str(args["callable"]))
+                ),
+                None,
+            )
+            if shared is not None:
+                # The door holds a function under one tool's name (`tools_sharing_a_callable`): two tools on one
+                # function are neither bound nor served from the agent's process.
+                del world.handlers[name]
+                return _err(
+                    f"{name} can't be served by {args['module']}.{args['callable']}: {shared} is already served by "
+                    "that function, and one function can serve only one tool. Bind it to the function that is "
+                    "this tool's own."
+                )
             bind_in_process(
                 contract, destination, tool_name=name, module=str(args["module"]), called=str(args["callable"])
             )

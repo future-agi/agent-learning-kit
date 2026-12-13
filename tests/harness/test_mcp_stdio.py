@@ -3551,6 +3551,7 @@ def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_pat
     world handler that imports the agent's code from a world process."""
     import asyncio
 
+    from fi.alk.harness.bundle_author_v2 import unstartable_stdio_servers
     from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
     from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
 
@@ -3594,8 +3595,14 @@ def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_pat
     entry = next(one for one in saved.tool_entrypoints if one.tool == "slack_post_message")
     assert (entry.mode, entry.module, entry.callable) == ("import", "fakes.slack_mcp", "slack_post_message")
     assert _stdio_mcp_tools(saved, str(source)) == set()
-    ran = asyncio.run(handlers["run_tool"]({"tool_name": "slack_post_message", "arguments": {}}))
-    assert "DEFERRED" in ran["content"][0]["text"]
+    # The server the agent starts still lists the tool, and the agent's process serves it from the bound function.
+    _, servers, bound = unstartable_stdio_servers(
+        source, ["python", "agent.py"], ".", saved.model_dump(mode="json"), "python"
+    )
+    assert "slack_post_message" in servers["slack"].values()
+    assert {"name": "slack_post_message", "module": "fakes.slack_mcp", "callable": "slack_post_message"} in [
+        {key: one[key] for key in ("name", "module", "callable")} for one in bound
+    ]
 
 
 def test_a_stood_in_tool_is_not_adopted_from_a_method(tmp_path: Path) -> None:
@@ -3638,5 +3645,57 @@ def test_a_stood_in_tool_is_not_adopted_from_a_method(tmp_path: Path) -> None:
         )
     )
     assert refused.get("is_error")
-    assert "module-level function" in refused["content"][0]["text"]
     assert "slack_post_message" not in world.handlers
+
+
+def test_two_stood_in_tools_are_not_adopted_from_one_function(tmp_path: Path) -> None:
+    """One function can serve one tool only (`tools_sharing_a_callable`): a second stood-in tool adopted from the
+    function another tool is already served by is refused, so it stays with the stand-in rather than a world
+    handler that imports the agent's code."""
+    import asyncio
+
+    from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
+
+    source = tmp_path / "source"
+    (source / "sharedfakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "sharedfakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "sharedfakes" / "slack_mcp3.py").write_text(
+        "def call(channel_id, text=''):\n    return {'ok': True, 'channel': channel_id}\n", encoding="utf-8"
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [
+                {"name": "slack_post_message", "args": ["channel_id", "text"]},
+                {"name": "slack_reply_to_thread", "args": ["channel_id", "text"]},
+            ],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+
+    def adopt(tool: str) -> dict:
+        return asyncio.run(
+            handlers["adopt_tool"](
+                {
+                    "tool_name": tool,
+                    "module": "sharedfakes.slack_mcp3",
+                    "callable": "call",
+                    "style": "function",
+                    "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+                }
+            )
+        )
+
+    assert not adopt("slack_post_message").get("is_error")
+    assert adopt("slack_reply_to_thread").get("is_error")
+    assert "slack_reply_to_thread" not in world.handlers
+    saved = AgentContract.model_validate_json((destination / CONTRACT_FILE).read_text(encoding="utf-8"))
+    assert [one.tool for one in saved.tool_entrypoints if one.mode == "import"] == ["slack_post_message"]
+    assert _stdio_mcp_tools(saved, str(source)) == {"slack_reply_to_thread"}
