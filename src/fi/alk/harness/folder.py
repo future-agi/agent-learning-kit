@@ -40,6 +40,8 @@ from .world.runtime import GeneratedWorld
 
 SCENARIOS = "scenarios"
 INDEX = "scenarios.json"
+EMPTY_SETUP = 'def setup(world):\n    """This scenario runs on the base world unchanged."""\n'
+EMPTY_READY = 'def ready(world):\n    """Nothing beyond the base world is presumed."""\n'
 
 # Appended to every check file the harness writes. The model writes only ``check(world, calls)``;
 # this is what makes that same file runnable by a person, so nobody has to keep two versions of
@@ -139,16 +141,39 @@ def document_for(scenario: Scenario) -> dict:
     return body
 
 
+def has_setup(scenario: Scenario) -> bool:
+    """Whether a case changes the world before it runs: setup code that is neither blank nor the no-op this writer puts
+    in its place (`EMPTY_SETUP`), whatever newlines it was written with."""
+    text = (scenario.setup_code or "").replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip() not in ("", EMPTY_SETUP.strip())
+
+
+def saved_document(scenario: Scenario) -> dict:
+    """One scenario as its folder and the suite index save it.
+
+    A case with setup (`has_setup`), whose unchanged starting rows a proof binds to this very document, is saved as
+    reading its folder back reads it (`read_folder`): whatever reading settles (a persona's accent for a language the
+    offered accents do not describe) is already settled, and saving a case that was read back writes the same document
+    again. A case without setup has no such rows, so it is saved exactly as it is held (`document_for`). A case that
+    would not read back is also saved as it is."""
+    body = document_for(scenario)
+    if not has_setup(scenario):
+        return body
+    try:
+        payload = json.loads(json.dumps(body, ensure_ascii=False))
+        payload["setup_code"] = setup_document(scenario)
+        payload["ready_code"] = ready_document(scenario)
+        return document_for(Scenario.model_validate(payload))
+    except (TypeError, ValueError):
+        return body
+
+
 def setup_document(scenario: Scenario) -> str:
-    return scenario.setup_code or (
-        'def setup(world):\n    """This scenario runs on the base world unchanged."""\n'
-    )
+    return scenario.setup_code or EMPTY_SETUP
 
 
 def ready_document(scenario: Scenario) -> str:
-    return scenario.ready_code or (
-        'def ready(world):\n    """Nothing beyond the base world is presumed."""\n'
-    )
+    return scenario.ready_code or EMPTY_READY
 
 
 def check_file(sub_goal: SubGoal) -> str:
@@ -165,7 +190,7 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
     root = folder_for(destination, scenario.name)
     (root / "checks").mkdir(parents=True, exist_ok=True)
 
-    body = document_for(scenario)
+    body = saved_document(scenario)
     (root / "scenario.json").write_text(
         json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -242,7 +267,7 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
         path,
         [
             {
-                **document_for(one),
+                **saved_document(one),
                 "steps": len(one.solution),
                 "folder": f"{SCENARIOS}/{one.name}",
             }

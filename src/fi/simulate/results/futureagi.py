@@ -25,10 +25,11 @@ in ``submission.json`` and returns cleanly — no HTTP is attempted.
 from __future__ import annotations
 
 import hashlib
-import math
 import json
 import logging
+import math
 import os
+import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -79,6 +80,14 @@ _TEST_EXECUTION_ID_ENV = (
 )
 _HTTP_TIMEOUT_SECONDS = 60.0
 _RECORDING_UPLOAD_TIMEOUT_SECONDS = 300.0
+_BATCH_PAGE_MAX_ATTEMPTS = 3
+_BATCH_PAGE_RETRY_BACKOFF_SECONDS = (0.25, 0.75)
+_UNCOMMITTED_BATCH_EXCEPTIONS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+)
+_UNCOMMITTED_BATCH_STATUS_CODES = frozenset({500, 503})
 _CONTENT_TYPE_BY_EXT = {
     ".wav": "audio/wav",
     ".mp3": "audio/mpeg",
@@ -175,11 +184,14 @@ class FutureAGIResultSink:
             run_test_id=self._run_test_id,
         ):
             return False
+        client: httpx.Client | None = None
         try:
             client = _open_client(self._api_url, api_key, secret_key, internal_secret)
             call_ids = _allocate_call_ids(client, self._test_execution_id)
-        except Exception:
-            if self._stream_client is not None:
+        except Exception:  # noqa: BLE001 - streaming setup must fall back cleanly
+            if client is not None:
+                client.close()
+            if self._stream_client is not None and self._stream_client is not client:
                 self._stream_client.close()
             self._stream_client = None
             return False
@@ -498,6 +510,50 @@ def _ensure_test_execution(client: httpx.Client, run_test_id: str) -> str:
     return _unwrap(start.json())["test_execution_id"]
 
 
+def _post_batch_page(
+    client: httpx.Client,
+    url: str,
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """POST one batch-allocation page, retrying only unambiguously uncommitted failures.
+
+    Stateless paging (without ``count``) commits a new slice of claimed rows on
+    the server per successful POST. Ambiguous failures (``ReadTimeout``,
+    ``RemoteProtocolError``, HTTP 502/504, etc.) may have already committed on
+    the server and only lost the response — retrying them in place would receive
+    the *next* page as if it were the failed page and shift results onto the
+    wrong scenario rows. Only pre-request / rolled-back failures
+    (``ConnectError``, ``ConnectTimeout``, ``PoolTimeout``, HTTP 500/503) are
+    retried; ambiguous failures raise so ``begin_stream`` falls back to
+    whole-run reclaim in ``_submit_via_http``.
+    """
+    for attempt in range(1, _BATCH_PAGE_MAX_ATTEMPTS + 1):
+        try:
+            resp = client.post(url, json=payload)
+        except _UNCOMMITTED_BATCH_EXCEPTIONS as exc:
+            if attempt >= _BATCH_PAGE_MAX_ATTEMPTS:
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            if resp.status_code not in _UNCOMMITTED_BATCH_STATUS_CODES:
+                resp.raise_for_status()
+                return resp
+            if attempt >= _BATCH_PAGE_MAX_ATTEMPTS:
+                resp.raise_for_status()
+            reason = f"HTTP {resp.status_code}"
+
+        delay = _BATCH_PAGE_RETRY_BACKOFF_SECONDS[
+            min(attempt - 1, len(_BATCH_PAGE_RETRY_BACKOFF_SECONDS) - 1)
+        ]
+        logger.warning(
+            "retrying uncommitted batch allocation page",
+            extra={"url": url, "attempt": attempt, "reason": reason},
+        )
+        if delay > 0:
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _allocate_call_ids(
     client: httpx.Client,
     test_execution_id: str,
@@ -507,14 +563,15 @@ def _allocate_call_ids(
     if count is not None and count <= 0:
         return []
 
+    url = f"/simulate/api/alk-simulate/test-executions/{test_execution_id}/batch/"
     call_execution_ids: list[str] = []
     for _ in range(64):  # hard cap to prevent runaway
         remaining = count - len(call_execution_ids) if count is not None else None
-        resp = client.post(
-            f"/simulate/api/alk-simulate/test-executions/{test_execution_id}/batch/",
-            json={"count": remaining} if remaining is not None else {},
+        resp = _post_batch_page(
+            client,
+            url,
+            {"count": remaining} if remaining is not None else {},
         )
-        resp.raise_for_status()
         body = _unwrap(resp.json())
         allocated = body["call_execution_ids"]
         if remaining is not None and len(allocated) > remaining:

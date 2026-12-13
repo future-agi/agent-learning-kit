@@ -179,14 +179,15 @@ logger = logging.getLogger(__name__)
 
 
 def _rl_serve_inputs_ready(output: Path) -> bool:
-    """Return True when bundle manifest, contract, and tool certification exist under output."""
+    """Return True when the certified bundle's manifest and contract, and the tool certification, exist under output."""
     from .bundle_v2 import BUNDLE_V2_MANIFEST
     from .certification import GenericHarnessArtifactStore
-    from .lane_releases import BUNDLE, CERTIFICATIONS
+    from .lane_releases import CERTIFICATIONS, certified_bundle
 
+    bundle = certified_bundle(output)
     return (
-        (output / BUNDLE / BUNDLE_V2_MANIFEST).is_file()
-        and (output / BUNDLE / "contract.json").is_file()
+        (bundle / BUNDLE_V2_MANIFEST).is_file()
+        and (bundle / "contract.json").is_file()
         and (output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION).is_file()
     )
 
@@ -198,6 +199,8 @@ def _write_rl_serve_data(output: Path, drivable: Mapping[str, str | None] | None
 
     rl_serve_path = output / RL_SERVE_FILE
     if drivable is None or not _rl_serve_inputs_ready(output):
+        if drivable is not None:
+            logger.warning("Could not write %s: no certified bundle or tool certification to read", RL_SERVE_FILE)
         rl_serve_path.unlink(missing_ok=True)
         return
 

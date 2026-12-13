@@ -481,7 +481,7 @@ def moderate_post(post_content: str) -> dict:
 
 ```bash
 # Core (always required)
-pip install fi-ai-evaluation
+pip install "futureagi[evals]"  # or pip install agent-learning-kit
 
 # OpenAI backend
 pip install openai

@@ -2699,7 +2699,7 @@ class HostedChatRuntime:
                     break
             try:
                 await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 continue
 
     async def run(self) -> None:
@@ -2720,7 +2720,7 @@ class HostedChatRuntime:
                         continue
                     try:
                         await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-                    except TimeoutError:
+                    except (TimeoutError, asyncio.TimeoutError):
                         continue
                     break
                 await self._handle(pending[0])
@@ -3840,7 +3840,7 @@ class HostedChatRuntime:
             if gracefully_interrupted:
                 try:
                     await asyncio.wait_for(turn, timeout=30)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     await self.conversation.close()
             else:
                 turn.cancel()

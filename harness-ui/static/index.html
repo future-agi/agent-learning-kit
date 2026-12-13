@@ -188,6 +188,8 @@
 
   .tag { font-size: 0.67rem; letter-spacing: 0.08em; padding: 0.12rem 0.45rem; border-radius: 3px; text-transform: uppercase; font-family: var(--mono); }
   .tag.pass { background: var(--world-wash); color: var(--world); }
+  .tag.pending { background: var(--refuse-wash); color: var(--refuse); }
+  .tag.void { background: var(--hair-soft); color: var(--muted); }
   .tag.fail { background: var(--fail-wash); color: var(--fail); }
   .tag.code { background: var(--world-wash); color: var(--world); }
   .tag.judge { background: var(--refuse-wash); color: var(--refuse); }
@@ -1051,9 +1053,10 @@ async function tabScenarios(body) {
 /* Two shapes land in runs.json: the live-call record (settled/judged/calls) and the older
    local-run record (checkpoints/transcript/actions). Both deserve their whole story shown. */
 function normalizeRun(run) {
+  const verdict = String(run.verdict || (run.passed ? "PASS" : "FAIL")).toUpperCase();
   if (run.settled) {
     return {
-      scenario: run.scenario, passed: run.passed, met: run.met, of: run.of,
+      scenario: run.scenario, passed: run.passed, verdict, met: run.met, of: run.of,
       checks: (run.settled || []).map(one => ({
         name: one.name, passed: one.held, why: one.said, broken: one.broken, kind: "code",
       })),
@@ -1062,7 +1065,7 @@ function normalizeRun(run) {
     };
   }
   return {
-    scenario: run.scenario, passed: run.passed,
+    scenario: run.scenario, passed: run.passed, verdict,
     met: run.met !== undefined ? run.met : (run.checkpoints || []).filter(c => c.passed).length,
     of: run.of !== undefined ? run.of : (run.checkpoints || []).length,
     checks: (run.checkpoints || []).map(check => ({
@@ -1082,23 +1085,34 @@ async function tabRuns(body) {
     return;
   }
 
-  const passed = data.filter(run => run.passed).length;
-  const summary = pane(body, "Results", `${passed} of ${data.length} passed`);
+  const normalized = data.map(normalizeRun);
+  const passed = normalized.filter(run => run.passed).length;
+  const pending = normalized.filter(run => run.verdict === "PENDING").length;
+  const summaryText = `${passed} of ${normalized.length} passed` + (pending ? `, ${pending} pending` : "");
+  const summary = pane(body, "Results", summaryText);
   const filters = el("div", "chips-row");
-  for (const key of ["all", "passed", "failed"]) {
-    const button = el("button", "tag " + (key === "failed" ? "fail" : key === "passed" ? "pass" : "soft") + (runsFilter === key ? "" : " off"), key);
+  const filterKeys = pending ? ["all", "passed", "pending", "failed"] : ["all", "passed", "failed"];
+  if (!filterKeys.includes(runsFilter)) runsFilter = "all";
+  for (const key of filterKeys) {
+    const tone = key === "failed" ? "fail" : key === "passed" ? "pass" : key === "pending" ? "pending" : "soft";
+    const button = el("button", "tag " + tone + (runsFilter === key ? "" : " off"), key);
     button.onclick = () => { runsFilter = key; loadTab(); };
     filters.appendChild(button);
   }
   summary.appendChild(filters);
 
-  const shown = data.filter(run => runsFilter === "all" || (runsFilter === "passed") === !!run.passed);
+  const shown = normalized.filter(run => {
+    if (runsFilter === "all") return true;
+    if (runsFilter === "passed") return !!run.passed;
+    if (runsFilter === "pending") return run.verdict === "PENDING";
+    return !run.passed && run.verdict !== "PENDING";
+  });
   if (!shown.length) summary.appendChild(el("p", "empty", `no ${runsFilter} runs`));
 
-  for (const raw of shown) {
-    const run = normalizeRun(raw);
+  for (const run of shown) {
+    const tagTone = run.verdict === "PASS" ? "pass" : run.verdict === "PENDING" ? "pending" : run.verdict === "VOID" ? "void" : "fail";
     const bits = [
-      el("span", "tag " + (run.passed ? "pass" : "fail"), run.passed ? "pass" : "fail"),
+      el("span", "tag " + tagTone, run.verdict.toLowerCase()),
       el("span", "title", run.scenario),
       el("span", "spacer"),
       el("span", "meta", `${run.met}/${run.of} settled by code`
@@ -1124,7 +1138,7 @@ async function tabRuns(body) {
       const item = el("li");
       item.appendChild(el("span", "cbox hmm", "?"));
       item.appendChild(el("span", "kind", "judged"));
-      item.appendChild(el("span", "claim", `${name} — not settled by code`));
+      item.appendChild(el("span", "claim", `${name} — judgment pending`));
       checks.appendChild(item);
     }
     field(card, "the sub-goals", checks);

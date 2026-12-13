@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from ._examples import resolve_example_path
 from ._paths import project_root as discover_project_root
 from ._schema import normalize_public_payload
 
@@ -771,7 +772,7 @@ def _run(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn run", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -2228,7 +2229,7 @@ def _eval(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn eval", exc)
 
-    suite_path = Path(parsed.suite).expanduser().resolve()
+    suite_path = resolve_example_path(parsed.suite)
     try:
         suite = evals.load_eval_suite_file(suite_path)
         payload = evals.run_eval_suite_file(
@@ -2514,7 +2515,7 @@ def _redteam(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn redteam", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = redteam.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -2708,7 +2709,7 @@ def _optimize(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn optimize", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
         if parsed.backend:
