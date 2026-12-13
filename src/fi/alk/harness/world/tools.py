@@ -53,7 +53,7 @@ from ..actors import (
     environment_collections,
     record_changes,
 )
-from ..amend import add_rule, drop_rule, fix_tool, set_modality, widen
+from ..amend import add_rule, bind_in_process, drop_rule, fix_tool, set_modality, widen
 from ..catalogue import (
     worker_subjects_note,
     CONTRACT_SCHEMA,
@@ -3415,6 +3415,20 @@ def world_tools(
         held = world.checkpoint()
         call = world.call(name, args.get("smoke_arguments") or {})
         world.revert(held)
+        if (call.ok or call.refused) and name in stood_in:
+            # A tool of a stdio server the sandbox can't start, which a function of the agent's own code serves:
+            # it runs in the agent's process, where that code imports, not as a world handler.
+            if written or str(args.get("style") or "function") != "function":
+                del world.handlers[name]
+                return _err(
+                    f"{name} is a tool of an MCP server the sandbox can't start, so the agent's own code serves "
+                    "it from the agent's process, which takes a module-level function: give its module and "
+                    "callable with style 'function'."
+                )
+            bind_in_process(
+                contract, destination, tool_name=name, module=str(args["module"]), called=str(args["callable"])
+            )
+            stood_in.discard(name)
         if call.refused:
             return _ok(
                 f"{name} adopted. Its own code answered with a refusal, which is it working: "

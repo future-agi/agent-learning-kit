@@ -3542,3 +3542,101 @@ def test_world_mcp_beside_a_door_it_cant_reach_runs_no_call(door_worlds, tmp_pat
     assert "door is out of reach" in added[1]
     with psycopg.connect(superuser, autocommit=True) as connection:
         assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
+
+
+def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_path: Path) -> None:
+    """A tool of a stdio MCP server the sandbox can't start, read as `service`, that the world builder then adopts
+    from a module-level function of the agent's own code (a test fake of that server): the adoption is recorded as
+    an `import` entrypoint, so the tool is served in the agent's process and prove defers it, rather than being a
+    world handler that imports the agent's code from a world process."""
+    import asyncio
+
+    from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
+
+    source = tmp_path / "source"
+    (source / "fakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "fakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "fakes" / "slack_mcp.py").write_text(
+        "def slack_post_message(channel_id, text):\n    return {'ok': True, 'channel': channel_id}\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message", "args": ["channel_id", "text"]}],
+            "tool_entrypoints": [{"tool": "slack_post_message", "mode": "service", "service": "slack"}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    assert _stdio_mcp_tools(contract, str(source)) == {"slack_post_message"}
+
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    adopted = asyncio.run(
+        handlers["adopt_tool"](
+            {
+                "tool_name": "slack_post_message",
+                "module": "fakes.slack_mcp",
+                "callable": "slack_post_message",
+                "style": "function",
+                "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+            }
+        )
+    )
+    assert not adopted.get("is_error"), adopted
+
+    saved = AgentContract.model_validate_json((destination / CONTRACT_FILE).read_text(encoding="utf-8"))
+    entry = next(one for one in saved.tool_entrypoints if one.tool == "slack_post_message")
+    assert (entry.mode, entry.module, entry.callable) == ("import", "fakes.slack_mcp", "slack_post_message")
+    assert _stdio_mcp_tools(saved, str(source)) == set()
+    ran = asyncio.run(handlers["run_tool"]({"tool_name": "slack_post_message", "arguments": {}}))
+    assert "DEFERRED" in ran["content"][0]["text"]
+
+
+def test_a_stood_in_tool_is_not_adopted_from_a_method(tmp_path: Path) -> None:
+    """The agent's process serves a stood-in tool from a module-level function only, so a method is refused."""
+    import asyncio
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    source = tmp_path / "source"
+    (source / "methodfakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "methodfakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "methodfakes" / "slack_mcp2.py").write_text(
+        "class Slack:\n    def slack_post_message(self, channel_id, text):\n        return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message", "args": ["channel_id", "text"]}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    refused = asyncio.run(
+        handlers["adopt_tool"](
+            {
+                "tool_name": "slack_post_message",
+                "module": "methodfakes.slack_mcp2",
+                "callable": "slack_post_message",
+                "style": "method",
+                "factory": "__import__('methodfakes.slack_mcp2', fromlist=['Slack']).Slack()",
+                "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+            }
+        )
+    )
+    assert refused.get("is_error")
+    assert "module-level function" in refused["content"][0]["text"]
+    assert "slack_post_message" not in world.handlers

@@ -846,6 +846,18 @@ def cases_citing(
     )
 
 
+def bind_in_process(contract: AgentContract, destination: Path, *, tool_name: str, module: str, called: str) -> None:
+    """Record that a module-level function of the agent's own code serves a tool, as an `import` entrypoint, and
+    persist it. A tool of a stdio MCP server the sandbox can't start is then served by that function inside the
+    agent's process, where its code imports, rather than by a world handler that calls the agent's code from a
+    world process, where it does not."""
+    from .contract import ToolEntry
+
+    kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
+    contract.tool_entrypoints = [*kept, ToolEntry(tool=tool_name, mode="import", module=module, callable=called)]
+    _persist(contract, destination)
+
+
 def _persist(contract: AgentContract, destination: Path) -> None:
     """Save the contract the stage is holding. Its free text is cleaned in place as it is saved,
     so the stage goes on working from what was saved."""
