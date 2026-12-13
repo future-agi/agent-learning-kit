@@ -363,7 +363,7 @@ class VertexGeminiSession:
         self,
         builtins: tuple[str, ...] | None = None,
         servers: dict[str, Any] | None = None,
-        read_root: str | None = None,
+        read_root: str | tuple[str, ...] | None = None,
     ) -> list[Any]:
         # DELEGATE_TOOL is absent: ADK already exposes each sub-agent as a tool.
         builtins = self._spec.builtins if builtins is None else builtins
