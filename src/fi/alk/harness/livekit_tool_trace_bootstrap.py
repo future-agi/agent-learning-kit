@@ -608,6 +608,7 @@ def _install_declared_python_tools() -> None:
     active = threading.local()
     import dis
     import inspect
+    import types
 
     suspendable = (
         inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
@@ -1149,65 +1150,50 @@ def _install_declared_python_tools() -> None:
 
     def loaded(module: Any) -> None:
         """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
-        noted only when a function reachable from what the binding names there passes ``is_bound_call``, the rule a
-        call is matched by. A decorator's wrapper or a tool object holding the function (a LangChain ``@tool``) is
-        walked to the function it runs. A function ``module`` re-exports from another module, a method its class
-        inherits from a base in another module, or a class alias, is found here but never matched there; it waits to
-        be noted at its first matched call, so a call nothing could trace is never graded as no call."""
+        noted only when what the binding names there is a plain function (after ``__wrapped__`` / ``__func__``) that
+        passes ``is_bound_call``, the rule a call is matched by. Anything else is left unnoted and waits for its
+        first matched call: a function re-exported from another module, a method inherited from a base in another
+        module, a class alias, a decorator that returns its own wrapper or an object (a LangChain ``@tool``). An
+        unnoted tool leaves a no-call trial unscored, never graded as a false no call. The lookup reads attributes
+        statically, so no agent code runs here."""
 
-        def functions_in(found: Any) -> list[Any]:
-            """The functions reachable from ``found`` a few steps down: through ``__wrapped__``, ``__func__``, a
-            function's closure cells and an object's own attributes. Only code facts, no framework names."""
-            reached: list[Any] = []
-            seen: set[int] = set()
-            pending = [(found, 0)]
-            while pending:
-                current, depth = pending.pop()
-                if id(current) in seen or inspect.ismodule(current) or isinstance(current, type):
-                    continue
-                seen.add(id(current))
-                if inspect.isfunction(current):
-                    reached.append(current)
-                if depth >= 3:
-                    continue
-                inner: list[Any] = []
-                for attribute in ("__wrapped__", "__func__"):
-                    try:
-                        inner.append(object.__getattribute__(current, attribute))
-                    except Exception:  # noqa: BLE001 - not there, or an object that refuses: nothing to walk
-                        pass
-                if inspect.isfunction(current):
-                    for cell in current.__closure__ or ():
-                        try:
-                            inner.append(cell.cell_contents)
-                        except ValueError:  # an empty cell
-                            pass
+        def plain_function(found: Any) -> Any | None:
+            # Types are compared, never isinstance'd: an agent's lazy proxy can run code on isinstance.
+            for _ in range(8):
+                kind = type(found)
+                if kind in (staticmethod, classmethod, types.MethodType):
+                    found = object.__getattribute__(found, "__func__")
+                elif issubclass(kind, types.FunctionType):
+                    wrapped = object.__getattribute__(found, "__dict__").get("__wrapped__")
+                    if wrapped is None:
+                        return found
+                    found = wrapped
                 else:
-                    try:
-                        inner.extend(list(object.__getattribute__(current, "__dict__").values())[:64])
-                    except Exception:  # noqa: BLE001 - no own attributes
-                        pass
-                pending.extend((one, depth + 1) for one in inner)
-            return reached
+                    return None
+            return None
 
         def has(path: str, leaf: str, full_name: str | None = None) -> bool:
-            owner, target = None, module
-            for part in path.split("."):
-                owner, target = target, getattr(target, part, None)
-                if target is None:
-                    return False
             try:
-                receiver_qualname = f"{owner.__qualname__}.{leaf}" if isinstance(owner, type) else None
-                return any(
-                    is_bound_call(
-                        function.__code__,
-                        function.__globals__.get("__name__"),
-                        module.__name__,
-                        leaf,
-                        full_name,
-                        receiver_qualname,
-                    )
-                    for function in functions_in(target)
+                owner, target = None, module
+                for part in path.split("."):
+                    owner, target = target, inspect.getattr_static(target, part, None)
+                    if target is None:
+                        return False
+                function = plain_function(target)
+                if function is None:
+                    return False
+                receiver_qualname = (
+                    f"{object.__getattribute__(owner, '__qualname__')}.{leaf}"
+                    if issubclass(type(owner), type)
+                    else None
+                )
+                return is_bound_call(
+                    function.__code__,
+                    function.__globals__.get("__name__"),
+                    module.__name__,
+                    leaf,
+                    full_name,
+                    receiver_qualname,
                 )
             except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
                 return False

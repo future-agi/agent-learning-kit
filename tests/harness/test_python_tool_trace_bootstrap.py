@@ -234,10 +234,11 @@ def test_a_tool_defined_in_its_declared_module_is_still_noted_on_load(tmp_path: 
     assert tools == {"lookup_order", "search"}
 
 
-def test_a_decorated_tool_whose_call_is_traced_is_noted_on_load(tmp_path: Path) -> None:
-    """A decorator without `functools.wraps`, and one that returns an object holding the function (the shape of a
-    LangChain `@tool`), both leave the function itself to run inside the declared module, so its call is matched. The
-    load must say so too, or an agent that never calls such a tool is left unscored instead of graded."""
+def test_a_tool_bound_to_anything_but_a_plain_function_is_noted_only_at_its_first_call(tmp_path: Path) -> None:
+    """On load only a plain function the declared module defines is noted. A decorator that returns its own wrapper,
+    one that returns an object holding the function (the shape of a LangChain `@tool`), and an object that runs code
+    when it is inspected are all left unnoted, so a trial with no call is unscored, never a false 0. Their calls are
+    still traced and noted when they happen, and inspecting them on load runs none of the agent's code."""
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("")
     (tmp_path / "pkg" / "deco.py").write_text(
@@ -251,35 +252,42 @@ def test_a_decorated_tool_whose_call_is_traced_is_noted_on_load(tmp_path: Path) 
         "        self.func = fn\n"
         "    def invoke(self, *a, **k):\n"
         "        return self.func(*a, **k)\n"
+        "class Lazy:\n"
+        "    @property\n"
+        "    def __class__(self):\n"
+        "        open('inspected', 'w').write('agent code ran')\n"
+        "        return type(self)\n"
+        "    def __getattr__(self, name):\n"
+        "        open('inspected', 'w').write('agent code ran')\n"
+        "        raise AttributeError(name)\n"
     )
     (tmp_path / "pkg" / "tools.py").write_text(
-        "from pkg.deco import Tool, plain\n"
+        "from pkg.deco import Lazy, Tool, plain\n"
         "@plain\n"
         "def lookup_order(order_id):\n    return 'found'\n"
         "@Tool\n"
         "def search(query):\n    return 'done'\n"
+        "refund = Lazy()\n"
     )
     trace, env = _trace_environment(
         tmp_path,
         [
             {"name": "lookup_order", "module": "pkg.tools", "callable": "lookup_order"},
             {"name": "search", "module": "pkg.tools", "callable": "search"},
+            {"name": "refund", "module": "pkg.tools", "callable": "refund"},
         ],
     )
 
-    subprocess.run([_TRACED_PYTHON, "-c", "import pkg.tools"], check=True, env=env)
+    subprocess.run([_TRACED_PYTHON, "-c", "import pkg.tools"], check=True, env=env, cwd=tmp_path)
 
-    note = Path(str(trace) + ".armed")
-    assert {tool for line in note.read_text().splitlines() for tool in json.loads(line)["tools"]} == {
-        "lookup_order",
-        "search",
-    }
+    assert not Path(str(trace) + ".armed").exists()
+    assert not (tmp_path / "inspected").exists()
 
-    # And each call is traced, so the note and the trace agree.
     subprocess.run(
         [_TRACED_PYTHON, "-c", "import pkg.tools as t; t.lookup_order('A1'); t.search.invoke('q')"],
         check=True,
         env=env,
+        cwd=tmp_path,
     )
     assert {json.loads(line)["name"] for line in trace.read_text().splitlines()} == {"lookup_order", "search"}
 
