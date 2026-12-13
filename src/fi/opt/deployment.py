@@ -216,12 +216,21 @@ def check_agent_deployment_rollback(
         raise ValueError("evaluation_count must be at least 1.")
 
     deployment, promotion_baseline, promotion_min_score = _deployment_for_monitor(value)
+    if promotion_baseline is not None and not math.isfinite(promotion_baseline):
+        promotion_baseline = None
+    if promotion_min_score is not None and not math.isfinite(promotion_min_score):
+        promotion_min_score = None
+    deployment_final_score = (
+        deployment.final_score
+        if deployment.final_score is not None and math.isfinite(deployment.final_score)
+        else None
+    )
     active_baseline = (
         baseline_score
         if baseline_score is not None
         else promotion_baseline
         if promotion_baseline is not None
-        else deployment.final_score
+        else deployment_final_score
     )
     active_min_score = (
         min_score
@@ -502,6 +511,8 @@ def _observation_failures(
     metrics: Mapping[str, float],
     required_metrics: Optional[Mapping[str, float]],
 ) -> list[str]:
+    if not math.isfinite(min_score):
+        raise ValueError("min_score must be finite.")
     failures: list[str] = []
     if not math.isfinite(evaluation_score):
         failures.append(
@@ -512,6 +523,8 @@ def _observation_failures(
             f"score {evaluation_score:.4f} below required {min_score:.4f}"
         )
     for name, threshold in dict(required_metrics or {}).items():
+        if not math.isfinite(threshold):
+            raise ValueError(f"required metric '{name}' threshold must be finite.")
         observed = metrics.get(name)
         if observed is None:
             failures.append(f"metric '{name}' missing")

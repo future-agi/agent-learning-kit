@@ -183,3 +183,83 @@ def test_deployment_gates_reject_nonfinite_threshold_inputs() -> None:
             live_evaluations=[0.9, 0.9],
             max_score_drop=float("inf"),
         )
+
+
+def test_deployment_rollback_sanitizes_nonfinite_deployment_final_score():
+    from fi.opt.deployment import (
+        AgentDeploymentExport,
+        check_agent_deployment_rollback,
+    )
+
+    for bad_final in (float("nan"), float("inf"), float("-inf")):
+        export = AgentDeploymentExport(
+            framework="generic",
+            candidate_id="cand-bad-final",
+            final_score=bad_final,
+            config={"prompt": "v1"},
+        )
+        decision = check_agent_deployment_rollback(
+            export,
+            live_evaluations=[0.95, 0.96],
+            min_evaluations=2,
+            consecutive_failures=2,
+        )
+        assert decision.baseline_score is None
+        assert decision.min_score == 0.0
+        assert decision.score_delta is None
+        assert decision.rollback_required is False
+
+
+def test_deployment_rollback_sanitizes_nonfinite_promotion_min_score_and_baseline():
+    from fi.opt.deployment import (
+        AgentDeploymentExport,
+        AgentPromotionCheck,
+        check_agent_deployment_rollback,
+    )
+
+    export = AgentDeploymentExport(
+        framework="generic",
+        candidate_id="cand-promo-nan",
+        final_score=0.90,
+        config={"prompt": "v1"},
+    )
+    promotion = AgentPromotionCheck(
+        promotable=True,
+        framework="generic",
+        candidate_id="cand-promo-nan",
+        staging_score=float("nan"),
+        optimized_score=0.90,
+        min_score=float("nan"),
+        max_score_drop=0.05,
+        deployment=export,
+    )
+    decision = check_agent_deployment_rollback(
+        promotion,
+        live_evaluations=[0.0, 0.0],
+        min_evaluations=2,
+        consecutive_failures=2,
+    )
+    assert decision.baseline_score == 0.90
+    assert decision.min_score == pytest.approx(0.85)
+    assert decision.rollback_required is True
+    assert decision.failure_count == 2
+
+
+def test_observation_failures_rejects_nonfinite_min_score():
+    from fi.opt.deployment import _observation_failures
+
+    for bad_min in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="min_score must be finite"):
+            _observation_failures(
+                evaluation_score=0.0,
+                min_score=bad_min,
+                metrics={},
+                required_metrics=None,
+            )
+    with pytest.raises(ValueError, match="threshold must be finite"):
+        _observation_failures(
+            evaluation_score=0.9,
+            min_score=0.5,
+            metrics={"accuracy": 0.9},
+            required_metrics={"accuracy": float("nan")},
+        )
