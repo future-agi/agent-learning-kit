@@ -82,6 +82,7 @@ from .certification import GenericHarnessArtifactStore
 from .chat_call_runner import (
     _tools,
     chat_door,
+    coerced_arguments,
     handler_child_at,
     service_actions,
     tool_world,
@@ -384,10 +385,13 @@ class _LaneCatalogue:
         speaks: bool,
     ) -> None:
         typed = {one["name"]: one for one in _tools(contract)}
+        coerced = coerced_arguments(contract)
         names = [name for name in typed if drivable.get(name, "") is None]
         entries = {name: contract.entry_for(name) for name in names}
         published = [
-            PublicTool(name, typed[name]["description"], typed[name]["parameters"])
+            PublicTool(
+                name, typed[name]["description"], typed[name]["parameters"], coerced=coerced.get(name, frozenset())
+            )
             for name in names
         ]
         # A route is often named otherwise than its tool (`<tool>` -> `<resource>.get`): the door names a call by it.

@@ -217,11 +217,16 @@ def test_a_refused_message_is_not_recorded_as_said() -> None:
 
 
 def test_the_observation_exposes_no_routes_or_effects() -> None:
-    """A published tool is a name, a description and an argument schema. Nothing operational."""
+    """A published tool is a name, a description and an argument schema. Nothing operational. `coerced` only tells the
+    door which arguments ALK itself widened to take a string; it is never sent to the trainer."""
+    from fi.alk.harness.ors_adapter import ors_tools_response
+
     fields = set(PublicTool.__dataclass_fields__)
-    assert fields == {"name", "description", "input_schema"}
+    assert fields == {"name", "description", "input_schema", "coerced"}
     observation = _episode().observe()
     assert {tool.name for tool in observation.tools} == {"look_up_order", "refund", "say"}
+    sent = ors_tools_response([PublicTool("refund", "Refund.", {"type": "object"}, coerced=frozenset({"amount"}))])
+    assert [set(tool) for tool in sent["tools"]] == [{"name", "description", "input_schema"}]
 
 
 def test_an_episode_with_no_published_tools_can_do_nothing() -> None:
@@ -270,17 +275,33 @@ def test_a_call_that_does_not_fit_the_published_schema_is_refused_with_its_reaso
 
 def _published(**spec) -> Episode:
     """An episode publishing one tool of an agent's contract, typed as the release publishes it."""
-    from fi.alk.harness.chat_call_runner import _tools
+    from fi.alk.harness.chat_call_runner import _tools, coerced_arguments
     from fi.alk.harness.contract import AgentContract
 
     contract = AgentContract.model_validate({"tools": [{"name": "tool", **spec}]})
     (typed,) = _tools(contract)
+    coerced = coerced_arguments(contract)["tool"]
     return Episode(
         episode_id="ep-1",
         prompt="Use the tool.",
         door=_Door(),
-        catalogue=_Catalogue([PublicTool(typed["name"], typed["description"], typed["parameters"])]),
+        catalogue=_Catalogue([PublicTool(typed["name"], typed["description"], typed["parameters"], coerced=coerced)]),
     )
+
+
+@pytest.mark.parametrize("types", [["integer", "string"], ["integer", "string", "null"], ["number", "string", "null"]])
+def test_an_imported_union_of_a_number_and_a_string_takes_any_string(types) -> None:
+    """A schema ALK did not type itself (an MCP `inputSchema`, an OpenAPI 3.1 parser, a benchmark item) means a real
+    union by `["integer", "string", "null"]`: an integer or any string. A correct agent's `"ORD-12"` is taken."""
+    schema = {"type": "object", "properties": {"ref": {"type": types}}, "required": []}
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Use the tool.",
+        door=_Door(),
+        catalogue=_Catalogue([PublicTool("tool", "", schema)]),
+    )
+    episode.step(action_id="a1", tool="tool", arguments={"ref": "ORD-12"})
+    assert len(episode.door.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -538,3 +559,22 @@ def test_step_limit_holds_after_a_raising_step() -> None:
         episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
     assert episode.observe().end_reason is EndReason.STEP_LIMIT
     assert len(door.calls) == 3
+
+
+def test_only_the_number_and_flag_arguments_alk_types_are_marked_coerced() -> None:
+    from fi.alk.harness.chat_call_runner import coerced_arguments
+    from fi.alk.harness.contract import AgentContract
+
+    contract = AgentContract.model_validate(
+        {
+            "tools": [
+                {
+                    "name": "refund",
+                    "args": ["order_id", "amount", "notify", "count", "items", "note"],
+                    "arg_types": {"order_id": "str", "amount": "float", "notify": "bool", "count": "int", "items": "list"},
+                }
+            ]
+        }
+    )
+
+    assert coerced_arguments(contract) == {"refund": frozenset({"amount", "notify", "count"})}

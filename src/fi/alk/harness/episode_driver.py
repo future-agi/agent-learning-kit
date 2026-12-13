@@ -114,6 +114,11 @@ class PublicTool:
     name: str
     description: str = ""
     input_schema: Mapping[str, Any] = field(default_factory=lambda: {"type": "object", "properties": {}})
+    # The arguments ALK itself typed as a number or flag that also takes the string a tool's schema coerces
+    # (`chat_call_runner.coerced_arguments`): only these are read for that string. An imported schema's
+    # `["integer", "string"]` is a real union ("an integer or any string") and keeps that meaning. Only the door reads
+    # it; `ors_adapter.ors_tools_response` sends the trainer name, description and schema alone.
+    coerced: frozenset[str] = frozenset()
 
     @property
     def arguments(self) -> tuple[str, ...]:
@@ -193,7 +198,11 @@ def argument_problem(tool: PublicTool, arguments: Mapping[str, Any]) -> str | No
             or (isinstance(value, bool) and wanted != "boolean")
         ):
             return f"{tool.name!r} argument {name} must be {'an' if wanted[0] in 'aeiou' else 'a'} {wanted}"
-        if isinstance(value, str) and (unread := _unread_as(value, (schema.get("properties") or {}).get(name))):
+        if (
+            isinstance(value, str)
+            and name in tool.coerced
+            and (unread := _unread_as(value, (schema.get("properties") or {}).get(name)))
+        ):
             return f"{tool.name!r} argument {name} must be {'an' if unread[0] in 'aeiou' else 'a'} {unread}"
     # Anything deeper the schema states (an object's own fields, an enum, a list's items).
     if problems := value_problems(dict(schema), cleaned):
