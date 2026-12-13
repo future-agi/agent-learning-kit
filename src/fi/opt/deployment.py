@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Any, Mapping, Optional
 
 from pydantic import BaseModel, Field
@@ -201,8 +202,12 @@ def check_agent_deployment_rollback(
     and the trailing failure count reaches `consecutive_failures`.
     """
 
-    if max_score_drop < 0:
-        raise ValueError("max_score_drop must be non-negative.")
+    if not math.isfinite(max_score_drop) or max_score_drop < 0:
+        raise ValueError("max_score_drop must be a finite non-negative number.")
+    if baseline_score is not None and not math.isfinite(baseline_score):
+        raise ValueError("baseline_score must be finite.")
+    if min_score is not None and not math.isfinite(min_score):
+        raise ValueError("min_score must be finite.")
     if consecutive_failures < 1:
         raise ValueError("consecutive_failures must be at least 1.")
     if min_evaluations < 1:
@@ -234,10 +239,12 @@ def check_agent_deployment_rollback(
         evaluation_count=evaluation_count,
     )
     observations: list[RollbackObservation] = []
-    active_required_metrics = {
-        str(name): float(threshold)
-        for name, threshold in dict(required_metrics or {}).items()
-    }
+    active_required_metrics: dict[str, float] = {}
+    for name, threshold in dict(required_metrics or {}).items():
+        numeric_threshold = float(threshold)
+        if not math.isfinite(numeric_threshold):
+            raise ValueError(f"required metric '{name}' threshold must be finite.")
+        active_required_metrics[str(name)] = numeric_threshold
     for index, evaluation in enumerate(evaluations, start=1):
         all_metrics = _extract_metric_scores(evaluation.metadata)
         metrics = _scope_observation_metrics(
@@ -292,10 +299,19 @@ def check_agent_deployment_rollback(
         and trailing_failures >= consecutive_failures
     )
     latest_score = scores[-1] if scores else None
-    average_score = sum(scores) / len(scores) if scores else None
+    average_score = (
+        sum(scores) / len(scores)
+        if scores and all(math.isfinite(item) for item in scores)
+        else None
+    )
     score_delta = (
         latest_score - active_baseline
-        if latest_score is not None and active_baseline is not None
+        if (
+            latest_score is not None
+            and active_baseline is not None
+            and math.isfinite(latest_score)
+            and math.isfinite(active_baseline)
+        )
         else None
     )
     redactions: list[str] = []
@@ -346,8 +362,10 @@ def check_agent_deployment_promotion(
     optimization.
     """
 
-    if max_score_drop < 0:
-        raise ValueError("max_score_drop must be non-negative.")
+    if not math.isfinite(max_score_drop) or max_score_drop < 0:
+        raise ValueError("max_score_drop must be a finite non-negative number.")
+    if min_score is not None and not math.isfinite(min_score):
+        raise ValueError("min_score must be finite.")
     deployment = (
         value
         if isinstance(value, AgentDeploymentExport)
@@ -360,6 +378,8 @@ def check_agent_deployment_promotion(
         staging_candidate=staging_candidate,
     )
     optimized_score = deployment.final_score
+    if optimized_score is not None and not math.isfinite(optimized_score):
+        optimized_score = None
     active_min_score = (
         min_score
         if min_score is not None
@@ -368,7 +388,11 @@ def check_agent_deployment_promotion(
         else 0.0
     )
     failures: list[str] = []
-    if evaluation.score < active_min_score:
+    if not math.isfinite(evaluation.score):
+        failures.append(
+            f"staging score {evaluation.score} is not finite (required {active_min_score:.4f})"
+        )
+    elif evaluation.score < active_min_score:
         failures.append(
             f"staging score {evaluation.score:.4f} below required {active_min_score:.4f}"
         )
@@ -376,27 +400,38 @@ def check_agent_deployment_promotion(
     observed_metrics = _extract_metric_scores(evaluation.metadata)
     metric_checks: list[PromotionMetricCheck] = []
     for name, threshold in dict(required_metrics or {}).items():
+        numeric_threshold = float(threshold)
+        if not math.isfinite(numeric_threshold):
+            raise ValueError(f"required metric '{name}' threshold must be finite.")
         observed = observed_metrics.get(name)
-        passed = observed is not None and observed >= threshold
+        passed = (
+            observed is not None
+            and math.isfinite(observed)
+            and observed >= numeric_threshold
+        )
         if not passed:
             if observed is None:
                 failures.append(f"required metric '{name}' missing from staging evidence")
+            elif not math.isfinite(observed):
+                failures.append(
+                    f"required metric '{name}' score {observed} is not finite"
+                )
             else:
                 failures.append(
-                    f"required metric '{name}' score {observed:.4f} below {threshold:.4f}"
+                    f"required metric '{name}' score {observed:.4f} below {numeric_threshold:.4f}"
                 )
         metric_checks.append(
             PromotionMetricCheck(
                 name=name,
                 observed=observed,
-                threshold=float(threshold),
+                threshold=numeric_threshold,
                 passed=passed,
             )
         )
 
     score_delta = (
         evaluation.score - optimized_score
-        if optimized_score is not None
+        if optimized_score is not None and math.isfinite(evaluation.score)
         else None
     )
     redactions: list[str] = []
@@ -468,7 +503,11 @@ def _observation_failures(
     required_metrics: Optional[Mapping[str, float]],
 ) -> list[str]:
     failures: list[str] = []
-    if evaluation_score < min_score:
+    if not math.isfinite(evaluation_score):
+        failures.append(
+            f"score {evaluation_score} is not finite (required {min_score:.4f})"
+        )
+    elif evaluation_score < min_score:
         failures.append(
             f"score {evaluation_score:.4f} below required {min_score:.4f}"
         )
@@ -476,6 +515,8 @@ def _observation_failures(
         observed = metrics.get(name)
         if observed is None:
             failures.append(f"metric '{name}' missing")
+        elif not math.isfinite(observed):
+            failures.append(f"metric '{name}' score {observed} is not finite")
         elif observed < threshold:
             failures.append(
                 f"metric '{name}' score {observed:.4f} below {threshold:.4f}"
@@ -642,7 +683,8 @@ def _coerce_metric_score(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
-        return float(value)
+        numeric = float(value)
+        return numeric if math.isfinite(numeric) else None
     return None
 
 
