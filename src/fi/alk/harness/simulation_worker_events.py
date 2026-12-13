@@ -15,6 +15,7 @@ import collections
 import functools
 import json
 import os
+import sys
 import threading
 import time
 
@@ -1116,20 +1117,34 @@ def _current_call_execution_id(trace_path=""):
     return None
 
 
+def _sign_hook_record(record: dict) -> dict:
+    hook = sys.modules.get("simulation_mark_bootstrap")
+    signer = getattr(hook, "sign_hook_record", None) if hook is not None else None
+    if signer is None:
+        return record
+    try:
+        normalized = json.loads(json.dumps(record, sort_keys=True, default=str))
+        return signer(normalized)
+    except Exception:
+        return record
+
+
 def _append(path, record) -> None:
     if not record.get("call_execution_id"):
         call_execution_id = _current_call_execution_id(path)
         if call_execution_id:
             record = {**record, "call_execution_id": call_execution_id}
-    line = json.dumps(record, sort_keys=True, default=str)
+    signed = _sign_hook_record(record)
+    line = json.dumps(signed, sort_keys=True, default=str)
     if len(line) > _TRACE_LINE_MAX:
-        record.update(
-            arguments="<truncated>",
-            output="<truncated>",
-            input_omitted=True,
-            output_omitted=True,
-        )
-        line = json.dumps(record, sort_keys=True, default=str)
+        record = {
+            **record,
+            "arguments": "<truncated>",
+            "output": "<truncated>",
+            "input_omitted": True,
+            "output_omitted": True,
+        }
+        line = json.dumps(_sign_hook_record(record), sort_keys=True, default=str)
     with open(path, "a", encoding="utf-8") as trace:
         trace.write(line + "\n")
 

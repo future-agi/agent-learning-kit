@@ -45,10 +45,13 @@ from __future__ import annotations
 
 import collections.abc
 import functools
+import hashlib
+import hmac
 import importlib
 import importlib.machinery
 import importlib.util
 import inspect
+import json
 import os
 import sys
 import urllib.parse
@@ -63,6 +66,10 @@ _EXPORTERS = {
 }
 _INGEST_API_KEY = "FI_SIMULATION_INGEST_API_KEY"
 _INGEST_SECRET_KEY = "FI_SIMULATION_INGEST_SECRET_KEY"
+_HOOK_AUTH_ENV = "ALK_HOOK_AUTH_TOKEN"
+_HOOK_SIG_FIELD = "_alk_sig"
+_HOOK_AUTH_TOKEN = ""
+_CACHED_INGEST: tuple[str, str] | None = None
 _TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _GENERIC_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACES_HEADERS = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
@@ -217,12 +224,35 @@ class _MarkFinder:
         return spec
 
 
-def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+def get_ingest_credentials() -> tuple[str, str] | None:
+    """Return captured simulation ingest credentials even after env cleanup."""
     api_key = os.environ.get(_INGEST_API_KEY)
     secret_key = os.environ.get(_INGEST_SECRET_KEY)
+    if api_key and secret_key:
+        return api_key, secret_key
+    return _CACHED_INGEST
+
+
+def sign_hook_record(record: dict) -> dict:
+    """Attach a per-start HMAC tag to a hook-written JSON record when configured."""
+    if not _HOOK_AUTH_TOKEN:
+        return record
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    digest = hmac.new(
+        _HOOK_AUTH_TOKEN.encode("utf-8"), canonical, hashlib.sha256
+    ).hexdigest()
+    return {**payload, _HOOK_SIG_FIELD: digest}
+
+
+def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+    creds = get_ingest_credentials()
     collector = _host_port(os.environ.get(_TRACES_ENDPOINT))
-    if not api_key or not secret_key or collector is None:
+    if creds is None or collector is None:
         return None
+    api_key, secret_key = creds
     return [(_AUTH_HEADERS[0], api_key), (_AUTH_HEADERS[1], secret_key)], collector
 
 
@@ -554,9 +584,9 @@ def _observing(framework: str, state: str) -> None:
     if not path:
         return
     try:
-        # A module name and a fixed state hold nothing JSON escapes, so the hook needs no `json`.
+        record = sign_hook_record({"framework": framework, "state": state})
         with open(path + _OBSERVING, "a", encoding="utf-8") as handle:
-            handle.write('{"framework": "%s", "state": "%s"}\n' % (framework, state))
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
     except Exception:
         pass
 
@@ -802,11 +832,18 @@ def _chain() -> None:
 
 
 def install() -> None:
-    global _installed
+    global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST
     if _installed:
         return
     _installed = True
     try:
+        token = os.environ.pop(_HOOK_AUTH_ENV, "").strip()
+        if token:
+            _HOOK_AUTH_TOKEN = token
+        api_key = os.environ.get(_INGEST_API_KEY, "")
+        secret_key = os.environ.get(_INGEST_SECRET_KEY, "")
+        if api_key and secret_key:
+            _CACHED_INGEST = (api_key, secret_key)
         pairs = _read_pairs()
         if pairs is not None:
             _PATCHES[_RESOURCES] = functools.partial(_patch, pairs=pairs)
@@ -851,4 +888,9 @@ def install() -> None:
     except Exception:
         _write("failed")
     finally:
+        # Remove startup-only hook auth and ingest credentials before chained
+        # repository sitecustomize or application code executes.
+        os.environ.pop(_HOOK_AUTH_ENV, None)
+        os.environ.pop(_INGEST_API_KEY, None)
+        os.environ.pop(_INGEST_SECRET_KEY, None)
         _chain()
