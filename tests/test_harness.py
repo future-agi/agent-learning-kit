@@ -5669,6 +5669,196 @@ def test_running_is_a_stage_of_the_conversation():
     assert chat._NEXT[chat.RUN] == chat.DONE
 
 
+@pytest.mark.parametrize(
+    ("verifier", "verdict"), [("both", "PENDING"), ("code", "PASS")]
+)
+def test_live_voice_verdict_after_a_successful_code_check(tmp_path, verifier, verdict):
+    import asyncio
+
+    from fi.alk.harness.catalogue import save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.run.live import grade
+    from fi.alk.harness.run.tools import (
+        as_record,
+        load_results,
+        report,
+        run_tools,
+        save_results,
+    )
+    from fi.alk.harness.world.snapshot import restore
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    goal = catalogue.named("right-item")
+    goal.verifier = verifier
+    if verifier == "both":
+        goal.judged = "Did the agent confirm the item to the caller?"
+    save_catalogue(catalogue, root)
+    scenario = Scenario.model_validate(_delta(sub_goals=[goal.name]))
+    write_folder(scenario, catalogue, root)
+    world = restore(root)
+    try:
+        world.call("add", {"item_id": "big_mac"})
+        run = grade(scenario, world, root)
+    finally:
+        world.close()
+
+    assert report(run).startswith(f"{verdict}  {scenario.name}  1/1")
+    save_results([as_record(run)], root)
+    (record,) = load_results(root)
+    assert record["judged"] == ([goal.name] if verifier == "both" else [])
+    assert record["passed"] is (verdict == "PASS")
+    assert record["verdict"] == verdict
+
+    tools = {one.name: one.handler for one in run_tools(root, root).tools}
+    results = asyncio.run(tools["read_results"]({}))["content"][0]["text"]
+    assert results.startswith(f"{verdict}  {scenario.name}  1/1")
+    if verifier == "both":
+        assert f"- {goal.name}: judgment pending" in results
+    else:
+        assert "judgment pending" not in results
+    listed = asyncio.run(tools["list_scenarios"]({}))["content"][0]["text"]
+    assert f"[last run: {verdict}]" in listed
+    assert f"judged: {goal.name if verifier == 'both' else 'none'}" in listed
+
+
+@pytest.mark.parametrize(
+    ("settled", "judged", "problems", "expected_verdict", "expected_passed"),
+    [
+        ([("a", True)], [], ["runner crashed"], "VOID", False),
+        ([("a", True)], ["b"], ["runner crashed"], "VOID", False),
+        ([("a", False)], ["b"], ["runner crashed"], "VOID", False),
+        ([("a", False)], ["a"], [], "FAIL", False),
+        ([("a", True), ("b", False)], ["c"], [], "FAIL", False),
+        ([], ["tone"], [], "PENDING", False),
+        ([], [], [], "FAIL", False),
+    ],
+)
+def test_live_voice_verdict_precedence_and_boundaries(
+    settled, judged, problems, expected_verdict, expected_passed
+):
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run.live import LiveRun
+    from fi.alk.harness.run.tools import as_record
+
+    run = LiveRun(
+        scenario="verdict-case",
+        settled=[
+            Outcome(name, held, "" if held else "missed") for name, held in settled
+        ],
+        judged=list(judged),
+        problems=list(problems),
+    )
+    assert run.verdict == expected_verdict
+    assert run.line().startswith(f"{expected_verdict}  verdict-case  ")
+    record = as_record(run)
+    assert record["verdict"] == expected_verdict
+    assert record["passed"] is expected_passed
+
+
+def test_live_voice_read_results_handles_void_and_legacy_records(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.catalogue import save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.run.live import LiveRun
+    from fi.alk.harness.run.tools import as_record, run_tools, save_results
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    save_catalogue(catalogue, root)
+    scenarios = [
+        Scenario.model_validate(_delta(name="void-case", sub_goals=["right-item"])),
+        Scenario.model_validate(_delta(name="legacy-pass", sub_goals=["right-item"])),
+        Scenario.model_validate(_delta(name="legacy-fail", sub_goals=["right-item"])),
+    ]
+    for scenario in scenarios:
+        write_folder(scenario, catalogue, root)
+
+    save_results(
+        [
+            as_record(
+                LiveRun(
+                    scenario="void-case",
+                    problems=["voice runner exited 1"],
+                )
+            ),
+            {"scenario": "legacy-pass", "passed": True, "met": 1, "of": 1},
+            {"scenario": "legacy-fail", "passed": False, "met": 0, "of": 1},
+        ],
+        root,
+    )
+
+    tools = {one.name: one.handler for one in run_tools(root, root).tools}
+    results = asyncio.run(tools["read_results"]({}))["content"][0]["text"]
+    assert "VOID  void-case  0/0\n  - voice runner exited 1" in results
+    assert "PASS  legacy-pass  1/1" in results
+    assert "FAIL  legacy-fail  0/1" in results
+    assert "1 of 3 passed" in results
+
+    listed = asyncio.run(tools["list_scenarios"]({}))["content"][0]["text"]
+    assert "void-case  [last run: VOID]" in listed
+    assert "legacy-pass  [last run: PASS]" in listed
+    assert "legacy-fail  [last run: FAIL]" in listed
+
+
+@pytest.mark.parametrize(
+    ("run_kwargs", "expected_verdict", "expected_code"),
+    [
+        ({"settled": [("a", True)], "judged": [], "problems": []}, "PASS", 0),
+        ({"settled": [("a", True)], "judged": ["a"], "problems": []}, "PENDING", 2),
+        ({"settled": [("a", False)], "judged": ["a"], "problems": []}, "FAIL", 2),
+        (
+            {"settled": [("a", True)], "judged": [], "problems": ["setup failed"]},
+            "VOID",
+            2,
+        ),
+    ],
+)
+def test_live_voice_call_cli_exit_code_matches_verdict(
+    tmp_path, monkeypatch, capsys, run_kwargs, expected_verdict, expected_code
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run import call as run_call
+    from fi.alk.harness.run.live import LiveRun
+
+    scenario = Scenario.model_validate(
+        _delta(name="cli-case", sub_goals=["right-item"])
+    )
+    run = LiveRun(
+        scenario=scenario.name,
+        settled=[
+            Outcome(name, held, "" if held else "wrong")
+            for name, held in run_kwargs["settled"]
+        ],
+        judged=list(run_kwargs["judged"]),
+        problems=list(run_kwargs["problems"]),
+    )
+    monkeypatch.setattr(run_call, "artifact_dir", lambda _name: tmp_path)
+    monkeypatch.setattr(run_call, "load_scenarios", lambda _root: [scenario])
+    monkeypatch.setattr(
+        run_call,
+        "wire",
+        lambda _scenario, _root: (
+            SimpleNamespace(close=lambda: None),
+            "order a big mac",
+            SimpleNamespace(stop=lambda: None),
+            None,
+            "http://127.0.0.1:9999",
+            [],
+        ),
+    )
+    monkeypatch.setattr(run_call, "place_the_call", lambda _case, dry_run=False: 0)
+    monkeypatch.setattr(run_call, "grade", lambda _scenario, _world, _root: run)
+
+    rc = run_call.main(["--name", "demo", "--scenario", scenario.name])
+    out = capsys.readouterr().out
+    assert rc == expected_code
+    assert f"{expected_verdict}  {scenario.name}  " in out
+    if expected_verdict == "PENDING":
+        assert "  [?] a — judgment pending" in out
+
+
 def test_a_run_result_survives_being_written_and_read(tmp_path):
     from fi.alk.harness.checks import Outcome
     from fi.alk.harness.run.live import LiveRun
