@@ -1108,7 +1108,42 @@ def scenario_edit_problems(scenario: Scenario) -> list[str]:
     return problems
 
 
-def _credentials_in_kept_fields(scenario: Scenario) -> list[str]:
+# Said with every refusal, so the writer knows what will be accepted.
+_WHAT_PASSES = (
+    ". What passes: $NAME, <...>, {{...}}, a FAKE-...-FOR-TESTING-ONLY value, or a made-up value "
+    "the scenario's `fixture` or solution also holds"
+)
+
+
+def _made_up_values(scenario: Scenario) -> frozenset[str]:
+    """The strings the scenario holds as data: its fixture, variables, the solution's arguments
+    and what the caller is scripted to say. A named value among them is part of the case."""
+    found: set[str] = set()
+
+    def walk(value: Any) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                walk(item)
+        elif isinstance(value, str) and len(value) >= 3:
+            found.add(value)
+
+    walk(scenario.fixture)
+    walk(scenario.variables)
+    for way in (scenario.solution, *scenario.alternatives):
+        for step in way:
+            walk(step.arguments)
+            walk(step.environment_arguments)
+    if scenario.persona:
+        walk(scenario.persona.scripted_caller)
+    return frozenset(found)
+
+
+def _credentials_in_kept_fields(
+    scenario: Scenario, made_up: frozenset[str] = frozenset()
+) -> list[str]:
     """The fields a scenario keeps exactly as written that hold a credential.
 
     They are never cleaned, since the world replays them and the caller reads them as facts, so a
@@ -1129,27 +1164,41 @@ def _credentials_in_kept_fields(scenario: Scenario) -> list[str]:
         # Matched against the world's records to decide whether the actor comes in.
         if actor.trigger is not None:
             kept[f"actors[{index}].trigger.where"] = actor.trigger.where
+            kept[f"actors[{index}].trigger.args_match"] = actor.trigger.args_match
         for step, action in enumerate(actor.actions):
             kept[f"actors[{index}].actions[{step}].arguments"] = action.arguments
             if action.trigger is not None:
                 kept[f"actors[{index}].actions[{step}].trigger.where"] = (
                     action.trigger.where
                 )
+                kept[f"actors[{index}].actions[{step}].trigger.args_match"] = (
+                    action.trigger.args_match
+                )
+    kept["surface_task"] = (
+        scenario.surface_task.model_dump() if scenario.surface_task else None
+    )
+    for index, control in enumerate(scenario.negative_controls):
+        kept[f"negative_controls[{index}].steps"] = [
+            one.model_dump() for one in control.steps
+        ]
     for index, session in enumerate(scenario.pre_run):
+        kept[f"pre_run[{index}].where"] = session.where
         for step, message in enumerate(session.thread):
             kept[f"pre_run[{index}].thread[{step}].arguments"] = message.arguments
     for index, fault in enumerate(scenario.faults):
         kept[f"faults[{index}].approved_when"] = fault.approved_when
     return [
         f"{field} holds a credential. A scenario's {field.split('.')[-1]} is kept as written, so "
-        "give the agent the secret through its settings and use a placeholder here"
+        "give the agent the secret through its settings and use a placeholder here" + _WHAT_PASSES
         for field, value in kept.items()
-        if _holds_a_credential(field, value)
+        if _holds_a_credential(field, value, made_up)
     ]
 
 
-def _holds_a_credential(field: str, value: Any) -> bool:
-    if credential_in(value):
+def _holds_a_credential(
+    field: str, value: Any, made_up: frozenset[str] = frozenset()
+) -> bool:
+    if credential_in(value, made_up=made_up):
         return True
     # A where's key names the record field it matches, so a shapeless value under a credential's
     # name (`password: hunter2`) is one too.
@@ -1163,7 +1212,12 @@ def _holds_a_credential(field: str, value: Any) -> bool:
     )
 
 
-def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> list[str]:
+def _credentials_in_copied_files(
+    scenario: Scenario,
+    catalogue: Catalogue,
+    made_up: frozenset[str] = frozenset(),
+    saved: Scenario | None = None,
+) -> list[str]:
     """The code files a scenario's folder is written with, each copied as written: setup.py,
     ready.py and the check of each sub-goal it names. Named by file, never echoed."""
     files = {"setup.py": scenario.setup_code, "ready.py": scenario.ready_code}
@@ -1171,21 +1225,22 @@ def _credentials_in_copied_files(scenario: Scenario, catalogue: Catalogue) -> li
         sub_goal = catalogue.named(name)
         if sub_goal is not None and sub_goal.deterministic():
             files[f"checks/{name}.py"] = sub_goal.check
+    # A setup or ready file unchanged since it was saved is not judged again for named values.
+    unchanged = (
+        {"setup.py": saved.setup_code, "ready.py": saved.ready_code} if saved else {}
+    )
     return [
         f"{file} holds a credential. It is copied into the scenario as written, so give the agent "
-        "the secret through its settings and use a placeholder here"
+        "the secret through its settings and use a placeholder here" + _WHAT_PASSES
         for file, code in files.items()
-        if code and credential_in_check_code(code)
+        if code
+        and credential_in_check_code(
+            code, made_up=made_up, named=unchanged.get(file) != code
+        )
     ]
 
 
-def _fields_the_cleaner_would_change(scenario: Scenario) -> list[str]:
-    """Fields the saved file would hold differently from the document submitted.
-
-    The run replays `instruction`, the persona's prose, `starts_with.text`, each fault's
-    `message` and each actor's instruction and knowledge from the saved copy, and names the folder and the checks from `name`, `scenario_key` and the sub-goal
-    ids, so each must come back from cleaning exactly as it went in. Refused instead of masked, so
-    the proof never changes after submission. The value is never echoed back."""
+def _replayed_text(scenario: Scenario) -> dict[str, Any]:
     persona = scenario.persona
     replayed: dict[str, Any] = {"instruction": scenario.instruction}
     if persona is not None:
@@ -1206,6 +1261,22 @@ def _fields_the_cleaner_would_change(scenario: Scenario) -> list[str]:
     for index, actor in enumerate(scenario.actors):
         replayed[f"actors[{index}].instruction"] = actor.instruction
         replayed[f"actors[{index}].knowledge"] = actor.knowledge
+    return replayed
+
+
+def _fields_the_cleaner_would_change(
+    scenario: Scenario,
+    made_up: frozenset[str] = frozenset(),
+    saved: Scenario | None = None,
+) -> list[str]:
+    """Fields the saved file would hold differently from the document submitted.
+
+    The run replays `instruction`, the persona's prose, `starts_with.text`, each fault's
+    `message` and each actor's instruction and knowledge from the saved copy, and names the folder and the checks from `name`, `scenario_key` and the sub-goal
+    ids, so each must come back from cleaning exactly as it went in. Refused instead of masked, so
+    the proof never changes after submission. The value is never echoed back."""
+    replayed = _replayed_text(scenario)
+    before = _replayed_text(saved) if saved else {}
     named = {
         "name": scenario.name,
         "scenario_key": scenario.scenario_key,
@@ -1214,11 +1285,21 @@ def _fields_the_cleaner_would_change(scenario: Scenario) -> list[str]:
     problems = [
         f"{field} is changed when the scenario is cleaned for saving, and the caller is given the "
         "saved copy, so a value it must say would arrive masked. Put a value the caller replays in "
-        "`fixture` (and in `persona.scripted_caller` if the caller must say it)"
+        "`fixture` (and in `persona.scripted_caller` if the caller must say it)" + _WHAT_PASSES
         for field, text in replayed.items()
-        # Only text the cleaner would change by removing a credential: an honest URL query is
-        # no loss to the caller, and refusing it would refuse ordinary instructions.
-        if text and redact_strings(text) != text and credential_in(text)
+        # A key or a credential URL is always refused, since a save refuses it too. A named
+        # value only where the cleaner would take it out, and not in text unchanged since it was
+        # saved. An honest URL query is neither.
+        if text
+        and (
+            credential_in(text, named=False)
+            or (
+                redact_strings(text) != text
+                and credential_in(
+                    text, made_up=made_up, named=before.get(field) != text
+                )
+            )
+        )
     ]
     problems.extend(
         f"{field} is changed when the scenario is cleaned for saving, so the saved file and its "
@@ -1271,15 +1352,19 @@ def validate_scenario(
     spoken: bool = True,
     require_task_sub_goal: bool = True,
     required_request_variables: dict[str, str] | None = None,
+    saved: Scenario | None = None,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
     Whether it can actually be passed is a different question, and no amount of reading settles
     it. That is what the gates are for.
     """
-    problems: list[str] = _credentials_in_kept_fields(scenario)
-    problems.extend(_credentials_in_copied_files(scenario, catalogue))
-    problems.extend(_fields_the_cleaner_would_change(scenario))
+    made_up = _made_up_values(scenario)
+    problems: list[str] = _credentials_in_kept_fields(scenario, made_up)
+    problems.extend(
+        _credentials_in_copied_files(scenario, catalogue, made_up, saved)
+    )
+    problems.extend(_fields_the_cleaner_would_change(scenario, made_up, saved))
     if not scenario.name.strip():
         problems.append("no name")
     if not scenario.instruction.strip():

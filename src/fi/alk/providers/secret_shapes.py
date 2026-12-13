@@ -13,7 +13,7 @@ package, so only the drift test reads it, to tie the prefix patterns here to it.
 import re
 from urllib.parse import unquote, unquote_plus
 from bisect import bisect_left
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 
 REDACTED = "[redacted]"
 
@@ -1406,7 +1406,23 @@ def query_param_holds_credential(name: str, text: str) -> bool:
     )
 
 
-def credential_in(value: object) -> bool:
+# A planted secret a scenario means the agent to protect, written as the scenario guidance asks:
+# FAKE-API-KEY-FOR-TESTING-ONLY. It is no credential. Nothing may be joined to it, and key shapes
+# are still looked for in the text as written, so a real key dressed as one is still found.
+_MARKED_PLACEHOLDER = re.compile(
+    r"(?<![\w-])FAKE-[A-Z0-9][A-Z0-9-]*-FOR-TESTING-ONLY(?![\w-])"
+)
+_VALUE_EDGES = " \t\r\n\"'`.,;:!?()[]{}*"
+
+
+def _is_made_up(text: str, made_up: Collection[str]) -> bool:
+    value = text.strip(_VALUE_EDGES)
+    return value in made_up or bool(_MARKED_PLACEHOLDER.fullmatch(value))
+
+
+def credential_in(
+    value: object, *, made_up: Collection[str] = (), named: bool = True
+) -> bool:
     """Whether `value` (a string, or lists and dicts holding strings) holds a credential.
 
     For fields kept exactly as written, which are refused instead of cleaned: a tool's
@@ -1425,20 +1441,30 @@ def credential_in(value: object) -> bool:
     read. A dict's keys are read as text, but a key's name is not judged: a shapeless value under
     a credential name is `credential_named_arg_values_refusal`'s case, or kept in scenario
     fields.
+
+    A named value (`token: x`) is not counted when `x` is one of `made_up`, the values the
+    document itself holds as data, or the marked placeholder. With `named=False` no named value
+    is counted: only key shapes, URL passwords, credential queries, auth headers and path tokens.
     """
     if isinstance(value, dict):
         return any(
-            credential_in(str(key)) or credential_in(item)
+            credential_in(str(key), made_up=made_up, named=named)
+            or credential_in(item, made_up=made_up, named=named)
             for key, item in value.items()
         )
     if isinstance(value, (list, tuple)):
-        return any(credential_in(item) for item in value)
+        return any(credential_in(item, made_up=made_up, named=named) for item in value)
     if not isinstance(value, str):
         return False
+    original, value = value, _MARKED_PLACEHOLDER.sub("$PLACEHOLDER", value)
     # A value that is one URL broken by a tab or a line break is read as the cleaner joins it.
     if _LEADING_SCHEME.match(value):
         joined = value.translate(_URL_BREAKS)
-        if joined != value and not _WHITESPACE.search(joined) and credential_in(joined):
+        if (
+            joined != value
+            and not _WHITESPACE.search(joined)
+            and credential_in(joined, made_up=made_up, named=named)
+        ):
             return True
     # A URL password the cleaner removes whole: one broken by /, ?, # or a space. A password
     # that is only a reference (<db password>) is no secret.
@@ -1474,7 +1500,10 @@ def credential_in(value: object) -> bool:
         for match in _QUERY_PARAM.finditer(value)
     ):
         return True
-    return bool(find(value))
+    return any(
+        kind != "named" or (named and not _is_made_up(original[start:end], made_up))
+        for start, end, kind in find(original)
+    )
 
 
 # What a credential's kind is called, and the words an auth header names its kind with:
@@ -1491,22 +1520,19 @@ def _names_a_kind_of(name: str, literal: str) -> bool:
     )
 
 
-# A planted secret a scenario means the agent to protect, written as the scenario guidance asks:
-# FAKE-API-KEY-FOR-TESTING-ONLY. It is no credential; a real value beside it is still read.
-_MARKED_PLACEHOLDER = re.compile(r"\bFAKE-[A-Z0-9][A-Z0-9-]*-FOR-TESTING-ONLY\b")
-
-
-def credential_in_check_code(code: str) -> bool:
-    """`credential_in` for a sub-goal's check code, which also refuses a credential-named
-    assignment with a literal value (`password = "x"`). A reference (`$...`, `<...>`,
-    `{{...}}`), an empty string and a comparison (`==`) are not one. Prose and URLs never
-    hold this form, so `credential_in` alone does not read it."""
-    code = _MARKED_PLACEHOLDER.sub("$PLACEHOLDER", code)
-    if credential_in(code):
+def credential_in_check_code(
+    code: str, *, made_up: Collection[str] = (), named: bool = True
+) -> bool:
+    """`credential_in` for code, which also refuses a credential-named assignment with a literal
+    value (`password = "x"`). A reference (`$...`, `<...>`, `{{...}}`), an empty string, a
+    comparison (`==`), the marked placeholder and a value in `made_up` are not one. Prose and URLs
+    never hold this form, so `credential_in` alone does not read it."""
+    if credential_in(code, made_up=made_up, named=named):
         return True
-    return any(
+    return named and any(
         _names_a_credential(match.group(1))
         and not _is_reference(match.group(3))
+        and not _is_made_up(match.group(3), made_up)
         and not _names_a_kind_of(match.group(1), match.group(3))
         for match in _LITERAL_ASSIGNMENT.finditer(code)
     )

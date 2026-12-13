@@ -95,12 +95,13 @@ from .folder import (
     INDEX,
     SCENARIOS,
     apply_setup,
+    check_problems,
     document_for,
     plain_name,
-    check_problems,
-    unasserted_behaviour,
     read_all,
     refresh_check,
+    refuse_rewriting_replayed_text,
+    unasserted_behaviour,
     unchecked_sub_goals,
     write_folder,
     write_index,
@@ -1033,6 +1034,9 @@ def write_scenarios(
             len(load_scenarios(destination)),
         )
         return Path(destination) / INDEX
+    # Checked for the whole suite first, so a refusal leaves no folder half written.
+    for one in scenarios:
+        refuse_rewriting_replayed_text(document_for(one), one.name)
     for one in scenarios:
         write_folder(one, catalogue, destination)
     _forget_dropped(scenarios, destination)
@@ -3954,6 +3958,11 @@ def accept_scenario(
     )
     proof = None
     if not renaming:
+        # The copy this one replaces: what has not changed since it was saved is not re-judged.
+        key = str(payload.get("scenario_key") or "").strip()
+        saved = next(
+            (one for one in kept if key and one.scenario_key == key), None
+        ) or next((one for one in kept if one.name == scenario.name), None)
         workspace = workspace_fixture(scenario, catalogue)
         native = native_runtime(world_root) or workspace
         if native:
@@ -3966,6 +3975,7 @@ def accept_scenario(
                 spoken=spoken,
                 require_task_sub_goal=not restoring_as_saved,
                 required_request_variables=required_request_vars,
+                saved=saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -4004,6 +4014,7 @@ def accept_scenario(
                     spoken=spoken,
                     require_task_sub_goal=not restoring_as_saved,
                     required_request_variables=required_request_vars,
+                    saved=saved,
                 )
                 problems.extend(
                     contract_sequence_problems(scenario, hard_constraints or [])
