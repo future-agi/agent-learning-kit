@@ -4,7 +4,10 @@ from fi.alk.harness.submit_secrets import describe, plan_secrets
 
 def test_fi_and_alk_names_never_planned(tmp_path):
     names = ['FI_API_KEY', 'ALK_X', 'AGENTCC_API_KEY', 'FUTURE_AGI_KEY',
-             'AGENT_LEARNING_KEY', 'HARNESS_PLATFORM_KEY', 'OPENAI_API_KEY', 'EMPTY']
+             'AGENT_LEARNING_KEY', 'HARNESS_PLATFORM_KEY', 'HARNESS_OBSERVABILITY',
+             'HARNESS_OBSERVABILITY_API_KEY', 'HARNESS_OBSERVABILITY_URL',
+             'HARNESS_PLATFORM_WORKSPACE_ID', 'SIMULATOR_TOKEN',
+             'OPENAI_API_KEY', 'EMPTY']
     (tmp_path / '.env').write_text('\n'.join(f'{name}=ignored' for name in names))
     values = {name: 'private-' + name for name in names}
     values['EMPTY'] = ''

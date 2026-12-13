@@ -46,6 +46,7 @@ from .agent_type_check import (
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
 from .backends.files import secret_text
+from .source_discovery import parse_schema_from_entries
 
 from .contract import (
     conversational_flag,
@@ -1340,6 +1341,8 @@ def _stop_message(destination: Path) -> str:
 
 # alk.yaml and the Compose files together; the largest real Compose file seen is 53 KB.
 _SAVE_YAML_BYTES = 128 * 1024
+# The save reads a Dockerfile only for its CMD; one larger than this is not read.
+_SAVE_DOCKERFILE_BYTES = 64 * 1024
 
 
 def _launch_command(
@@ -1347,10 +1350,16 @@ def _launch_command(
 ) -> list[str]:
     """The command the planner starts: ``runtime.command``, else, with no language either, the
     Dockerfile CMD it reads. That is the start folder's (the repository root, or the bound workdir
-    in a subfolder), then the one in ``runtime.workdir``."""
+    in a subfolder), then the one in ``runtime.workdir``. Each folder is in the tree, and its
+    Dockerfile is read only when it is a regular file, not a link, of at most
+    ``_SAVE_DOCKERFILE_BYTES``. A folder with no Dockerfile, or one with no CMD, passes to the
+    next; so does one whose Dockerfile is a folder or a link that leads to no regular file, since
+    bundling reads neither. A Dockerfile left unread (a link to a file, or one past the budget or
+    unreadable) ends the walk with no command: bundling may read it and start its CMD, so the
+    planner's manifests decide, not the next folder's CMD."""
     if runtime.command or runtime.language.strip():
         return list(runtime.command)
-    from .bundle_author_v2 import BundleAuthorError, _dockerfile_run
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
 
     root = source_root.resolve()
     workdir = (
@@ -1360,7 +1369,9 @@ def _launch_command(
         if not folder.is_relative_to(root) or not folder.is_dir():
             continue
         try:
-            command = _dockerfile_run(folder)
+            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+        except DockerfileUnread:
+            return []
         except BundleAuthorError:
             # A CMD the planner refuses (shell form, not JSON) names no runtime to read by;
             # the save's evidence falls back to the folder's own files.
@@ -2113,9 +2124,13 @@ def contract_tools(
                             "the agent, so say if it is hardcoded.",
                         },
                         "schema_from": {
-                            "type": "string",
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
                             "description": "Where the schema comes from: its migrations, a DDL "
-                            "file, its ORM models.",
+                            "file, or its ORM models. Give a single path/directory string or a "
+                            "list of paths in apply order (one path per entry).",
                         },
                         "loaded_by": {
                             "type": "string",
@@ -2713,6 +2728,10 @@ def contract_tools(
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
+        try:
+            parse_schema_from_entries(data_store.get("schema_from"))
+        except ValueError as exc:
+            return _problems([str(exc)])
         source_has_seed_loader = bool(
             str(data_store.get("loaded_by") or "").strip()
             or str(data_store.get("loader_module") or "").strip()

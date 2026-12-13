@@ -52,6 +52,9 @@ class BuilderClient:
         self.queries: list[dict] = []
         self.applied = applied
 
+    async def commands(self):
+        return []
+
     async def emit(self, kind, **kwargs):
         self.events.append({"kind": kind, **kwargs})
         acknowledged = kwargs.get("acknowledge_through")
@@ -528,6 +531,42 @@ def test_write_variations_skill_is_indexed_and_loads_without_write_scenarios(tmp
     assert "reuse" in text.lower()
     assert "## Before you submit" not in text
     assert "What a scenario is" not in text
+
+
+def test_the_brief_gives_each_recent_run_its_reason_code_from_failure_else_public_failure(tmp_path):
+    from fi.alk.harness.contract import AgentContract
+
+    def recent_runs_line(*runs: dict) -> str:
+        overview = {"scenario_count": 1, "recent_runs": list(runs)}
+        brief = builder.environment_brief(AgentContract(agent="demo", modality="chat"), tmp_path, overview)
+        return next(line for line in brief.splitlines() if line.startswith("- Recent runs: "))
+
+    def run(run_id: str, **reasons) -> dict:
+        return {"run_id": run_id, "state": "failed", "completed": 1, "failed": 2, "calls": 3, **reasons}
+
+    counts = "failed (1 done, 2 failed of 3 calls)"
+
+    # The run's own failure names the code, ahead of the one the audience is shown.
+    assert recent_runs_line(
+        run("run00001", failure={"code": "agent_unreachable"}, public_failure={"code": "setup_failed"})
+    ) == f"- Recent runs: run00001 {counts}, agent_unreachable"
+    # A run served to a customer audience has no failure; its public failure names the code.
+    assert recent_runs_line(
+        run("run00002", failure=None, public_failure={"code": "setup_failed", "message": "The run could not start."})
+    ) == f"- Recent runs: run00002 {counts}, setup_failed"
+    # No reason, or one that is not an object or has no code, adds nothing to the run.
+    bare = [
+        run("run00003"),
+        run("run00004", failure=None, public_failure=None),
+        run("run00005", public_failure="setup_failed"),
+        run("run00006", public_failure=["setup_failed"]),
+        run("run00007", public_failure={}),
+        run("run00008", public_failure={"code": None}),
+        run("run00009", failure="the agent could not be reached"),
+        run("run00010", failure={"detail": "the agent could not be reached"}),
+        run("run00011", failure={"code": ""}, public_failure={"code": ""}),
+    ]
+    assert recent_runs_line(*bare) == "- Recent runs: " + "; ".join(f"{one['run_id']} {counts}" for one in bare)
 
 
 def test_the_secret_guard_refuses_env_reads_and_scrubs_the_shell():
@@ -2657,8 +2696,11 @@ def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
         assert runtime._failed_turns == 1
 
 
-def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turn_delay", [0, 0.6])
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch, turn_delay):
     async def act(stage):
+        # Slow turns also poll the client's command queue before completing.
+        await asyncio.sleep(turn_delay)
         await _tool(stage, "nudge", "report_update").handler(
             {"changed": False, "notes": "ok"}
         )
@@ -5542,6 +5584,57 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
 
 
+@pytest.mark.parametrize("model_answers", [False, True], ids=["model_fails", "model_answers"])
+def test_save_does_not_seal_failed_pre_run_history(tmp_path, monkeypatch, model_answers):
+    """A pre-run session its actors' model could not write keeps its last thread: the save is refused, never sealed."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, PreRunSession, save_actors
+    from fi.alk.harness.job import ACTORS_SWITCH_ENV, ActorsSwitch
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+    # This environment's job has actors on, so its cast and their pre-run conversations are saved.
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, ActorsSwitch(enabled=True, share=[0.0, 1.0]).model_dump_json())
+    save_actors(
+        runtime.workspace,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["slack.post"])]),
+    )
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    folder = runtime.workspace / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    stored = json.dumps({"name": "acme", "pre_run": [session.model_dump(mode="json")]})
+    (folder / "scenario.json").write_text(stored)
+    lines = []
+
+    async def write(brief, actor):
+        lines.append(actor.id)
+        if not model_answers:
+            raise ActorModelFailed("model route answered 429")
+        return '{"text": "20% for Acme?"}' if len(lines) == 1 else '{"text": null}'
+
+    monkeypatch.setattr("fi.alk.harness.pre_run._model_writer", lambda model: write)
+    sealed = []
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: sealed.append(root))
+
+    result = asyncio.run(runtime._save_changes())
+
+    if model_answers:
+        assert result["applied"] is True
+        assert sealed == [runtime.workspace]
+        thread = json.loads((folder / "scenario.json").read_text())["pre_run"][0]["thread"]
+        assert [one["arguments"]["text"] for one in thread] == ["20% for Acme?"]
+    else:
+        assert result["applied"] is False and result["code"] == "reseal_failed"
+        assert sealed == []
+        assert client.published == []
+        assert (folder / "scenario.json").read_text() == stored
+
+
 def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):
     from fi.alk.harness.hosted_chat_entrypoint import _CONFIRM
 
@@ -7149,6 +7242,9 @@ def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_ali
     accept_calls: list[str] = []
 
     def slow_accept(*args, **kwargs):
+        if kwargs.get("prove_only"):
+            # A proof made ahead keeps nothing; the keep below is the step a stuck thread must hold.
+            return {}
         accept_calls.append(args[0]["name"])
         if len(accept_calls) == 1:
             entered.set()
@@ -7978,3 +8074,80 @@ def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
     assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
     assert completed[0]["payload"]["outcome"] == "failed"
 
+
+
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+def test_failed_turn_replays_the_actual_error_detail(tmp_path, monkeypatch, ending):
+    async def act(stage):
+        if ending == "raised":
+            raise RuntimeError("Provider quota exceeded")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "Provider quota exceeded"})
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act, redeliver=True
+    )
+    endings = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(endings) == 2 and endings[0] == endings[1]
+    assert "quota exceeded" in endings[0]["message"]
+    assert endings[0]["error"]
+
+
+def test_failed_adaptation_ends_before_automatic_continuation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.alk.harness.adaptation.workbench import RESULT, Workbench
+
+    async def act(stage):
+        return None
+
+    runtime, _client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+    bench = Workbench.__new__(Workbench)
+    bench.output = runtime.workspace
+    bench.done = False
+    bench.releases = []
+    bench.finished_marker = None
+    bench.proof = None
+    bench.conflicts = []
+    runtime.workbench = bench
+    monkeypatch.setattr(runtime, "_adapting", lambda: True)
+    runtime._turn_acknowledged_through = 4
+    asyncio.run(runtime._fail_turn({}, "m-failed", "a-failed", "inv-failed",
+                                   "Provider quota exceeded", "stage_failed"))
+    assert bench.done
+    result = json.loads((runtime.workspace / RESULT).read_text())
+    assert result["failure"]["code"] == "model_call_failed"
+    assert "quota exceeded" in result["failure"]["message"]
+    runtime._retry_at = 0
+    runtime._what_exists = Mock(side_effect=AssertionError("must not re-check after failure"))
+    assert asyncio.run(runtime._carry_on()) is False
+    # Reopening the failed workbench restores its terminal state.
+    bench.done = False
+    bench._restore()
+    assert bench.done
+
+
+def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, capsys):
+    """TH-14896: the SDK's CLIJSONDecodeError reaches the person as a reason, not a class name or
+    the CLI's raw line; the detail stays in the sandbox log."""
+    from claude_agent_sdk import CLIJSONDecodeError
+
+    async def act(stage):
+        raise CLIJSONDecodeError(
+            '{"type":"user","message":{"content":"' + "x" * 200,
+            ValueError("Buffer size 1048577 exceeds limit 1048576"),
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+
+    reply = next(
+        e for e in client.events if e["kind"] == "assistant_message" and e["payload"].get("error")
+    )
+    assert reply["payload"]["text"] == (
+        "I couldn't complete that turn: the builder's reply couldn't be read."
+    )
+    assert reply["payload"]["error"] == "CLIJSONDecodeError"
+    ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
+    assert "Failed to decode JSON" not in ending["message"]
+    assert "Failed to decode JSON" in capsys.readouterr().err

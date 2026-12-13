@@ -191,6 +191,24 @@ def _args_match(arguments: Any, expected: Mapping[str, str] | None) -> bool:
     return True
 
 
+# A history write the world kept: a duplicate is the same write already committed under its key.
+_HISTORY_KEPT = frozenset({"committed", "duplicate"})
+
+
+class PreRunWriteFailed(RuntimeError):
+    """A pre-run history message the world did not keep (refused, faulted, or not sent at all). The trial cannot test
+    the scenario as written, so it stops before the agent starts. Names the message, never what it said."""
+
+    def __init__(self, message: int, actor: str, action: str, outcome: str) -> None:
+        super().__init__(
+            f"pre_run_write_failed: history message {message} by {actor} ({action}) was {outcome or 'not answered'}"
+        )
+        self.message = message
+        self.actor = actor
+        self.action = action
+        self.outcome = outcome
+
+
 class ActorDispatcher:
     def __init__(
         self,
@@ -807,7 +825,9 @@ class ActorDispatcher:
     async def replay(self) -> None:
         """Writes every pre-run session's thread through the world's door, in order, before the run starts. Each
         message has its own key (`h<n>`), and an argument that refers to an earlier message of its session is filled
-        from what the world answered for it (the id a reply needs only exists once that message is in)."""
+        from what the world answered for it (the id a reply needs only exists once that message is in). A message the
+        world does not keep (refused, faulted, or not sent) raises `PreRunWriteFailed` there: no later message is
+        sent, and the trial does not start on a world missing its history."""
         from .pre_run import generate
 
         number = 0
@@ -860,6 +880,10 @@ class ActorDispatcher:
                         **({"unresolved_refers": missing} if missing else {}),
                     }
                 )
+                if sent.get("outcome") not in _HISTORY_KEPT:
+                    raise PreRunWriteFailed(
+                        number, actor.id, message.action, str(sent.get("outcome") or "")
+                    )
 
     # -- the loop ------------------------------------------------------------------------------------------------
 

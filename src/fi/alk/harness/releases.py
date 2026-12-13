@@ -62,12 +62,12 @@ from .bundle_v2 import (
     _canonical_json,
 )
 from .mcp_stdio_plan import (
-    MCP_CONFIG_FILE,
     STDIO_PLAN_ENV,
     WORLD_MCP_URL_ENV,
     StdioPlan,
     config_folders,
-    plan_stdio_servers,
+    is_python_language,
+    plan_process_stdio_servers,
     server_only_environment,
 )
 from .provider_import import ProfileCleaningRule
@@ -3078,20 +3078,14 @@ def _code_agent_stdio_plan(
 ) -> StdioPlan | None:
     """The stdio tool servers of a Python code agent's `.mcp.json`, in the folder its start runs in, and which of
     its tools each serves; None when it has none."""
-    if not _is_python(language):
-        return None
-    root = (source / control.working_directory).resolve()
-    start = _code_agent_start(source, control)
-    if start is None:
-        return None
-    relative = start.relative_to(root) / MCP_CONFIG_FILE
-    return plan_stdio_servers(
-        start, agent_tools, bound, config_path=relative.as_posix()
-    )
-
-
-def _is_python(language: str) -> bool:
-    return str(language or "python").strip().lower() in {"", "python", "py"}
+    return plan_process_stdio_servers(
+        source,
+        control.run_command,
+        working_directory=control.working_directory,
+        agent_tools=agent_tools,
+        in_process=bound,
+        language=language,
+    ).plan
 
 
 def _code_agent_start(source: Path, control: Any) -> Path | None:
@@ -3110,7 +3104,7 @@ def _stdio_server_settings(
     """The required settings that only some stdio server in the source reads (`server_only_environment`). The
     plan is made without them; once the agent's start is known, `_code_agent_process` checks that the server
     reading each one is in the `.mcp.json` the world swaps."""
-    if not _is_python(language):
+    if not is_python_language(language):
         return set()
     required = runtime.get("required_environment") or {}
     names = {
@@ -3148,10 +3142,12 @@ def _code_agent_process(
     from .bundle_author_v2 import (
         ROUTE_START_FORMS,
         BundleAuthorError,
+        in_process_callables,
         in_process_door_bindings,
         resolve_environment_plan,
         route_start_refusal,
         run_bound_script_as_module,
+        tools_sharing_a_callable,
     )
 
     runtime = code_agent.get("runtime")
@@ -3234,9 +3230,13 @@ def _code_agent_process(
         )
     else:
         bound = in_process_door_bindings(entrypoints, language)
+        own = in_process_callables(entrypoints, language)
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
-        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+        # The planner is told every tool the agent runs itself, a door-unbound one included.
+        stdio = _code_agent_stdio_plan(
+            source, control, agent_tools, own, language
+        )
         if stdio is not None and stdio.unreadable:
             # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
             # would start them for real.
@@ -3248,6 +3248,16 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
+        # Only the tools this binding gives the agent: a shared function it is not given does not block it.
+        shared = (tools_sharing_a_callable(own) & set(agent_tools)) - stdio_tools
+        if shared:
+            # The door can't tell their calls apart, so it binds none of them: say why, not "not in its process".
+            functions = sorted({f"{item['module']}.{item['callable']}" for item in own if item["name"] in shared})
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                f"{', '.join(sorted(shared))} share one function ({', '.join(functions)}), so the world can't "
+                "tell their calls apart; give each tool its own function",
+            )
         if (
             not bound
             and not stdio_tools

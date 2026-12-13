@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import importlib
+import inspect
 import json
+import sys
 from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -53,6 +56,8 @@ from .world_mcp import MCP_PATH
 # Gateway names: the `vertex_ai/` prefix routes to Vertex; a bare name would go to the Gemini API.
 Model = Literal["vertex_ai/gemini-3.7-flash", "vertex_ai/gemini-3.8-flash"]
 MAX_TOOL_ROUNDS = 12
+# Matches mcp's default 300s SSE stream read timeout so short tool timeouts do not drop idle streams.
+_MCP_MIN_SSE_READ_TIMEOUT_SECONDS = 300.0
 
 
 class AgentSpec(BaseModel):
@@ -97,6 +102,125 @@ def _text(result: Any) -> str:
     )
 
 
+def _streamable_http_client() -> Any:
+    """Resolve the Streamable HTTP client across mcp 1.x and 2.x."""
+    from mcp.client import streamable_http
+
+    for name in ("streamable_http_client", "streamablehttp_client"):
+        client = getattr(streamable_http, name, None)
+        if client is not None:
+            return client
+    raise ImportError(
+        "mcp.client.streamable_http exposes neither streamable_http_client nor streamablehttp_client"
+    )
+
+
+def _tool_schema(tool: Any) -> Any:
+    schema = getattr(tool, "input_schema", None)
+    if schema is not None:
+        return schema
+    return tool.inputSchema
+
+
+def _result_is_error(result: Any) -> bool:
+    is_error = getattr(result, "is_error", None)
+    if is_error is not None:
+        return bool(is_error)
+    return bool(getattr(result, "isError", False))
+
+
+def _mcp_http_client(streamable_client: Any, timeout: float | None = None, headers: dict[str, str] | None = None) -> Any:
+    """Build an async HTTP client matching the installed mcp transport's HTTP library."""
+    streamable_mods = [
+        mod
+        for mod in (
+            sys.modules.get("mcp.client.streamable_http"),
+            inspect.getmodule(streamable_client),
+        )
+        if mod is not None
+    ]
+    factory = next(
+        (
+            candidate
+            for mod in streamable_mods
+            if callable(candidate := getattr(mod, "create_mcp_http_client", None))
+        ),
+        None,
+    )
+    if factory is None:
+        try:
+            from mcp.shared._httpx_utils import create_mcp_http_client as factory
+        except ImportError:
+            factory = None
+
+    search_mods = [
+        mod
+        for mod in (
+            *streamable_mods,
+            sys.modules.get("mcp.shared._httpx_utils"),
+            inspect.getmodule(factory) if callable(factory) else None,
+        )
+        if mod is not None
+    ]
+    http_mod = next(
+        (
+            candidate
+            for mod in search_mods
+            for attr in ("httpx2", "httpx")
+            if (candidate := getattr(mod, attr, None)) is not None
+        ),
+        None,
+    )
+    timeout_cls = next(
+        (
+            candidate
+            for mod in (http_mod, *search_mods)
+            if mod is not None and callable(candidate := getattr(mod, "Timeout", None))
+        ),
+        None,
+    )
+    client_opts: dict[str, Any] = {}
+    if timeout is not None:
+        read_timeout = max(timeout, _MCP_MIN_SSE_READ_TIMEOUT_SECONDS)
+        client_opts["timeout"] = (
+            timeout_cls(timeout, read=read_timeout)
+            if timeout_cls is not None
+            else timeout
+        )
+    if headers:
+        client_opts["headers"] = headers
+    if callable(factory):
+        return factory(**client_opts)
+
+    client_cls = next(
+        (
+            candidate
+            for mod in (http_mod, *search_mods)
+            if mod is not None
+            and callable(candidate := getattr(mod, "AsyncClient", None))
+        ),
+        None,
+    )
+    if client_cls is not None:
+        return client_cls(follow_redirects=True, **client_opts)
+
+    for pkg in ("httpx", "httpx2"):
+        try:
+            mod = importlib.import_module(pkg)
+        except ImportError:
+            continue
+        fallback_opts: dict[str, Any] = {"follow_redirects": True}
+        if timeout is not None:
+            fallback_opts["timeout"] = mod.Timeout(timeout, read=max(timeout, _MCP_MIN_SSE_READ_TIMEOUT_SECONDS))
+        if headers:
+            fallback_opts["headers"] = headers
+        return mod.AsyncClient(**fallback_opts)
+
+    raise ImportError(
+        "could not construct an async HTTP client for MCP streamable HTTP tool_timeout"
+    )
+
+
 class McpAgent:
     """The conversation target `converse` drives: one agent, one world, one conversation."""
 
@@ -127,39 +251,79 @@ class McpAgent:
 
     async def open(self) -> None:
         from mcp import ClientSession
-        from mcp.client.streamable_http import streamablehttp_client
 
+        streamable_client = _streamable_http_client()
         try:
             client_kwargs: dict[str, Any] = {}
-            if self._tool_timeout is not None:
-                client_kwargs["timeout"] = self._tool_timeout
-            if self._call_execution_id:
-                client_kwargs["headers"] = {
-                    CALL_EXECUTION_ID_HEADER: self._call_execution_id
-                }
-            read, write, _ = await self._stack.enter_async_context(
-                streamablehttp_client(self._url, **client_kwargs)
+            params = inspect.signature(streamable_client).parameters
+            has_var_kw = any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
             )
+            extra_headers = (
+                {CALL_EXECUTION_ID_HEADER: self._call_execution_id}
+                if self._call_execution_id
+                else None
+            )
+            need_http_client = False
+            if self._tool_timeout is not None:
+                if "timeout" in params or has_var_kw:
+                    client_kwargs["timeout"] = self._tool_timeout
+                elif "http_client" in params:
+                    need_http_client = True
+                else:
+                    raise TypeError(
+                        "streamable HTTP client accepts neither timeout nor http_client"
+                    )
+            if extra_headers:
+                if ("headers" in params or has_var_kw) and not need_http_client:
+                    client_kwargs["headers"] = extra_headers
+                elif "http_client" in params:
+                    need_http_client = True
+            if need_http_client:
+                http_client = await self._stack.enter_async_context(
+                    _mcp_http_client(
+                        streamable_client,
+                        self._tool_timeout,
+                        headers=extra_headers,
+                    )
+                )
+                client_kwargs["http_client"] = http_client
+            streams = await self._stack.enter_async_context(
+                streamable_client(self._url, **client_kwargs)
+            )
+            if not isinstance(streams, tuple) or len(streams) not in (2, 3):
+                raise TypeError(
+                    f"expected 2- or 3-tuple from streamable HTTP client, got {type(streams).__name__}"
+                )
+            read, write = streams[0], streams[1]
             self._session = await self._stack.enter_async_context(
                 ClientSession(read, write)
             )
             await self._session.initialize()
             listed = (await self._session.list_tools()).tools
         except Exception as exc:
+            await self._stack.aclose()
             raise CallAborted(
                 f"world_mcp_unavailable: {type(exc).__name__}", code="world_unavailable"
             ) from exc
-        self._tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": tool.name,
-                    "description": tool.description or tool.name,
-                    "parameters": tool.inputSchema,
-                },
-            }
-            for tool in listed
-        ]
+        except BaseException:
+            await self._stack.aclose()
+            raise
+        try:
+            self._tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": tool.name,
+                        "description": tool.description or tool.name,
+                        "parameters": _tool_schema(tool),
+                    },
+                }
+                for tool in listed
+            ]
+        except BaseException:
+            await self._stack.aclose()
+            raise
 
     async def say(self, utterance: str) -> str:
         self._messages.append({"role": "user", "content": utterance})
@@ -199,7 +363,7 @@ class McpAgent:
         except ValueError:
             return "error: the arguments are not valid JSON"
         result = await self._session.call_tool(name, arguments)
-        return ("error: " if result.isError else "") + _text(result)
+        return ("error: " if _result_is_error(result) else "") + _text(result)
 
     async def close(self) -> None:
         await self._stack.aclose()

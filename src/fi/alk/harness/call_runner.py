@@ -83,7 +83,7 @@ from fi.simulate.simulation.call_actors import (
     with_others,
 )
 
-from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
+from .actor_dispatch import ActorDispatcher, DoorActs, PreRunWriteFailed, build_dispatcher, with_acts, world_summary
 from .actor_meter import ActorMeter
 from .egress_failure import (
     analyze_blocked_egress,
@@ -95,6 +95,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
+from .failure_reasons import NO_ERROR_GIVEN
 from .world_door import (
     logged_ok,
     logged_outcome,
@@ -3719,6 +3720,49 @@ def channel_bypasses(calls: Sequence[Call], contract_workers: Sequence[Any]) -> 
                 worker = call_worker(record, contract_workers)
         if worker:
             found.append({"worker": worker, "tool": call.name, "at": call.at})
+    found += _cross_channel_calls(calls, contract_workers, separate, traced, used)
+    return found
+
+
+def _row_beside(record: Call, call: Call) -> bool:
+    """Whether the app's record of a call and the door's row can be one call: the same tool and arguments, both
+    timed and close together."""
+    return (
+        _tool_key(record.name) == _tool_key(call.name)
+        and same_json(record.arguments, call.arguments)
+        # A row or record with no time cannot be placed beside the other, so it is never paired.
+        and bool(record.at and call.at)
+        and abs(record.at - call.at) <= _BYPASS_PAIR_SECONDS
+    )
+
+
+def _cross_channel_calls(
+    calls: Sequence[Call],
+    contract_workers: Sequence[Any],
+    separate: set[str],
+    traced: list[Call],
+    used: set[int],
+) -> list[dict[str, Any]]:
+    """The calls a separate worker made on another separate worker's channel: the door held the call to the channel
+    owner's limits and logged it as the owner's, and the app's own record names the other worker. Both are reported:
+    the caller's limits were never applied, and the owner's lane holds a call it did not make. Only an unambiguous
+    pairing counts: one record of another worker beside the row, none of the owner, and no row of the caller's own."""
+    found: list[dict[str, Any]] = []
+    for call in calls:
+        owner = call.channel or ""
+        if owner not in separate:
+            continue
+        near = [index for index, one in enumerate(traced) if index not in used and _row_beside(one, call)]
+        callers = {call_worker(traced[index], contract_workers) for index in near}
+        others = [index for index in near if call_worker(traced[index], contract_workers) not in ("", owner)]
+        if len(others) != 1 or owner in callers:
+            continue
+        caller = call_worker(traced[others[0]], contract_workers)
+        if caller not in separate or any(one.channel == caller and _row_beside(traced[others[0]], one) for one in calls):
+            continue
+        used.add(others[0])
+        found.append({"worker": caller, "tool": call.name, "at": call.at, "channel": owner})
+        found.append({"worker": owner, "tool": call.name, "at": call.at, "channel": owner})
     return found
 
 
@@ -3751,13 +3795,27 @@ def channel_bypass_notices(calls: Sequence[Call], bundle_dir: Any) -> list[dict[
         return []
     ids = list(dict.fromkeys(one["worker"] for one in found))
     names = {str(one.get("id")): str(one.get("name") or one.get("id")) for one in workers}
+    shared = list(dict.fromkeys(one["worker"] for one in found if not one.get("channel")))
+    crossed = list(
+        dict.fromkeys(
+            (one["worker"], one["channel"]) for one in found if one.get("channel") and one["worker"] != one["channel"]
+        )
+    )
+    said = []
+    if shared:
+        said.append(
+            f"{', '.join(names.get(one, one) for one in shared)} used the app's connection instead of their own, so "
+            "their limits weren't enforced for those calls"
+        )
+    said += [
+        f"{names.get(caller, caller)} called through {names.get(owner, owner)}'s connection, so those calls were held "
+        f"to {names.get(owner, owner)}'s limits and logged as its own"
+        for caller, owner in crossed
+    ]
     return [
         {
             "code": WORKER_CHANNEL_BYPASSED,
-            "message": (
-                f"{', '.join(names.get(one, one) for one in ids)} used the app's connection instead of their own, so "
-                "their limits weren't enforced for those calls; their own checks were not graded."
-            ),
+            "message": f"{'; '.join(said)}; their own checks were not graded.",
             "workers": ids,
         }
     ]
@@ -4289,6 +4347,10 @@ def _contradict(part: dict[str, Any], arguments: dict[str, Any]) -> bool:
     return any(_unlike(_loose(part[key]), _loose(arguments[key])) for key in part.keys() & arguments.keys())
 
 
+def _has_real_error(call: Call) -> bool:
+    return bool(call.error and call.error != NO_ERROR_GIVEN)
+
+
 def _stays_on(
     kept: Call,
     told: dict[str, Any] | None,
@@ -4314,11 +4376,11 @@ def _stays_on(
         )
     )
     answer = (
-        not (other.result not in (None, "") if other.ok else other.error)
+        not (other.result not in (None, "") if other.ok else _has_real_error(other))
         or (_kept_result(kept) and (no_more or not other.output_omitted))
         or (other.ok and other.output_omitted and _begins_with(kept.result, other.result))
         or _is_its_text(kept, other)
-        or (not kept.ok and (kept.error or other.ok) and no_more)
+        or (not kept.ok and (_has_real_error(kept) or other.ok) and no_more)
     )
     outcome = kept.ok == other.ok or (not kept.ok and kept.trace_mark.startswith(_OWN_TRACERS))
     return bool(arguments and answer and outcome)
@@ -4639,12 +4701,17 @@ def _read_file_tool_calls(
             arguments = _unwrapped_arguments(arguments)
         # Text read as JSON just now may hold what its own text did not.
         arguments, result = _storable(arguments), _storable(result)
+        raw_error = _storable(failed)
+        if not raw_error and is_error:
+            output_text = str(output).strip() if output is not None else ""
+            span_error = str(record.get("error") or "").strip()
+            raw_error = output_text or span_error or NO_ERROR_GIVEN
         call = Call(
             name=name,
             arguments=arguments,
             result=result,
             ok=not is_error,
-            error=_storable(failed) or (str(output) if is_error and output is not None else None),
+            error=raw_error,
             **tool_call_attribution(record),
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",
@@ -4841,6 +4908,70 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
     return noted or None
 
 
+# The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
+# process traces since its last start.
+_ARMED = ".armed"
+
+
+def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
+    """The declared tools the agent's process said its tracer is in place for; none when the note is missing or any of
+    it cannot be read."""
+    path = _tool_trace_file(runtime)
+    if path is None:
+        return set()
+    note = Path(str(path) + _ARMED)
+    try:
+        # The agent's process can write this folder: only a plain file is read, never a pipe or device it left.
+        if not note.is_file():
+            return set()
+        with open(note, "rb") as handle:
+            raw = handle.read(_LARGEST_OBSERVING_NOTE + 1)
+        if len(raw) > _LARGEST_OBSERVING_NOTE:
+            # Each process of the start adds the tools it found: the whole lines that fit are read, and a tool named
+            # only past them reads as not traced.
+            raw = raw[: raw.rfind(b"\n", 0, _LARGEST_OBSERVING_NOTE) + 1]
+        records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
+    except (OSError, ValueError, RecursionError):
+        return set()
+    armed: set[str] = set()
+    for record in records:
+        tools = record.get("tools") if isinstance(record, dict) else None
+        if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
+            return set()
+        armed.update(tools)
+    return armed
+
+
+def no_call_is_a_result(
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path | None,
+    seam: EvidenceSeam | None,
+    *,
+    proxy_log_read: bool = False,
+) -> bool:
+    """Whether a capture that did not fail and holds no call says the agent made none, for every runner: only where
+    each tool the contract declares was watched. A tool the agent runs in its own process is watched where the process
+    said its tracer found it in place since its last start. A tool the seal put behind the tool proxy (mode `service`
+    on `tools-api`, `bundle_author_v2._tools_behind_the_proxy`) is watched where the world has that proxy and its log
+    of this trial, the world's table, was read (``proxy_log_read``); a voice runner does not say so, so there such a
+    tool is never counted. Whether a trace file is there says nothing: the harness removes it between trials where it
+    can, and a hand-off or a span line creates it. The ``http_tool`` seam has no capture surface, so its empty read is
+    never whole (`_collect_http_tool_calls`)."""
+    if seam is EvidenceSeam.HTTP_TOOL or bundle_dir is None:
+        return False
+    entries = [
+        entry
+        for entry in _bundle_contract(Path(bundle_dir)).get("tool_entrypoints") or []
+        if isinstance(entry, Mapping) and entry.get("tool")
+    ]
+    armed = _armed_tools(runtime)
+    return bool(entries) and all(
+        str(entry["tool"]) in armed
+        or (proxy_log_read and entry.get("mode") == "service" and entry.get("service") == "tools-api")
+        for entry in entries
+    )
+
+
 def tool_span_notices(
     runtime: EnvironmentRuntime, calls: Sequence[Call], *, silent: bool = True
 ) -> list[dict[str, Any]]:
@@ -5021,6 +5152,66 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
+# The tracers that write LangChain's runs: the kit's own instrumentor (`get_tracer(__name__)`) and the OpenInference
+# one an app may bring. Only their spans can be a tool node's wrapper (`_without_wrapping_spans`).
+_LANGCHAIN_TRACERS = frozenset({"traceai_langchain", "openinference.instrumentation.langchain"})
+
+
+def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
+    """The spans without LangChain's own wrapper around a tool's span of the same call. A graph's tool node may run a
+    tool (an MCP adapter tool) inside a run of its own and trace both: two spans of LangChain's tracer, for one tool,
+    with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output only
+    LangChain's message object around the answer or the failure the tool's span kept (`_framework_message`). That is
+    one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each tool span
+    answers at most one wrapper, the shortest wrapper first, so two calls at once with one tool span missing stay two.
+    Two spans that are not such a pair stay two calls: one after the other, of another tracer, a wrapper whose output
+    is the tool's own answer (`_fold_spans`), or two failed spans with no message around either."""
+    wrappers = sorted(
+        (
+            span
+            for span in from_spans
+            if span.trace_mark in _LANGCHAIN_TRACERS and span.at and span.ended_at and _framework_message(span.result)
+        ),
+        key=lambda span: span.ended_at - span.at,
+    )
+    folded: set[int] = set()
+    moved: dict[int, Call] = {}
+    for outer in wrappers:
+        inner = next(
+            (
+                inner
+                for inner in from_spans
+                if inner is not outer
+                and id(inner) not in folded
+                and id(inner) not in moved
+                and inner.trace_mark == outer.trace_mark
+                and _tool_key(inner.name) == _tool_key(outer.name)
+                and inner.ended_at
+                and outer.at <= inner.at
+                and inner.ended_at <= outer.ended_at
+                and _answers_wrapper(outer, inner)
+                and _alike(outer.arguments, inner.arguments)
+            ),
+            None,
+        )
+        if inner is None:
+            continue
+        folded.add(id(outer))
+        # The tool's span takes the wrapper's place among the agents, as a copy: the caller's spans stay.
+        moved[id(inner)] = (
+            replace(inner, parent_span_id=outer.parent_span_id, relationship=outer.relationship)
+            if inner.parent_span_id in ("", outer.runtime_ids.get("event_id"))
+            else inner
+        )
+    return [moved.get(id(span), span) for span in from_spans if id(span) not in folded]
+
+
+def _answers_wrapper(outer: Call, inner: Call) -> bool:
+    """Whether a tool's span is what the message a wrapper around it kept reports: the tool failed (the message carries
+    the failure), or the tool kept its own answer and the wrapper only the message around it."""
+    return inner.ok is False or (inner.result not in (None, "") and not _framework_message(inner.result))
+
+
 def _without_started_jobs(from_spans: list[Call]) -> list[Call]:
     """The spans without a background job's first line where it has its second: it is written when it starts and again
     when it ends, and the later line carries its return."""
@@ -5060,7 +5251,7 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
 
 def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
-    from_spans = _without_started_jobs(from_spans)
+    from_spans = _without_wrapping_spans(_without_started_jobs(from_spans))
     _keep_recorded_parents(from_spans)
     if not calls:
         # A span is written when it ends, so a hand-off lands after the calls it led to.
@@ -5499,6 +5690,10 @@ def _lend_span(span: Call, other: Call) -> None:
             span.parent_span_id,
             span.relationship,
         )
+    # When the kept call failed without real error words and the paired span carries a real error,
+    # adopt the span's words so the merged record never loses the error.
+    if not other.ok and not _has_real_error(other) and not span.ok and _has_real_error(span):
+        other.error = span.error
     # The call's time is not a graded fact: it comes from the source that measured it. A span starts when the call
     # does; another tracer may stamp a call only once it reads its result.
     other.at = span.at or other.at
@@ -6534,7 +6729,15 @@ class CallRunnerImpl:
             if actors is None:
                 return await place()
             # What the actors wrote before T0 is in the world before the call starts.
-            await actors.replay()
+            try:
+                await actors.replay()
+            except PreRunWriteFailed as exc:
+                if isinstance(actors.read_log, _ActionLog):
+                    await asyncio.to_thread(actors.read_log.close)
+                # The world is missing the history the scenario starts from: a setup failure, never the agent's.
+                raise CallAborted(
+                    str(exc), partial=self._timing_only_outcome(started_at), code="setup_crashed"
+                ) from exc
             if actors.pre_run:
                 await asyncio.to_thread(self._records.rebase, id(runtime), records_dsn)
             acting = asyncio.create_task(actors.run())
@@ -6571,6 +6774,9 @@ class CallRunnerImpl:
                 f"({outer_timeout:.0f}s)",
                 partial=self._timing_only_outcome(started_at),
             ) from exc
+        except CallAborted:
+            # Already says why the call stopped and with which code (a setup failure stays one).
+            raise
         except Exception as exc:  # noqa: BLE001 - post-dial machinery failure, never let it escape raw
             raise CallAborted(
                 f"voice_call_runner_crashed: {type(exc).__name__}: {exc}",
@@ -6728,6 +6934,7 @@ class CallRunnerImpl:
 
         transcript_artifact: str | None = None
         recording_artifacts: list[str] = []
+        uploaded_files: list[tuple[str | None, str]] = []
         recording: str | None = None
         # Evidence belongs to the call attempt, not only to successful calls.  Collect it before
         # interpreting the simulator status so a timeout/agent failure still carries the exact
@@ -6750,8 +6957,16 @@ class CallRunnerImpl:
             logger.warning("tool capture failed for %s: %s", scenario_key, exc)
             calls, capture_failed = exc.calls, True
         # A request-bound world's tool server traces every call it runs, so a trace read without
-        # failure is the complete record, even when it holds no call (§6.4, "No calls").
-        collected = binding is not None and case is not None and not capture_failed
+        # failure is the complete record, even when it holds no call (§6.4, "No calls"). So is the
+        # agent's own trace where its tracer said it is in place for every declared tool.
+        collected = (
+            case is not None
+            and not capture_failed
+            and (
+                binding is not None
+                or no_call_is_a_result(runtime, self._context.bundle_dir, self._context.evidence_seam)
+            )
+        )
         # Provider-hosted agents execute tools outside the guest process, so their
         # authoritative call evidence is returned by Vapi/Retell after the call.
         # Preserve provider-native controls such as ``end_call`` because scenario
@@ -6763,18 +6978,25 @@ class CallRunnerImpl:
         # A request-bound world ran the agent's tools itself: an unread trace leaves the trial
         # unmeasured, and only the platform's own actions, which never reach the tool server, are
         # taken from what it reports.
+        # Those actions are kept beside the world's calls too, so a check of how the
+        # call ended still reads them. A served tool the platform reports is never
+        # taken from it: when the world ran no call it is no evidence, and when the
+        # world ran one, the world's trace is the record of its calls.
         ran_elsewhere: tuple[str, ...] = ()
+        # The platform's own actions, which the world's action log holds no row for.
+        unlogged: set[int] = set()
         if binding is not None:
-            if collected and not graded_calls(calls):
+            if collected:
                 reported = _collect_provider_tool_calls(case)
                 served = _served_tools(
                     self._context.bundle_dir, _bundle_contract(self._context.bundle_dir)
                 )
                 own = tuple(call for call in reported if call.name not in served)
-                if own != reported:
+                if own != reported and not graded_calls(calls):
                     capture_failed, collected = True, False
                     ran_elsewhere = (WORLD_RAN_NONE,)
                 calls = (*calls, *own)
+                unlogged = {id(call) for call in own}
         else:
             if not graded_calls(calls) and case is not None:
                 calls = (*calls, *_collect_provider_tool_calls(case))
@@ -6880,7 +7102,9 @@ class CallRunnerImpl:
             + world_failure_notices(action_log)
         )
         # Hand-off records are not the world's actions: marks pair the graded calls with the action log.
-        graded = graded_calls(calls)
+        # Nor are the platform's own actions, which have no row there: one would leave
+        # every call without its mark.
+        graded = [call for call in graded_calls(calls) if id(call) not in unlogged]
         marks = (
             _agent_marks(
                 runtime,
@@ -7017,11 +7241,16 @@ class CallRunnerImpl:
                 if said:
                     # A fault that did not take effect is said, never only logged: the trial ran without it.
                     transcript_document["notices"] = said
-                recording_offset_ms = result.metadata.get("recording_offset_ms")
-                if isinstance(recording_offset_ms, (int, float)):
-                    transcript_document["recording_offset_ms"] = int(
-                        recording_offset_ms
-                    )
+                for timing_key in (
+                    "recording_offset_ms",
+                    "media_connected_offset_ms",
+                    "ttfw_ms",
+                ):
+                    timing_value = result.metadata.get(timing_key)
+                    if isinstance(timing_value, (int, float)) and not isinstance(
+                        timing_value, bool
+                    ):
+                        transcript_document[timing_key] = int(timing_value)
                 transcript_payload = json.dumps(
                     transcript_document,
                     sort_keys=True,
@@ -7048,6 +7277,7 @@ class CallRunnerImpl:
                     kind=kind,
                     scenario_key=scenario_key,
                 )
+                uploaded_files.append((artifact_id, str(path)))
                 if artifact_id is not None:
                     recording_artifacts.append(artifact_id)
 
@@ -7063,6 +7293,7 @@ class CallRunnerImpl:
             transcript_artifact=transcript_artifact,
             recording_artifacts=tuple(recording_artifacts),
             recording=recording,
+            uploaded_files=tuple(uploaded_files),
             messages=tuple(
                 case.result.messages or ()
                 if case is not None and case.result is not None

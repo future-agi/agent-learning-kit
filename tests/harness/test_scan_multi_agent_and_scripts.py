@@ -538,7 +538,13 @@ def test_reserved_env_names_are_stripped_from_scan_env_names(tmp_path: Path) -> 
                 "os.getenv('FI_API_KEY')\n"
                 "os.environ['FI_SECRET_KEY']\n"
                 "os.getenv('FI_BASE_URL')\n"
+                "os.getenv('HARNESS_OBSERVABILITY')\n"
+                "os.getenv('HARNESS_OBSERVABILITY_API_KEY')\n"
+                "os.getenv('HARNESS_OBSERVABILITY_SECRET_KEY')\n"
+                "os.getenv('HARNESS_OBSERVABILITY_URL')\n"
+                "os.getenv('HARNESS_OBSERVABILITY_PROJECT')\n"
                 "os.getenv('HARNESS_PLATFORM_API_KEY')\n"
+                "os.getenv('HARNESS_PLATFORM_WORKSPACE_ID')\n"
                 "os.getenv('SIMULATOR_URL')\n"
                 "os.getenv('ALK_HARNESS_MODEL')\n"
                 "os.getenv('DOCKER_HOST')\n"
@@ -551,13 +557,22 @@ def test_reserved_env_names_are_stripped_from_scan_env_names(tmp_path: Path) -> 
 
     result = _walk(repo)
     [agent] = result.agents
-    assert "OPENAI_API_KEY" in agent.env_names
-    assert "CUSTOM_API_KEY" in agent.env_names
-    for reserved in (
+    for allowed in (
+        "OPENAI_API_KEY",
+        "CUSTOM_API_KEY",
         "FI_API_KEY",
         "FI_SECRET_KEY",
         "FI_BASE_URL",
+    ):
+        assert allowed in agent.env_names
+    for reserved in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
         "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
         "SIMULATOR_URL",
         "ALK_HARNESS_MODEL",
         "DOCKER_HOST",
@@ -852,7 +867,8 @@ def test_names_the_platform_refuses_are_never_listed_in_any_case(
                 "os.getenv('PYTHONSTARTUP')\n"
                 "os.getenv('NODE_OPTIONS')\n"
                 "os.getenv('HARNESS_WEBHOOK_URL')\n"
-                "os.getenv('fi_api_key')\n"
+                "os.getenv('harness_observability_api_key')\n"
+                "os.getenv('harness_platform_workspace_id')\n"
                 "os.getenv('alk_harness_model')\n"
                 "os.getenv('HTTPS_PROXY')\n"
                 "os.getenv('GIT_TOKEN')\n"

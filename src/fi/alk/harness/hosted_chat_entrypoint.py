@@ -95,6 +95,14 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+_BUILD_PARKED = (
+    "The build is paused until the person answers. End your turn now: say nothing more and "
+    "call nothing else."
+)
+_CREDENTIAL_QUESTION_REFUSAL = (
+    "A credential is never asked for in a question. Leave it unset and name the "
+    "variable in your summary: validation asks the person for missing settings itself."
+)
 # finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
 # the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
 _FINISH_REFUSALS_BEFORE_STOP = 3
@@ -907,6 +915,22 @@ class BuilderConversation:
             self.stage = None
 
 
+# Exceptions whose own text is the SDK's wire detail, not a reason anyone can act on. The
+# traceback (printed where the turn fails) keeps that detail in the sandbox log.
+_READABLE_TURN_EXCEPTIONS = {
+    # claude-agent-sdk: a line of the Claude CLI's output that could not be parsed, or that
+    # exceeded the SDK's message buffer.
+    "CLIJSONDecodeError": "the builder's reply couldn't be read.",
+}
+
+
+def _turn_exception_reason(exc: BaseException) -> str:
+    readable = _READABLE_TURN_EXCEPTIONS.get(type(exc).__name__)
+    if readable is not None:
+        return readable
+    return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
+
+
 class HostedChatRuntime:
     reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
@@ -1118,15 +1142,27 @@ class HostedChatRuntime:
         )
         if stage.tool_progress_at is None:
             stage.tool_progress_at = lambda: self._last_finish_progress
+        if self._control_only():
+            stage.validation_progress = self._progress_mark
         return stage
 
     def _hosted_prompt(self) -> str:
-        return (
+        from .input_needed import load_user_inputs, user_inputs_guidance
+
+        base = (
             "\n\n## Hosted conversation behavior\n"
             "Reply directly to the user in this conversation. First check the capability "
             "boundaries below. Refuse unsupported changes immediately. Never describe "
             "requested work as completed until a tool result proves it."
             + _HOSTED_CHAT_CAPABILITIES
+        )
+        guidance = user_inputs_guidance(load_user_inputs(None))
+        if not guidance:
+            return base
+        return (
+            base
+            + "\n\n## User inputs provided to resume this build\n"
+            + "\n".join(f"- {line}" for line in guidance)
         )
 
     def _adapting(self) -> bool:
@@ -1395,8 +1431,9 @@ class HostedChatRuntime:
         except Exception:  # noqa: BLE001
             parsed_job = None
         source_root = self.source if self.source.is_dir() else None
-        # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
-        catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
+        # World tools and the planner must see each other's edits on the first build too.
+        # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
+        catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
         stage = open_builder(
             contract,
@@ -2515,6 +2552,16 @@ class HostedChatRuntime:
         capabilities = self.client.turn_context.get("capabilities") or {}
         return bool(capabilities.get("control_only"))
 
+    def _typed_input_requests_enabled(self) -> bool:
+        job = getattr(self, "job", None)
+        metadata = job.get("metadata") if isinstance(job, dict) else None
+        raw = metadata.get("input_requests") if isinstance(metadata, dict) else None
+        return (
+            isinstance(raw, dict)
+            and type(raw.get("version")) is int
+            and raw.get("version") == 1
+        )
+
     def _build_is_over(self) -> bool:
         """A control-only build conversation has nothing left to build: it was refused, or its job ended."""
         if not self._control_only():
@@ -2652,7 +2699,7 @@ class HostedChatRuntime:
                     break
             try:
                 await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 continue
 
     async def run(self) -> None:
@@ -2673,7 +2720,7 @@ class HostedChatRuntime:
                         continue
                     try:
                         await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-                    except TimeoutError:
+                    except (TimeoutError, asyncio.TimeoutError):
                         continue
                     break
                 await self._handle(pending[0])
@@ -2741,6 +2788,27 @@ class HostedChatRuntime:
         if turns keep failing or three turns make no progress."""
         if self._build_is_over():
             return False
+        if self._adapting():
+            if self.workbench is not None and (
+                self.workbench.done or getattr(self.workbench, "recovery", None) is not None
+            ):
+                return False
+            # A resumed process has not opened a stage/workbench yet. Consult the
+            # persisted result and blocker before purchasing an automatic turn.
+            from .adaptation.hosted import ADAPTATION_DIRECTORY
+            from .adaptation.workbench import RESULT, STATE
+
+            output = self.workspace / ADAPTATION_DIRECTORY
+            if (output / RESULT).is_file():
+                return False
+            try:
+                state = json.loads((output / STATE).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            except (OSError, ValueError):
+                return False  # Unreadable recovery state cannot authorize a paid retry.
+            if not isinstance(state, dict) or state.get("recovery") is not None:
+                return False
         if (
             not (self._control_only() or self._designing())
             or self._side_chat()
@@ -3151,10 +3219,10 @@ class HostedChatRuntime:
 
         return {"usage": usage_delta(self._turn_spent, spend.snapshot())}
 
-    def _end_turn(self, message_id: str, outcome: str) -> dict[str, Any]:
+    def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
-        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage()}
+        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage(), **detail}
         endings = self._read_turn_endings()
         if self._control_only():
             # A command id is an opaque wire value, not a workspace path.
@@ -3423,6 +3491,7 @@ class HostedChatRuntime:
         )
         emitted_text: list[str] = []
         turn_failures: list[str] = []
+        self._terminal_turn_failure = ""
         finished_before = self._build_finished_stamp()
         progress_before = await asyncio.to_thread(self._progress_mark)
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
@@ -3487,6 +3556,8 @@ class HostedChatRuntime:
             )
             return
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
+            from .session import StageStalled
+
             traceback.print_exc()
             await queue.put(None)
             await pump
@@ -3496,8 +3567,12 @@ class HostedChatRuntime:
                 message_id,
                 assistant_message_id,
                 invocation_id,
-                f"I couldn't complete that turn: {type(exc).__name__}.",
-                type(exc).__name__,
+                (
+                    _redact(str(exc))
+                    if isinstance(exc, StageStalled)
+                    else f"I couldn't complete that turn: {_turn_exception_reason(exc)}"
+                ),
+                "build_stalled" if isinstance(exc, StageStalled) else type(exc).__name__,
                 progressed=(
                     progress_before is not None
                     and progress_after is not None
@@ -3561,7 +3636,7 @@ class HostedChatRuntime:
                 assistant_message_id,
                 invocation_id,
                 f"I couldn't complete that turn: {_redact(detail.strip())[:400]}",
-                "stage_failed",
+                self._terminal_turn_failure or "stage_failed",
                 progressed=(
                     progress_before is not None
                     and progress_after is not None
@@ -3629,9 +3704,16 @@ class HostedChatRuntime:
         )
 
     def _progress_mark(self) -> tuple[str, str | None] | None:
-        """Published workspace bytes (and workbench state when adapting), or None if a file moved mid-read."""
+        """Build artifacts and workbench state, or None if a file moved mid-read."""
         try:
-            env_fp = self._environment_fingerprint()
+            digest = hashlib.sha256(self._environment_fingerprint().encode())
+            # In-progress checks and bindings are work even before save_world succeeds.
+            for name in ("build-draft.json", "manifest.json", "world.py"):
+                path = self.workspace / name
+                if path.is_file():
+                    digest.update(name.encode())
+                    digest.update(path.read_bytes())
+            env_fp = digest.hexdigest()
             workbench = getattr(self, "workbench", None)
             wb_fp = workbench.fingerprint() if self._adapting() and workbench is not None else None
             return (env_fp, wb_fp)
@@ -3675,12 +3757,21 @@ class HostedChatRuntime:
         before composing it."""
         waits = _FAILED_TURN_BACKOFF_SECONDS
         self._last_failure_error = error
+        if error in {"build_stalled", "build_turn_limit"} and self._control_only() and not self._side_chat():
+            text = f"{text.rstrip()} The build stopped and will not retry automatically."
+            self._write_build_failure(FailureDomain.ARTIFACT, error, text, retryable=False)
         if progressed:
             self._partial_turns += 1
             self._retry_at = time.monotonic() + waits[0]
         else:
             self._failed_turns += 1
             self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+        # A failed adaptation must not buy another model turn or proof silently.
+        # Keep the terminal result before checkpointing so reopening cannot retry it.
+        if self._adapting() and self.workbench is not None and not self.workbench.done:
+            from .adaptation.errors import turn_failure_code
+
+            self.workbench.fail(turn_failure_code(error, text), text)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -3688,7 +3779,7 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload={"text": text, "error": error},
         )
-        ending = self._end_turn(message_id, "failed")
+        ending = self._end_turn(message_id, "failed", error=error, message=text)
         self._journal_unsuccessful(journal, message_id)
         await self._checkpoint()
         await self.client.emit(
@@ -3731,7 +3822,13 @@ class HostedChatRuntime:
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
-            if str(pending[0]["kind"]) != "interrupt" and not (said and self._control_only()):
+            # When typed input_requests are enabled on a build turn, a stray user message
+            # does not interrupt the build turn; only an explicit interrupt command does.
+            if str(pending[0]["kind"]) != "interrupt" and not (
+                said
+                and self._control_only()
+                and not self._typed_input_requests_enabled()
+            ):
                 continue
             interrupt = pending[0]
             interrupt_response = getattr(self.conversation, "interrupt_response", None)
@@ -3743,7 +3840,7 @@ class HostedChatRuntime:
             if gracefully_interrupted:
                 try:
                     await asyncio.wait_for(turn, timeout=30)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     await self.conversation.close()
             else:
                 turn.cancel()
@@ -3789,6 +3886,11 @@ class HostedChatRuntime:
                             traceback.print_exc()
                     return
                 if event.kind == DONE and event.detail.get("outcome") == "failed":
+                    reason = event.detail.get("stop_reason")
+                    if reason in {"read_loop", "validation_loop"}:
+                        self._terminal_turn_failure = "build_stalled"
+                    elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
+                        self._terminal_turn_failure = "build_turn_limit"
                     turn_failures.append(
                         str(event.detail.get("error") or "stage failed")
                     )
@@ -3949,12 +4051,24 @@ class HostedChatRuntime:
             reply["is_error"] = is_error
         return reply
 
+    def _build_interactive_input_enabled(self) -> bool:
+        return os.environ.get("ALK_BUILD_INTERACTIVE_INPUT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+
     async def _ask(
         self, tool_name: str, payload: dict[str, Any], _context: Any
     ) -> Any:
         asked = [one for one in payload.get("questions") or [] if isinstance(one, dict)]
         # A design asks the person even when the platform started its turn: its approval blocks.
-        if self._from_platform and not self._designing():
+        # Build-time interactive questions are opt-in via ALK_BUILD_INTERACTIVE_INPUT.
+        if (
+            self._from_platform
+            and not self._designing()
+            and not self._build_interactive_input_enabled()
+        ):
             return self._ask_reply(
                 "Nobody answers during the build or its check. Decide it yourself from "
                 "the agent and the contract, and say what you decided in your summary.",
@@ -3976,6 +4090,18 @@ class HostedChatRuntime:
             else str(option)
             for option in (payload.get("options") or (asked[0].get("options") if asked else None) or [])
         ]
+        from .input_needed import asks_for_credential
+
+        if (
+            self._from_platform
+            and not self._designing()
+            and asks_for_credential("\n".join([question, *options]))
+        ):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=None,
+                from_the_cli=bool(asked),
+            )
         pending_path = self.workspace / _PENDING_QUESTION
         try:
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
@@ -4036,25 +4162,44 @@ class HostedChatRuntime:
         try:
             # Code reads the answer to its own question: only the model's is told how it was given.
             framed_by = {} if tool_name in _CODE_ASKED else payload
-            return await self._await_reply(message_id, asked, framed_by)
+            return await self._await_reply(
+                message_id,
+                asked,
+                framed_by,
+                question=shown_question,
+                options=shown_options,
+            )
         finally:
             self._asking = False
 
     async def _await_reply(
-        self, message_id: str, asked: list[dict[str, Any]], payload: dict[str, Any]
+        self,
+        message_id: str,
+        asked: list[dict[str, Any]],
+        payload: dict[str, Any],
+        *,
+        question: str = "",
+        options: Sequence[str] = (),
     ) -> Any:
         pending_path = self.workspace / _PENDING_QUESTION
-        # A design waits a set window for the person, then parks rather than idle the sandbox.
-        deadline = (
-            time.monotonic()
-            + float(os.environ.get("ALK_DESIGN_QUESTION_WINDOW_SECONDS") or 900)
-            if self._designing()
-            else None
-        )
+        # A design or interactive build waits a set window for the person, then parks rather
+        # than idling the sandbox.
+        if self._designing():
+            deadline: float | None = time.monotonic() + float(
+                os.environ.get("ALK_DESIGN_QUESTION_WINDOW_SECONDS") or 900
+            )
+        elif self._from_platform and self._build_interactive_input_enabled():
+            deadline = time.monotonic() + float(
+                os.environ.get("ALK_BUILD_QUESTION_WINDOW_SECONDS") or 300
+            )
+        else:
+            deadline = None
         with asking_a_person():
             while not self.stopping.is_set():
                 if deadline is not None and time.monotonic() > deadline:
-                    return await self._park_design(asked)
+                    if self._designing():
+                        return await self._park_design(asked)
+                    return await self._park_build(question, options, asked)
                 commands = await self.client.commands()
                 for command in commands:
                     command_payload = command.get("payload") or {}
@@ -4119,6 +4264,62 @@ class HostedChatRuntime:
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
         )
+
+    async def _park_build(
+        self, question: str, options: Sequence[str], asked: list[dict[str, Any]]
+    ) -> Any:
+        """Checkpoint an interactive build waiting on an answer, write the input request the
+        platform parks it on, then finish the build's turn."""
+        from .input_needed import (
+            BuildInputRequest,
+            MissingInputField,
+            MissingInputOption,
+            asks_for_credential,
+            checkpoint_resume_point,
+            write_input_needed,
+        )
+
+        if asks_for_credential("\n".join([question, *options])):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=True,
+                from_the_cli=bool(asked),
+            )
+        await self._checkpoint()
+        resume_stage, failed_stage = checkpoint_resume_point(self.workspace)
+        field_options = [
+            MissingInputOption(label=str(opt), value=str(opt))
+            for opt in options
+            if str(opt).strip()
+        ]
+        prompt_text = (question or "Provide additional information to continue the build.").strip()
+        request = BuildInputRequest(
+            reason_code="build_clarification_needed",
+            failed_stage=failed_stage,
+            resume_stage=resume_stage,
+            summary=prompt_text,
+            fields=[
+                MissingInputField(
+                    key="clarification",
+                    kind="choice" if field_options else "text",
+                    label=prompt_text,
+                    description="Your answer will be used to resume the build from where it paused.",
+                    required=True,
+                    sensitive=False,
+                    options=field_options,
+                )
+            ],
+        )
+        write_input_needed(request, self.workspace)
+        (self.workspace / _BUILD_FINISHED).write_text(
+            json.dumps({"status": "waiting", "reason_code": request.reason_code}),
+            encoding="utf-8",
+        )
+        if asked and self.backend_name == "claude":
+            from claude_agent_sdk.types import PermissionResultDeny
+
+            return PermissionResultDeny(message=_BUILD_PARKED, interrupt=True)
+        return {"content": [{"type": "text", "text": _BUILD_PARKED}], "is_error": True}
 
     async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
         """Checkpoint the design with its open question, then finish the job as waiting: the

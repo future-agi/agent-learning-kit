@@ -38,7 +38,7 @@ def run_single_batch(
         run = sdk.start_run(
             environment,
             policy_base_url=public_proxy_url,
-            policy_api_key="local-policy-token",
+            policy_api_key=proxy.inbound_api_key,
             tasks=task_specs,
             trials=trials,
         )

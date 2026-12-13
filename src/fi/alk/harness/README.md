@@ -143,6 +143,9 @@ export ALK_HARNESS_MODEL=claude-sonnet-4-6
   `. ` (dot space) is what runs it in your *current* shell, so the variables stick around.
 - `ALK_HARNESS_MODEL` picks the model. **Use `claude-sonnet-4-6` or better.** Haiku is cheaper
   but has twice misread an agent's modality, and modality decides how every later test is run.
+- `ALK_HARNESS_DEAL_ABOVE` (optional, default 9): with more scenarios than this left to write, the suite
+  is dealt to parallel writers. Setting it to `100000` switches dealing off, so one session writes the suite.
+- `ALK_HARNESS_CASES_PER_WRITER` (optional, default 16): how many scenarios one dealt writer takes.
 
 These last only for the current terminal window. Every new terminal, run these three lines again.
 
@@ -317,14 +320,15 @@ left behind: the world afterwards, and the recorded tool calls with their argume
 10 PM when 11 PM was asked" is caught without any judgement. Sub-goals marked judged are handed
 to a model with three kinds of evidence: what was said, what the agent actually did, and the
 state afterwards. An unanswered claim counts as failed, never as passed, and judged results are
-always reported as judged rather than blended into the code-settled score.
+always reported as judged rather than blended into the code-settled score. A run with a judged sub-goal
+still outstanding reports PENDING, is saved as not passed and exits nonzero until it is judged.
 
 ```
-PASS  quantity_and_unavailable  3/3 sub-goals settled by code
+PENDING  quantity_and_unavailable  3/3 sub-goals settled by code
   [x] quantity_honored
   [x] unavailable_drink_refused
   [x] regular_item_placed_correctly
-  [?] no_unrequested_items — judged, not settled by code
+  [?] no_unrequested_items — judgment pending
 
 what the agent actually did:
   order_regular_item({'item_id': 'hamburger'}) -> ok

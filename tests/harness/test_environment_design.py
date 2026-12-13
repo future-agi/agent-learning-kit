@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -461,6 +462,28 @@ def test_a_csv_field_past_the_limit_is_the_documents_error(tmp_path, capsys) -> 
 
     assert parse.main([str(path), str(tmp_path / "out")]) == 3
     assert "long.csv" in capsys.readouterr().err
+
+
+def test_a_chrome_hindi_english_pdf_strips_control_characters(tmp_path) -> None:
+    fixture = (
+        Path(__file__).parents[1]
+        / "fixtures/environment_inputs/policy-hi-en-chrome.pdf"
+    )
+    out = tmp_path / "out"
+
+    assert parse.main([str(fixture), str(out)]) == 0
+
+    listed = json.loads((out / "parts.json").read_text(encoding="utf-8"))
+    assert listed["kind"] == "pdf"
+    assert len(listed["parts"]) == 1
+    text = (out / f"{listed['parts'][0]['name']}.md").read_text(encoding="utf-8")
+    assert not [
+        ch
+        for ch in text
+        if unicodedata.category(ch) == "Cc" and ch not in {"\n", "\t", "\r"}
+    ]
+    assert "₹5,000" in text
+    assert "Refunds above ₹5,000 require supervisor approval — no exceptions." in text
 
 
 @pytest.mark.parametrize(

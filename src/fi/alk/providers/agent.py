@@ -158,9 +158,11 @@ def build_authored_agent(
     subfolder: str | None = None,
     framework: Mapping[str, Any] | None = None,
     source_note: Mapping[str, Any] | None = None,
+    tool_binding: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The agent document for a contract. ``source_note`` is what the document says about the
-    agent's source (the unparsed files), set before the hash so the hash covers it."""
+    agent's source (the unparsed files), and ``tool_binding`` carries static per-tool binding
+    verdicts; both are set before the hash so the hash covers them."""
     contract = _redact(
         {key: value for key, value in document.items() if key != "base_environment"}
     )
@@ -201,6 +203,8 @@ def build_authored_agent(
     model_source = _authored_model_source(contract.get("model"))
     if model_source is not None:
         agent["extension"]["model_source"] = model_source
+    if tool_binding is not None:
+        agent["extension"]["tool_binding"] = dict(tool_binding)
     agent["setup_hash"] = compute_setup_hash(agent)
     try:
         return Agent.model_validate(agent).model_dump(mode="json")
@@ -668,7 +672,8 @@ def _authored_tool(
             "properties": {
                 arg: _parameter(arg_values.get(arg), arg_bounds.get(arg)) for arg in args
             },
-            "required": required or list(args),
+            # Empty or missing arg_required means none are required (matches chat_call_runner._tools).
+            "required": required,
         }
     return {
         "name": name,

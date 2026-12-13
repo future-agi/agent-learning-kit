@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .scan_entry import ENTRY_OPTIONS_KEPT, ENTRY_REASONS
 from .scan_walk import (
     _GOOGLE_KEYS,
     _VERTEX_FLAGS,
@@ -86,7 +87,8 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
-_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices")
+_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices", "entry_options")
+_ENTRY_OPTION_KEYS = ("path", "reason")
 MODEL_PROVIDER_KEYS = frozenset(
     {
         "AGENTCC_API_KEY",
@@ -168,6 +170,7 @@ class Row:
     finished: bool
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
+    entry_options: tuple[tuple[str, str], ...] = ()
 
 
 class ScanResultInvalid(Exception):
@@ -412,7 +415,26 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
+        "entry_options": _entry_options(row),
     }
+
+
+def _entry_options(row: Row) -> list[dict[str, str]]:
+    entry = row.candidate.entry
+    first = next(
+        (
+            reason
+            for path, reason in row.entry_options
+            if path == entry and reason in ENTRY_REASONS
+        ),
+        "picked",
+    )
+    others = [
+        {"path": path, "reason": reason}
+        for path, reason in dict(row.entry_options).items()
+        if path != entry and fits_path_rule(path) and reason in ENTRY_REASONS
+    ]
+    return [{"path": entry, "reason": first}, *others][:ENTRY_OPTIONS_KEPT]
 
 
 def _model_keys_read(candidate: Candidate, kept_env: set[str]) -> tuple[str, ...]:
@@ -678,6 +700,8 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             problems.append(f"{where}.required_env_names.not_in_env_names")
     if "required_env_choices" in agent:
         problems += _choices_problems(agent, where)
+    if "entry_options" in agent:
+        problems += _entry_options_problems(agent, where)
     if "estimates" in agent:
         estimates = agent["estimates"]
         problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)
@@ -708,6 +732,36 @@ def _choices_problems(agent: dict[str, Any], where: str) -> list[str]:
         if not found and isinstance(required, list) and set(choice) & set(required):
             found.append(f"{at}.also_required")
         problems += found
+    return problems
+
+
+def _entry_options_problems(agent: dict[str, Any], where: str) -> list[str]:
+    options = agent["entry_options"]
+    where = f"{where}.entry_options"
+    if not isinstance(options, list):
+        return [f"{where}.not_a_list"]
+    if not options:
+        return [f"{where}.empty"]
+    problems = [f"{where}.too_many"] if len(options) > ENTRY_OPTIONS_KEPT else []
+    for index, option in enumerate(options):
+        at = f"{where}[{index}]"
+        found = _keys_problems(option, at, _ENTRY_OPTION_KEYS)
+        if isinstance(option, dict):
+            if "path" in option:
+                found += _text_problems(
+                    option["path"],
+                    f"{at}.path",
+                    longest=512,
+                    pattern=_SUBFOLDER_PATTERN,
+                )
+            if "reason" in option:
+                found += _choice_problems(
+                    option["reason"], f"{at}.reason", ENTRY_REASONS
+                )
+        problems += found
+    first = options[0]
+    if isinstance(first, dict) and first.get("path") != agent.get("entry"):
+        problems.append(f"{where}[0].not_the_entry")
     return problems
 
 
