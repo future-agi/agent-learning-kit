@@ -59,9 +59,20 @@ class DoorActs:
     """The world's door in this process: the harness itself is the caller, so no token is needed. On every channel an
     action whose tool declares who acts carries the acting actor's own identity, whatever the actor's model wrote."""
 
-    def __init__(self, door: Any, contract: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        door: Any,
+        contract: dict[str, Any] | None = None,
+        *,
+        call_execution_id: str | None = None,
+    ) -> None:
         self.door = door
         self.names_actor = actions_naming_actor(contract or {})
+        self.call_execution_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
 
     async def __call__(
         self,
@@ -87,6 +98,7 @@ class DoorActs:
             parent=parent,
             form=form,
             identity=identity,
+            call_execution_id=self.call_execution_id,
         )
         outcome = await asyncio.to_thread(self.door.enter, call)
         return {

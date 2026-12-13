@@ -572,9 +572,6 @@ jobs:
         # pre-existing failures unrelated to the voice engine (CLI golden-path,
         # init presets, plus test_config_and_facades hangs) — track those
         # separately so this gate stays green and meaningful.
-        # Deselected below: test_the_system_prompt_stays_within_budget is out until its budget
-        # is decided (the scenario writer's prompt is 170k characters against a 90k budget set on
-        # 23 Sep).
         env:
           # The transcript-resume test runs a real CLI against a local stub: here it must run, not skip.
           ALK_RESUME_CLI_REQUIRED: "1"
@@ -610,6 +607,7 @@ jobs:
               tests/harness/test_call_runner.py \
               tests/harness/test_tool_evidence.py \
               tests/harness/test_chat_call_runner.py \
+              tests/harness/test_actor_runtime.py \
               tests/harness/test_handler_child.py \
               tests/harness/test_handler_host.py \
               tests/harness/test_http_completed_events.py \
@@ -631,7 +629,6 @@ jobs:
               tests/harness/test_vertex_gemini_backend.py \
               tests/harness/test_claude_workers.py \
               tests/test_harness.py \
-              --deselect tests/test_harness.py::test_the_system_prompt_stays_within_budget \
               tests/harness/test_runtime_repair.py \
               tests/harness/test_runtime_builder_regressions.py \
               tests/harness/test_runtime_selection_admission.py \
@@ -646,6 +643,7 @@ jobs:
               tests/harness/test_authoring_runtime_validation.py \
               tests/harness/test_failure_file.py \
               tests/harness/test_contract_tools_subfolder.py \
+              tests/harness/test_native_workspace.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_secret_cleaning_files.py \
               tests/telemetry/test_telemetry_ledger.py \
@@ -824,6 +822,13 @@ jobs:
           tests/test_harness_sandbox_server.py
           tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
           tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
+      - name: Run the MCP stand-in tests on the mcp extra
+        # The world's MCP endpoint (world_mcp) is built on the mcp the `mcp` extra pins (<2, as
+        # uv.lock and the image have it). The installs above leave mcp at whatever another
+        # package pulls in (2.x), so the extra is installed here, last, before the stand-in tests.
+        run: |
+          uv pip install --system --python "$(command -v python)" '.[mcp]'
+          python -m pytest -q tests/harness/test_mcp_stdio.py
 
   kit-tests-contract:
     # Uncontended single-worker contract AST scan and QUICK_SECONDS=1.0 micro-benchmarks,

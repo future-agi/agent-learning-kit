@@ -31,6 +31,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import select
 import signal
 import stat
 import subprocess
@@ -272,16 +273,18 @@ def _fake_user_resolver(
     return resolver
 
 
-def _reap(handle: Any, *, attempts: int = 50, interval: float = 0.05) -> None:
-    """Waits for a real spawned subprocess to exit. `pytest.fail`s loudly on exhaustion rather
-    than falling through to an assertion that would blame the wrong thing — a hung reap here means
-    the child never exited, not that its output was wrong."""
-    for _ in range(attempts):
-        if not handle.is_running():
-            return
-        time.sleep(interval)
-    else:
-        pytest.fail(f"subprocess did not exit within {attempts * interval}s")
+# Only for a child that never exits: `_reap` returns the moment it does.
+_HUNG_CHILD_SECONDS = 60.0
+
+
+def _reap(handle: Any) -> None:
+    """Waits for a real spawned subprocess to exit and for its log thread to drain what it wrote,
+    so `captured_output()` reads all of it. Blocks on the exit itself (`handle.wait`), not on a
+    fixed number of polls: a child that starts slowly on a loaded runner is waited for, however
+    long it takes. `pytest.fail`s loudly only for a child that hangs, rather than falling through
+    to an assertion that would blame its output."""
+    if not handle.wait(_HUNG_CHILD_SECONDS):
+        pytest.fail(f"subprocess did not exit, or its output did not drain, in {_HUNG_CHILD_SECONDS}s")
 
 
 # --- §2b port allocation ------------------------------------------------------------------------
@@ -3502,13 +3505,16 @@ def test_probe_http_without_path_reports_not_ready_when_nothing_listens() -> Non
     )
 
 
-def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
-    tmp_path: Path,
-) -> None:
-    release = tmp_path / "release"
-    serving = tmp_path / "serving"
+def _read_line_within(process: subprocess.Popen[str], seconds: float) -> str:
+    assert process.stdout is not None
+    ready, _, _ = select.select([process.stdout], [], [], seconds)
+    assert ready, "child process did not answer in time"
+    return process.stdout.readline().strip()
+
+
+def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves() -> None:
     script = (
-        "import http.server, sys, time\n"
+        "import http.server, sys\n"
         "class Handler(http.server.BaseHTTPRequestHandler):\n"
         "    def do_GET(self):\n"
         "        self.send_response(200)\n"
@@ -3517,25 +3523,19 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
         "        pass\n"
         "server = http.server.HTTPServer(('127.0.0.1', 0), Handler)\n"
         "print(server.server_address[1], flush=True)\n"
-        "release, serving = sys.argv[1], sys.argv[2]\n"
-        "deadline = time.monotonic() + 10\n"
-        "while time.monotonic() < deadline:\n"
-        "    try:\n"
-        "        open(release).close()\n"
-        "        break\n"
-        "    except OSError:\n"
-        "        time.sleep(0.05)\n"
-        "open(serving, 'w').close()\n"
+        "sys.stdin.readline()\n"
+        "print('serving', flush=True)\n"
         "server.serve_forever()\n"
     )
     process = subprocess.Popen(
-        [sys.executable, "-c", script, str(release), str(serving)],
+        [sys.executable, "-c", script],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
     )
     try:
-        assert process.stdout is not None
-        port = int(process.stdout.readline())
+        assert process.stdin is not None
+        port = int(_read_line_within(process, 10))
         assert (
             pr.default_capability_prober(
                 protocol=CapabilityProtocol.HTTP,
@@ -3545,12 +3545,10 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
             )
             is True
         )
-        assert not serving.exists()
-        release.touch()
-        deadline = time.monotonic() + 10
-        while not serving.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert serving.exists()
+        assert process.poll() is None
+        process.stdin.write("go\n")
+        process.stdin.flush()
+        assert _read_line_within(process, 10) == "serving"
         assert (
             pr.default_capability_prober(
                 protocol=CapabilityProtocol.HTTP,
@@ -3567,8 +3565,9 @@ def test_probe_http_without_path_is_ready_once_bound_before_the_app_serves(
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
-        if process.stdout is not None:
-            process.stdout.close()
+        for stream in (process.stdin, process.stdout):
+            if stream is not None:
+                stream.close()
 
 
 def test_process_runtime_provision_and_healthy_succeed_for_post_only_http_agent(

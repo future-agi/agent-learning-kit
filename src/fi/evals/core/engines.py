@@ -6,6 +6,7 @@ Engine implementations for evaluate().
     LLMEngine    — wraps CustomLLMJudge + LiteLLMProvider
 """
 
+import difflib
 import inspect
 import json as _json
 import time
@@ -49,16 +50,30 @@ def _normalise_score(output: Any) -> Optional[float]:
     return None
 
 
-def _extract_result(eval_name: str, batch: Any, latency_ms: float) -> EvalResult:
-    """Pull the first result out of a BatchRunResult-like object."""
+def _extract_result(
+    eval_name: str,
+    batch: Any,
+    latency_ms: float,
+    *,
+    endpoint: Optional[str] = None,
+) -> EvalResult:
+    """Pull the first result out of a BatchRunResult-like object.
+
+    Never returns ``status="completed"`` when no score was produced.
+    """
     r = batch.eval_results[0] if batch.eval_results else None
     if r is None:
+        error_msg = (
+            f"Evaluator at {endpoint} returned no results"
+            if endpoint
+            else "Evaluator returned no results"
+        )
         return EvalResult(
             eval_name=eval_name,
             score=None,
             passed=None,
             status="failed",
-            error="Evaluator returned no results",
+            error=error_msg,
             latency_ms=latency_ms,
         )
     meta = {
@@ -76,22 +91,47 @@ def _extract_result(eval_name: str, batch: Any, latency_ms: float) -> EvalResult
         or (isinstance(status_code, int) and status_code >= 400)
         or refusal_code
     ):
-        error_text = str(err or r.reason or refusal_code or f"Evaluation failed (HTTP {status_code})")
+        base_err = str(err or r.reason or refusal_code or f"Evaluation failed (HTTP {status_code})")
+        error_text = f"Evaluation failed at {endpoint}: {base_err}" if (endpoint and endpoint not in base_err) else base_err
         return EvalResult(
             eval_name=eval_name,
             score=None,
             passed=None,
             status="failed",
             error=error_text,
-            reason=r.reason or error_text,
+            reason=r.reason or base_err,
             latency_ms=latency_ms,
             metadata=meta,
         )
+
+    score = _normalise_score(r.output)
+    if score is None:
+        cause = (r.reason or "").strip()
+        if endpoint and endpoint not in cause:
+            error_msg = (
+                f"Evaluation failed at {endpoint}: {cause}"
+                if cause
+                else f"Evaluator at {endpoint} returned no score (output={r.output!r})"
+            )
+        else:
+            error_msg = cause or f"Evaluator returned no score (output={r.output!r})"
+        return EvalResult(
+            eval_name=eval_name,
+            score=None,
+            passed=None,
+            reason=r.reason or "",
+            latency_ms=latency_ms,
+            status="failed",
+            error=error_msg,
+            metadata=meta,
+        )
+
     return EvalResult(
         eval_name=eval_name,
-        score=_normalise_score(r.output),
+        score=score,
         reason=r.reason or "",
         latency_ms=latency_ms,
+        status="completed",
         metadata=meta,
     )
 
@@ -146,12 +186,25 @@ class LocalEngine(Engine):
         for k, v in inputs.items():
             (merged_config if k in config_keys else metric_inputs)[k] = v
 
-        metric = get_registry().create(eval_name, merged_config)
+        registry = get_registry()
+        metric = registry.create(eval_name, merged_config)
         if metric is None:
+            all_metrics = registry.list_metrics()
+            suggestions = difflib.get_close_matches(
+                eval_name.lower(), all_metrics, n=5, cutoff=0.4
+            )
+            if suggestions:
+                hint = f" Did you mean: {', '.join(suggestions)}?"
+            else:
+                sample = ", ".join(all_metrics[:10])
+                hint = (
+                    f" Available metrics include: {sample} "
+                    f"({len(all_metrics)} total)."
+                )
             return EvalResult(
                 eval_name=eval_name,
                 status="failed",
-                error=f"Local metric '{eval_name}' not found in registry",
+                error=f"Local metric '{eval_name}' not found in registry.{hint}",
             )
 
         metric_input = self._build_metric_input(metric, metric_inputs, inputs)
@@ -309,6 +362,15 @@ class TuringEngine(Engine):
         template_cls = self._resolve_template_class(eval_name)
         eval_arg: Any = template_cls() if template_cls is not None else eval_name
 
+        from fi._alk_internal.utils.routes import Routes
+
+        base_url = getattr(evaluator, "_base_url", None) or self._base_url or ""
+        endpoint = (
+            f"{base_url.rstrip('/')}/{Routes.evaluatev2.value}"
+            if base_url
+            else Routes.evaluatev2.value
+        )
+
         start = time.perf_counter()
         try:
             batch = evaluator.evaluate(
@@ -316,12 +378,23 @@ class TuringEngine(Engine):
                 inputs=mapped_inputs,
                 model_name=model,
             )
-            return _extract_result(eval_name, batch, (time.perf_counter() - start) * 1000)
+            return _extract_result(
+                eval_name,
+                batch,
+                (time.perf_counter() - start) * 1000,
+                endpoint=endpoint,
+            )
         except Exception as exc:
+            exc_msg = str(exc)
+            error_msg = (
+                exc_msg
+                if endpoint in exc_msg
+                else f"Evaluation failed at {endpoint}: {exc_msg}"
+            )
             return EvalResult(
                 eval_name=eval_name,
                 status="failed",
-                error=str(exc),
+                error=error_msg,
                 latency_ms=(time.perf_counter() - start) * 1000,
             )
 

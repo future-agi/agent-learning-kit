@@ -3734,3 +3734,8 @@ def test_an_adopted_tool_stays_on_its_recorded_server_among_several(tmp_path: Pa
     gone = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "teams"})
     assert gone is not None
     assert gone.servers == {"github": {}, "slack": {}}
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_mcp_stdio.py" in workflows.read_text(encoding="utf-8")

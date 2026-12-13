@@ -955,6 +955,17 @@ def open_for_building(
         servers[platform.name] = platform
     if reviewed is not None:
         servers.update(reviewed.tool_servers())
+    read_root: str | tuple[str, ...] | None = None
+    if contract is None:
+        inherited = (
+            work.spec.read_root
+            if isinstance(work.spec.read_root, tuple)
+            else (work.spec.read_root,)
+            if work.spec.read_root
+            else ()
+        )
+        roots = tuple(dict.fromkeys((*inherited, str(out))))
+        read_root = roots[0] if len(roots) == 1 else (roots or None)
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -974,6 +985,7 @@ def open_for_building(
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
+        read_root=read_root,
     )
     return Stage(spec, name=BUILDER)
 

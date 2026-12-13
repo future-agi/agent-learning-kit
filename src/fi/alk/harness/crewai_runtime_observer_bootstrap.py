@@ -161,6 +161,28 @@ def _handoff_record(
     return record
 
 
+def _current_call_execution_id(trace_path: str = "") -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            str(Path(trace_path).parent.parent / "simulation_call_execution_id")
+        )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
 def install() -> bool:
     if os.environ.get("ALK_CREWAI_TOOL_TRACE") != "1" or not os.environ.get(
         "HARNESS_TOOL_TRACE"
@@ -192,6 +214,10 @@ def install() -> bool:
                     event, started, coordinator
                 )
                 if record is not None:
+                    trace_env = os.environ["HARNESS_TOOL_TRACE"]
+                    call_execution_id = _current_call_execution_id(trace_env)
+                    if call_execution_id:
+                        record["call_execution_id"] = call_execution_id
                     line = json.dumps(record, sort_keys=True)
                     if len(line) > 65536:
                         record.update(
@@ -201,7 +227,7 @@ def install() -> bool:
                             output_omitted=True,
                         )
                         line = json.dumps(record, sort_keys=True)
-                    path = Path(os.environ["HARNESS_TOOL_TRACE"])
+                    path = Path(trace_env)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with path.open("a", encoding="utf-8") as trace:
                         trace.write(line + "\n")
