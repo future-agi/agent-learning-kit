@@ -468,7 +468,7 @@ def suite_server(
 
         from .amend import _persist
         from .backends.files import secret_text
-        from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract
+        from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract, saved_contract
         from .runtime_selection import PathLookupsSpent, path_lookup_budget
         from .source_folder import agent_scope, in_agent_scope
         from .tool_certification import unseamed_tool_problems
@@ -569,7 +569,7 @@ def suite_server(
         contract.tools.append(spec)
         contract.tool_entrypoints = entries
         contract.amendments.append(f"{name} added from {args['evidence_file']}: {args['why']}")
-        problems = validate_contract(contract)
+        problems = validate_contract(contract, saved=saved_contract(out))
         if problems:
             contract.tools.pop()
             contract.tool_entrypoints = old_entries

@@ -32,6 +32,7 @@ from .contract import (
     RuleSource,
     rule_id,
     known_modalities,
+    saved_contract,
     validate_contract,
     write_contract,
 )
@@ -102,7 +103,7 @@ def widen(
         f"{tool_name}.{argument} widened by {', '.join(fresh)}: {why.strip()}"
     )
 
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         spec.arg_values[argument] = current
         contract.amendments.pop()
@@ -193,7 +194,7 @@ def add_rule(
         contract.hard_constraints.remove(current)
     contract.hard_constraints.append(rule)
     contract.amendments.append(f"rule added — {rule}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.hard_constraints.pop()
         contract.amendments.pop()
@@ -349,7 +350,7 @@ def set_modality(
     was = contract.modality
     contract.modality = named
     contract.amendments.append(f"modality {was} -> {named}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.modality = was
         contract.amendments.pop()
@@ -468,7 +469,7 @@ def fix_tool(
         contract.tools.remove(spec)
         drop_tool_references(contract)
         contract.amendments.append(f"tool removed — {tool_name}: {why.strip()}")
-        problems = validate_contract(contract)
+        problems = validate_contract(contract, saved=saved_contract(destination))
         if problems:
             for field in ("tools", "tool_entrypoints", "dependencies", "amendments"):
                 setattr(contract, field, getattr(before, field))
@@ -533,7 +534,7 @@ def fix_tool(
         )
 
     contract.amendments.append(f"tool corrected — {tool_name}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         return False, "the amended contract would not be valid: " + "; ".join(problems)
     contract.amendment_records.append(AmendmentRecord(kind="tool", key=tool_name, action="changed"))
@@ -600,7 +601,7 @@ def set_worker_tools(
         return False, f"{worker} may already use {', '.join(wanted)}"
     found.tools, found.allowed_tools = held, allowed
     contract.amendments.append(f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         found.tools, found.allowed_tools = was_tools, was_allowed
         contract.amendments.pop()

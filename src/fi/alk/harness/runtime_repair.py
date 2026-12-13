@@ -3605,7 +3605,7 @@ def validate_runtime_plan_patch(
     # a placeholder; write_contract refuses the same contract when it is applied.
     from .contract import ContractCredentialRefused, _credential_problems
 
-    if problems := _credential_problems(candidate):
+    if problems := _credential_problems(candidate, contract):
         raise ContractCredentialRefused(" ".join(problems))
     return candidate
 
