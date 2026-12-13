@@ -2255,6 +2255,26 @@ def _eval(args: Sequence[str]) -> int:
     payload["outputs_written"] = written
     if not written and not parsed.quiet:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    judge_errors: List[str] = []
+    def _collect_judge_errors(node: Any) -> None:
+        if isinstance(node, Mapping):
+            if node.get("error_kind") == "judge_setup_error" or (
+                node.get("type") == "fi_eval" and node.get("error")
+            ):
+                judge_errors.append(str(node.get("error") or node.get("reason") or "judge error"))
+                return
+            for _v in node.values():
+                _collect_judge_errors(_v)
+        elif isinstance(node, list):
+            for _item in node:
+                _collect_judge_errors(_item)
+
+    _collect_judge_errors(payload)
+    if judge_errors:
+        print(
+            f"agent-learn eval: judge setup error ({len(judge_errors)} assertion(s)): {judge_errors[0]}",
+            file=sys.stderr,
+        )
     return int(payload.get("exit_code", 0))
 
 
