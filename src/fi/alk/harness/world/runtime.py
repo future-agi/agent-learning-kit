@@ -254,6 +254,7 @@ class Call:
     # A tool-trace file line's own mark: the framework hook or observer that wrote it, empty when the kit's tracer or
     # the agent wrote it.
     trace_mark: str = field(default="", compare=False)
+    call_execution_id: str = field(default="", compare=False)
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -360,9 +361,19 @@ def worker_events(
     return [event, {**event, "type": "returned", "at": call.ended_at, "status": status}]
 
 
-def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str, Any]:
+def trace_row(
+    call: Call,
+    workers: Mapping[str, str] | None = None,
+    *,
+    call_execution_id: str | None = None,
+) -> dict[str, Any]:
     """One call as the sealed tool trace keeps it, with who in the agent made it when the runtime said; `workers` as
     `worker_events` takes it."""
+    active_call_id = (
+        call_execution_id.strip()
+        if isinstance(call_execution_id, str) and call_execution_id.strip()
+        else (call.call_execution_id.strip() if isinstance(call.call_execution_id, str) else "")
+    )
     return {
         "name": call.name,
         "arguments": call.arguments,
@@ -371,6 +382,7 @@ def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str,
         "error": call.error,
         "refused": call.refused,
         "at": call.at,
+        **({"call_execution_id": active_call_id} if active_call_id else {}),
         **{
             key: getattr(call, key)
             for key in (
