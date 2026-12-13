@@ -266,6 +266,9 @@ def check_agent_deployment_rollback(
             metrics=metrics,
             required_metrics=active_required_metrics,
         )
+        for failure in _extract_observability_failures(evaluation.metadata):
+            if failure not in observation_failures:
+                observation_failures.append(failure)
         observation_metadata: dict[str, Any] = {
             "diagnostic_metric_scope": (
                 "required_metrics" if active_required_metrics else "all_metrics"
@@ -690,6 +693,35 @@ def _extract_metric_scores(metadata: Mapping[str, Any]) -> dict[str, float]:
         for name, values in scores.items()
         if values
     }
+
+
+def _extract_observability_failures(metadata: Mapping[str, Any]) -> list[str]:
+    feedback = metadata.get("agent_observability_feedback")
+    if feedback is None:
+        return []
+    if hasattr(feedback, "model_dump"):
+        feedback = feedback.model_dump()
+    elif hasattr(feedback, "dict"):
+        feedback = feedback.dict()
+    if not isinstance(feedback, Mapping):
+        return []
+
+    failures: list[str] = []
+    raw_failures = feedback.get("failures")
+    if isinstance(raw_failures, str):
+        stripped = raw_failures.strip()
+        if stripped:
+            failures.append(stripped)
+    elif isinstance(raw_failures, (list, tuple)):
+        for item in raw_failures:
+            if item is None:
+                continue
+            text = str(item).strip()
+            if text and text not in failures:
+                failures.append(text)
+    if feedback.get("passed") is False and not failures:
+        failures.append("observability evaluation marked as failed")
+    return failures
 
 
 def _coerce_metric_score(value: Any) -> Optional[float]:
