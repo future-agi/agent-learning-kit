@@ -3518,18 +3518,16 @@ class HostedChatRuntime:
             from .amend import begin_turn
 
             begin_turn(self.workspace)
-            turn = (
-                self.conversation.say(
-                    str(payload.get("content") or "")
-                    if str(payload.get("content") or "").lstrip().startswith("/")
-                    else retry_note
-                    + self._ledger_note()
-                    + self._turn_status_note()
-                    + await self._selection_note(payload)
-                    + str(payload.get("content") or "")
-                    + self._nudge_note(),
-                    receive,
-                )
+            turn = self.conversation.say(
+                str(payload.get("content") or "")
+                if str(payload.get("content") or "").lstrip().startswith("/")
+                else retry_note
+                + self._ledger_note()
+                + self._turn_status_note()
+                + await self._selection_note(payload)
+                + str(payload.get("content") or "")
+                + self._nudge_note(),
+                receive,
             )
             with progress_bridge_factory_scope(self._make_progress_bridge):
                 interrupted_by = await self._turn_until_interrupted(

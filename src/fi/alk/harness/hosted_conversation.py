@@ -795,7 +795,9 @@ def _close_cut_off_calls(database: sqlite3.Connection) -> None:
     """Answer each tool call a session's history leaves open, in the copy that is checkpointed.
     A later turn sends the whole history, and a model refuses a call with no response."""
     columns = [row[1] for row in database.execute("PRAGMA table_info(events)")]
-    waiting: dict[tuple[str, ...], dict[str, tuple[dict[str, Any], dict[str, Any]]]] = {}
+    waiting: dict[
+        tuple[str, ...], dict[str, tuple[dict[str, Any], dict[str, Any]]]
+    ] = {}
     for values in database.execute(
         "SELECT * FROM events ORDER BY timestamp, rowid"
     ).fetchall():

@@ -2624,9 +2624,7 @@ def test_the_checkpoint_copy_answers_a_tool_call_the_restart_cut_off(tmp_path):
 
     asyncio.run(write())
     restored = tmp_path / "restored.db"
-    restored.write_bytes(
-        _members(_workspace_archive(tmp_path))[".futureagi-adk.db"]
-    )
+    restored.write_bytes(_members(_workspace_archive(tmp_path))[".futureagi-adk.db"])
 
     (answer,) = asyncio.run(read(restored))
     assert answer.id == "c9" and answer.name == "submit_scenario"
