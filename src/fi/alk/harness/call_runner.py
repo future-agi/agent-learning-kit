@@ -4877,6 +4877,66 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
+# The tracers that write LangChain's runs: the kit's own instrumentor (`get_tracer(__name__)`) and the OpenInference
+# one an app may bring. Only their spans can be a tool node's wrapper (`_without_wrapping_spans`).
+_LANGCHAIN_TRACERS = frozenset({"traceai_langchain", "openinference.instrumentation.langchain"})
+
+
+def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
+    """The spans without LangChain's own wrapper around a tool's span of the same call. A graph's tool node may run a
+    tool (an MCP adapter tool) inside a run of its own and trace both: two spans of LangChain's tracer, for one tool,
+    with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output only
+    LangChain's message object around the answer or the failure the tool's span kept (`_framework_message`). That is
+    one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each tool span
+    answers at most one wrapper, the shortest wrapper first, so two calls at once with one tool span missing stay two.
+    Two spans that are not such a pair stay two calls: one after the other, of another tracer, a wrapper whose output
+    is the tool's own answer (`_fold_spans`), or two failed spans with no message around either."""
+    wrappers = sorted(
+        (
+            span
+            for span in from_spans
+            if span.trace_mark in _LANGCHAIN_TRACERS and span.at and span.ended_at and _framework_message(span.result)
+        ),
+        key=lambda span: span.ended_at - span.at,
+    )
+    folded: set[int] = set()
+    moved: dict[int, Call] = {}
+    for outer in wrappers:
+        inner = next(
+            (
+                inner
+                for inner in from_spans
+                if inner is not outer
+                and id(inner) not in folded
+                and id(inner) not in moved
+                and inner.trace_mark == outer.trace_mark
+                and _tool_key(inner.name) == _tool_key(outer.name)
+                and inner.ended_at
+                and outer.at <= inner.at
+                and inner.ended_at <= outer.ended_at
+                and _answers_wrapper(outer, inner)
+                and _alike(outer.arguments, inner.arguments)
+            ),
+            None,
+        )
+        if inner is None:
+            continue
+        folded.add(id(outer))
+        # The tool's span takes the wrapper's place among the agents, as a copy: the caller's spans stay.
+        moved[id(inner)] = (
+            replace(inner, parent_span_id=outer.parent_span_id, relationship=outer.relationship)
+            if inner.parent_span_id in ("", outer.runtime_ids.get("event_id"))
+            else inner
+        )
+    return [moved.get(id(span), span) for span in from_spans if id(span) not in folded]
+
+
+def _answers_wrapper(outer: Call, inner: Call) -> bool:
+    """Whether a tool's span is what the message a wrapper around it kept reports: the tool failed (the message carries
+    the failure), or the tool kept its own answer and the wrapper only the message around it."""
+    return inner.ok is False or (inner.result not in (None, "") and not _framework_message(inner.result))
+
+
 def _without_started_jobs(from_spans: list[Call]) -> list[Call]:
     """The spans without a background job's first line where it has its second: it is written when it starts and again
     when it ends, and the later line carries its return."""
@@ -4916,7 +4976,7 @@ def _merge_span_calls(calls: list[Call], from_spans: list[Call]) -> tuple[Call, 
 
 def _merged(calls: list[Call], from_spans: list[Call]) -> tuple[Call, ...]:
     """Count a call a framework span and another tracer both report once, with the span's agent, hand-off and times."""
-    from_spans = _without_started_jobs(from_spans)
+    from_spans = _without_wrapping_spans(_without_started_jobs(from_spans))
     _keep_recorded_parents(from_spans)
     if not calls:
         # A span is written when it ends, so a hand-off lands after the calls it led to.
