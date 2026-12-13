@@ -28,6 +28,7 @@ from .contract import (
     CONTRACT_FILE,
     AgentContract,
     AmendmentRecord,
+    _credential_problems,
     RecordRefusal,
     RuleSource,
     rule_id,
@@ -245,6 +246,8 @@ def add_rule(
 
 def _link(contract: AgentContract, destination: Path, removed: AmendmentRecord, rule: str) -> tuple[bool, str]:
     """Record that `rule`, already among the rules, replaced the removed one."""
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not linked: " + " ".join(problems)
     new_id = rule_id(rule)
     removed.replaced_by = new_id
     added = next(
@@ -417,6 +420,8 @@ def drop_rule(
             "are listed for review), or `orphan: true` when the agent really no longer has it (those cases must then "
             "be rewritten or dropped)."
         )
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not removed: " + " ".join(problems)
     contract.hard_constraints.remove(match)
     contract.amendments.append(f"rule removed — {match}: {why.strip()}")
     contract.amendment_records.append(AmendmentRecord(kind="rule", key=rule_id(match), action="removed", text=match))

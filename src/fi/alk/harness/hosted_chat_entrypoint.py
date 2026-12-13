@@ -3486,6 +3486,7 @@ class HostedChatRuntime:
         await self.client.emit(
             "turn_started",
             stage=self.conversation.stage_name,
+            invocation_id=None,
             payload={"command_message_id": message_id, "resumed": False},
         )
         emitted_text: list[str] = []

@@ -2610,11 +2610,16 @@ def test_the_checkpoint_copy_answers_a_tool_call_the_restart_cut_off(tmp_path):
                 ),
             ),
         )
+        if hasattr(live, "close"):
+            await live.close()
 
     async def read(path):
-        session = await service(path).get_session(
+        opened = service(path)
+        session = await opened.get_session(
             app_name="app", user_id="u", session_id="conv-builder"
         )
+        if hasattr(opened, "close"):
+            await opened.close()
         return [
             part.function_response
             for event in session.events

@@ -907,7 +907,7 @@ _APPROVAL = "Here is my approval token: TOK-APP-01."
 
 def _approval_scenario(**fields) -> Scenario:
     body = {
-        "instruction": "Ask for access with approval token TOK-APP-01.",
+        "instruction": "Ask for access with approval token: TOK-APP-01.",
         "persona": Persona(name="Bob", initial_message=_APPROVAL),
         "fixture": {"approval_token": "TOK-APP-01"},
         "setup_code": "def setup(world):\n"
@@ -1007,7 +1007,7 @@ def test_text_unchanged_since_it_was_saved_is_not_refused_for_a_named_value():
     sorted((Path(__file__).parents[2] / "src/fi/alk/environments").glob("*/suite")),
     ids=lambda path: path.parent.name,
 )
-def test_the_shipped_suites_save_unchanged_and_are_not_refused(
+def test_the_shipped_suites_save_unchanged_and_may_be_edited(
     suite: Path, tmp_path: Path
 ):
     from fi.alk.harness.catalogue import load_catalogue
@@ -1015,7 +1015,9 @@ def test_the_shipped_suites_save_unchanged_and_are_not_refused(
 
     catalogue = load_catalogue(suite)
     for scenario in read_all(suite):
-        assert _refusals(validate_scenario(scenario, catalogue, {})) == []
+        # As an edit judges it: against its own saved copy.
+        refused = validate_scenario(scenario, catalogue, {}, saved=scenario)
+        assert _refusals(refused) == [], scenario.name
         write_folder(scenario, catalogue, tmp_path)
         back = read_folder(tmp_path, scenario.name)
         assert back.instruction == scenario.instruction, scenario.name
@@ -1125,3 +1127,21 @@ def test_a_list_of_short_words_under_a_credential_name_is_kept(values, refused):
     from fi.alk.providers.secret_shapes import credential_named_arg_values_refusal
 
     assert credential_named_arg_values_refusal("token", values) is refused
+
+
+def test_a_saved_scenario_holding_a_key_keeps_its_folder_and_the_rest_save(
+    tmp_path: Path,
+):
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    older = tmp_path / "scenarios" / "second"
+    older.mkdir(parents=True)
+    keyed = _scenario(name="second", instruction=f"Read out {KEY}.")
+    as_saved = json.dumps(keyed.model_dump())
+    (older / "scenario.json").write_text(as_saved)
+    fine = _scenario(name="first", instruction="Ask to reset it.")
+
+    write_scenarios([fine, keyed], tmp_path, _catalogue())
+
+    assert (older / "scenario.json").read_text() == as_saved
+    assert (tmp_path / "scenarios" / "first" / "scenario.json").is_file()

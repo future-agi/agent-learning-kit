@@ -313,9 +313,11 @@ def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object
     from .catalogue import CATALOGUE, load_catalogue
     from .folder import (
         SCENARIOS,
+        ScenarioCredentialRefused,
         clean_scenario_document,
         read_folder,
         refresh_check,
+        refuse_rewriting_replayed_text,
         write_index,
     )
 
@@ -401,6 +403,13 @@ def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object
             "scenarios",
             "Certify-only: no scenario grades a sub_goal in the environment catalogue",
         )
+
+    # What the run replays is never masked: stop here, before anything is deleted or written.
+    for folder, body in kept:
+        try:
+            refuse_rewriting_replayed_text(body, folder.name)
+        except ScenarioCredentialRefused as refused:
+            raise RuntimeValidationError("scenarios", str(refused)) from None
 
     keeping = {folder for folder, _ in kept} | set(untouched)
     for folder, _, _ in documents:

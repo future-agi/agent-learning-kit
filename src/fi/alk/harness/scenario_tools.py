@@ -94,9 +94,11 @@ from .json_file import write_json_atomic
 from .folder import (
     INDEX,
     SCENARIOS,
+    ScenarioCredentialRefused,
     apply_setup,
     check_problems,
     document_for,
+    folder_for,
     plain_name,
     read_all,
     refresh_check,
@@ -1019,6 +1021,23 @@ _EMPTIED = (
 )
 
 
+def scenarios_left_as_saved(
+    scenarios: list[Scenario], destination: Path
+) -> dict[str, str]:
+    """Why, by name, for each saved scenario that cannot be written again without masking what
+    the run replays. Its folder stays as it is, so it never blocks the rest of the suite. One
+    with no folder yet raises `ScenarioCredentialRefused`."""
+    left: dict[str, str] = {}
+    for one in scenarios:
+        try:
+            refuse_rewriting_replayed_text(document_for(one), one.name)
+        except ScenarioCredentialRefused as refused:
+            if not (folder_for(destination, one.name) / "scenario.json").is_file():
+                raise
+            left[one.name] = str(refused)
+    return left
+
+
 def write_scenarios(
     scenarios: list[Scenario], destination: Path, catalogue: Catalogue | None = None
 ) -> Path:
@@ -1035,10 +1054,12 @@ def write_scenarios(
         )
         return Path(destination) / INDEX
     # Checked for the whole suite first, so a refusal leaves no folder half written.
+    left = scenarios_left_as_saved(scenarios, destination)
+    for why in left.values():
+        logger.warning("%s", why)
     for one in scenarios:
-        refuse_rewriting_replayed_text(document_for(one), one.name)
-    for one in scenarios:
-        write_folder(one, catalogue, destination)
+        if one.name not in left:
+            write_folder(one, catalogue, destination)
     _forget_dropped(scenarios, destination)
     return write_index(scenarios, destination)
 
@@ -4166,6 +4187,11 @@ def accept_scenario(
         )
     if used is not None:
         used.add(scenario.scenario_key)
+    # Before the held suite or a proof changes: a rename is not validated above.
+    try:
+        refuse_rewriting_replayed_text(document_for(scenario), scenario.name)
+    except ScenarioCredentialRefused as refused:
+        return _err(f"Not kept. {refused}")
     replaced = any(one.name == scenario.name for one in kept)
     # An edit names its scenario by key, so it replaces that one; only a new submission that
     # repeats a name is kept beside it under a numbered name.
@@ -7101,6 +7127,7 @@ def scenario_tools(
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
+        noted.extend(scenarios_left_as_saved(kept, destination).values())
         # Only sub-goals the suite actually names ship.
         dropped = unused_sub_goals(catalogue, kept)
         if dropped:
