@@ -570,6 +570,9 @@ def _python_language_version(
         return override
 
     declared = configured.strip()
+    # Older kits saved README wording such as "3.10+" as runtime.version; it names a floor.
+    if legacy := re.fullmatch(r"(3\.\d+(?:\.\d+)?)\s*\+", declared):
+        declared = f">={legacy.group(1)}"
     document = _pyproject_document(root / "pyproject.toml")
     project_table = document.get("project")
     requires = (
@@ -622,7 +625,7 @@ def _python_language_version(
         line = find_pyproject_line(pyproject_path, "requires-python") or 1
         evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
     raise GeneratedRuntimeError(
-        f"generated_runtime_python_version_unsupported: {declared or requires}"
+        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
         f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
         reason=FailureReason(
             code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,

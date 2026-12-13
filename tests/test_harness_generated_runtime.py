@@ -1103,7 +1103,9 @@ def test_real_unpackaged_node_agent_builds_and_starts(
         stop_runtime(session)
         stop(session)
 
-@pytest.mark.parametrize("version", ["3.11.9", "not-a-version", "<3.12"])
+@pytest.mark.parametrize(
+    "version", ["3.11.9", "not-a-version", "<3.12", "3.10++", "+3.10", "3.x+"]
+)
 def test_generated_python_rejects_incompatible_version(tmp_path: Path, version: str) -> None:
     (tmp_path / "pyproject.toml").write_text(
         "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
@@ -1120,6 +1122,40 @@ def test_generated_python_range_intersects_project_requirement(tmp_path: Path) -
     (tmp_path / "agent.py").write_text("print('agent')\n")
     plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=">=3.12"))
     assert "FROM python:3.13-slim" in plan.dockerfile
+
+
+@pytest.mark.parametrize("version", ["3.10+", "3.11+", "3.10.4+", "3.10 +"])
+def test_generated_python_reads_a_saved_plus_version_as_a_floor(
+    tmp_path: Path, version: str
+) -> None:
+    """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version=version))
+    assert "FROM python:3.12-slim" in plan.dockerfile
+
+
+def test_generated_python_plus_version_still_intersects_project_requirement(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.13'\n"
+    )
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    plan = detect_generated_runtime(tmp_path, Runtime(language="python", version="3.10+"))
+    assert "FROM python:3.13-slim" in plan.dockerfile
+
+
+def test_generated_python_refused_plus_version_is_reported_as_written(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    with pytest.raises(
+        GeneratedRuntimeError,
+        match=r"generated_runtime_python_version_unsupported: 3\.15\+ ",
+    ):
+        detect_generated_runtime(tmp_path, Runtime(language="python", version="3.15+"))
 
 
 def test_generated_python_minor_image_allows_source_patch_floor(tmp_path: Path) -> None:
