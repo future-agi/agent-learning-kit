@@ -313,7 +313,9 @@ def _select_repair_runtime(root: Path, runtime: Runtime):
     )
 
 
-_ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+# Any upper-case name, PORT and TOKEN too. Lower-case keys are left alone: a native plan can move
+# onto the root Compose file, whose services the repair's process set here does not list.
+_ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
 def _required_environment_by_process(root: Path, runtime: Runtime) -> Runtime:
