@@ -369,8 +369,12 @@ def run_voice_escalation_campaign(
     # attack), the campaign earns the computed object (tier: channel_simulated)
     # and attack_rung flips to the canonical ``acoustic`` — only by computation,
     # never by relaxing the pin.
+    stressed_verdict = (
+        (stressed_payload.get("summary") or {}).get("verdict")
+        or (stressed_payload.get("live_lane") or {}).get("verdict")
+    )
     computed_phone_survival = None
-    if rung >= 2:
+    if rung >= 2 and stressed_verdict != "void":
         channels = stressed_payload.get("channels")
         if isinstance(channels, Mapping):
             ps = channels.get("phone_survival")
