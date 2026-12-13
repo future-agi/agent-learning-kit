@@ -8366,6 +8366,21 @@ def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: 
     )
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
+@pytest.mark.parametrize("version", ["3.10+", "3.12+"])
+def test_native_runtime_reads_a_saved_plus_version_as_a_floor(tmp_path: Path, version: str) -> None:
+    """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
+    )
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="http"),
+        contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+    )
+    process = next(p for p in plan.processes if p.name == "agent")
+    command = process.build_commands[0]
+    assert command[command.index("--python") + 1] == "python3.12"
+
 @pytest.mark.parametrize("version", ["3.11.9", "nonsense", "3.12garbage"])
 def test_native_runtime_rejects_invalid_declared_python(tmp_path: Path, version: str) -> None:
     (tmp_path / "agent.py").write_text("print('agent')\n")
