@@ -907,6 +907,20 @@ def _json_type(declared: str | None, *, optional: bool) -> dict[str, Any]:
     return {"type": types[0] if len(types) == 1 else types}
 
 
+def coerced_arguments(contract: AgentContract) -> dict[str, frozenset[str]]:
+    """Per tool, the arguments `_tools` publishes as a number or flag that also takes the string a tool's schema
+    coerces ("5"): an episode reads only these for that string (`episode_driver.PublicTool.coerced`)."""
+    return {
+        spec.name: frozenset(
+            argument
+            for argument in spec.args
+            if len(types := _JSON_TYPES.get(str(spec.arg_types.get(argument) or "").strip().lower()) or []) == 2
+            and "string" in types
+        )
+        for spec in contract.tools
+    }
+
+
 def _tool_call(call: dict[str, Any], index: int) -> tuple[str, dict[str, Any], str]:
     function = call.get("function") if isinstance(call.get("function"), dict) else {}
     name = str(call.get("name") or function.get("name") or "")
