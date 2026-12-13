@@ -2767,7 +2767,7 @@ def test_a_cut_off_rebuild_turn_keeps_no_result(tmp_path, monkeypatch):
     assert client.events[-1]["payload"]["interrupted"] is True
 
 
-def test_a_resumed_rebuild_turn_starts_without_its_earlier_result(
+def test_a_rebuild_turn_answered_again_starts_without_its_earlier_result(
     tmp_path, monkeypatch
 ):
     from fi.alk.harness.nudge import NUDGE_RESULT
@@ -2788,7 +2788,8 @@ def test_a_resumed_rebuild_turn_starts_without_its_earlier_result(
         resumed=True,
     )
 
-    assert client.events[0]["payload"]["resumed"] is True
+    # The session database came back as the cleaned copy, so nothing is resumed from it.
+    assert client.events[0]["payload"]["resumed"] is False
     # The report lived in the lost process: without a new one nothing lands.
     assert seen["result_at_start"] is False
     assert client.results[-1] is None

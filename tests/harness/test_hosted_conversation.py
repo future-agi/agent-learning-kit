@@ -658,7 +658,8 @@ harness_chat:
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
     journal["message-3"] = "started"
     journal_path.write_text(json.dumps(journal), encoding="utf-8")
-    # The checkpoint brought the session database back with the workspace.
+    # The checkpoint brought the session database back with the workspace. It is the cleaned
+    # copy, so the cut-off invocation is not resumed from it: the message is answered again.
     (tmp_path / ".futureagi-adk.db").write_bytes(b"")
     resumed_client = TurnClient()
     resumed_client.turn_context["active_invocation_id"] = "provider-invocation-3"
@@ -672,8 +673,10 @@ harness_chat:
     resumed_conversation = TurnConversation()
     resumed_runtime.conversation = resumed_conversation  # type: ignore[assignment]
     asyncio.run(resumed_runtime._handle(command(3, "third")))
-    assert resumed_conversation.messages == []
-    assert resumed_conversation.resumed == ["provider-invocation-3"]
+    assert resumed_conversation.resumed == []
+    assert len(resumed_conversation.messages) == 1
+    assert "third" in resumed_conversation.messages[0]
+    assert "cut off" in resumed_conversation.messages[0]
     assert resumed_client.command_watermark == 3
 
 
@@ -2575,3 +2578,57 @@ def test_an_honest_actor_file_and_simulator_prompt_pack_unchanged(tmp_path):
         members["actors.json"] == actors.encode()
         and members["simulator_prompt.md"] == prompt.encode()
     )
+
+
+def test_the_checkpoint_copy_answers_a_tool_call_the_restart_cut_off(tmp_path):
+    """A resumed turn sends the stored history, and a call with no response is refused by the
+    model. The copy closes it; the live database is left as it is."""
+    from google.adk.events import Event
+    from google.adk.sessions import DatabaseSessionService
+    from google.genai import types
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    def service(path):
+        return DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{path.as_posix()}")
+
+    database = tmp_path / ".futureagi-adk.db"
+
+    async def write():
+        live = service(database)
+        session = await live.create_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
+        call = types.FunctionCall(name="submit_scenario", args={"name": "a"}, id="c9")
+        await live.append_event(
+            session,
+            Event(
+                author="model",
+                invocation_id="i1",
+                content=types.Content(
+                    role="model", parts=[types.Part(function_call=call)]
+                ),
+            ),
+        )
+
+    async def read(path):
+        session = await service(path).get_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
+        return [
+            part.function_response
+            for event in session.events
+            for part in (event.content.parts if event.content else [])
+            if part.function_response
+        ]
+
+    asyncio.run(write())
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(
+        _members(_workspace_archive(tmp_path))[".futureagi-adk.db"]
+    )
+
+    (answer,) = asyncio.run(read(restored))
+    assert answer.id == "c9" and answer.name == "submit_scenario"
+    assert "cut off" in answer.response["error"]
+    assert asyncio.run(read(database)) == []
