@@ -613,19 +613,44 @@ def _install_declared_python_tools() -> None:
         inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
     )
 
-    def matches_module(frame: Any, module: str) -> bool:
+    def matches_module(loaded_as: Any, filename: str, module: str) -> bool:
         # The world's door applies the same file rule at start under route mode
         # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
-        loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
         if loaded_as != "__main__":
             return False
         try:
             declared_path = Path(*module.split(".")).with_suffix(".py").resolve()
-            return Path(frame.f_code.co_filename).resolve() == declared_path
+            return Path(filename).resolve() == declared_path
         except Exception:  # noqa: BLE001 - an odd module name is no match, never an error
             return False
+
+    def is_bound_call(
+        code: Any,
+        loaded_as: Any,
+        module: str,
+        function: str,
+        full_name: str | None = None,
+        receiver_qualname: str | None = None,
+    ) -> bool:
+        """Whether code run with globals named ``loaded_as`` is the bound tool's function: the one rule both a call
+        (`match_key`) and a module's load (`loaded`) decide by, so a tool is never noted on load that no call of it
+        could match."""
+        if code.co_name != function or not matches_module(loaded_as, code.co_filename, module):
+            return False
+        if full_name is None:
+            return True
+        # co_qualname exists from Python 3.11; before it, the last name alone decides.
+        code_qualname = getattr(code, "co_qualname", None)
+        return (
+            code_qualname is None
+            # A tool defined inside a function is written by its own name.
+            or code_qualname.rsplit("<locals>.", 1)[-1] == full_name
+            # A method inherited from a base class carries the base's qualname; the receiver's own class names it
+            # as the reading wrote it.
+            or receiver_qualname == full_name
+        )
 
     # The tools whose function this process has found under the module the binding declares: only these are noted
     # as traced. A tool whose module the agent loads under another name is never matched, so it is never noted.
@@ -647,20 +672,17 @@ def _install_declared_python_tools() -> None:
 
     def match_key(frame: Any) -> str | None:
         code = frame.f_code
+        loaded_as = frame.f_globals.get("__name__")
         key = next(
             (
                 name
                 for (module, function), name in declared.items()
-                if code.co_name == function and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function)
             ),
             None,
         )
         if key is not None:
             return key
-        # co_qualname exists from Python 3.11; before it, the last name alone decides.
-        frame_qualname = getattr(code, "co_qualname", None)
-        # A method inherited from a base class carries the base's qualname; the receiver's
-        # own class names it as the reading wrote it.
         receiver_qualname = None
         try:
             receiver = frame.f_locals.get(code.co_varnames[0]) if (
@@ -675,14 +697,7 @@ def _install_declared_python_tools() -> None:
             (
                 name
                 for (module, function, full_name), name in qualified.items()
-                if code.co_name == function
-                and (
-                    frame_qualname is None
-                    # A tool defined inside a function is written by its own name.
-                    or frame_qualname.rsplit("<locals>.", 1)[-1] == full_name
-                    or receiver_qualname == full_name
-                )
-                and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function, full_name, receiver_qualname)
             ),
             None,
         )
@@ -1134,34 +1149,79 @@ def _install_declared_python_tools() -> None:
 
     def loaded(module: Any) -> None:
         """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
-        noted only when the function found there would pass ``match_key``: defined in ``module`` itself, under the
-        leaf name. A function ``module`` re-exports from another module, or a method its class inherits from a base
-        in another module, is found here but never matched there; it waits to be noted at its first matched call, so
-        a call nothing could trace is never graded as no call."""
+        noted only when a function reachable from what the binding names there passes ``is_bound_call``, the rule a
+        call is matched by. A decorator's wrapper or a tool object holding the function (a LangChain ``@tool``) is
+        walked to the function it runs. A function ``module`` re-exports from another module, a method its class
+        inherits from a base in another module, or a class alias, is found here but never matched there; it waits to
+        be noted at its first matched call, so a call nothing could trace is never graded as no call."""
 
-        def has(path: str) -> bool:
-            target = module
+        def functions_in(found: Any) -> list[Any]:
+            """The functions reachable from ``found`` a few steps down: through ``__wrapped__``, ``__func__``, a
+            function's closure cells and an object's own attributes. Only code facts, no framework names."""
+            reached: list[Any] = []
+            seen: set[int] = set()
+            pending = [(found, 0)]
+            while pending:
+                current, depth = pending.pop()
+                if id(current) in seen or inspect.ismodule(current) or isinstance(current, type):
+                    continue
+                seen.add(id(current))
+                if inspect.isfunction(current):
+                    reached.append(current)
+                if depth >= 3:
+                    continue
+                inner: list[Any] = []
+                for attribute in ("__wrapped__", "__func__"):
+                    try:
+                        inner.append(object.__getattribute__(current, attribute))
+                    except Exception:  # noqa: BLE001 - not there, or an object that refuses: nothing to walk
+                        pass
+                if inspect.isfunction(current):
+                    for cell in current.__closure__ or ():
+                        try:
+                            inner.append(cell.cell_contents)
+                        except ValueError:  # an empty cell
+                            pass
+                else:
+                    try:
+                        inner.extend(list(object.__getattribute__(current, "__dict__").values())[:64])
+                    except Exception:  # noqa: BLE001 - no own attributes
+                        pass
+                pending.extend((one, depth + 1) for one in inner)
+            return reached
+
+        def has(path: str, leaf: str, full_name: str | None = None) -> bool:
+            owner, target = None, module
             for part in path.split("."):
-                target = getattr(target, part, None)
+                owner, target = target, getattr(target, part, None)
                 if target is None:
                     return False
             try:
-                function = inspect.unwrap(getattr(target, "__func__", target))
-                code = getattr(function, "__code__", None)
-                return (
-                    code is not None
-                    and code.co_name == path.rsplit(".", 1)[-1]
-                    and getattr(function, "__globals__", {}).get("__name__") == module.__name__
+                receiver_qualname = f"{owner.__qualname__}.{leaf}" if isinstance(owner, type) else None
+                return any(
+                    is_bound_call(
+                        function.__code__,
+                        function.__globals__.get("__name__"),
+                        module.__name__,
+                        leaf,
+                        full_name,
+                        receiver_qualname,
+                    )
+                    for function in functions_in(target)
                 )
             except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
                 return False
 
         note_found(
-            [name for (declared_in, leaf), name in declared.items() if declared_in == module.__name__ and has(leaf)]
+            [
+                name
+                for (declared_in, leaf), name in declared.items()
+                if declared_in == module.__name__ and has(leaf, leaf)
+            ]
             + [
                 name
-                for (declared_in, _leaf, full_name), name in qualified.items()
-                if declared_in == module.__name__ and has(full_name)
+                for (declared_in, leaf, full_name), name in qualified.items()
+                if declared_in == module.__name__ and has(full_name, leaf, full_name)
             ]
         )
 

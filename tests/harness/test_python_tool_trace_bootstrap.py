@@ -234,6 +234,76 @@ def test_a_tool_defined_in_its_declared_module_is_still_noted_on_load(tmp_path: 
     assert tools == {"lookup_order", "search"}
 
 
+def test_a_decorated_tool_whose_call_is_traced_is_noted_on_load(tmp_path: Path) -> None:
+    """A decorator without `functools.wraps`, and one that returns an object holding the function (the shape of a
+    LangChain `@tool`), both leave the function itself to run inside the declared module, so its call is matched. The
+    load must say so too, or an agent that never calls such a tool is left unscored instead of graded."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "deco.py").write_text(
+        "def plain(fn):\n"
+        "    def wrapper(*a, **k):\n"
+        "        return fn(*a, **k)\n"
+        "    return wrapper\n"
+        "class Tool:\n"
+        "    def __init__(self, fn):\n"
+        "        self.name = fn.__name__\n"
+        "        self.func = fn\n"
+        "    def invoke(self, *a, **k):\n"
+        "        return self.func(*a, **k)\n"
+    )
+    (tmp_path / "pkg" / "tools.py").write_text(
+        "from pkg.deco import Tool, plain\n"
+        "@plain\n"
+        "def lookup_order(order_id):\n    return 'found'\n"
+        "@Tool\n"
+        "def search(query):\n    return 'done'\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [
+            {"name": "lookup_order", "module": "pkg.tools", "callable": "lookup_order"},
+            {"name": "search", "module": "pkg.tools", "callable": "search"},
+        ],
+    )
+
+    subprocess.run([_TRACED_PYTHON, "-c", "import pkg.tools"], check=True, env=env)
+
+    note = Path(str(trace) + ".armed")
+    assert {tool for line in note.read_text().splitlines() for tool in json.loads(line)["tools"]} == {
+        "lookup_order",
+        "search",
+    }
+
+    # And each call is traced, so the note and the trace agree.
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "import pkg.tools as t; t.lookup_order('A1'); t.search.invoke('q')"],
+        check=True,
+        env=env,
+    )
+    assert {json.loads(line)["name"] for line in trace.read_text().splitlines()} == {"lookup_order", "search"}
+
+
+def test_a_class_alias_is_never_noted_as_traced(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "tools.py").write_text(
+        "class Other:\n    def run(self, query):\n        return 'done'\nSearch = Other\n"
+    )
+    # The binding names `Search.run`; the method runs as `Other.run`, which no call of it is matched by.
+    trace, env = _trace_environment(
+        tmp_path,
+        [{"name": "search", "module": "pkg.tools", "callable": "Search.run", "qualname": "Search.run"}],
+    )
+
+    subprocess.run(
+        [_TRACED_PYTHON, "-c", "from pkg.tools import Search; Search().run('q')"], check=True, env=env
+    )
+
+    assert not trace.exists()
+    assert not Path(str(trace) + ".armed").exists()
+
+
 def test_a_tool_of_a_module_run_as_a_script_is_noted_as_traced_at_its_first_call(tmp_path: Path) -> None:
     source = "def get_weather(location):\n    return 'sunny'\n"
     (tmp_path / "agent.py").write_text(source + "import sys\nif sys.argv[1:] == ['call']:\n    get_weather('Paris')\n")
