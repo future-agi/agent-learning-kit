@@ -3551,8 +3551,11 @@ def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_pat
     world handler that imports the agent's code from a world process."""
     import asyncio
 
+    from fi.alk.harness.build import blockers
     from fi.alk.harness.bundle_author_v2 import unstartable_stdio_servers
     from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
+    from fi.alk.harness.provision import provision_if_present
+    from fi.alk.harness.tool_routing import _outside_world
     from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
 
     source = tmp_path / "source"
@@ -3603,6 +3606,12 @@ def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_pat
     assert {"name": "slack_post_message", "module": "fakes.slack_mcp", "callable": "slack_post_message"} in [
         {key: one[key] for key in ("name", "module", "callable")} for one in bound
     ]
+    # Nothing else reads the binding as a service to stand up or a tool outside the test world.
+    assert entry.stdio_server == "slack"
+    assert saved.dependencies == []
+    assert provision_if_present(source, tmp_path / "provisioned", saved) is None
+    assert blockers(saved, str(source)) == blockers(saved.model_copy(update={"dependencies": []}), str(source))
+    assert _outside_world(saved) == set()
 
 
 def test_a_stood_in_tool_is_not_adopted_from_a_method(tmp_path: Path) -> None:

@@ -456,6 +456,16 @@ def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
     }
 
 
+def adopted_stdio_tools(tool_entrypoints: Iterable[Any]) -> set[str]:
+    """The tools the world builder adopted from the agent's own code for a stdio MCP server the sandbox can't start
+    (`ToolEntry.stdio_server`): they belong to that server like the tools of `mcp_dependency_tools`."""
+    return {
+        str(entry.get("tool"))
+        for entry in tool_entrypoints or ()
+        if isinstance(entry, Mapping) and str(entry.get("stdio_server") or "").strip()
+    }
+
+
 def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
     """The tools the contract says the agent reaches through an MCP server: `used_by` of its dependencies whose
     engine is `mcp`. The planner needs it for one case: a tool the reading also bound to a function no server runs

@@ -408,6 +408,9 @@ class ToolEntry(BaseModel):
     # Set at seal time when the world's door is bound to this tool but cannot stand in front of it (why, in words);
     # empty when it can. The platform reads it so a fault or acting actor on the tool is held back, not run.
     door_unreached: str = ""
+    # Set by the world builder when it adopts an `import` tool for a stdio MCP server the sandbox can't start: that
+    # server's name. The stdio plan keeps the tool on it, served by this function in the agent's process.
+    stdio_server: str = ""
     notes: str = ""
 
 
@@ -2503,6 +2506,8 @@ KEPT_AS_WRITTEN = (
     # Set by the seal from the kit's own constant text, not written by a reader; the platform
     # tests it for emptiness and quotes it as set.
     "ToolEntry.door_unreached",
+    # Set by the world builder from a server name in the agent's `.mcp.json`, compared as written.
+    "ToolEntry.stdio_server",
     "Dependency.name",
     "Dependency.kind",
     "Dependency.used_by",
