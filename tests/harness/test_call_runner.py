@@ -29,6 +29,7 @@ import pytest
 
 from fi.alk.harness import call_runner as cr
 from fi.alk.harness import chat_call_runner as chat
+from fi.alk.harness import tool_evidence as evidence
 from fi.alk.harness.authoring_entrypoint import _load_provider_import_profile
 from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
 from fi.alk.harness.bundle_v2 import EvidenceSeam
@@ -7852,8 +7853,6 @@ def test_extract_traceback_keeps_mixed_case_bare_error_line() -> None:
 
 # --- a framework's wrapper span around a tool's own span is one call -------------------------------------------------
 
-from fi.alk.harness import tool_evidence as evidence  # noqa: E402
-
 _NOTE = {"room_id": "R_OPS", "thread": "1700000200.000100", "text": "1 org ran simulations last week"}
 _NOTE_ANSWER = '{"ok": true, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"}'
 
@@ -7934,6 +7933,35 @@ def test_spans_that_are_two_calls_stay_two() -> None:
     wrapper, own = _wrapped_tool_spans()
     wrapper.trace_mark = own.trace_mark = ""
     assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+
+
+def test_two_calls_at_once_with_one_tool_span_lost_stay_two() -> None:
+    """Two calls of one tool at once with the same arguments, where only one call's own span was written: each wrapper
+    takes at most one tool span, so the second call is not lost (a second call a check counts must stay counted)."""
+    for arguments in (dict(_NOTE), {}):  # with arguments, and a tool that takes none (a span-only construct tool)
+        first, own = _wrapped_tool_spans()
+        # The second call's wrapper starts before and ends after the first's, so the tool span sits inside both.
+        second = _wrapped_tool_spans(at=929.5)[0]
+        second.ended_at, second.runtime_ids = 931.0, {"event_id": "a1b2c3d4e5f60718"}
+        for span in (first, own, second):
+            span.arguments = dict(arguments)
+        assert len(cr._merge_span_calls([], [second, own, first])) == 2
+
+
+def test_a_wrapper_around_a_tool_call_that_failed_is_one_call() -> None:
+    """The tool raised: its own span kept the failure and no answer, and the wrapper the framework's message or the
+    failure too. Still one call, the tool's own span."""
+    wrapper, own = _wrapped_tool_spans()
+    own.result, own.ok, own.error = None, False, "upstream refused"
+    merged = cr._merge_span_calls([], [wrapper, own])
+    assert [(one.runtime_ids.get("event_id"), one.ok) for one in merged] == [("ef74c53f63657386", False)]
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.result, wrapper.ok, wrapper.error = None, False, "upstream refused"
+    own.result, own.ok, own.error = None, False, "upstream refused"
+    assert len(cr._merge_span_calls([], [wrapper, own])) == 1
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.result, wrapper.ok, wrapper.error = None, False, "upstream refused"
+    assert len(cr._merge_span_calls([], [wrapper, own])) == 2  # the tool answered: the failed wrapper is no copy of it
 
 
 def test_transcript_document_carries_media_connected_offset_and_ttfw(
