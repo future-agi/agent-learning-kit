@@ -3134,28 +3134,39 @@ def priority_class(kind: ArtifactKind) -> int:
 
 class ArtifactBudgetTracker:
     """Client-side mirror of "budget = upload admission ... the guest enforces it first": a
-    per-job cumulative cap across attempts, deduplicated by digest. `would_admit` is a pure check a
-    caller makes before calling `ArtifactsClient.upload` for a non-reserved kind; when it returns
-    `False` the upload is skipped (and named in a `log` event -- the caller's job, not this
-    tracker's). This class does not sequence "refused newest-first" itself -- it has no visibility
-    into candidate ordering across scenarios, which only the scheduler (P9) has; it supplies the
-    admission arithmetic that policy is built on.
+    per-attempt cap (each attempt's guest starts at 0, matching the platform), deduplicated by
+    digest. `would_admit` is a pure check a caller makes before calling `ArtifactsClient.upload`
+    for a non-reserved kind; when it returns `False` the upload is skipped (and named in a `log`
+    event -- the caller's job, not this tracker's). This class does not sequence "refused
+    newest-first" itself -- it has no visibility into candidate ordering across scenarios, which
+    only the scheduler (P9) has; it supplies the admission arithmetic that policy is built on.
+
+    `protected_evidence_bytes` (default 0 -- matches older platforms that do not send it): bytes
+    of `max_artifact_bytes` reserved exclusively for tier-0 evidence kinds (`build`, `transcript`,
+    `tool_trace`, `world_state`, `result`, `log`), subtracted (clamped to `max_artifact_bytes`)
+    from what non-reserved media candidates (tiers 1 and 2) may consume. Tier-0 kinds remain
+    always admitted on the guest side; the platform's per-attempt cap is the hard ceiling.
 
     `recording_headroom_bytes` (N16, default 0 -- no behavior change unless a caller opts in):
     bytes of the remaining budget reserved for recordings not yet seen, subtracted from what a
-    `trace`/`log`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
+    `trace`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
     visibility into how many recording bytes are still coming (only the scheduler does), so it
     cannot give a perfect answer -- reserving a caller-supplied headroom is the honest, testable
-    subset of "recordings next; trace/log/other last" this class alone can enforce.
+    subset of "recordings next; trace/other last" this class alone can enforce.
     """
 
     def __init__(
-        self, max_artifact_bytes: int, *, recording_headroom_bytes: int = 0
+        self,
+        max_artifact_bytes: int,
+        *,
+        recording_headroom_bytes: int = 0,
+        protected_evidence_bytes: int = 0,
     ) -> None:
         self._max_bytes = max_artifact_bytes
         self._admitted_bytes = 0
         self._seen_digests: set[str] = set()
         self._recording_headroom_bytes = recording_headroom_bytes
+        self._protected_evidence_bytes = max(0, protected_evidence_bytes)
 
     def would_admit(self, kind: ArtifactKind, size: int, *, digest: str) -> bool:
         if digest in self._seen_digests:
@@ -3164,6 +3175,7 @@ class ArtifactBudgetTracker:
         if tier == 0:
             return True
         remaining = self._max_bytes - self._admitted_bytes
+        remaining -= min(self._protected_evidence_bytes, self._max_bytes)
         if tier == 2:
             remaining -= self._recording_headroom_bytes
         return size <= remaining
