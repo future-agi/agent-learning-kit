@@ -7868,7 +7868,7 @@ def _wrapped_tool_spans(at: float = 929.579604, **arguments: Any) -> list[Call]:
         at=at,
         ended_at=at + 0.617,
         source=evidence.SPAN,
-        trace_mark="langchain_core",
+        trace_mark="traceai_langchain",
         output_omitted=True,
         runtime_ids={"event_id": "50e7639065d9dae4"},
     )
@@ -7879,7 +7879,7 @@ def _wrapped_tool_spans(at: float = 929.579604, **arguments: Any) -> list[Call]:
         at=at + 0.001,
         ended_at=at + 0.614,
         source=evidence.SPAN,
-        trace_mark="langchain_core",
+        trace_mark="traceai_langchain",
         runtime_ids={"event_id": "ef74c53f63657386"},
     )
     return [wrapper, own]
@@ -7971,6 +7971,16 @@ def test_two_failed_calls_at_once_stay_two() -> None:
             span.result, span.ok, span.error = None, False, "upstream refused"
             span.arguments, span.parent_span_id = dict(arguments), parent
         assert len(cr._merge_span_calls([], [longer, shorter])) == 2
+
+
+def test_another_tracers_answer_that_reads_like_a_message_is_no_wrapper() -> None:
+    """A tool traced by a tracer that is not LangChain's, whose real answer happens to start like LangChain's message,
+    next to a failed call of the same tool at once inside it: two calls, never one."""
+    outer, inner = _wrapped_tool_spans()
+    outer.trace_mark = inner.trace_mark = "traceai_mcp"
+    outer.output_omitted = False
+    inner.result, inner.ok, inner.error = None, False, "upstream refused"
+    assert len(cr._merge_span_calls([], [outer, inner])) == 2
 
 
 def test_transcript_document_carries_media_connected_offset_and_ttfw(

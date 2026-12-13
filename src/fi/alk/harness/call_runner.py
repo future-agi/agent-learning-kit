@@ -4877,17 +4877,26 @@ def _keep_recorded_parents(from_spans: list[Call]) -> None:
             span.parent_span_id, span.relationship = "", ""
 
 
+# The tracers that write LangChain's runs: the kit's own instrumentor (`get_tracer(__name__)`) and the OpenInference
+# one an app may bring. Only their spans can be a tool node's wrapper (`_without_wrapping_spans`).
+_LANGCHAIN_TRACERS = frozenset({"traceai_langchain", "openinference.instrumentation.langchain"})
+
+
 def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
-    """The spans without a framework's own wrapper around a tool's span of the same call. A framework may run a tool
-    inside a wrapper of its own and trace both (a graph's tool node around an MCP tool): two spans of one tracer, for
-    one tool, with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output
-    only LangChain's message object around the answer or the failure the tool's span kept (`_framework_message`). That
-    is one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each
-    tool span answers at most one wrapper, the shortest wrapper first, so two calls at once with one tool span missing
-    stay two. Two spans that are not such a pair stay two calls: one after the other, of two tracers, a wrapper whose
-    output is the tool's own answer (`_fold_spans`), or two failed spans with no message around either."""
+    """The spans without LangChain's own wrapper around a tool's span of the same call. A graph's tool node may run a
+    tool (an MCP adapter tool) inside a run of its own and trace both: two spans of LangChain's tracer, for one tool,
+    with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output only
+    LangChain's message object around the answer or the failure the tool's span kept (`_framework_message`). That is
+    one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each tool span
+    answers at most one wrapper, the shortest wrapper first, so two calls at once with one tool span missing stay two.
+    Two spans that are not such a pair stay two calls: one after the other, of another tracer, a wrapper whose output
+    is the tool's own answer (`_fold_spans`), or two failed spans with no message around either."""
     wrappers = sorted(
-        (span for span in from_spans if span.trace_mark and span.at and span.ended_at and _framework_message(span.result)),
+        (
+            span
+            for span in from_spans
+            if span.trace_mark in _LANGCHAIN_TRACERS and span.at and span.ended_at and _framework_message(span.result)
+        ),
         key=lambda span: span.ended_at - span.at,
     )
     folded: set[int] = set()
