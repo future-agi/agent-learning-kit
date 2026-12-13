@@ -257,6 +257,38 @@ harness_chat:
     assert filtered.workers == {}
 
 
+def test_chat_policy_keeps_the_folder_a_stage_and_its_workers_read(tmp_path):
+    from fi.alk.harness.backends import WorkerSpec
+
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """schema_version: 1
+harness_chat:
+  enabled: true
+  stages:
+    builder:
+      enabled: true
+""",
+        encoding="utf-8",
+    )
+    policy = load_chat_policy(policy_path)
+    reader = WorkerSpec(
+        description="reads", instructions="read", builtins=("Read",), read_root="/src"
+    )
+    spec = SessionSpec(
+        system_prompt="build",
+        builtins=("Read",),
+        workers={"reader": reader},
+        read_root="/src",
+    )
+
+    # A file call reads no further once the policy applies, enabled or not.
+    kept = apply_chat_policy(spec, stage="builder", policy=policy)
+    assert kept.read_root == "/src"
+    assert kept.workers["reader"].read_root == "/src"
+    assert apply_chat_policy(spec, stage="run", policy=policy).read_root == "/src"
+
+
 def test_chat_policy_rejects_unknown_stages(tmp_path):
     policy_path = tmp_path / "policy.yaml"
     policy_path.write_text(
