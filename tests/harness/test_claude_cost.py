@@ -271,7 +271,7 @@ def _with_writer(session, model_usage, usage):
 
 @pytest.mark.parametrize("first_usage", [{"input_tokens": 30_000, "output_tokens": 300}, None])
 def test_a_resumed_turn_bills_the_writer_workers_tokens(tmp_path, first_usage):
-    """TH-12332: a builder turn on a resumed connection bills its scenario writer's tokens too.
+    """a builder turn on a resumed connection bills its scenario writer's tokens too.
 
     The old process left totals of 500k/5k. On the resumed connection the first result's totals
     are those plus the main thread's M (30k/300) and the writer's W (200k/2k); `usage` is M alone.
