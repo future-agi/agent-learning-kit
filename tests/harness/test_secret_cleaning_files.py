@@ -1145,3 +1145,19 @@ def test_a_saved_scenario_holding_a_key_keeps_its_folder_and_the_rest_save(
 
     assert (older / "scenario.json").read_text() == as_saved
     assert (tmp_path / "scenarios" / "first" / "scenario.json").is_file()
+
+
+# A mail or ticket search by address is not a user name and a password.
+@pytest.mark.parametrize(
+    "query",
+    [
+        "from:rachel.green@example.com",
+        "requester:tom.fischer@example.com",
+        "To:support@example.com",
+    ],
+)
+def test_a_search_by_address_is_not_a_password(query):
+    from fi.alk.providers.secret_shapes import credential_in
+
+    assert credential_in(query) is False
+    assert credential_in("svc:Zq9fakePw@db.internal/app") is True
