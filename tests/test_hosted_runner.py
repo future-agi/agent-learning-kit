@@ -445,9 +445,9 @@ def test_voice_timeout_preserves_original_call_indices(tmp_path, monkeypatch, mo
         if path.endswith("/batch/"):
             body = json.loads(request.content or b"{}")
             seen["batch"].append(body)
-            if mode == "no_streaming" and len(seen["batch"]) == 1:
+            if mode == "no_streaming" and "count" not in body:
                 # begin_stream cannot allocate rows -> no streaming this run.
-                return httpx.Response(503, json={"detail": "down"})
+                return httpx.Response(502, json={"detail": "down"})
             count = body.get("count")
             ids = hosted_ids if count is None else hosted_ids[:count]
             return httpx.Response(
