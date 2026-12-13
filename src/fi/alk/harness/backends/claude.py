@@ -178,6 +178,7 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         thinking=parent.thinking,
         permission_override=parent.permission_override,
         idle_timeout_seconds=parent.idle_timeout_seconds,
+        read_root=worker.read_root or parent.read_root,
     )
 
 
@@ -869,6 +870,8 @@ class ClaudeBackend:
             name: [tool for tool in worker.granted(spec) if tool != DELEGATE_TOOL]
             for name, worker in spec.workers.items()
         }
+        # The folder each worker's file calls are held to, where it has one of its own.
+        roots = {name: worker.read_root for name, worker in spec.workers.items()}
         # The CLI's own tools are only the ones the session or a worker was granted; left unset,
         # the CLI offers every one it has.
         asked_for = [
@@ -966,7 +969,7 @@ class ClaudeBackend:
             # is consulted, so a stage could rewrite an artifact by hand and skip the tool whose
             # whole job is to validate that change.
             options.permission_mode = "default"
-            options.hooks = gate_hooks(own, per_worker)
+            options.hooks = gate_hooks(own, per_worker, spec.read_root, roots)
             options.can_use_tool = spec.permission_override or permission_gate(
                 spec.ask, allowed, own
             )
