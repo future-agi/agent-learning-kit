@@ -182,6 +182,12 @@ Changelog = "https://github.com/future-agi/agent-learning-kit/blob/main/CHANGELO
 [tool.hatch.build.targets.wheel]
 packages = ["src/fi"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"examples/eval_suite.json" = "fi/alk/_bundled_examples/eval_suite.json"
+"examples/run_manifest.json" = "fi/alk/_bundled_examples/run_manifest.json"
+"examples/optimization_manifest.json" = "fi/alk/_bundled_examples/optimization_manifest.json"
+"examples/redteam_manifest.json" = "fi/alk/_bundled_examples/redteam_manifest.json"
+
 [tool.hatch.build.targets.sdist]
 only-include = [
   "src",
