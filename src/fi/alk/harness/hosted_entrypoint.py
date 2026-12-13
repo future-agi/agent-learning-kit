@@ -43,7 +43,7 @@ from . import observability
 from . import outbound as ob
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
-from .artifact_masking import mask_artifact
+from .artifact_masking import mask_artifact, mask_call_content
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -1869,22 +1869,19 @@ class OutboundAdapter:
             )
         failure: dict[str, Any] | None = None
         if receipt.failure is not None:
-            # Redact before capping -- truncating first can cut a secret in half at
-            # the boundary and leave exact-substring redaction unable to find the surviving piece.
-            redacted_failure_message = ob.redact_outbound_text(
-                receipt.failure.message, self._extra_secret_values
+            failure = self._clean_failure(
+                {
+                    "domain": receipt.failure.domain,
+                    "stage": receipt.failure.stage,
+                    "code": receipt.failure.code,
+                    "message": receipt.failure.message,
+                    **(
+                        {"details": receipt.failure.details}
+                        if receipt.failure.details is not None
+                        else {}
+                    ),
+                }
             )
-            failure = {
-                "domain": receipt.failure.domain,
-                "stage": receipt.failure.stage,
-                "code": receipt.failure.code,
-                "message": _cap_failure_message(redacted_failure_message),
-                **(
-                    {"details": receipt.failure.details}
-                    if receipt.failure.details is not None
-                    else {}
-                ),
-            }
         wire = ob.build_result_receipt(
             job_id=self._capabilities.job_id,
             attempt_id=self._capabilities.attempt_id,
@@ -2178,6 +2175,28 @@ class OutboundAdapter:
             ):
                 acknowledged_kinds.add(kind.value)
 
+    def _clean_failure(
+        self, failure: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if failure is None:
+            return None
+        cleaned = dict(failure)
+        if isinstance(cleaned.get("code"), str):
+            cleaned["code"] = ob.redact_outbound_text(
+                cleaned["code"], self._extra_secret_values
+            )
+        if isinstance(cleaned.get("message"), str):
+            # Redact before capping so exact-substring matching sees full values.
+            redacted = ob.redact_outbound_text(
+                cleaned["message"], self._extra_secret_values
+            )
+            cleaned["message"] = _cap_failure_message(redacted)
+        if cleaned.get("details") is not None:
+            cleaned["details"] = mask_call_content(
+                cleaned["details"], self._extra_secret_values
+            )
+        return cleaned
+
     async def ensure_terminal_artifacts(
         self,
         *,
@@ -2197,11 +2216,12 @@ class OutboundAdapter:
             if build_path.is_file()
             else b'{"status":"build metadata unavailable"}\n'
         )
+        cleaned_failure = self._clean_failure(failure)
         result = (
             json.dumps(
                 {
                     "stage": stage.value,
-                    "failure": failure,
+                    "failure": cleaned_failure,
                     "scenario_counts": self.scenario_counts,
                 },
                 sort_keys=True,
@@ -2234,13 +2254,7 @@ class OutboundAdapter:
         gated on `is_fenced` instead; kept `bool` since a future caller may still want it."""
         if self._terminal_emitted or self.is_fenced:
             return False
-        if failure is not None and isinstance(failure.get("message"), str):
-            # redact BEFORE truncating -- the inverse order can cut a secret in half at the 4KB
-            # boundary, and exact-substring redaction can no longer find the surviving fragment.
-            redacted = ob.redact_outbound_text(
-                failure["message"], self._extra_secret_values
-            )
-            failure = {**failure, "message": _cap_failure_message(redacted)}
+        failure = self._clean_failure(failure)
         # the latch is set AFTER a successful append (below), not before -- a raise inside
         # `_emit_event` (an oversized payload, an invalid `failure.domain`) must not permanently
         # disable the terminal event.

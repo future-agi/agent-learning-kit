@@ -348,6 +348,15 @@ def _redact_benchmark_artifacts(
     return value
 
 
+def _redact_failure_details(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    from .artifact_masking import mask_call_content
+
+    return mask_call_content(value, extra_secret_values)
+
+
 def redact_outbound_text(
     value: str,
     extra_secret_values: tuple[str, ...] = (),
@@ -1076,6 +1085,10 @@ def build_event_record(
             if isinstance(failure.get("message"), str):
                 redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
+                )
+            if failure.get("details") is not None:
+                redacted_failure["details"] = _redact_failure_details(
+                    failure["details"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
     payload = _storable(payload)
@@ -2913,11 +2926,15 @@ def build_result_receipt(
         for item in evaluations
     ]
     if isinstance(failure, dict):
-        updates = {
+        updates: dict[str, Any] = {
             key: _redact(failure[key])
             for key in ("code", "message")
             if isinstance(failure.get(key), str)
         }
+        if failure.get("details") is not None:
+            updates["details"] = _redact_failure_details(
+                failure["details"], extra_secret_values
+            )
         if updates:
             failure = {**failure, **updates}
 
