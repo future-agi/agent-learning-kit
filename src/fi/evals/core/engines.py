@@ -70,17 +70,41 @@ def _extract_result(
         )
         return EvalResult(
             eval_name=eval_name,
+            score=None,
+            passed=None,
             status="failed",
             error=error_msg,
             latency_ms=latency_ms,
         )
-
-    score = _normalise_score(r.output)
-    metadata = {
+    meta = {
         k: getattr(r, k, None)
-        for k in ("eval_id", "output_type", "status_code")
+        for k in ("eval_id", "output_type", "status_code", "refusal_code")
         if getattr(r, k, None) is not None
     }
+    err = getattr(r, "error", None)
+    st = getattr(r, "status", None)
+    status_code = getattr(r, "status_code", None)
+    refusal_code = getattr(r, "refusal_code", None)
+    if (
+        err
+        or st == "failed"
+        or (isinstance(status_code, int) and status_code >= 400)
+        or refusal_code
+    ):
+        base_err = str(err or r.reason or refusal_code or f"Evaluation failed (HTTP {status_code})")
+        error_text = f"Evaluation failed at {endpoint}: {base_err}" if (endpoint and endpoint not in base_err) else base_err
+        return EvalResult(
+            eval_name=eval_name,
+            score=None,
+            passed=None,
+            status="failed",
+            error=error_text,
+            reason=r.reason or base_err,
+            latency_ms=latency_ms,
+            metadata=meta,
+        )
+
+    score = _normalise_score(r.output)
     if score is None:
         cause = (r.reason or "").strip()
         if endpoint and endpoint not in cause:
@@ -99,7 +123,7 @@ def _extract_result(
             latency_ms=latency_ms,
             status="failed",
             error=error_msg,
-            metadata=metadata,
+            metadata=meta,
         )
 
     return EvalResult(
@@ -108,7 +132,7 @@ def _extract_result(
         reason=r.reason or "",
         latency_ms=latency_ms,
         status="completed",
-        metadata=metadata,
+        metadata=meta,
     )
 
 
@@ -415,6 +439,13 @@ class LLMEngine(Engine):
                 error="LLMEngine requires a 'prompt' parameter",
             )
 
+        effective_model = model or (config or {}).get("model")
+        if not effective_model:
+            raise ValueError(
+                "engine='llm' requires an explicit 'model' parameter "
+                "(for example model='gpt-4o-mini' or model='openrouter/openai/gpt-4o-mini')."
+            )
+
         from ..llm.providers.litellm import LiteLLMProvider
         from ..metrics.llm_as_judges.custom_judge.metric import CustomLLMJudge
 
@@ -422,8 +453,8 @@ class LLMEngine(Engine):
             provider=LiteLLMProvider(),
             config={
                 "grading_criteria": prompt,
-                "model": model or "gpt-4o",
                 **(config or {}),
+                "model": effective_model,
             },
         )
 

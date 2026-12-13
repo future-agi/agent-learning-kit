@@ -597,6 +597,13 @@ that did the right thing:
 - **A relative time.** "Tomorrow at four" or "in two hours" resolves when the run happens, so the reference
   cannot hold the resolved value: read it from the world and compare it with the time the world recorded for
   the request, or leave it to the judge.
+- **A calendar date.** A suite is run for weeks after it is written, and an agent that reads today from its own
+  clock then finds that a day you wrote has passed: it refuses or moves the booking, and a check holding it to
+  that date fails every agent. A day the person wants that is still to come (an appointment, a delivery, a
+  reservation) is asked for relative to today ("next Tuesday at ten"), left out of `fixed` and checked as a
+  relative time is. Write a calendar date only when the agent reads today from the world's own clock and the
+  date falls after it, or when the date is meant to have passed and always will (a date of birth, the day of an
+  accident, a day the agent should refuse as already gone).
 - **An actor's decision.** Write the case for every outcome the actor can produce: it agrees, refuses,
   grants part, asks back, answers late or never answers, and a live actor may decide differently from one
   trial to the next. A decision the agent's rules tell it to verify follows step 1. The person's rules say what the

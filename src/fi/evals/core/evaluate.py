@@ -53,6 +53,7 @@ def evaluate(
     config: Optional[Dict[str, Any]] = None,
     feedback_store: Optional[Any] = None,
     generate_prompt: bool = False,
+    strict: bool = False,
     # Turing credentials (optional overrides)
     fi_api_key: Optional[str] = None,
     fi_secret_key: Optional[str] = None,
@@ -162,6 +163,7 @@ def evaluate(
                 config=config,
                 feedback_store=feedback_store,
                 generate_prompt=generate_prompt,
+                strict=strict,
                 fi_api_key=fi_api_key,
                 fi_secret_key=fi_secret_key,
                 fi_base_url=fi_base_url,
@@ -243,6 +245,9 @@ def evaluate(
             resolved_engine=resolved_engine,
             feedback_store=feedback_store,
         )
+
+    if strict and result.status == "failed":
+        raise RuntimeError(result.error or result.reason or f"Evaluation {effective_name!r} failed")
 
     return result
 

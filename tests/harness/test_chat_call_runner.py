@@ -507,6 +507,145 @@ def test_hosted_chat_says_when_the_agent_s_tool_trace_could_not_be_read(
     assert outcome.tool_capture_failed is failed
 
 
+@pytest.mark.parametrize(
+    "armed,collected",
+    [
+        pytest.param(["lookup_account"], True, id="every-declared-tool-traced"),
+        pytest.param(["another_tool"], False, id="the-declared-tool-not-traced"),
+        pytest.param(None, False, id="no-tracer-in-place"),
+    ],
+)
+def test_a_hosted_chat_with_no_tool_call_is_a_result_only_where_every_declared_tool_is_traced(
+    tmp_path: Path, monkeypatch: Any, armed: list[str] | None, collected: bool
+) -> None:
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
+    context = _context(tmp_path)
+    contract = context.bundle_dir / "contract.json"
+    entry = {"tool": "lookup_account", "mode": "import", "module": "agent", "callable": "lookup_account"}
+    contract.write_text(
+        json.dumps({**json.loads(contract.read_text(encoding="utf-8")), "tool_entrypoints": [entry]}),
+        encoding="utf-8",
+    )
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    if armed is not None:
+        # Written by the agent's process when its tracer starts (`livekit_tool_trace_bootstrap._note_armed`).
+        Path(str(trace) + ".armed").write_text(
+            json.dumps({"tracer": "declared_tools", "tools": armed}) + "\n", encoding="utf-8"
+        )
+
+    class Wrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def call(self, _request: Any) -> AgentResponse:
+            # The agent answers without calling a tool, so it writes no trace.
+            return AgentResponse(content="I can't share that account.")
+
+    monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "target_http": RuntimeEndpoint(
+                capability="target_http",
+                protocol="http",
+                address="http://localhost:18080",
+            )
+        },
+        metadata={"tool_trace_path": str(trace)},
+    )
+
+    outcome = asyncio.run(
+        chat.HostedChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), runtime
+        )
+    )
+
+    assert outcome.calls == ()
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is collected
+
+
+@pytest.mark.parametrize(
+    "proxy,table,collected",
+    [
+        # The proxy's log of this trial, the world's table, was read and holds no call of the agent's.
+        pytest.param(True, "read", True, id="proxy-log-read-and-empty"),
+        pytest.param(True, "unreadable", False, id="proxy-log-unreadable"),
+        pytest.param(False, "read", False, id="no-tool-proxy"),
+    ],
+)
+def test_a_hosted_chat_with_no_tool_call_is_a_result_where_its_tools_are_behind_a_proxy_whose_log_was_read(
+    tmp_path: Path, monkeypatch: Any, proxy: bool, table: str, collected: bool
+) -> None:
+    from fi.alk.harness import call_runner
+
+    context = _context(tmp_path)
+    contract = context.bundle_dir / "contract.json"
+    # As the seal writes a tool the proxy fronts (`bundle_author_v2._tools_behind_the_proxy`).
+    entry = {"tool": "lookup_account", "mode": "service", "service": "tools-api", "endpoint": "accounts/lookup"}
+    contract.write_text(
+        json.dumps({**json.loads(contract.read_text(encoding="utf-8")), "tool_entrypoints": [entry]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(call_runner, "_write_trial_state", lambda _runtime, *_rest: None)
+    monkeypatch.setattr(call_runner, "trial_faults_readable", lambda _dsn: True)
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
+
+    class Wrapper:
+        def __init__(self, **_kwargs: Any) -> None:
+            return
+
+        async def call(self, _request: Any) -> AgentResponse:
+            # The agent answers without calling a tool.
+            return AgentResponse(content="I can't share that account.")
+
+    monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
+
+    def rows() -> list:
+        if table == "unreadable":
+            raise OSError("the world's table could not be read")
+        return []
+
+    real_door = chat.chat_door
+
+    def door_with_the_worlds_table(world: Any, _mirror: Any, *args: Any, **kwargs: Any) -> Any:
+        door = real_door(world, None, *args, **kwargs)
+        door.log.mirror = SimpleNamespace(rows=rows)
+        return door
+
+    monkeypatch.setattr(chat, "chat_door", door_with_the_worlds_table)
+    endpoints = {
+        "target_http": RuntimeEndpoint(capability="target_http", protocol="http", address="http://localhost:18080"),
+        "world_db": RuntimeEndpoint(capability="world_db", protocol="postgres", address="postgresql://world"),
+    }
+    if proxy:
+        endpoints["tool_proxy"] = RuntimeEndpoint(
+            capability="tool_proxy", protocol="http", address="http://localhost:18081"
+        )
+    runtime = EnvironmentRuntime(
+        runtime_id="runtime-1",
+        world_index=0,
+        bundle_digest="sha256:" + "a" * 64,
+        state=RuntimeState.READY,
+        endpoints=endpoints,
+    )
+
+    outcome = asyncio.run(
+        chat.HostedChatCallRunner(_Adapter(), context).run(
+            SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), runtime
+        )
+    )
+
+    assert outcome.calls == ()
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is collected
+
+
 def test_hosted_chat_trials_on_one_world_each_count_their_own_calls_when_the_trace_file_is_kept(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -2612,6 +2751,46 @@ def test_a_stopped_call_s_wind_down_is_cut_short_so_it_seals_inside_the_stop_bou
 
     assert asyncio.run(scenario()) < 3
     assert len(adapter.uploads) == 1
+
+
+def test_failed_history_stops_trial_before_agent(tmp_path, monkeypatch) -> None:
+    """A pre-run history write the world did not commit holds the trial as a setup failure: the agent never starts."""
+    from fi.alk.harness import actor_dispatch
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    driven: list[str] = []
+
+    class _Dispatcher:
+        def __init__(self) -> None:
+            self.briefs: dict[str, str] = {}
+            self.pre_run: list[Any] = ["session"]
+
+        async def replay(self) -> None:
+            raise PreRunWriteFailed(1, "priya", "slack.post", "refused")
+
+        async def run(self) -> None:
+            await asyncio.sleep(60)
+
+        async def settle(self, *_args) -> None:
+            return None
+
+        def record(self) -> list[dict[str, Any]]:
+            return []
+
+    async def drive(*_args, **_kwargs):
+        driven.append("conversation")
+        return _a_full_exchange()
+
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", drive)
+    monkeypatch.setattr(actor_dispatch, "build_dispatcher", lambda *_args, **_kwargs: _Dispatcher())
+    runner = chat.HostedChatCallRunner(_Adapter(), _context(tmp_path))
+
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(runner.run(SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _stop_runtime()))
+    assert caught.value.code == "setup_crashed"
+    assert "priya" in str(caught.value) and "refused" in str(caught.value)
+    assert driven == []
 
 
 def test_a_trial_without_actors_still_seals_world_changes() -> None:

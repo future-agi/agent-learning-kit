@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, cast
 
@@ -10,7 +11,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from fi.alk.harness import observability
+from fi.alk.harness import artifact_masking, observability
 from fi.alk.harness.artifact_masking import (
     MASKING,
     mask_artifact,
@@ -435,6 +436,505 @@ def test_a_result_of_many_numbers_is_masked_in_bounded_time() -> None:
 
     assert time.perf_counter() - started < 3.0
     assert masked is data
+
+
+# -- JSON nested deep --------------------------------------------------------------------------
+
+# How deep these tests nest JSON: deep, and shallow enough that the json module parses it and
+# writes it back on every Python the kit supports (before 3.12 it stops near the recursion limit,
+# 1,000 levels). JSON too deep for the json module is tested below with its parsing and writing
+# made to raise, so the result is the same on every Python.
+_DEPTH = 500
+# A JSON list nested `_DEPTH` deep, written as text.
+_DEEP = "[" * _DEPTH + "]" * _DEPTH
+
+
+def _nested(inner: str) -> str:
+    """`inner` written inside JSON lists nested `_DEPTH` deep."""
+    return "[" * _DEPTH + inner + "]" * _DEPTH
+
+
+def test_a_tool_trace_line_holding_json_nested_deep_is_kept_and_masked() -> None:
+    deep_key = _nested(json.dumps("got " + KEY))
+    data = _trace(
+        _line(
+            arguments={"filter": _DEEP, "password": "plainpass1"}, result=deep_key
+        )
+    )
+
+    (masked,) = _lines(mask_artifact(data, ArtifactKind.TOOL_TRACE))
+
+    assert masked["arguments"] == {"filter": _DEEP, "password": "[redacted]"}
+    assert KEY not in masked["result"]
+
+
+def test_an_end_state_whose_action_log_holds_json_nested_deep_is_kept_and_masked() -> (
+    None
+):
+    body = {
+        "schema": "futureagi.world-state.v1",
+        "tables": {},
+        "skipped": [],
+        "action_log": [
+            {
+                "id": 1,
+                "name": "search",
+                "arguments": {"filter": _DEEP, "password": "plainpass1"},
+            }
+        ],
+    }
+
+    masked = json.loads(
+        mask_artifact(json.dumps(body).encode(), ArtifactKind.WORLD_STATE)
+    )
+
+    assert masked["action_log"][0]["arguments"] == {
+        "filter": _DEEP,
+        "password": "[redacted]",
+    }
+
+
+def test_a_transcript_whose_tool_content_holds_json_nested_deep_is_kept() -> None:
+    called = json.dumps({"filter": _DEEP, "password": "plainpass1"})
+    document = {
+        "messages": [
+            {
+                "role": "assistant",
+                "content": "Searching",
+                "tool_calls": [{"id": "c", "function": {"arguments": called}}],
+            },
+            {"role": "tool", "tool_call_id": "c", "content": _DEEP},
+        ],
+    }
+
+    masked = json.loads(
+        mask_artifact(json.dumps(document).encode(), ArtifactKind.TRANSCRIPT)
+    )
+
+    (call,) = masked["messages"][0]["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {
+        "filter": _DEEP,
+        "password": "[redacted]",
+    }
+    assert masked["messages"][1]["content"] == _DEEP
+
+
+@pytest.mark.parametrize(
+    "kind, opening",
+    [
+        (ArtifactKind.TOOL_TRACE, '{"name": "a", "arguments": {"filter": '),
+        (ArtifactKind.WORLD_STATE, '{"tables": {}, "action_log": '),
+        (ArtifactKind.TRANSCRIPT, '{"messages": [], "notices": '),
+        (ArtifactKind.TRACE, '{"body": '),
+    ],
+)
+def test_an_object_nested_deep_is_walked_and_masked(
+    kind: ArtifactKind, opening: str
+) -> None:
+    closing = "}" * (opening.count("{") - opening.count("}"))
+    text = opening + _nested(json.dumps("got " + KEY)) + closing
+
+    masked = mask_artifact(text.encode(), kind).decode()
+
+    assert KEY not in masked
+    assert set(json.loads(masked)) == set(json.loads(opening + "null" + closing))
+
+
+def test_a_value_the_kit_cut_beside_an_object_nested_deep_keeps_its_own_masking() -> (
+    None
+):
+    line = json.dumps(
+        _line(arguments={"filter": None}, result=_cut_to(" " + KEY[:20])),
+        sort_keys=True,
+    )
+    data = line.replace(
+        '"filter": null', '"filter": ' + _nested(json.dumps("got " + KEY))
+    )
+
+    (masked,) = _lines(mask_artifact(data.encode(), ArtifactKind.TOOL_TRACE))
+
+    assert KEY[:12] not in masked["result"]
+    assert KEY not in json.dumps(masked["arguments"])
+
+
+def test_an_end_state_s_tables_are_kept_beside_an_action_log_nested_deep() -> None:
+    tables = {"links": [{"id": 1, "url": "https://h.example/x?q=1"}]}
+    text = (
+        '{"action_log": [{"arguments": {"filter": '
+        + _nested(json.dumps("got " + KEY))
+        + '}, "id": 1, "name": "search"}], "schema": "futureagi.world-state.v1", '
+        + '"tables": '
+        + json.dumps(tables)
+        + "}"
+    )
+
+    masked = json.loads(mask_artifact(text.encode(), ArtifactKind.WORLD_STATE))
+
+    assert masked["tables"] == tables
+    assert KEY not in json.dumps(masked["action_log"])
+
+
+# -- JSON too deep for the json module ---------------------------------------------------------
+
+# Where the json module stops differs by Python (near the recursion limit, 1,000 levels, before
+# 3.12; far deeper after), so these tests make `artifact_masking`'s parsing and writing raise as
+# they do past that point (`RecursionError`), the same on every Python.
+
+
+def _too_deep_to_parse(
+    monkeypatch: pytest.MonkeyPatch, only: str | None = None
+) -> None:
+    """`artifact_masking` parses the text `only`, or with no `only` every text, as JSON too deep
+    to parse."""
+    loads = artifact_masking._loads
+
+    def parse(text: str, secrets: tuple[str, ...] = ()) -> Any:
+        if only is None or text == only:
+            raise RecursionError("maximum recursion depth exceeded")
+        return loads(text, secrets)
+
+    monkeypatch.setattr(artifact_masking, "_loads", parse)
+
+
+def _string_too_deep_to_write_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`artifact_masking` writes a string's cleaned JSON back as JSON too deep to write."""
+
+    def write(_inner: Any, _text: str) -> str:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(artifact_masking, "_dumped_like", write)
+
+
+class _DocumentTooDeepToWriteBack:
+    """`json` as `artifact_masking` sees it, writing a whole cleaned document back (the only
+    writing it does with `sort_keys`) as JSON too deep to write."""
+
+    loads = staticmethod(json.loads)
+
+    @staticmethod
+    def dumps(value: Any, **options: Any) -> str:
+        if options.get("sort_keys"):
+            raise RecursionError("maximum recursion depth exceeded")
+        return json.dumps(value, **options)
+
+
+def _artifact_too_deep(monkeypatch: pytest.MonkeyPatch, step: str) -> None:
+    """A whole artifact too deep to parse, or whose cleaned document is too deep to write back."""
+    if step == "parse":
+        _too_deep_to_parse(monkeypatch)
+    else:
+        monkeypatch.setattr(artifact_masking, "json", _DocumentTooDeepToWriteBack)
+
+
+def _said_redacted(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "redacted" in record.getMessage()
+    ]
+
+
+def test_a_string_holding_json_too_deep_to_parse_is_masked_whole(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    deep = json.dumps({"status": "shipped", "order_id": "A-1001"})
+    content = {"filter": deep, "order_id": "A-1001"}
+    # Parsed, nothing in it is masked, so it is kept as it came.
+    assert mask_call_content(content) is content
+    _too_deep_to_parse(monkeypatch, only=deep)
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        walked = mask_call_content(content)
+    said = _said_redacted(caplog)
+    (masked,) = _lines(
+        mask_artifact(
+            _trace(_line(arguments={"filter": deep, "password": "plainpass1"})),
+            ArtifactKind.TOOL_TRACE,
+        )
+    )
+
+    assert walked == {"filter": "[redacted]", "order_id": "A-1001"}
+    assert said == ["secrets redacted: kinds=nested value"]
+    assert masked["arguments"] == {"filter": "[redacted]", "password": "[redacted]"}
+
+
+def test_a_string_whose_cleaned_json_is_too_deep_to_write_back_is_masked_whole(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    called = json.dumps(
+        {"url": "https://h/x?q=1", "password": "plainpass1", "note": "use " + DECLARED}
+    )
+    # Parsed, cleaned and written back as JSON, with only the values in it masked.
+    kept = json.loads(
+        mask_call_content({"arguments": called}, (DECLARED,))["arguments"]
+    )
+    assert kept["url"] == "https://h/x" and kept["password"] == "[redacted]"
+    assert DECLARED not in kept["note"]
+    _string_too_deep_to_write_back(monkeypatch)
+    caplog.clear()
+
+    with caplog.at_level("WARNING"):
+        walked = mask_call_content({"arguments": called}, (DECLARED,))
+    said = _said_redacted(caplog)
+    data = mask_artifact(
+        _trace(_line(arguments=called)), ArtifactKind.TOOL_TRACE, (DECLARED,)
+    )
+
+    assert walked == {"arguments": "[redacted]"}
+    # What was masked inside it is not counted: none of it is sent.
+    assert said == ["secrets redacted: kinds=nested value"]
+    (masked,) = _lines(data)
+    assert masked["arguments"] == "[redacted]"
+    assert not [
+        part for part in ("plainpass1", "q=1", DECLARED) if part.encode() in data
+    ]
+
+
+_MASKED_ARTIFACTS = [
+    pytest.param(
+        ArtifactKind.TOOL_TRACE,
+        _trace(_line(arguments={"password": "plainpass1"})),
+        id="tool_trace",
+    ),
+    pytest.param(
+        ArtifactKind.WORLD_STATE,
+        json.dumps(
+            {"tables": {}, "action_log": [{"arguments": {"password": "plainpass1"}}]}
+        ).encode(),
+        id="world_state",
+    ),
+    pytest.param(
+        ArtifactKind.TRANSCRIPT,
+        json.dumps(
+            {"messages": [], "notices": [{"detail": "failed with " + KEY}]}
+        ).encode(),
+        id="transcript",
+    ),
+    pytest.param(ArtifactKind.TRACE, json.dumps({"body": KEY}).encode(), id="trace"),
+]
+
+
+@pytest.mark.parametrize("step", ["parse", "write back"])
+@pytest.mark.parametrize("kind, data", _MASKED_ARTIFACTS)
+def test_an_artifact_too_deep_to_parse_or_write_back_is_not_masked(
+    kind: ArtifactKind, data: bytes, step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Something in it is masked, so its cleaned document is written back.
+    assert mask_artifact(data, kind) != data
+    _artifact_too_deep(monkeypatch, step)
+
+    with pytest.raises(RecursionError):
+        mask_artifact(data, kind)
+
+
+@pytest.mark.parametrize("step", ["parse", "write back"])
+def test_an_upload_too_deep_to_parse_or_write_back_is_refused_and_never_sent(
+    step: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from test_hosted_entrypoint import FakeTransport, _build_adapter, _uploads
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    raw = _trace(_line(arguments={"password": "plainpass1"}, result="got " + KEY))
+    _artifact_too_deep(monkeypatch, step)
+
+    sent = asyncio.run(
+        adapter.upload_artifact(raw, kind=ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert sent is None
+    assert transport.artifacts == {}
+    assert not adapter._manifest_entries
+    assert said == [
+        "error: artifact upload refused: kind=tool_trace, masking failed (RecursionError)"
+    ]
+    assert "plainpass1" not in "".join(said) and KEY not in "".join(said)
+
+
+# -- Content nested deep keeps the names above it ------------------------------------------------
+
+
+def _in_lists(value: Any, depth: int) -> Any:
+    """`value` inside `depth` lists, built without recursion."""
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def _innermost(value: Any) -> Any:
+    """What a value built by `_in_lists` holds at its bottom, read without recursion."""
+    while isinstance(value, list):
+        (value,) = value
+    return value
+
+
+def test_a_secret_s_name_over_lists_nested_150_deep_masks_the_value_at_the_bottom() -> (
+    None
+):
+    nested = _in_lists(["plainpass1"], 150)
+
+    walked = mask_call_content({"password": nested})
+    data = mask_artifact(
+        _trace(_line(arguments={"password": nested})), ArtifactKind.TOOL_TRACE
+    )
+
+    assert _innermost(walked["password"]) == "[redacted]"
+    assert b"plainpass1" not in data
+    (line,) = _lines(data)
+    assert _innermost(line["arguments"]["password"]) == "[redacted]"
+
+
+def test_a_value_under_a_secret_s_name_placed_150_deep_is_masked() -> None:
+    in_lists = _in_lists({"password": ["plainpass1"]}, 150)
+    in_objects: Any = {"password": ["plainpass1"]}
+    for _ in range(150):
+        in_objects = {"page": in_objects}
+
+    walked = mask_call_content(
+        {"filter": in_lists, "query": in_objects, "text": json.dumps(in_lists)}
+    )
+    data = mask_artifact(
+        _trace(_line(result=in_lists, arguments={"query": in_objects})),
+        ArtifactKind.TOOL_TRACE,
+    )
+
+    assert _innermost(walked["filter"]) == {"password": ["[redacted]"]}
+    bottom = walked["query"]
+    while "page" in bottom:
+        bottom = bottom["page"]
+    assert bottom == {"password": ["[redacted]"]}
+    assert "plainpass1" not in walked["text"]
+    assert b"plainpass1" not in data
+
+
+def test_a_call_s_fields_nested_150_deep_take_the_call_s_rules() -> None:
+    size = _fewest_digits_masked_under("password")
+    call = {
+        "arguments": {"password": ["plainpass1"]},
+        "result": {"pin": {"password": _digits(size)}},
+    }
+    # Outside a call's content the named rule is off; a call's fields turn it on at any depth.
+    data = mask_artifact(
+        _trace(_line(extra=_in_lists(call, 150))), ArtifactKind.TOOL_TRACE
+    )
+    body = {
+        "tables": {},
+        "action_log": [
+            _in_lists(
+                {
+                    "refusal": {"password": ["plainpass1"]},
+                    "refused_actions": [{"reason": {"password": ["plainpass1"]}}],
+                },
+                150,
+            )
+        ],
+    }
+    state = mask_artifact(json.dumps(body).encode(), ArtifactKind.WORLD_STATE)
+
+    assert b"plainpass1" not in data
+    assert str(_digits(size)).encode() not in data
+    (line,) = _lines(data)
+    assert _innermost(line["extra"]) == {
+        "arguments": {"password": ["[redacted]"]},
+        "result": {"pin": {"password": "[redacted]"}},
+    }
+    assert b"plainpass1" not in state
+    (copies,) = json.loads(state)["action_log"]
+    assert _innermost(copies) == {
+        "refusal": {"password": ["[redacted]"]},
+        "refused_actions": [{"reason": {"password": ["[redacted]"]}}],
+    }
+
+
+def test_content_nested_5000_deep_is_masked_without_a_recursion_error() -> None:
+    nested = _in_lists(["plainpass1"], 5000)
+    # As text: parsed and walked, or masked whole where it is too deep to parse or write back.
+    text = "[" * 5000 + json.dumps({"password": ["plainpass1"]}) + "]" * 5000
+
+    walked = mask_call_content({"password": nested, "note": text})
+
+    assert _innermost(walked["password"]) == "[redacted]"
+    assert isinstance(walked["note"], str)
+    assert "plainpass1" not in walked["note"]
+
+
+def test_a_declared_value_with_a_quote_a_backslash_and_a_tab_is_masked_in_deep_content() -> (
+    None
+):
+    # A quote, a backslash, a tab and a character outside ASCII.
+    secret = 'Qz"7\\Wv\t9' + chr(0xE9) + "Kp-Lm4Rt8x"
+    # Walked: parsed, so the value is matched as it is.
+    deep = _in_lists({"note": "got " + secret}, 150)
+
+    # Cleaned as text, since it repeats a name: the value is matched as JSON writes it inside a
+    # string, with and without `ensure_ascii`.
+    def repeating(ensure_ascii: bool) -> str:
+        pair = json.dumps({"note": "got " + secret}, ensure_ascii=ensure_ascii)
+        return "[" * 150 + pair[:-1] + ', "note": "x"}' + "]" * 150
+
+    data = mask_artifact(
+        _trace(
+            _line(
+                arguments={"filter": deep},
+                memo=repeating(True),
+                summary=repeating(False),
+            )
+        ),
+        ArtifactKind.TOOL_TRACE,
+        (secret,),
+    )
+    walked = mask_call_content(
+        {"filter": deep, "memo": repeating(True), "summary": repeating(False)},
+        (secret,),
+    )
+
+    assert b"Lm4Rt8x" not in data
+    assert "Lm4Rt8x" not in json.dumps(walked)
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "8675309123.0",
+        "8.675309123e9",
+        "8675309123E0",
+        "86753091230e-1",
+        "-8.675309123e+9",
+    ],
+)
+def test_an_all_digit_declared_value_written_as_a_float_is_masked(
+    written: str,
+) -> None:
+    declared = "8675309123"
+    line = (
+        '{"arguments": {"account": ' + written + '}, "at": 1.5, "error": null, '
+        '"name": "look_up_order", "ok": true, "refused": false, "result": null}'
+    )
+
+    masked = mask_artifact(line.encode(), ArtifactKind.TOOL_TRACE, (declared,))
+
+    assert declared not in masked.decode()
+    assert json.loads(masked)["arguments"]["account"].startswith("***")
+
+
+def test_an_all_digit_declared_value_held_as_a_float_is_masked() -> None:
+    # A float keeps 17 digits: this one is written `1.2345678901234567e+19`.
+    declared = "12345678901234567890"
+    near = {"account": 8675309124.0}
+    not_whole = (
+        '{"arguments": {"account": 8.6753091235e9}, "at": 1.5, "error": null, '
+        '"name": "look_up_order", "ok": true, "refused": false, "result": null}'
+    ).encode()
+
+    assert mask_call_content({"account": float(declared)}, (declared,)) == {
+        "account": "***"
+    }
+    assert mask_call_content(near, ("8675309123",)) is near
+    assert (
+        mask_artifact(not_whole, ArtifactKind.TOOL_TRACE, ("8675309123",)) is not_whole
+    )
 
 
 # -- Values the kit cut ------------------------------------------------------------------------

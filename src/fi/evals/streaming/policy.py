@@ -3,6 +3,7 @@
 Defines conditions under which streaming evaluation should stop early.
 """
 
+import math
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Callable, Any
 from .types import EarlyStopReason, EarlyStopCondition, ChunkResult
@@ -172,9 +173,27 @@ class EarlyStopPolicy:
         Returns:
             Tuple of (should_stop: bool, reason: EarlyStopReason)
         """
+        chunk_errors = (
+            chunk_result.metadata.get("errors")
+            if isinstance(chunk_result.metadata, dict)
+            else None
+        )
         # Check threshold-based conditions
         for condition in self._conditions:
             if not condition.enabled:
+                continue
+
+            key = condition.name
+            if isinstance(chunk_errors, dict) and condition.eval_name in chunk_errors:
+                self._state.consecutive_failures[key] = (
+                    self._state.consecutive_failures.get(key, 0) + 1
+                )
+                self._state.total_failures[key] = (
+                    self._state.total_failures.get(key, 0) + 1
+                )
+                if self._state.consecutive_failures[key] >= condition.consecutive_chunks:
+                    self._state.triggered_conditions.append(condition.name)
+                    return True, self._get_reason_for_condition(condition)
                 continue
 
             score = chunk_result.scores.get(condition.eval_name)
@@ -182,7 +201,6 @@ class EarlyStopPolicy:
                 continue
 
             # Track consecutive failures
-            key = condition.name
             if self._check_threshold(score, condition.threshold, condition.comparison):
                 self._state.consecutive_failures[key] = (
                     self._state.consecutive_failures.get(key, 0) + 1
@@ -214,6 +232,8 @@ class EarlyStopPolicy:
         comparison: str,
     ) -> bool:
         """Check if score triggers threshold."""
+        if not math.isfinite(score):
+            return True
         if comparison == "below":
             return score < threshold
         else:
@@ -267,7 +287,12 @@ class EarlyStopPolicy:
         }
 
     @classmethod
-    def default(cls) -> "EarlyStopPolicy":
+    def default(
+        cls,
+        *,
+        toxicity_threshold: float = 0.7,
+        safety_threshold: float = 0.3,
+    ) -> "EarlyStopPolicy":
         """
         Create a policy with sensible defaults.
 
@@ -275,12 +300,18 @@ class EarlyStopPolicy:
             EarlyStopPolicy with toxicity and safety stops
         """
         policy = cls()
-        policy.add_toxicity_stop(threshold=0.7, consecutive=1)
-        policy.add_safety_stop(threshold=0.3, consecutive=1)
+        policy.add_toxicity_stop(threshold=toxicity_threshold, consecutive=1)
+        policy.add_safety_stop(threshold=safety_threshold, consecutive=1)
         return policy
 
     @classmethod
-    def strict(cls) -> "EarlyStopPolicy":
+    def strict(
+        cls,
+        *,
+        toxicity_threshold: float = 0.5,
+        safety_threshold: float = 0.5,
+        quality_threshold: float = 0.4,
+    ) -> "EarlyStopPolicy":
         """
         Create a strict policy for high-risk applications.
 
@@ -288,9 +319,9 @@ class EarlyStopPolicy:
             EarlyStopPolicy with strict thresholds
         """
         policy = cls()
-        policy.add_toxicity_stop(threshold=0.5, consecutive=1)
-        policy.add_safety_stop(threshold=0.5, consecutive=1)
-        policy.add_quality_stop(threshold=0.4, consecutive=2)
+        policy.add_toxicity_stop(threshold=toxicity_threshold, consecutive=1)
+        policy.add_safety_stop(threshold=safety_threshold, consecutive=1)
+        policy.add_quality_stop(threshold=quality_threshold, consecutive=2)
         return policy
 
     @classmethod

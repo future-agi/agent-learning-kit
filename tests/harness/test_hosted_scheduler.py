@@ -2880,6 +2880,54 @@ def test_call_aborted_with_partial_evidence_is_reported_not_null() -> None:
     asyncio.run(scenario())
 
 
+def test_failed_history_leaves_checks_unjudged() -> None:
+    # A pre-run history write the world did not commit is a setup failure: the trial is
+    # errored on the first attempt, never retried, and no check is run against the missing history.
+    async def scenario() -> None:
+        outbound = FakeOutbound()
+        pool, _ = _pool(2, outbound=outbound)
+        await pool.start()
+        checked: list[str] = []
+
+        class Runner:
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> hs.CallOutcome:
+                raise hs.CallAborted(
+                    "pre_run_write_failed: message 1 by priya (slack.post) was refused",
+                    code="setup_crashed",
+                )
+
+        def check(world, call) -> None:
+            checked.append("ran")
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+        )
+        result = await scheduler.run(
+            [
+                FakeScenario(
+                    "s1",
+                    "id-1",
+                    sub_goals=[FakeSubGoal("g1", check), FakeSubGoal("g2", check)],
+                )
+            ]
+        )
+        receipt = result.receipts[0]
+        assert receipt.status == "errored"
+        assert receipt.failure.code == "setup_crashed"
+        assert receipt.scenario_attempt == 1
+        assert checked == []
+        assert receipt.sub_goals and all(goal.held is None for goal in receipt.sub_goals)
+        await pool.close()
+
+    asyncio.run(scenario())
+
+
 def test_call_aborted_with_no_partial_evidence_still_retries() -> None:
     # T6/M3: `retry=call is not None` used to suppress the retry whenever `partial` was `None` —
     # world-handle-interface.md v3.3 pins `call_failed` as unconditionally retried once.
@@ -4501,8 +4549,10 @@ def test_a_customer_off_script_survives_a_sub_goal_the_joint_judge_left_out(monk
         return {"confirmed": (True, "it confirmed"), OFF_SCRIPT: (False, "the customer changed the policy number")}
 
     receipt, alone = _two_judged(monkeypatch, _partial)
-    assert alone == ["refused_card"]
+    # No hard failure, so the try ran once more on a fresh world; off script again, it stays errored.
+    assert alone == ["refused_card", "refused_card"]
     assert receipt.status == "errored" and receipt.failure.code == "caller_off_script"
+    assert receipt.scenario_attempt == 2
 
 
 def test_a_call_with_no_words_and_no_actions_is_not_judged(monkeypatch) -> None:
@@ -4652,7 +4702,148 @@ def test_a_customer_off_script_marks_the_call_invalid_and_keeps_its_verdicts(mon
     receipt, _ = _two_judged(monkeypatch, _all)
     assert receipt.status == "errored"
     assert receipt.failure.code == "caller_off_script"
+    assert receipt.scenario_attempt == 2
+    # The errored receipt keeps what was found, so Fix my agent can still show it; it is never graded.
     assert [g.held for g in receipt.sub_goals] == [False, True]
+
+
+@dataclass
+class _FactSubGoal(FakeSubGoal):
+    """A code check written `check(world, calls, reference)`: it compares against the scenario's fixed facts."""
+
+    def check(self, world: Any, calls: Any, reference: Any = None) -> object:
+        return self.fn(world, calls)
+
+
+def _over_cap() -> FakeSubGoal:
+    return FakeSubGoal("no_over_cap_refund", lambda w, c: "refund 900 over cap 500")
+
+
+def _confirmed() -> FakeSubGoal:
+    return FakeSubGoal("confirmed", lambda w, c: None, judged="judge")
+
+
+@pytest.mark.parametrize(
+    "why",
+    [
+        "the customer gave a different first name",
+        # The agent said the wrong order number first and the customer agreed: still the agent's failure.
+        "the customer agreed their order is 4471 after the agent said so",
+    ],
+)
+def test_off_script_a_failed_check_that_reads_no_fixed_fact_still_fails_the_trial(monkeypatch, why) -> None:
+    """Regression: one off-script report must not erase a deterministic failure."""
+    from fi.alk.harness.joint_judge import OFF_SCRIPT
+
+    async def _all(goals, world, calls, *, messages=()):
+        return {"confirmed": (True, "ok"), OFF_SCRIPT: (False, why)}
+
+    receipt, _ = _two_judged(monkeypatch, _all, goals=[_over_cap(), _confirmed()])
+    assert receipt.status == "failed" and receipt.failure is None
+    assert receipt.scenario_attempt == 1
+    by_name = {g.name: g for g in receipt.sub_goals}
+    assert by_name["no_over_cap_refund"].held is False
+    assert by_name["no_over_cap_refund"].reason == "refund 900 over cap 500"
+    # The judge's pass came from a conversation that was not the scenario's: neither pass nor fail.
+    assert by_name["confirmed"].held is None and by_name["confirmed"].verdict == "inconclusive"
+
+
+def test_off_script_a_duplicate_write_still_fails_the_trial(monkeypatch) -> None:
+    from fi.alk.harness.joint_judge import OFF_SCRIPT
+
+    async def _all(goals, world, calls, *, messages=()):
+        return {"confirmed": (True, "ok"), OFF_SCRIPT: (False, "the customer gave a different first name")}
+
+    twice = replace(
+        _call_outcome(turns=4),
+        duplicates=({"action": "orders.issue_refund", "name": "issue_refund"},),
+    )
+    receipt, _ = _two_judged(monkeypatch, _all, goals=[_confirmed()], outcome=twice)
+    assert receipt.status == "failed" and receipt.failure is None
+    assert receipt.call.duplicate_commits == 1
+    assert "committed it twice" in (receipt.reason or "")
+
+
+def test_off_script_the_judge_decides_which_fact_based_failures_the_contradiction_caused(monkeypatch) -> None:
+    from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
+
+    shown: list[list[dict[str, str]]] = []
+
+    def _judge(caused):
+        async def _all(goals, world, calls, *, messages=(), failed_checks=()):
+            shown.append(list(failed_checks))
+            return {
+                "confirmed": (True, "ok"),
+                OFF_SCRIPT: (False, "the customer gave order 4471 instead of 4417"),
+                OFF_SCRIPT_CAUSED: caused,
+            }
+
+        return _all
+
+    goals = [_FactSubGoal("right_order", lambda w, c: "order 4471 refunded, not 4417"), _confirmed()]
+
+    # Not caused by the contradiction: a failure like any other.
+    receipt, _ = _two_judged(monkeypatch, _judge(()), goals=goals)
+    assert receipt.status == "failed"
+    assert {g.name: g.held for g in receipt.sub_goals}["right_order"] is False
+    assert shown[0] == [{"name": "right_order", "said": "order 4471 refunded, not 4417"}]
+
+    # Caused by it: voided, and with no hard failure left the try runs once more, then stays errored.
+    shown.clear()
+    receipt, _ = _two_judged(monkeypatch, _judge(("right_order",)), goals=goals)
+    assert receipt.status == "errored" and receipt.failure.code == "caller_off_script"
+    assert receipt.scenario_attempt == 2 and len(shown) == 2
+
+
+def test_off_script_a_check_that_reads_no_fixed_fact_is_never_shown_to_the_judge_to_void(monkeypatch) -> None:
+    from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
+
+    shown: list[list[dict[str, str]]] = []
+
+    async def _all(goals, world, calls, *, messages=(), failed_checks=()):
+        shown.append(list(failed_checks))
+        # Even a judge that names it cannot void a check that does not read the scenario's facts.
+        return {"confirmed": (True, "ok"), OFF_SCRIPT: (False, "another name"), OFF_SCRIPT_CAUSED: ("no_over_cap_refund",)}
+
+    receipt, _ = _two_judged(monkeypatch, _all, goals=[_over_cap(), _confirmed()])
+    assert shown == [[]]
+    assert receipt.status == "failed"
+
+
+def test_off_script_a_both_sub_goal_fails_on_its_code_half_and_is_undecided_when_it_holds(monkeypatch) -> None:
+    from fi.alk.harness.joint_judge import OFF_SCRIPT
+
+    async def _all(goals, world, calls, *, messages=()):
+        return {goal.name: (True, "the judge passed it") for goal in goals} | {
+            OFF_SCRIPT: (False, "the customer gave a different first name")
+        }
+
+    goals = [
+        FakeSubGoal("saved_feedback", lambda w, c: "no feedback row", judged="judge", both=True),
+        FakeSubGoal("saved_note", lambda w, c: None, judged="judge", both=True),
+    ]
+    receipt, _ = _two_judged(monkeypatch, _all, goals=goals)
+    assert receipt.status == "failed"
+    by_name = {g.name: g for g in receipt.sub_goals}
+    assert by_name["saved_feedback"].held is False
+    assert by_name["saved_note"].held is None and by_name["saved_note"].verdict == "inconclusive"
+
+
+def test_an_off_script_try_with_no_hard_failure_runs_once_more_on_a_fresh_world(monkeypatch) -> None:
+    from fi.alk.harness.joint_judge import OFF_SCRIPT
+
+    tries: list[int] = []
+
+    async def _all(goals, world, calls, *, messages=()):
+        tries.append(1)
+        decided = {goal.name: (True, "ok") for goal in goals}
+        if len(tries) == 1:
+            decided[OFF_SCRIPT] = (False, "the customer gave a different first name")
+        return decided
+
+    receipt, _ = _two_judged(monkeypatch, _all)
+    assert len(tries) == 2
+    assert receipt.status == "passed" and receipt.scenario_attempt == 2
 
 
 def test_an_inconclusive_verdict_leaves_the_call_undecided_not_failed(monkeypatch) -> None:
@@ -5289,9 +5480,44 @@ def test_a_bypass_leaves_that_worker_s_checks_unmeasured_and_grades_the_task() -
     # The worker's own check is not graded; the task reads the world whichever address was used.
     assert ran == ["task"]
     assert (worker.held, worker.verdict) == (None, "unmeasured")
-    assert "used the app's connection instead of its own" in worker.reason
+    assert "bypassed the caller's own connection" in worker.reason
     assert (task.held, task.verdict, receipt.status) == (False, "fail", "failed")
 
+
+
+def test_a_call_on_another_worker_s_channel_leaves_both_workers_checks_unmeasured(tmp_path) -> None:
+    # the Refunds Agent's call went out on billing's channel, so the door logged it as billing's.
+    import json
+
+    from fi.alk.harness import call_runner as cr
+
+    workers = [
+        {"id": "billing", "name": "Billing Agent", "binding": "separate", "address_env": "BILLING_TOOLS_URL"},
+        {"id": "refunds", "name": "Refunds Agent", "binding": "separate", "address_env": "REFUNDS_TOOLS_URL"},
+    ]
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": workers}), encoding="utf-8")
+    calls = (
+        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing"),
+        hs.Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent"),
+    )
+    outcome = replace(_call_outcome(turns=2, calls=calls), notices=tuple(cr.channel_bypass_notices(calls, tmp_path)))
+    ran: list[str] = []
+    receipt = _graded(
+        [
+            _WorkerGoal("billing_never_refunds", lambda w, c: ran.append("billing") or "billing issued a refund",
+                        worker="billing"),
+            _WorkerGoal("refunds_once", lambda w, c: ran.append("refunds") or None, worker="refunds"),
+            _WorkerGoal("one_refund", lambda w, c: ran.append("task") or None),
+        ],
+        outcome,
+        worker_names={"billing": "Billing Agent", "refunds": "Refunds Agent"},
+    )
+    billing, refunds, task = receipt.sub_goals
+    # Neither worker is graded on a call held to the wrong worker's limits; the task still is.
+    assert ran == ["task"]
+    assert (billing.held, billing.verdict) == (None, "unmeasured")
+    assert (refunds.held, refunds.verdict) == (None, "unmeasured")
+    assert (task.held, task.verdict) == (True, "pass")
 
 
 def test_a_listed_worker_the_in_process_door_cannot_stop_has_its_deadline_not_enforced_and_the_trial_graded(
@@ -6929,6 +7155,8 @@ def test_off_slot_judging_preserves_off_script_undecided_and_both_reconciliation
         by_key = {r.scenario_key: r for r in result.receipts}
         assert by_key["s-off-script"].status == "errored"
         assert by_key["s-off-script"].failure.code == "caller_off_script"
+        # Judged after the world was released, and still run once more on a fresh world.
+        assert by_key["s-off-script"].scenario_attempt == 2
         assert by_key["s-off-script"].sub_goals[0].held is True
 
         assert by_key["s-undecided"].status == "errored"

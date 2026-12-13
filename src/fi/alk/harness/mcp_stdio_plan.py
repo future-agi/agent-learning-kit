@@ -352,12 +352,15 @@ def plan_stdio_servers(
     *,
     config_path: str = MCP_CONFIG_FILE,
     mcp_tools: Iterable[str] = (),
+    adopted: Mapping[str, str] | None = None,
 ) -> StdioPlan | None:
     """The stdio plan for an agent that starts in `folder` (`config_path` is the file's path below the build tree),
     or None when the folder has no `.mcp.json` or the file names no stdio server.
 
-    `in_process` are the tools the door can stand in front of (`in_process_door_bindings`). `mcp_tools` are the
-    tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`)."""
+    `in_process` are every tool the agent runs in its own process (`in_process_callables`), door-bound or not.
+    `mcp_tools` are the tools the contract says the agent reaches through an MCP server (`mcp_dependency_tools`).
+    `adopted` maps a tool to the server it was adopted for (`adopted_stdio_tools`); it stays on that server while the
+    sandbox can't start it."""
     path = folder / MCP_CONFIG_FILE
     if not path.is_file():
         return None
@@ -389,6 +392,10 @@ def plan_stdio_servers(
     # Longest server name first, so `mcp__a__b__c` goes to server `a__b` when both `a` and `a__b` exist.
     by_length = sorted(stdio, key=len, reverse=True)
     for tool in agent_tools:
+        kept_on = (adopted or {}).get(tool)
+        if kept_on in stdio and sandbox_cannot_start(stdio[kept_on]):
+            servers[kept_on][tool] = tool
+            continue
         prefixed = _PREFIXED.match(tool)
         if prefixed:
             server = next((name for name in by_length if prefixed["rest"].startswith(f"{name}__")), None)
@@ -456,6 +463,16 @@ def unstartable_servers(result: ProcessStdioPlanResult) -> set[str]:
     }
 
 
+def adopted_stdio_tools(tool_entrypoints: Iterable[Any]) -> dict[str, str]:
+    """Each tool the world builder adopted from the agent's own code for a stdio MCP server the sandbox can't start,
+    with that server (`ToolEntry.stdio_server`)."""
+    return {
+        str(entry.get("tool")): str(entry.get("stdio_server")).strip()
+        for entry in tool_entrypoints or ()
+        if isinstance(entry, Mapping) and str(entry.get("stdio_server") or "").strip()
+    }
+
+
 def mcp_dependency_tools(dependencies: Iterable[Any]) -> set[str]:
     """The tools the contract says the agent reaches through an MCP server: `used_by` of its dependencies whose
     engine is `mcp`. The planner needs it for one case: a tool the reading also bound to a function no server runs
@@ -496,6 +513,7 @@ def plan_process_stdio_servers(
     language: str = "python",
     browser_only: bool = False,
     mcp_tools: Iterable[str] = (),
+    adopted: Mapping[str, str] | None = None,
 ) -> ProcessStdioPlanResult:
     """Shared stdio MCP planner for prebuilt, user-built Bundle V2, authoring, and validation runs.
 
@@ -529,6 +547,7 @@ def plan_process_stdio_servers(
         in_process,
         config_path=relative.as_posix(),
         mcp_tools=mcp_tools,
+        adopted=adopted,
     )
     return ProcessStdioPlanResult(
         plan=plan,

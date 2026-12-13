@@ -7039,6 +7039,34 @@ def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
     assert _MASKED_KEY not in "".join(said)
 
 
+def test_an_upload_holding_json_nested_deep_is_masked_and_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    # Deep, and shallow enough for the json module on every supported Python (before 3.12 it
+    # stops near the recursion limit, 1,000 levels).
+    deep = "[" * 500 + "]" * 500
+    raw = json.dumps(
+        {
+            "name": "search",
+            "arguments": {"filter": deep, "password": "plainpass1"},
+            "result": "ok",
+            "ok": True,
+        }
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert artifact_id is not None and artifact_id.startswith("sha256:")
+    sent = json.loads(transport.artifacts[artifact_id.removeprefix("sha256:")])
+    assert sent["arguments"] == {"filter": deep, "password": "[redacted]"}
+    assert not [message for message in said if "masking failed" in message]
+
+
 @pytest.mark.parametrize(
     "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
 )
@@ -7126,7 +7154,7 @@ def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included
     # The rules the reward was scored by travel with it, so Platform can refuse rules it does not know.
     assert (path_b["policy_calls"], path_b["reward_definition"]) == (
         3,
-        "futureagi.reward.v1",
+        "futureagi.reward.v2",
     )
     # Zero is the answer that the agent never called the trainer's model, so it is sent.
     assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
@@ -7737,3 +7765,159 @@ def test_queued_upload_holds_no_bytes_when_mirrored_and_keeps_bytes_when_mirror_
         assert digest3 not in transport3.artifacts
 
     asyncio.run(exercise())
+
+
+def test_terminal_result_artifact_masks_failure_message_and_details() -> None:
+    async def scenario() -> None:
+        secret = "sk-live-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        cred_url = "https://svcuser:supersecretpass99@db.example/app"
+        nested_api_key = "api-key-nested-value-99887766"
+        capabilities = _capabilities()
+        transport = FakeTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        tmp = Path(tempfile.mkdtemp(prefix="p10-result-mask-"))
+        events_spool = ob.OutboundSpool(tmp / "spool", "events", sequenced=True)
+        events_client = ob.EventsClient(
+            capabilities,
+            events_spool,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        results_client = ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        artifacts_client = ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        adapter = he.OutboundAdapter(
+            capabilities,
+            events_spool=events_spool,
+            events_client=events_client,
+            results_client=results_client,
+            artifacts_client=artifacts_client,
+            channel_state=channel_state,
+            extra_secret_values=(secret,),
+        )
+
+        failure = {
+            "domain": "infrastructure",
+            "stage": "building_environment",
+            "code": "provision_failed",
+            "message": f"provision_failed: dial {cred_url} token={secret}",
+            "details": {
+                "api_key": nested_api_key,
+                "nested": [f"upstream {cred_url} {secret}"],
+            },
+        }
+        original_snapshot = json.loads(json.dumps(failure))
+
+        await adapter.ensure_terminal_artifacts(
+            work_directory=tmp,
+            stage=HarnessStage.FAILED,
+            failure=failure,
+        )
+        await adapter.emit_terminal(
+            stage=HarnessStage.FAILED,
+            failure=failure,
+        )
+        await adapter.drain(complete=True)
+
+        assert failure == original_snapshot
+
+        result_uploads = [
+            data
+            for data in transport.artifacts.values()
+            if b'"scenario_counts"' in data and b'"failure"' in data
+        ]
+        assert len(result_uploads) == 1
+        result_text = result_uploads[0].decode("utf-8")
+        for sensitive in (secret, "supersecretpass99", nested_api_key):
+            assert sensitive not in result_text
+        result_payload = json.loads(result_text)
+        assert "***" in result_payload["failure"]["message"]
+        assert result_payload["failure"]["details"]["api_key"] == "[redacted]"
+
+        terminal = transport.terminal_events()[0]
+        terminal_text = json.dumps(terminal)
+        for sensitive in (secret, "supersecretpass99", nested_api_key):
+            assert sensitive not in terminal_text
+        assert terminal["payload"]["failure"]["details"]["api_key"] == "[redacted]"
+
+    asyncio.run(scenario())
+
+
+def test_receipt_failure_details_are_masked_before_sending() -> None:
+    async def scenario() -> None:
+        secret = "sk-live-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+        capabilities = _capabilities()
+        transport = FakeTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        tmp = Path(tempfile.mkdtemp(prefix="p10-receipt-details-"))
+        events_spool = ob.OutboundSpool(tmp / "spool", "events", sequenced=True)
+        events_client = ob.EventsClient(
+            capabilities,
+            events_spool,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        results_client = ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        artifacts_client = ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        adapter = he.OutboundAdapter(
+            capabilities,
+            events_spool=events_spool,
+            events_client=events_client,
+            results_client=results_client,
+            artifacts_client=artifacts_client,
+            channel_state=channel_state,
+            extra_secret_values=(secret,),
+        )
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s-details",
+                scenario_id="platform-s-details",
+                scenario_attempt=1,
+                world_index=0,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="agent",
+                    stage="running",
+                    code="call_failed",
+                    message=f"failed with {secret}",
+                    details={
+                        "password": "plain-db-password-42",
+                        "trace": f"auth https://u:pw99@host.example/x {secret}",
+                    },
+                ),
+            )
+        )
+        body = transport.receipts[("job-1", "s-details")]
+        body_text = json.dumps(body)
+        for sensitive in (secret, "plain-db-password-42", "pw99"):
+            assert sensitive not in body_text
+        assert body["failure"]["details"]["password"] == "[redacted]"
+
+    asyncio.run(scenario())

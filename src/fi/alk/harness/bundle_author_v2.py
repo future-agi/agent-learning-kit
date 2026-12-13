@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 from contextlib import closing
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from urllib.parse import urlsplit
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from ._toml import tomllib
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -40,11 +42,13 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .source_model import LogicalType
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
     safe_schema_name,
 )
+from .source_schema.postgres import _logical_scalar
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -3612,7 +3616,7 @@ def _docker_python(root: Path) -> str:
         elif direct:
             candidate = direct.group(1)
 
-    doc = _pyproject_document(root / "pyproject.toml")
+    doc = {} if tomllib is None else _pyproject_document(root / "pyproject.toml")
     project_table = doc.get("project")
     requires = (
         str(project_table.get("requires-python") or "").strip()
@@ -3633,17 +3637,81 @@ def _docker_python(root: Path) -> str:
     return f"python{candidate}"
 
 
+class DockerfileUnread(ValueError):
+    """A Dockerfile the save leaves unread (a link to a file, or one past its byte budget or
+    unreadable, or a link or pipe put at the path after it was checked). Bundling may read it and
+    start its CMD, so the command is not known. Not a BundleAuthorError, so a caller that passes
+    over a refused CMD does not pass over this."""
+
+
+def _bounded_dockerfile(dockerfile: Path, largest: int) -> str | None:
+    """The Dockerfile's text when it is a regular file, not a link, of at most ``largest`` bytes;
+    None when no regular file is there: none at all, a folder, or a link that leads to no regular
+    file (dangling, looping or to a folder). Bundling reads none of them. A link to a file, or a
+    file past ``largest`` or unreadable, raises DockerfileUnread. A larger one is not cut short,
+    since its last CMD could lie past the cut. A link, a pipe or a device put at the path after
+    the checks raises it too: the open does not follow the link or wait on the pipe."""
+    try:
+        # The followed type first: a link to no regular file passes on like a missing one.
+        if not dockerfile.is_file():
+            return None
+        if dockerfile.is_symlink():
+            raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is a link")
+        # Read what is opened, not the path again. A link put at the path since the checks isn't
+        # followed (ELOOP, an OSError, so unread as a link is); a pipe or a device put there is
+        # opened without waiting on it, then refused as no regular file.
+        descriptor = os.open(dockerfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                raise DockerfileUnread(
+                    f"dockerfile_unread: {dockerfile} is not a regular file"
+                )
+            if status.st_size > largest:
+                raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+            chunks: list[bytes] = []
+            held = 0
+            # A read can return less than asked for; what counts is largest + 1 or the end.
+            while held <= largest:
+                chunk = os.read(descriptor, largest + 1 - held)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                held += len(chunk)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile}") from exc
+    # The file can grow after its size was read, so what was read is measured too.
+    raw = b"".join(chunks)
+    if len(raw) > largest:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _dockerfile_run(
-    root: Path, project: Path | None = None, entry: Path | None = None
+    root: Path,
+    project: Path | None = None,
+    entry: Path | None = None,
+    *,
+    largest: int | None = None,
 ) -> list[str] | None:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
+    # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
+    # that many bytes or unreadable raises DockerfileUnread: the CMD it may name is not known.
     project = project or root
     dockerfile = root / "Dockerfile"
-    if not dockerfile.is_file():
+    if largest is not None:
+        text = _bounded_dockerfile(dockerfile, largest)
+    elif dockerfile.is_file():
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = None
+    if text is None:
         return None
     commands = []
-    for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if stripped.upper().startswith("CMD "):
             commands.append(stripped[4:].strip())
@@ -4788,7 +4856,32 @@ def in_process_door_bindings(
 ) -> list[dict[str, str]]:
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
-    service already has the proxy; one with no runnable seam has nothing to wrap."""
+    service already has the proxy; one with no runnable seam has nothing to wrap. Tools that name one callable
+    between them are left out (`tools_sharing_a_callable`)."""
+    # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
+    shared = tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
+    return [item for item in in_process_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
+
+
+DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
+
+
+def tools_sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
+    """The tools whose entry names a callable another tool's entry names too (a factory that builds them both, say).
+    The door holds a callable under one tool's name, so it would record that callable's calls as one of them and
+    never record the other: none of them is bound."""
+    tools: dict[tuple[str, str], set[str]] = {}
+    for item in named:
+        tools.setdefault((item["module"], item["callable"]), set()).add(item["name"])
+    return {name for names in tools.values() if len(names) > 1 for name in names}
+
+
+def in_process_callables(
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
+) -> list[dict[str, str]]:
+    """Each in-process tool of a Python agent (of `modes`) with the module and callable its entry names."""
     if str(language or "python").strip().lower() not in {"", "python", "py"}:
         return []
     bound = []
@@ -5420,15 +5513,17 @@ def door_unreached_tools(
     ):
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
+    shared = dict.fromkeys(
+        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
+    )
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
-                item["name"]: DOOR_UNREACHED_SCRIPT
-                for item in bound
-                if item["module"] in scripts
+                **shared,
+                **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
             }
-    return {}
+    return shared
 
 
 def with_door_unreached(
@@ -5630,6 +5725,7 @@ def unstartable_stdio_servers(
     agent's door bindings. The plan is None, and nothing is listed, when there is no file to plan or it can't be
     read. The one reading for authoring the bundle and for deciding which tools stay the agent's own."""
     from .mcp_stdio_plan import (
+        adopted_stdio_tools,
         is_browser_only,
         mcp_dependency_tools,
         plan_process_stdio_servers,
@@ -5642,16 +5738,20 @@ def unstartable_stdio_servers(
         if isinstance(tool, Mapping) and str(tool.get("name") or "").strip()
     ]
     bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    # Every tool the agent runs in its own process, door-bound or not: one left off the door for sharing a callable
+    # is still the agent's own, and must not be planned onto a stdio server as well.
+    own = in_process_callables(contract.get("tool_entrypoints"), language)
     result = plan_process_stdio_servers(
         source,
         run_command,
         working_directory=working_directory,
         agent_tools=agent_tools,
-        in_process=bound,
+        in_process=own,
         language=language,
         browser_only=browser_only
-        or is_browser_only(contract.get("environment_needs") or (), agent_tools, bound),
+        or is_browser_only(contract.get("environment_needs") or (), agent_tools, own),
         mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
+        adopted=adopted_stdio_tools(contract.get("tool_entrypoints")),
     )
     if result.plan is None or result.plan.unreadable:
         return None, {}, bound
@@ -10178,16 +10278,19 @@ def _sql_code(text: str) -> str:
 
 
 def _column_kind(definition: str) -> str | None:
-    """What a column definition declares, as the gates read it: ``boolean``, ``text[]`` (any
-    array), ``jsonb`` or ``json``. Read off the type alone, never its default or constraints,
-    so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` an array."""
+    """What a column definition declares, as the gates read it: ``boolean``, an array
+    with its element type such as ``int[]`` or ``uuid[]`` (``text[]`` when it names
+    none), ``jsonb`` or ``json``. Read off the type alone, never its default or
+    constraints, so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` and ``boolean[]`` are
+    arrays."""
     kind = (
         _COLUMN_TYPE_END.split(" " + definition.strip(), maxsplit=1)[0].strip().upper()
     )
+    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
+        element = re.split(r"\[|\bARRAY\b", kind, maxsplit=1)[0]
+        return " ".join(element.lower().split() or ["text"]) + "[]"
     if kind.startswith("BOOL"):
         return "boolean"
-    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
-        return "text[]"
     if kind.startswith("JSONB"):
         return "jsonb"
     if kind.startswith("JSON"):
@@ -10284,3 +10387,57 @@ def declared_json_columns(
         # A missing or unreadable schema is reported where the bundle is compiled.
         return set()
     return {key for key, kind in declared.items() if kind in ("json", "jsonb")}
+
+
+# PostgreSQL's catalogue names for the types a schema may spell another way.
+_CATALOGUE_TYPE_NAMES = {
+    "smallint": "int2",
+    "int": "int4",
+    "integer": "int4",
+    "bigint": "int8",
+    "real": "float4",
+    "float": "float8",
+    "double precision": "float8",
+    "boolean": "bool",
+    "character varying": "varchar",
+    "character": "bpchar",
+    "timestamp without time zone": "timestamp",
+    "timestamp with time zone": "timestamptz",
+}
+
+
+def _array_element(kind: str) -> LogicalType:
+    """The element type of an array ``kind`` such as ``int[]``, as ``inspect_postgres``
+    reads it off the running database: a type it has no scalar for, such as an enum, is
+    text."""
+    element = re.sub(r"\([^)]*\)", "", kind.removesuffix("[]"))
+    element = " ".join(element.strip('" ').split())
+    return (
+        _logical_scalar(_CATALOGUE_TYPE_NAMES.get(element, element))
+        or LogicalType.STRING
+    )
+
+
+def declared_array_columns(
+    source: Path | str | None, *, contract: dict[str, Any] | None = None
+) -> dict[tuple[str, str], LogicalType]:
+    """The ``(table, column)`` pairs the agent's own schema declares as arrays, each
+    with its element type, read as `declared_json_columns` reads JSON columns.
+
+    The seed import converts an array cell by its element type, so a Postgres literal
+    such as ``{1,2}`` is a list of text in a ``text[]`` column and refused in an
+    ``int[]`` one. Empty when the source exposes no schema this can read.
+    """
+    if not source:
+        return {}
+    try:
+        artifacts = _source_schema_artifacts(Path(source), contract=contract)
+        declared = _schema_column_types([artifact.sql for artifact in artifacts])
+    except (OSError, ValueError, BundleAuthorError):
+        # A missing or unreadable schema is reported where the bundle is compiled.
+        return {}
+    return {
+        key: _array_element(kind)
+        for key, kind in declared.items()
+        if kind.endswith("[]")
+    }

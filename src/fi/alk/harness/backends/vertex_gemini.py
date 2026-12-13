@@ -363,15 +363,18 @@ class VertexGeminiSession:
         self,
         builtins: tuple[str, ...] | None = None,
         servers: dict[str, Any] | None = None,
+        read_root: str | None = None,
     ) -> list[Any]:
         # DELEGATE_TOOL is absent: ADK already exposes each sub-agent as a tool.
         builtins = self._spec.builtins if builtins is None else builtins
         servers = self._spec.servers if servers is None else servers
         offered: list[Any] = []
         wanted = {name for name in builtins if name in FILE_TOOLS}
+        # A worker's own folder to read, where it has one, wins over the session's.
+        confined = read_root or self._spec.read_root
         offered.extend(
             _spec_tool(spec.name, spec)
-            for spec in file_tools(self._spec.cwd)
+            for spec in file_tools(self._spec.cwd, read_root=confined)
             if spec.name in wanted
         )
         if ASK_TOOL in self._spec.builtins and self._spec.ask is not None:
@@ -440,6 +443,7 @@ class VertexGeminiSession:
                     tools=self._tools(
                         worker.builtins or self._spec.builtins,
                         worker.servers or self._spec.servers,
+                        worker.read_root,
                     ),
                     before_model_callback=capped(worker.max_turns),
                 )
