@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import pytest
 import contextlib
 import hashlib
 import json
@@ -19,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from unittest import mock
 
+import pytest
 from platform_failure_rules import assert_platform_reads
 
 from fi.alk.harness import hosted_entrypoint as he
@@ -1006,6 +1006,10 @@ _EVERY_VALUE_A_HOSTED_RUN_USES = {
     "HARNESS_BACKGROUND_NOISE_VOLUME": "0.3",
     "HARNESS_CALLER_BARGE_IN_RATE": "0.2",
     "HARNESS_OBSERVABILITY": "off",
+    "HARNESS_OBSERVABILITY_API_KEY": "observability-api-key-placeholder",
+    "HARNESS_OBSERVABILITY_PROJECT": "observability-project",
+    "HARNESS_OBSERVABILITY_SECRET_KEY": "observability-secret-key-placeholder",
+    "HARNESS_OBSERVABILITY_URL": "https://observability.example.test",
     "LIVEKIT_API_KEY": "livekit-placeholder",
     "LIVEKIT_API_SECRET": "livekit-secret-placeholder",
     "LIVEKIT_URL": "wss://livekit.example.test",
@@ -1281,7 +1285,14 @@ def test_hosted_run_judges_and_reports_without_the_names_it_does_not_use(
     receipt = harness.transport.receipts[("job-1", "judged")]
     assert receipt["status"] == "passed"
     assert receipt["sub_goals"] == [
-        {"name": "request_noted", "held": True, "reason": explanation, "judged": True}
+        {
+            "name": "request_noted",
+            "held": True,
+            "reason": explanation,
+            "judged": True,
+            "verdict": "pass",
+            "evidence": ["transcript"],
+        }
     ]
     assert not harness.deps.simulator_secrets_path.exists()
 
