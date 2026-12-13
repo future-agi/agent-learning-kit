@@ -13,9 +13,11 @@ may be missing from it.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import stat
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -41,6 +43,7 @@ from .scan_document import (
     root_name,
     write_agents_json,
 )
+from .scan_entry import Budget, entry_options, start_file
 from .scan_env_ai import (
     ENV_AI_ENV,
     ENV_AI_MIN_LEFT,
@@ -118,6 +121,8 @@ class _Scan:
     """What one scan has so far, kept where the after-model catch can still reach it."""
 
     upload: bool
+    source: Path | None = None
+    deadline: float = math.inf
     walk_rows: list[Row] = field(default_factory=list)
     ai_found: list[Candidate] = field(default_factory=list)
     ai_rows: list[Row] = field(default_factory=list)
@@ -302,6 +307,62 @@ def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row
     return [chosen], len(every) > 1
 
 
+def _start_entry(
+    source: Path,
+    row: Row,
+    *,
+    alone: bool,
+    taken: set[str],
+    budget: Budget,
+    deadline: float,
+) -> Row:
+    candidate = row.candidate
+    picked = candidate.entry
+    started = start_file(source, candidate.subfolder)
+    entry = picked
+    if started and alone and started not in taken:
+        entry = started
+    options = entry_options(
+        source,
+        candidate.subfolder,
+        entry,
+        picked=picked,
+        started=started,
+        budget=budget,
+        deadline=deadline,
+    )
+    if entry != picked:
+        candidate = replace(candidate, entry=entry)
+    return replace(row, candidate=candidate, entry_options=options)
+
+
+def _start_entries(scan: _Scan, rows: Sequence[Row]) -> list[Row]:
+    if scan.source is None:
+        return list(rows)
+    folders = Counter(row.candidate.subfolder for row in rows)
+    taken = {row.candidate.entry for row in rows}
+    budget = Budget()
+    kept: list[Row] = []
+    for row in rows:
+        try:
+            kept.append(
+                _start_entry(
+                    scan.source,
+                    row,
+                    alone=folders[row.candidate.subfolder] == 1,
+                    taken=taken - {row.candidate.entry},
+                    budget=budget,
+                    deadline=scan.deadline,
+                )
+            )
+        except MemoryError:
+            raise
+        except Exception:
+            logger.warning("agent scan: a row's start file was not read", exc_info=True)
+            kept.append(row)
+    return kept
+
+
 def _write(
     job: HarnessJob,
     output: Path,
@@ -354,6 +415,7 @@ def _result(
         rows, others = _one_row(scan.walk_rows, scan.ai_rows)
     else:
         rows, others = [*scan.walk_rows, *scan.ai_rows], False
+    rows = _start_entries(scan, rows)
     truncated = scan.truncated or others
     error: str | None = None
     if outcome is not None:
@@ -561,6 +623,7 @@ def _keep_what_was_paid_for(
     else:
         rows = [*scan.walk_rows, *ai_rows]
     try:
+        rows = _start_entries(scan, rows)
         body, _ = finish(
             rows=rows,
             root_name=root_name(job),
@@ -594,6 +657,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
     clock = time.monotonic
     # Taken first, so the source check counts against the clock too.
     deadline = clock() + limit_seconds(CLOCK_ENV, CLOCK)
+    scan.deadline = deadline
     looked, folders, held = _look(source, deadline=deadline, clock=clock)
     if looked in ("limit", "clock"):
         # No regular file was found before the look's own bound or the clock: the same end as a
@@ -693,7 +757,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
 
 
 async def _work(job: HarnessJob, source: Path, output: Path) -> int:
-    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE)
+    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE, source=Path(source))
     try:
         return await _scan(job, Path(source), Path(output), scan)
     finally:

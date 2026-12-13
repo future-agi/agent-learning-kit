@@ -1839,6 +1839,65 @@ def test_phone_connect_only_rejects_customer_dialer_override() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("connector", "extra_config", "expected_error"),
+    [
+        (
+            "phone",
+            {"target_system_prompt": "You help callers book appointments."},
+            "phone_connect_only_requires_e164_phone_number",
+        ),
+        (
+            "vapi",
+            {"assistant_id": "existing-assistant"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+        (
+            "retell",
+            {"agent_id": "existing-agent"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+    ],
+)
+@pytest.mark.parametrize("phone_number", ["+1234", "+123456", "+1234567890123456"])
+def test_connect_only_phone_number_rejects_invalid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    expected_error: str,
+    phone_number: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        AgentConnection(
+            connector=connector,
+            mode=ProviderExecutionMode.CONNECT_ONLY,
+            config={"phone_number": phone_number, **extra_config},
+        )
+
+
+@pytest.mark.parametrize(
+    ("connector", "extra_config"),
+    [
+        ("phone", {"target_system_prompt": "You help callers book appointments."}),
+        ("vapi", {"assistant_id": "existing-assistant"}),
+        ("retell", {"agent_id": "existing-agent"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "phone_number", ["+1234567", "+14155551234", "+123456789012345"]
+)
+def test_connect_only_phone_number_accepts_valid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    phone_number: str,
+) -> None:
+    connection = AgentConnection(
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={"phone_number": phone_number, **extra_config},
+    )
+    assert connection.config["phone_number"] == phone_number
+
+
 def test_phone_connect_only_does_not_launch_customer_source(tmp_path: Path) -> None:
     job = _job(
         connector="phone",
@@ -3083,6 +3142,88 @@ def test_a_completed_call_says_whether_its_tool_capture_failed(
 
     assert outcome.tool_capture_failed is failed
     assert [call.name for call in outcome.calls] == captured
+
+
+@pytest.mark.parametrize(
+    "seam,armed,trace,kept,collected",
+    [
+        # The tracer is in place for every declared tool and the trial wrote nothing: no call is a result, whether
+        # the harness could remove the trace between trials or not.
+        pytest.param(None, ["lookup", "refund"], None, False, True, id="trace-removed-and-no-call"),
+        pytest.param(None, ["lookup", "refund"], None, True, True, id="trace-kept-and-no-call"),
+        # A trace file being there says nothing: a hand-off line wrote it, or an earlier trial, with no tracer in place.
+        pytest.param(None, None, "handoff", False, False, id="file-of-a-hand-off-line-only"),
+        pytest.param(None, None, None, True, False, id="trace-kept-with-the-tracer-not-installed"),
+        pytest.param(None, ["lookup"], None, False, False, id="one-declared-tool-not-traced"),
+        pytest.param(None, ["lookup", "refund"], "cut", False, False, id="this-trials-line-is-cut"),
+        # The seam with no capture surface never reads whole.
+        pytest.param(EvidenceSeam.HTTP_TOOL, ["lookup", "refund"], None, False, False, id="http-tool-seam"),
+    ],
+)
+def test_a_file_traced_call_with_no_tool_call_is_a_result_only_where_every_declared_tool_is_traced(
+    tmp_path: Path, monkeypatch, seam, armed, trace: str | None, kept: bool, collected: bool
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=seam)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    contract = context.bundle_dir / "contract.json"
+    body = json.loads(contract.read_text()) if contract.is_file() else {}
+    entries = [{"tool": name, "mode": "import", "module": "agent", "callable": name} for name in ("lookup", "refund")]
+    contract.write_text(json.dumps({**body, "tool_entrypoints": entries}))
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    if armed is not None:
+        # Written by the agent's process when its tracer starts (`livekit_tool_trace_bootstrap._note_armed`).
+        Path(str(trace_path) + ".armed").write_text(json.dumps({"tracer": "declared_tools", "tools": armed}) + "\n")
+    if kept:
+        # Under per-user isolation the harness cannot remove the agent's trace between trials.
+        _trace_lines(trace_path, {"name": "lookup", "arguments": {}, "at": 1.0})
+        unlink = Path.unlink
+
+        def unlink_unless_kept(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == trace_path:
+                raise PermissionError("denied")
+            unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(trace_path), "unlink", unlink_unless_kept)
+
+    async def place_call(spec):
+        if trace == "handoff":
+            _trace_lines(trace_path, _HANDOFF_LINE)
+        elif trace == "cut":
+            trace_path.write_text('{"name": "lookup", "argu\n', encoding="utf-8")
+        return _report()
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace_path)}),
+    )
+
+    assert graded_calls(outcome.calls) == []
+    assert outcome.evidence_collected is collected
+
+
+@pytest.mark.parametrize(
+    "mode,service,proxy_log_read,result",
+    [
+        # As the seal writes a tool the proxy fronts (`bundle_author_v2._tools_behind_the_proxy`).
+        pytest.param("service", "tools-api", True, True, id="behind-the-proxy-and-its-log-read"),
+        pytest.param("service", "tools-api", False, False, id="the-proxys-log-not-read"),
+        # A tool the seal left as the reading found it calls a host the proxy does not front.
+        pytest.param("unreachable", "", True, False, id="a-route-the-proxy-does-not-front"),
+        pytest.param("service", "billing", True, False, id="another-service"),
+    ],
+)
+def test_a_tool_behind_the_proxy_is_watched_only_where_the_proxys_log_was_read(
+    tmp_path: Path, mode: str, service: str, proxy_log_read: bool, result: bool
+) -> None:
+    entry = {"tool": "refund", "mode": mode, "service": service, "endpoint": "refunds/issue"}
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": [entry]}))
+    runtime = _runtime(metadata={"tool_trace_path": str(tmp_path / "agent-tool-calls.jsonl")})
+
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=proxy_log_read) is result
+    # A contract that declares no tool has nothing whose silence could be a result.
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": []}))
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=True) is False
 
 
 def test_tool_trace_result_string_form_is_truncated_at_2000_chars(monkeypatch) -> None:
@@ -7842,3 +7983,53 @@ def test_provider_media_lost_counts_as_transport_infrastructure_failure() -> Non
     }
     assert _voice_infrastructure_failure(1, short_media_lost)
     assert not _voice_infrastructure_failure(1, short_media_lost, has_agent_calls=True)
+
+
+def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    combined = tmp_path / "combined.wav"
+    stereo = tmp_path / "stereo.wav"
+    customer = tmp_path / "customer.wav"
+    assistant = tmp_path / "assistant.wav"
+    combined.write_bytes(b"RIFF-combined")
+    stereo.write_bytes(b"RIFF-stereo")
+    customer.write_bytes(b"RIFF-customer")
+    assistant.write_bytes(b"RIFF-assistant")
+
+    async def place_call(spec):
+        report = _report(transcript="assistant: Hello\nuser: Hi")
+        result = report.test_cases[0].result
+        assert result is not None
+        result.audio_combined_path = str(combined)
+        result.audio_stereo_path = str(stereo)
+        result.audio_input_path = str(customer)
+        result.audio_output_path = str(assistant)
+        return report
+
+    adapter = FakeAdapter(refuse_kinds=frozenset({cr.ArtifactKind.RECORDING_STEREO}))
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    outcome = _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert len(outcome.recording_artifacts) == 3
+    assert [path for _, path in outcome.uploaded_files] == [
+        str(combined),
+        str(stereo),
+        str(customer),
+        str(assistant),
+    ]
+    by_path = dict((path, aid) for aid, path in outcome.uploaded_files)
+    assert by_path[str(combined)] is not None
+    assert by_path[str(stereo)] is None
+    assert by_path[str(customer)] is not None
+    assert by_path[str(assistant)] is not None
+    assert set(outcome.recording_artifacts) == {
+        by_path[str(combined)],
+        by_path[str(customer)],
+        by_path[str(assistant)],
+    }

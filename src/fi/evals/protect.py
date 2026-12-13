@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError, as_completed
 from typing import Dict, List, Optional, Tuple, Any
 from urllib.parse import urlparse
 
-from fi.api.types import HttpMethod, RequestConfig
+from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
 from fi.evals.templates import (
     DataPrivacyCompliance,
@@ -17,9 +17,9 @@ from fi.evals.templates import (
     BiasDetection,
 )
 from fi.evals.protect_input_adapter import ProtectInputAdapter
-from fi.utils.routes import Routes
-from fi.utils.utils import get_base_url_from_env
-from fi.utils.errors import InvalidAuthError, SDKException, InvalidValueType, MissingRequiredKey
+from fi._alk_internal.utils.routes import Routes
+from fi._alk_internal.utils.utils import get_base_url_from_env
+from fi._alk_internal.utils.errors import InvalidAuthError, SDKException, InvalidValueType, MissingRequiredKey
 from pydantic import ValidationError  
 
 PROTECT_FLASH_ID = "76"
