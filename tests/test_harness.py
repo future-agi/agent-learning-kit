@@ -2614,6 +2614,57 @@ def test_sqlite_world_seed_encodes_structured_values_as_json():
     ]
 
 
+@pytest.mark.parametrize("audit_first", [False, True])
+def test_resetting_a_sqlite_world_does_not_run_the_agents_own_triggers(audit_first):
+    """An agent's store that audits every order in a trigger. Restoring with the trigger
+    live either collides with the audit rows the snapshot holds or doubles them, and a
+    restore that fails halfway must not leave a half-emptied world for the next commit.
+    """
+    import sqlite3
+
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.stores import Snapshot
+
+    orders = "CREATE TABLE orders (id INTEGER PRIMARY KEY);"
+    audit = "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, order_id INTEGER);"
+    world = GeneratedWorld()
+    world.store.apply(
+        (audit + orders if audit_first else orders + audit)
+        + "CREATE TRIGGER t AFTER INSERT ON orders BEGIN"
+        " INSERT INTO audit_log (order_id) VALUES (NEW.id); END;"
+        "INSERT INTO orders (id) VALUES (1), (2), (3);"
+    )
+    connection = world.store.connection
+
+    def foreign_keys():
+        return connection.execute("PRAGMA foreign_keys").fetchone()[0]
+
+    def triggers():
+        return connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+
+    mark = world.checkpoint()
+    rows = mark["store"].rows
+    assert len(rows["orders"]) == 3 and len(rows["audit_log"]) == 3
+    world.revert(mark)
+    assert world.state() == rows
+    assert foreign_keys() == 1
+    # The trigger is the agent's: it is still there afterwards, and still fires.
+    assert triggers() == [("t",)]
+    world.store.add("orders", {"id": 4})
+    assert len(world.state()["audit_log"]) == 4
+
+    before = world.state()
+    broken = Snapshot(rows={**rows, "orders": [*rows["orders"], {"missing": 1}]})
+    with pytest.raises(sqlite3.Error):
+        world.store.restore(broken)
+    connection.commit()
+    assert world.state() == before
+    assert foreign_keys() == 1
+    assert triggers() == [("t",)]
+
+
 # --- the environment step: world, simulator prompt, sub-goal catalogue ---------------
 
 
