@@ -413,6 +413,15 @@ class ToolEntry(BaseModel):
     stdio_server: str = ""
     notes: str = ""
 
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # An entry without `stdio_server` writes the same bytes as before the field existed, so no contract's
+        # fingerprint changes for it.
+        data = handler(self)
+        if not data.get("stdio_server"):
+            data.pop("stdio_server", None)
+        return data
+
 
 # What a separate worker's id may hold: it names the worker's channel placeholder (`WORKER_CHANNEL_<id>`).
 _CHANNEL_WORKER_ID = re.compile(r"[A-Za-z0-9_.-]+")

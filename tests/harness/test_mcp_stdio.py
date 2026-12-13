@@ -3708,3 +3708,30 @@ def test_two_stood_in_tools_are_not_adopted_from_one_function(tmp_path: Path) ->
     saved = AgentContract.model_validate_json((destination / CONTRACT_FILE).read_text(encoding="utf-8"))
     assert [one.tool for one in saved.tool_entrypoints if one.mode == "import"] == ["slack_post_message"]
     assert _stdio_mcp_tools(saved, str(source)) == {"slack_reply_to_thread"}
+
+
+def test_an_adopted_tool_stays_on_its_recorded_server_among_several(tmp_path: Path) -> None:
+    """With more than one stdio server, a tool adopted from the agent's own code stays on the server it was adopted
+    for (`ToolEntry.stdio_server`) while the sandbox can't start that server."""
+    from fi.alk.harness.mcp_stdio_plan import plan_stdio_servers
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "github": {"command": "npx", "args": ["-y", "github-mcp"]},
+                    "slack": {"command": "npx", "args": ["-y", "slack-mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    own = [{"name": "slack_post_message", "module": "fakes.slack_mcp", "callable": "slack_post_message"}]
+
+    plan = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "slack"})
+    assert plan is not None
+    assert plan.servers == {"github": {}, "slack": {"slack_post_message": "slack_post_message"}}
+    # A server the file does not name keeps nothing.
+    gone = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "teams"})
+    assert gone is not None
+    assert gone.servers == {"github": {}, "slack": {}}

@@ -5682,8 +5682,8 @@ def unstartable_stdio_servers(
         language=language,
         browser_only=browser_only
         or is_browser_only(contract.get("environment_needs") or (), agent_tools, own),
-        mcp_tools=mcp_dependency_tools(contract.get("dependencies"))
-        | adopted_stdio_tools(contract.get("tool_entrypoints")),
+        mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
+        adopted=adopted_stdio_tools(contract.get("tool_entrypoints")),
     )
     if result.plan is None or result.plan.unreadable:
         return None, {}, bound

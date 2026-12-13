@@ -5014,6 +5014,8 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "unconfirmed_prompt_from",
         "system_prompt_copied",
         "door_unreached",
+        # Set by the world builder when it adopts a tool of a stdio server the sandbox can't start.
+        "stdio_server",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
         # Set by kit-owned observe_request_shape adaptation, never by submit_contract.
