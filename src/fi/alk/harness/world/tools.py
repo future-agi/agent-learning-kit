@@ -53,7 +53,7 @@ from ..actors import (
     environment_collections,
     record_changes,
 )
-from ..amend import add_rule, drop_rule, fix_tool, set_modality, widen
+from ..amend import add_rule, bind_in_process, drop_rule, fix_tool, set_modality, widen
 from ..catalogue import (
     worker_subjects_note,
     CONTRACT_SCHEMA,
@@ -1590,15 +1590,16 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
-def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
-    """The tools the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`): those of a server
-    the sandbox can't start that the agent's own code does not serve. They are not runtime-owned, so prove replays
-    them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay the agent's own."""
+def _stood_in_servers(contract: AgentContract, source_root: str) -> dict[str, str]:
+    """Each tool the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`), with its server: the
+    tools of a server the sandbox can't start that the agent's own code does not serve. They are not runtime-owned,
+    so prove replays them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay
+    the agent's own."""
     root = Path(source_root) if source_root else None
     runtime = contract.runtime
     # No source folder, or a contract that names no runtime: nothing starts a stdio server.
     if root is None or not root.is_dir() or runtime is None:
-        return set()
+        return {}
     from ..bundle_author_v2 import unstartable_stdio_servers
 
     _, servers, bound = unstartable_stdio_servers(
@@ -1608,7 +1609,13 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
         contract.model_dump(mode="json"),
         str(runtime.language or "python"),
     )
-    return {tool for mapped in servers.values() for tool in mapped.values()} - {item["name"] for item in bound}
+    own = {item["name"] for item in bound}
+    return {tool: server for server, mapped in servers.items() for tool in mapped.values() if tool not in own}
+
+
+def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
+    """The tools the stdio stand-in serves from the world's own handlers (`_stood_in_servers`)."""
+    return set(_stood_in_servers(contract, source_root))
 
 
 _BLUEPRINT_SECTIONS = frozenset(
@@ -2977,7 +2984,8 @@ def world_tools(
     # and describing the world as something it is not.
     named = str(getattr(getattr(contract, "data_store", None), "kind", "") or "")
     # Read once: the tools the world's own handlers serve through the stdio stand-in, which are not the runtime's.
-    stood_in = _stdio_mcp_tools(contract, source_root)
+    stood_in_server = _stood_in_servers(contract, source_root)
+    stood_in = set(stood_in_server)
     if existing:
         world = restore(destination)
     elif native_runtime:
@@ -3472,6 +3480,44 @@ def world_tools(
         held = world.checkpoint()
         call = world.call(name, args.get("smoke_arguments") or {})
         world.revert(held)
+        if (call.ok or call.refused) and name in stood_in:
+            # A tool of a stdio server the sandbox can't start, which a function of the agent's own code serves:
+            # it runs in the agent's process, where that code imports, not as a world handler.
+            if written or str(args.get("style") or "function") != "function":
+                del world.handlers[name]
+                return _err(
+                    f"{name} is a tool of an MCP server the sandbox can't start, so the agent's own code serves "
+                    "it from the agent's process, which takes a module-level function: give its module and "
+                    "callable with style 'function'."
+                )
+            shared = next(
+                (
+                    entry.tool
+                    for entry in contract.tool_entrypoints
+                    if entry.tool != name
+                    and entry.mode in ("import", "construct")
+                    and (entry.module, entry.callable) == (str(args["module"]), str(args["callable"]))
+                ),
+                None,
+            )
+            if shared is not None:
+                # The door holds a function under one tool's name (`tools_sharing_a_callable`): two tools on one
+                # function are neither bound nor served from the agent's process.
+                del world.handlers[name]
+                return _err(
+                    f"{name} can't be served by {args['module']}.{args['callable']}: {shared} is already served by "
+                    "that function, and one function can serve only one tool. Bind it to the function that is "
+                    "this tool's own."
+                )
+            bind_in_process(
+                contract,
+                destination,
+                tool_name=name,
+                module=str(args["module"]),
+                called=str(args["callable"]),
+                server=stood_in_server[name],
+            )
+            stood_in.discard(name)
         if call.refused:
             return _ok(
                 f"{name} adopted. Its own code answered with a refusal, which is it working: "

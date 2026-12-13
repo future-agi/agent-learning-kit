@@ -5725,6 +5725,7 @@ def unstartable_stdio_servers(
     agent's door bindings. The plan is None, and nothing is listed, when there is no file to plan or it can't be
     read. The one reading for authoring the bundle and for deciding which tools stay the agent's own."""
     from .mcp_stdio_plan import (
+        adopted_stdio_tools,
         is_browser_only,
         mcp_dependency_tools,
         plan_process_stdio_servers,
@@ -5750,6 +5751,7 @@ def unstartable_stdio_servers(
         browser_only=browser_only
         or is_browser_only(contract.get("environment_needs") or (), agent_tools, own),
         mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
+        adopted=adopted_stdio_tools(contract.get("tool_entrypoints")),
     )
     if result.plan is None or result.plan.unreadable:
         return None, {}, bound
