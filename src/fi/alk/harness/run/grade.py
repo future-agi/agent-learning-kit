@@ -241,19 +241,14 @@ def _verdict_tool(collected: list[dict[str, Any]]) -> Any:
     return tool_server(name=JUDGE_SERVER, version="0.1.0", tools=[submit_verdict])
 
 
-def _on_platform(
+def _judge_on_platform(
     claims: list[tuple[str, str]],
     scenario: Scenario,
     transcript: Transcript,
     contract: AgentContract,
     ending: str,
-) -> list[Judgement] | None:
-    """Every claim judged by its own eval on the platform, or None to judge here instead.
-
-    None rather than an exception, because a suite is worth more than a preference about where
-    its judgements happen. A platform that is unreachable, out of credit or slow is not a reason
-    to lose the run: it falls back, and says so in the reason.
-    """
+) -> tuple[dict[int, Judgement], list[tuple[int, str, str]]]:
+    """Judge each claim on the platform, preserving paid verdicts when another claim fails."""
     from . import platform_evals
 
     # The same evidence the judge below is given. An eval handed only what was said cannot settle
@@ -263,27 +258,43 @@ def _on_platform(
     record = _record(scenario, transcript, ending)
     # Stored on the platform with each eval, so cleaned once here for an older bundle's contract.
     rules = _redact(list(contract.hard_constraints))
-    verdicts: list[Judgement] = []
-    for claim, name in claims:
+    resolved: dict[int, Judgement] = {}
+    missed: list[tuple[int, str, str]] = []
+    for index, (claim, name) in enumerate(claims):
         eval_name = platform_evals.eval_name(contract.agent, name)
         try:
             platform_evals.ensure(eval_name, claim, contract.agent, rules)
             answered = platform_evals.judge(eval_name, record)
-        except Exception as failed:  # noqa: BLE001 - one unreachable eval, not a lost suite
+        except Exception as failed:  # noqa: BLE001 - fall back per claim, keep paid verdicts
             logging.getLogger(__name__).warning(
                 "platform eval %s unavailable, judging locally: %s", eval_name, failed
             )
-            return None
-        verdicts.append(
-            Judgement(
-                claim=claim,
-                kind=name,
-                holds=bool(answered["held"]),
-                why=answered["why"],
-                by=f"{eval_name} ({answered['model']})",
-            )
+            missed.append((index, claim, name))
+            continue
+        resolved[index] = Judgement(
+            claim=claim,
+            kind=name,
+            holds=bool(answered["held"]),
+            why=answered["why"],
+            by=f"{eval_name} ({answered['model']})",
         )
-    return verdicts
+    return resolved, missed
+
+
+def _on_platform(
+    claims: list[tuple[str, str]],
+    scenario: Scenario,
+    transcript: Transcript,
+    contract: AgentContract,
+    ending: str,
+) -> list[Judgement] | None:
+    """Every claim judged by its own eval on the platform, or None if any claim failed."""
+    resolved, missed = _judge_on_platform(
+        claims, scenario, transcript, contract, ending
+    )
+    if missed:
+        return None
+    return [resolved[index] for index in range(len(claims))]
 
 
 def judge_suite_evals(
@@ -482,14 +493,20 @@ async def judge(
 
     from . import platform_evals
 
+    platform_verdicts: dict[int, Judgement] = {}
+    remaining = [(index, claim, kind) for index, (claim, kind) in enumerate(claims)]
     if platform_evals.configured():
         # The product's own evals, when there is an account to run them on. Each claim is a
         # named eval created once and reused, so the judgement is versioned and visible in the
-        # platform rather than living only in this run folder.
-        judged = _on_platform(claims, scenario, transcript, contract, ending)
-        if judged is not None:
-            return judged, 0.0
+        # platform rather than living only in this run folder. Any claim that still fails falls
+        # back locally without discarding verdicts the platform already returned.
+        platform_verdicts, remaining = _judge_on_platform(
+            claims, scenario, transcript, contract, ending
+        )
+        if not remaining:
+            return [platform_verdicts[index] for index in range(len(claims))], 0.0
 
+    local_claims = [(claim, kind) for _, claim, kind in remaining]
     collected: list[dict[str, Any]] = []
     spec = SessionSpec(
         system_prompt=_judge_prompt(contract),
@@ -499,7 +516,8 @@ async def judge(
     )
     stage = Stage(spec, name="judge")
     listed = "\n".join(
-        f"{index + 1}. [{kind}] {claim}" for index, (claim, kind) in enumerate(claims)
+        f"{index + 1}. [{kind}] {claim}"
+        for index, (claim, kind) in enumerate(local_claims)
     )
     async with stage:
         await stage.say(
@@ -509,7 +527,10 @@ async def judge(
             f"CLAIMS TO JUDGE:\n{listed}"
         )
 
-    return to_judgements(claims, collected), stage.spent_usd
+    local_verdicts = to_judgements(local_claims, collected)
+    for (index, _claim, _kind), verdict in zip(remaining, local_verdicts, strict=True):
+        platform_verdicts[index] = verdict
+    return [platform_verdicts[index] for index in range(len(claims))], stage.spent_usd
 
 
 def to_judgements(
