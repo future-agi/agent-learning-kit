@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import gc
 import hashlib
+import hmac
 import inspect
 import io
 import itertools
@@ -4667,18 +4668,23 @@ def _read_file_tool_calls(
     # Records that cannot be read as a call: a cut JSON line, a value that is not an object, a
     # record with no name. One among good records is dropped; a file of nothing else is not a
     # call that used no tool.
+    hook_token = _hook_auth_token(runtime)
     unreadable = 0
     for line in lines:
         if not line.strip():
             continue
         try:
-            record = _storable(json.loads(line))
+            parsed = json.loads(line)
         except (ValueError, RecursionError):
             unreadable += 1
             continue
-        if not isinstance(record, dict):
+        if not isinstance(parsed, dict):
             unreadable += 1
             continue
+        if not _verify_hook_record(parsed, hook_token):
+            unreadable += 1
+            continue
+        record = _storable(parsed)
         line_call_id = _clean_call_execution_id(record.get("call_execution_id"))
         if active_call_id and line_call_id and line_call_id != active_call_id:
             continue
@@ -4905,14 +4911,19 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    hook_token = _hook_auth_token(runtime)
     noted: set[tuple[str, str]] = set()
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except ValueError:
             return None
         if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
                 and isinstance(record.get("state"), str)):
+            return None
+        if not _verify_hook_record(record, hook_token):
             return None
         if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
             noted.add((record["framework"], record["state"]))
@@ -4922,6 +4933,29 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 # The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
 # process traces since its last start.
 _ARMED = ".armed"
+_HOOK_SIG_FIELD = "_alk_sig"
+
+
+def _hook_auth_token(runtime: EnvironmentRuntime) -> str | None:
+    metadata = getattr(runtime, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return None
+    token = metadata.get("hook_auth_token")
+    return token if isinstance(token, str) and token else None
+
+
+def _verify_hook_record(record: Mapping[str, Any], token: str | None) -> bool:
+    if not token:
+        return True
+    sig = record.get(_HOOK_SIG_FIELD)
+    if not isinstance(sig, str) or not sig:
+        return False
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    expected = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
 
 
 def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
@@ -4944,9 +4978,12 @@ def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
         records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
     except (OSError, ValueError, RecursionError):
         return set()
+    hook_token = _hook_auth_token(runtime)
     armed: set[str] = set()
     for record in records:
-        tools = record.get("tools") if isinstance(record, dict) else None
+        if not isinstance(record, dict) or not _verify_hook_record(record, hook_token):
+            return set()
+        tools = record.get("tools")
         if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
             return set()
         armed.update(tools)
