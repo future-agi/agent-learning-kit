@@ -1001,18 +1001,25 @@ def test_the_contract_sent_last_is_saved_when_an_earlier_one_finishes_later(
     from fi.alk.harness import tools
 
     destination, submit = _racing_server(tmp_path, repo, "thread")
-    second_checked = threading.Event()
-    real = tools._checked_contract
+    second_saved = threading.Event()
+    real_checked = tools._checked_contract
+    real_save = tools._save_contract
 
     def checked(arguments, **kwargs):
-        result = real(arguments, **kwargs)
+        result = real_checked(arguments, **kwargs)
         if arguments.get("notes") == "sent-first":
-            assert second_checked.wait(10)
-        else:
-            second_checked.set()
+            assert second_saved.wait(10)
         return result
 
+    def save(contract, dest):
+        try:
+            return real_save(contract, dest)
+        finally:
+            if contract.notes == "sent-second":
+                second_saved.set()
+
     monkeypatch.setattr(tools, "_checked_contract", checked)
+    monkeypatch.setattr(tools, "_save_contract", save)
 
     async def both():
         return await asyncio.gather(submit(_plain("sent-first")), submit(_plain("sent-second")))
