@@ -20,7 +20,7 @@ from fi.alk.harness.bundle_releases import BundleReleases, TaskUnavailable, _Cat
 from fi.alk.harness.episode_customer import StageCustomer
 from fi.alk.harness.episode_driver import EndReason
 from fi.alk.harness.folder import Outcome as SetupOutcome
-from fi.alk.harness.joint_judge import OFF_SCRIPT
+from fi.alk.harness.joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from fi.alk.harness.ors_routes import ors_router
 from fi.alk.harness.releases import ReleaseError, load_tools, seal_suite_release
 from fi.alk.harness.suite_splits import split_suite
@@ -641,6 +641,44 @@ def test_the_joint_judge_decides_together_and_its_off_script_report_leaves_no_la
 
     decision = play(off_script)
     # The customer left the scenario, so the conversation measured nothing about the agent: no label.
+    assert decision.failure_code == "caller_off_script" and reward_for(decision) is None
+
+
+def test_off_script_a_failed_check_still_fails_the_trial_unless_the_judge_says_the_contradiction_caused_it(built, judge):
+    """an off-script report erases only the fact-based check failures the judge ties to the contradiction."""
+
+    def person():
+        return _Customer("Hi, I'd like to return two polo shirts.", "Please go ahead.", "Thanks. [DONE]")
+
+    shown: list[list[str]] = []
+
+    def joint(caused):
+        async def off_script(goals, world, calls, *, messages=(), scenario=None, failed_checks=()):
+            shown.append([one["name"] for one in failed_checks])
+            return {
+                goal.name: (True, "fine") for goal in goals
+            } | {OFF_SCRIPT: (False, "the customer named another order"), OFF_SCRIPT_CAUSED: caused}
+
+        return off_script
+
+    def play(caused):
+        releases = BundleReleases(
+            [(built / "environment", built / "suite")], judge=judge, joint_judge=joint(caused), customer=_scripted(person)
+        )
+        try:
+            episode = releases.open_episode(ENV, split=None, index=None, task=POLICY_TASK)
+            # The agent never makes the return, so the fact-based `subgoal_return_created` check fails.
+            episode.step(action_id="a", tool="say", arguments={"message": "Let me check."})
+            episode.step(action_id="b", tool="say", arguments={"message": "Your return is authorized."})
+            return releases.grade(episode)
+        finally:
+            releases.close()
+
+    decision = play(())
+    assert (decision.status, reward_for(decision)) == (Status.FAILED, 0.0)
+    assert shown[-1] == ["subgoal_return_created"]
+
+    decision = play(("subgoal_return_created",))
     assert decision.failure_code == "caller_off_script" and reward_for(decision) is None
 
 

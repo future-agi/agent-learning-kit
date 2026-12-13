@@ -110,6 +110,12 @@ def proof_entry(proof: Proof, solution_steps: int) -> ProofEntry:
         "refused": refuses_keeping(proof),
         **({"reviewed_source_digest": proof.reviewed_source_digest} if proof.reviewed_source_digest else {}),
         **({"trial": proof.trial} if proof.trial else {}),
+        **({"unchanged_setup_rows": proof.unchanged_setup_rows} if proof.unchanged_setup_rows else {}),
+        **(
+            {"unchanged_setup_rows_withheld": proof.unchanged_setup_rows_withheld}
+            if proof.unchanged_setup_rows_withheld
+            else {}
+        ),
     }
 
 
@@ -119,6 +125,24 @@ def record_proof(destination: Path, scenario_key: str, proof: Proof, *, solution
         proofs = load_proofs(destination)
         proofs[scenario_key] = proof_entry(proof, solution_steps)
         _save(destination, proofs)
+
+
+def forget_setup_rows(destination: Path, scenario_key: str) -> None:
+    """Keep one scenario's proofs without their setup-row digests, in every file its shown proof is read from
+    (`load_shown_proofs`): its verdict and when it was proved stay as they are."""
+    with _PROOFS_LOCK:
+        proofs = load_proofs(destination)
+        entry = proofs.get(scenario_key)
+        if isinstance(entry, dict) and entry.pop("unchanged_setup_rows", None) is not None:
+            _save(destination, proofs)
+        path = Path(destination) / VALIDATED_PROOFS
+        try:
+            validated = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entry = validated.get(scenario_key) if isinstance(validated, dict) else None
+        if isinstance(entry, dict) and entry.pop("unchanged_setup_rows", None) is not None:
+            write_json_atomic(path, validated)
 
 
 def unprovable_entry(why: str, blocked_reason: BlockedReason = BlockedReason.BROKEN_CHECK) -> ProofEntry:

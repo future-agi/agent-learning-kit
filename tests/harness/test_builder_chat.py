@@ -533,6 +533,42 @@ def test_write_variations_skill_is_indexed_and_loads_without_write_scenarios(tmp
     assert "What a scenario is" not in text
 
 
+def test_the_brief_gives_each_recent_run_its_reason_code_from_failure_else_public_failure(tmp_path):
+    from fi.alk.harness.contract import AgentContract
+
+    def recent_runs_line(*runs: dict) -> str:
+        overview = {"scenario_count": 1, "recent_runs": list(runs)}
+        brief = builder.environment_brief(AgentContract(agent="demo", modality="chat"), tmp_path, overview)
+        return next(line for line in brief.splitlines() if line.startswith("- Recent runs: "))
+
+    def run(run_id: str, **reasons) -> dict:
+        return {"run_id": run_id, "state": "failed", "completed": 1, "failed": 2, "calls": 3, **reasons}
+
+    counts = "failed (1 done, 2 failed of 3 calls)"
+
+    # The run's own failure names the code, ahead of the one the audience is shown.
+    assert recent_runs_line(
+        run("run00001", failure={"code": "agent_unreachable"}, public_failure={"code": "setup_failed"})
+    ) == f"- Recent runs: run00001 {counts}, agent_unreachable"
+    # A run served to a customer audience has no failure; its public failure names the code.
+    assert recent_runs_line(
+        run("run00002", failure=None, public_failure={"code": "setup_failed", "message": "The run could not start."})
+    ) == f"- Recent runs: run00002 {counts}, setup_failed"
+    # No reason, or one that is not an object or has no code, adds nothing to the run.
+    bare = [
+        run("run00003"),
+        run("run00004", failure=None, public_failure=None),
+        run("run00005", public_failure="setup_failed"),
+        run("run00006", public_failure=["setup_failed"]),
+        run("run00007", public_failure={}),
+        run("run00008", public_failure={"code": None}),
+        run("run00009", failure="the agent could not be reached"),
+        run("run00010", failure={"detail": "the agent could not be reached"}),
+        run("run00011", failure={"code": ""}, public_failure={"code": ""}),
+    ]
+    assert recent_runs_line(*bare) == "- Recent runs: " + "; ".join(f"{one['run_id']} {counts}" for one in bare)
+
+
 def test_the_secret_guard_refuses_env_reads_and_scrubs_the_shell():
     from fi.alk.harness.config import scrubbed_command, secret_refusal
 
@@ -5546,6 +5582,57 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     asyncio.run(runtime._save_changes())
 
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
+
+
+@pytest.mark.parametrize("model_answers", [False, True], ids=["model_fails", "model_answers"])
+def test_save_does_not_seal_failed_pre_run_history(tmp_path, monkeypatch, model_answers):
+    """A pre-run session its actors' model could not write keeps its last thread: the save is refused, never sealed."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, PreRunSession, save_actors
+    from fi.alk.harness.job import ACTORS_SWITCH_ENV, ActorsSwitch
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+    # This environment's job has actors on, so its cast and their pre-run conversations are saved.
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, ActorsSwitch(enabled=True, share=[0.0, 1.0]).model_dump_json())
+    save_actors(
+        runtime.workspace,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["slack.post"])]),
+    )
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    folder = runtime.workspace / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    stored = json.dumps({"name": "acme", "pre_run": [session.model_dump(mode="json")]})
+    (folder / "scenario.json").write_text(stored)
+    lines = []
+
+    async def write(brief, actor):
+        lines.append(actor.id)
+        if not model_answers:
+            raise ActorModelFailed("model route answered 429")
+        return '{"text": "20% for Acme?"}' if len(lines) == 1 else '{"text": null}'
+
+    monkeypatch.setattr("fi.alk.harness.pre_run._model_writer", lambda model: write)
+    sealed = []
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: sealed.append(root))
+
+    result = asyncio.run(runtime._save_changes())
+
+    if model_answers:
+        assert result["applied"] is True
+        assert sealed == [runtime.workspace]
+        thread = json.loads((folder / "scenario.json").read_text())["pre_run"][0]["thread"]
+        assert [one["arguments"]["text"] for one in thread] == ["20% for Acme?"]
+    else:
+        assert result["applied"] is False and result["code"] == "reseal_failed"
+        assert sealed == []
+        assert client.published == []
+        assert (folder / "scenario.json").read_text() == stored
 
 
 def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):

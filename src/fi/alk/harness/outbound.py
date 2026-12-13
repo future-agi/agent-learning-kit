@@ -348,6 +348,15 @@ def _redact_benchmark_artifacts(
     return value
 
 
+def _redact_failure_details(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    from .artifact_masking import mask_call_content
+
+    return mask_call_content(value, extra_secret_values)
+
+
 # Here, beside the redaction it feeds, and not in hosted_entrypoint (which re-exports it): a reading's
 # log filter reads the secrets on its first record, and importing that module then -- compiling
 # it and building its models, holding the interpreter -- stalled the conversation it was logging.
@@ -1096,6 +1105,10 @@ def build_event_record(
             if isinstance(failure.get("message"), str):
                 redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
+                )
+            if failure.get("details") is not None:
+                redacted_failure["details"] = _redact_failure_details(
+                    failure["details"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
     payload = _storable(payload)
@@ -2933,11 +2946,15 @@ def build_result_receipt(
         for item in evaluations
     ]
     if isinstance(failure, dict):
-        updates = {
+        updates: dict[str, Any] = {
             key: _redact(failure[key])
             for key in ("code", "message")
             if isinstance(failure.get(key), str)
         }
+        if failure.get("details") is not None:
+            updates["details"] = _redact_failure_details(
+                failure["details"], extra_secret_values
+            )
         if updates:
             failure = {**failure, **updates}
 
@@ -3154,28 +3171,39 @@ def priority_class(kind: ArtifactKind) -> int:
 
 class ArtifactBudgetTracker:
     """Client-side mirror of "budget = upload admission ... the guest enforces it first": a
-    per-job cumulative cap across attempts, deduplicated by digest. `would_admit` is a pure check a
-    caller makes before calling `ArtifactsClient.upload` for a non-reserved kind; when it returns
-    `False` the upload is skipped (and named in a `log` event -- the caller's job, not this
-    tracker's). This class does not sequence "refused newest-first" itself -- it has no visibility
-    into candidate ordering across scenarios, which only the scheduler (P9) has; it supplies the
-    admission arithmetic that policy is built on.
+    per-attempt cap (each attempt's guest starts at 0, matching the platform), deduplicated by
+    digest. `would_admit` is a pure check a caller makes before calling `ArtifactsClient.upload`
+    for a non-reserved kind; when it returns `False` the upload is skipped (and named in a `log`
+    event -- the caller's job, not this tracker's). This class does not sequence "refused
+    newest-first" itself -- it has no visibility into candidate ordering across scenarios, which
+    only the scheduler (P9) has; it supplies the admission arithmetic that policy is built on.
+
+    `protected_evidence_bytes` (default 0 -- matches older platforms that do not send it): bytes
+    of `max_artifact_bytes` reserved exclusively for tier-0 evidence kinds (`build`, `transcript`,
+    `tool_trace`, `world_state`, `result`, `log`), subtracted (clamped to `max_artifact_bytes`)
+    from what non-reserved media candidates (tiers 1 and 2) may consume. Tier-0 kinds remain
+    always admitted on the guest side; the platform's per-attempt cap is the hard ceiling.
 
     `recording_headroom_bytes` (N16, default 0 -- no behavior change unless a caller opts in):
     bytes of the remaining budget reserved for recordings not yet seen, subtracted from what a
-    `trace`/`log`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
+    `trace`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
     visibility into how many recording bytes are still coming (only the scheduler does), so it
     cannot give a perfect answer -- reserving a caller-supplied headroom is the honest, testable
-    subset of "recordings next; trace/log/other last" this class alone can enforce.
+    subset of "recordings next; trace/other last" this class alone can enforce.
     """
 
     def __init__(
-        self, max_artifact_bytes: int, *, recording_headroom_bytes: int = 0
+        self,
+        max_artifact_bytes: int,
+        *,
+        recording_headroom_bytes: int = 0,
+        protected_evidence_bytes: int = 0,
     ) -> None:
         self._max_bytes = max_artifact_bytes
         self._admitted_bytes = 0
         self._seen_digests: set[str] = set()
         self._recording_headroom_bytes = recording_headroom_bytes
+        self._protected_evidence_bytes = max(0, protected_evidence_bytes)
 
     def would_admit(self, kind: ArtifactKind, size: int, *, digest: str) -> bool:
         if digest in self._seen_digests:
@@ -3184,6 +3212,7 @@ class ArtifactBudgetTracker:
         if tier == 0:
             return True
         remaining = self._max_bytes - self._admitted_bytes
+        remaining -= min(self._protected_evidence_bytes, self._max_bytes)
         if tier == 2:
             remaining -= self._recording_headroom_bytes
         return size <= remaining
