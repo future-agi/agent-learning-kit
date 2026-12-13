@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from ._examples import resolve_example_path
 from ._paths import project_root as discover_project_root
 from ._schema import normalize_public_payload
 
@@ -71,6 +72,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from fi.alk.harness.cli import main as harness_main
 
         return int(harness_main(args[1:]))
+    if command == "rl":
+        from fi.alk.rl_cli import main as rl_main
+
+        return int(rl_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
     if command == "public-benchmarks":
@@ -767,7 +772,7 @@ def _run(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn run", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -2224,7 +2229,7 @@ def _eval(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn eval", exc)
 
-    suite_path = Path(parsed.suite).expanduser().resolve()
+    suite_path = resolve_example_path(parsed.suite)
     try:
         suite = evals.load_eval_suite_file(suite_path)
         payload = evals.run_eval_suite_file(
@@ -2510,7 +2515,7 @@ def _redteam(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn redteam", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = redteam.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -2704,7 +2709,7 @@ def _optimize(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn optimize", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
         if parsed.backend:
@@ -6844,7 +6849,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness, rl"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)

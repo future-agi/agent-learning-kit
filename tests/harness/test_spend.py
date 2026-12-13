@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
 
 import pytest
 
@@ -526,3 +528,46 @@ def test_a_gateway_route_in_front_of_the_model_does_not_lose_its_price(monkeypat
     assert bare is not None
     assert vertex_gemini.priced("vertex_ai/gemini-3.7-flash", 1_000_000, 1_000_000) == bare
     assert vertex_gemini.priced("vertex_ai/a-model-nobody-listed", 1_000, 1_000) is None
+
+
+def test_spend_record_is_thread_safe_under_concurrent_judge_threads(tmp_path) -> None:
+    journal = tmp_path / "spend.json"
+    saved_stages = copy.deepcopy(spend._stages)
+    errors: list[BaseException] = []
+    try:
+        spend.journal_to(journal)
+        before_turns = sum(
+            s["turns"]
+            for s in spend.snapshot()["stages"]
+            if s["stage"] == "judge-sub-goals"
+        )
+
+        def _worker(idx: int) -> None:
+            try:
+                for _ in range(25):
+                    spend.record(
+                        "judge-sub-goals",
+                        0.001,
+                        turns=1,
+                        models={f"judge-model-{idx % 3}"},
+                        tokens_in=100,
+                        tokens_out=20,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        after = spend.snapshot()
+        stage = next(s for s in after["stages"] if s["stage"] == "judge-sub-goals")
+        assert stage["turns"] == before_turns + 150
+    finally:
+        with spend._lock:
+            spend._stages.clear()
+            spend._stages.update(saved_stages)
+        spend.journal_to(None)

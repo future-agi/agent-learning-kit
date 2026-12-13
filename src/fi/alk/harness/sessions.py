@@ -24,13 +24,14 @@ agent are two sessions rather than one overwriting the other.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .config import ARTIFACTS_ROOT
 
@@ -70,6 +71,10 @@ class Session:
     updated: float = 0.0
     stage: str = ""
     title: str = ""
+    where: Literal["local", "platform"] = "local"
+    bundle_digest: str | None = None
+    job_id: str | None = None
+    url: str | None = None
 
     def meta(self) -> dict[str, Any]:
         return {
@@ -81,6 +86,10 @@ class Session:
             "updated": self.updated,
             "stage": self.stage,
             "title": self.title,
+            "where": self.where,
+            "bundle_digest": self.bundle_digest,
+            "job_id": self.job_id,
+            "url": self.url,
         }
 
     def has(self) -> dict[str, Any]:
@@ -199,7 +208,40 @@ def create(
     return session
 
 
+def local_bundle_digest(path: Path) -> str | None:
+    try:
+        data = json.loads((path / 'generic-harness/certified-bundle/manifest.json').read_text())
+        digest = data.get('digest')
+        if (data.get('schema_version') == 'futureagi.environment-bundle.v2'
+                and isinstance(digest, str) and re.fullmatch(r'sha256:[0-9a-f]{64}', digest)):
+            return digest
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def record_run(path: Path, *, name: str, source: Path, where: Literal['local', 'platform'],
+               stage: str, bundle_digest: str | None = None,
+               job_id: str | None = None, url: str | None = None,
+               identifier: str | None = None) -> None:
+    session = load(path.name, path.parent) or Session(id=path.name, path=path, created=time.time())
+    session.id = identifier or path.name
+    session.agent, session.source, session.title = name, str(source), name
+    session.where, session.stage = where, stage
+    session.bundle_digest, session.job_id, session.url = bundle_digest, job_id, url
+    save(session)
+
+
+def listed_runs(base: Path | None = None) -> list[Session]:
+    """Include platform submissions kept beside an existing local authoring tree."""
+    found = every(base)
+    nested = [run for session in found for run in every(session.path / 'platform-runs')]
+    return sorted([*found, *nested], key=lambda session: session.updated, reverse=True)
+
+
 def save(session: Session) -> None:
+    if session.where == 'local':
+        session.bundle_digest = local_bundle_digest(session.path) or session.bundle_digest
     session.updated = time.time()
     session.path.mkdir(parents=True, exist_ok=True)
     (session.path / META).write_text(
@@ -208,7 +250,14 @@ def save(session: Session) -> None:
 
 
 def load(identifier: str, base: Path | None = None) -> Session | None:
-    path = root(base) / identifier
+    # Same rule as remove(): only a folder directly inside the sessions root is a session, so an
+    # id like "..", "../x" or an absolute path can never open some other directory. The id comes
+    # from a request, so the path is resolved and checked before anything on disk is touched.
+    parent = os.path.realpath(root(base))
+    resolved = os.path.realpath(os.path.join(parent, identifier))
+    if not resolved.startswith(parent + os.sep) or os.path.dirname(resolved) != parent:
+        return None
+    path = Path(resolved)
     if not path.is_dir():
         return None
     body: dict[str, Any] = {}
@@ -228,6 +277,10 @@ def load(identifier: str, base: Path | None = None) -> Session | None:
         updated=float(body.get("updated") or path.stat().st_mtime),
         stage=str(body.get("stage") or ""),
         title=str(body.get("title") or identifier),
+        where="platform" if body.get("where") == "platform" else "local",
+        bundle_digest=body.get("bundle_digest") or local_bundle_digest(path),
+        job_id=body.get("job_id"),
+        url=body.get("url"),
     )
 
 

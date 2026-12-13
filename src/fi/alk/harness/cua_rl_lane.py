@@ -173,6 +173,24 @@ class CuaEpisode:
     ) -> None:
         if mode not in ("browser", "desktop"):
             raise ValueError(f"mode must be 'browser' or 'desktop', got {mode!r}")
+        surface_cfg = getattr(world, "surface_config", None) or getattr(
+            getattr(world, "runtime", None), "surface_config", None
+        )
+        raw_browser = getattr(world, "browser_session", None)
+        if raw_browser is None:
+            desktop_obj = getattr(world, "desktop_session", None)
+            raw_browser = (
+                getattr(desktop_obj, "browser", None)
+                if desktop_obj is not None
+                else None
+            )
+        if (
+            surface_cfg is not None
+            and getattr(surface_cfg, "remote", None) is not None
+        ) or bool(getattr(raw_browser, "is_remote", False)):
+            raise ValueError(
+                "live_site: remote browser surfaces are eval-only and cannot be used for RL episodes"
+            )
         self.episode_id = episode_id
         self.scenario = scenario
         self.task_id = _scenario_key_of(scenario)

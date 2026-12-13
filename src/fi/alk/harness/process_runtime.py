@@ -70,8 +70,17 @@ from .bundle_v2 import (
     SourceProcess,
     StoreEntry,
 )
-from .diagnostics import DiagnosticLocation, HarnessDiagnostic
+from .diagnostics import DiagnosticLocation, HarnessDiagnostic, RepairOwner
+from .failure_reasons import (
+    FailureReason,
+    ReasonCode,
+    classify_npm_lockfile,
+    classify_python_version,
+    find_pyproject_line,
+    is_portable_relative_path,
+)
 from .world_roles import (
+    DECLARED_ROLES_MARKER,
     DOOR_ROLE_GROUP,
     DOOR_ROLE_PREFIX,
     DOOR_TABLE_RIGHTS,
@@ -80,13 +89,16 @@ from .world_roles import (
     LOG_ROLE_GROUP,
     LOG_ROLE_PREFIX,
     HARNESS_TABLES_WITH_CODE,
+    MIGRATOR_ROLE,
     PG_CATALOG_PLANTS,
+    READER_ROLE_PREFIX,
     STORE_ROLE_PREFIX,
     WORLD_ROLE_PREFIX,
     WORLD_DATABASE_PARTS,
     WORLD_DOOR_DATABASE_URL,
     WORLD_READER_DATABASE_URL,
     door_role_name,
+    harness_role_sql,
     has_world_door,
     has_world_reader,
     seed_escalation_queries,
@@ -107,6 +119,7 @@ from .policy_relay import (
     is_unsupported_policy_sdk_env,
     strip_non_policy_llm_env,
 )
+from .world.stores.postgres import template_db_lock as _template_db_lock
 from .world_door import (
     HARNESS_TABLES_COMPLETE,
     HARNESS_TABLES_DDL,
@@ -142,7 +155,13 @@ from .job import FailureCause, FailureDomain
 from .job import HarnessJobMetadata
 from .job import HarnessStage
 from .mcp_servers import READER_ROLE
-from .mcp_stdio_plan import STDIO_PLAN_ENV, WORLD_MCP_URL_ENV, rewrite_config
+from .mcp_stdio_plan import (
+    STDIO_PLAN_ENV,
+    STDIO_ROOT_ENV,
+    STDIO_VALIDATION_ENV,
+    WORLD_MCP_URL_ENV,
+    rewrite_config,
+)
 from .livekit_source import infer_livekit_agent_name_from_source
 from . import request_binding
 from . import containment, user_files
@@ -211,6 +230,7 @@ class ProcessRuntimeError(RuntimeError):
         domain: FailureDomain | None = None,
         diagnostics: tuple[HarnessDiagnostic, ...] = (),
         cause: FailureCause | None = None,
+        reason: FailureReason | None = None,
     ) -> None:
         self.stage = stage
         self.code = code
@@ -218,6 +238,7 @@ class ProcessRuntimeError(RuntimeError):
         self.domain = domain
         self.diagnostics = diagnostics
         self.cause = cause
+        self.reason = reason
         located = f" ({process})" if process else ""
         super().__init__(f"{stage}/{code}{located}: {message}")
 
@@ -282,7 +303,9 @@ class EnvironmentRuntime(BaseModel):
     there for logging only, not carried onto each world's own record."""
 
     _local_auth_values: dict[str, str] = PrivateAttr(default_factory=dict)
+    _egress_proxy: EgressProxy | None = PrivateAttr(default=None)
     _site_key: str | None = PrivateAttr(default=None)
+    _agent_log_path: Path | None = PrivateAttr(default=None)
 
     runtime_id: str
     world_index: int = Field(ge=0)
@@ -290,6 +313,18 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+
+
+# The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
+# a bundle sealed on any host re-seals to the same digest.
+HARNESS_PYTHON = "/opt/alk-venv/bin/python"
+
+
+def harness_interpreter(command: list[str]) -> list[str]:
+    """Run the sealed harness interpreter, or this process's own where a host has no such path."""
+    if command and command[0] == HARNESS_PYTHON and not Path(HARNESS_PYTHON).exists():
+        return [sys.executable, *command[1:]]
+    return command
 
 
 def new_runtime_id(bundle_digest: str, world_index: int) -> str:
@@ -1395,15 +1430,17 @@ def select_process_secrets(
     preflight_bundle`'s own `secret_refs` argument uses, so a caller that already ran preflight
     has this for free.
 
-    `SecretPurpose.SOURCE_CHECKOUT` and `SecretPurpose.SIMULATOR_PROVIDER` are excluded
-    unconditionally. Checkout credentials are gateway-only. Simulator credentials belong to the
-    harness control/caller and must never enter a customer-authored process environment, even if
-    an untrusted or generated bundle attempts to claim that purpose. `SecretPurpose.
-    OBSERVABILITY_EXPORT` is the opposite: the platform owns it and, when
-    `include_observability_export` is true (the process's platform-decided environment holds
-    `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle claims it
-    (preflight refuses a claim, and a claim that reaches here is dropped). Without a mode it gets
-    none.
+    `SecretPurpose.SOURCE_CHECKOUT`, `SecretPurpose.SIMULATOR_PROVIDER`,
+    `SecretPurpose.POLICY_ENDPOINT`, `SecretPurpose.BROWSER_PROVIDER`, and
+    `SecretPurpose.TARGET_SITE_LOGIN` are excluded unconditionally. Checkout credentials are
+    gateway-only; simulator, trainer policy-endpoint, remote browser provider, and target-site
+    capture login credentials belong to the harness control plane and must never enter a
+    customer-authored process environment, even if an untrusted or generated bundle attempts to
+    claim those purposes. `SecretPurpose.OBSERVABILITY_EXPORT` is the opposite: the platform owns
+    it and, when `include_observability_export` is true (the process's platform-decided
+    environment holds `FI_SIMULATION_EXPORT`), the process gets it whether or not the bundle
+    claims it (preflight refuses a claim, and a claim that reaches here is dropped). Without a
+    mode it gets none.
     """
     claimed = {
         purpose.value
@@ -1414,6 +1451,8 @@ def select_process_secrets(
             SecretPurpose.SIMULATOR_PROVIDER,
             SecretPurpose.OBSERVABILITY_EXPORT,
             SecretPurpose.POLICY_ENDPOINT,
+            SecretPurpose.BROWSER_PROVIDER,
+            SecretPurpose.TARGET_SITE_LOGIN,
         }
     }
     if include_observability_export:
@@ -1470,19 +1509,40 @@ def _materialize_process_secret_files(
     resolved_user: "pwd.struct_passwd | None",
     chown: user_files.Chown,
 ) -> dict[str, str]:
-    """Turn file-shaped target credentials into process-local files.
-
-    Bundle V2 executes plain processes, so a Compose mount such as
-    ``/etc/vertex/creds.json`` cannot survive translation as a usable path.  The platform sends
-    the uploaded service-account document under ``GOOGLE_APPLICATION_CREDENTIALS_JSON``.  Write
-    it into this process's private per-world directory, replace the stale container path with the
-    real path, and do not expose the raw JSON in the child environment.
+    """Copy purpose-authorized gateway credential files and ADC into this process's
+    private world directory, owned by its resolved user, and inject only their new paths.
     """
+    import stat
+
+    # `injected` has already been filtered by this process's declared purposes.
+    # Only gateway-owned, alias-bound paths are file capabilities; never read an
+    # arbitrary path from an authored process environment.
+    files: dict[str, bytes] = {}
+    for alias, value in injected.items():
+        if not (alias.isascii() and alias.isidentifier()):
+            continue
+        if value != f"/run/futureagi/credential-{alias}":
+            continue
+        try:
+            fd = os.open(value, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("credential source must be a regular file")
+                content = source.read(5 * 1024 * 1024 + 1)
+                if len(content) > 5 * 1024 * 1024:
+                    raise ValueError("credential source exceeds the upload cap")
+                files[alias] = content
+        except (OSError, ValueError) as exc:
+            raise ProcessRuntimeError(
+                "spawn", "spawn_failed", "Credential file could not be materialized",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
+
     raw = injected.get(_GOOGLE_ADC_JSON_ALIAS)
-    if not raw:
+    if not raw and not files:
         return injected
     try:
-        parsed = json.loads(raw)
+        parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:
         raise ProcessRuntimeError(
             "spawn",
@@ -1499,6 +1559,9 @@ def _materialize_process_secret_files(
             process=process.name,
             domain=FailureDomain.AGENT,
         )
+
+    if raw:
+        files[_GOOGLE_ADC_PATH_ALIAS] = raw.encode("utf-8")
 
     secret_dir = world_dir / ".secrets"
     # A world is spawned again after every reset.  Its scratch tree deliberately survives until
@@ -1525,24 +1588,24 @@ def _materialize_process_secret_files(
             domain=FailureDomain.INFRASTRUCTURE,
         )
     secret_dir.chmod(0o700)
-    credential_path = secret_dir / "google-application-credentials.json"
-    credential_path.unlink(missing_ok=True)
-    fd = os.open(
-        credential_path,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        os.write(fd, raw.encode("utf-8"))
-    finally:
-        os.close(fd)
-    if resolved_user is not None:
-        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
-        chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
-
     result = dict(injected)
     result.pop(_GOOGLE_ADC_JSON_ALIAS, None)
-    result[_GOOGLE_ADC_PATH_ALIAS] = str(credential_path)
+    for alias, content in files.items():
+        filename = "google-application-credentials.json" if alias == _GOOGLE_ADC_PATH_ALIAS else alias
+        credential_path = secret_dir / filename
+        credential_path.unlink(missing_ok=True)
+        fd = os.open(
+            credential_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        with os.fdopen(fd, "wb") as destination:
+            destination.write(content)
+        if resolved_user is not None:
+            chown(credential_path, resolved_user.pw_uid, resolved_user.pw_gid)
+        result[alias] = str(credential_path)
+    if resolved_user is not None:
+        chown(secret_dir, resolved_user.pw_uid, resolved_user.pw_gid)
     return result
 
 
@@ -1793,10 +1856,16 @@ def _rewrite_stdio_servers(
     search_path: str,
     resolved_user: Any,
     chown: Any,
-) -> None:
+    validation: bool = False,
+    door_url: str = "",
+) -> bool:
     """Point each stdio server in this world's private copy of the agent's `.mcp.json` at the world's stand-in
-    (`world_mcp_stdio.py`), with this world's endpoint. The agent's own servers are never started; when the file
-    can't be rewritten the agent is not started either, since it would start them."""
+    (`world_mcp_stdio.py`), with this world's endpoint. The servers the plan names are never started (one it does
+    not name is left as written); when the file can't be rewritten the agent is not started either, since it would
+    start them. A tool the plan says a function
+    of the agent's own serves is given to the stand-in with the agent's folder and the door's address (`door_url`).
+    Returns False only when the agent's own functions serve every tool there is, so nothing waits on the world's
+    endpoint and validation without one stubs nothing."""
 
     def refuse(
         why: str, domain: FailureDomain = FailureDomain.INFRASTRUCTURE
@@ -1814,9 +1883,12 @@ def _rewrite_stdio_servers(
         plan = json.loads(plan_text)
         config = Path(str(plan["config"]))
         servers = dict(plan["servers"])
+        passthrough = list(plan.get("passthrough") or ())
+        local = dict(plan.get("local") or {})
     except (ValueError, KeyError, TypeError) as exc:
         raise refuse(f"the plan is not readable ({exc})") from exc
-    if not world_url:
+    needs_world = bool(passthrough) or any(servers.values())
+    if needs_world and not world_url and not validation:
         raise refuse("the world's endpoint has no address")
     if config.is_absolute() or ".." in config.parts or runtime_dir == world_dir:
         raise refuse(f"{config} is outside this world's copy")
@@ -1825,6 +1897,8 @@ def _rewrite_stdio_servers(
         raise refuse(f"{config} links outside the agent's folder", FailureDomain.AGENT)
     stand_in = world_dir / STDIO_STAND_IN
     interpreter = shutil.which("python3", path=search_path) or sys.executable
+    # The agent's own interpreter, where its build made one: a tool its function serves needs its packages.
+    own_interpreter = runtime_dir / ".venv" / "bin" / "python"
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
         rewritten = rewrite_config(
@@ -1833,7 +1907,18 @@ def _rewrite_stdio_servers(
             interpreter=str(Path(interpreter).absolute()),
             stand_in=str(stand_in),
             world_url=world_url,
+            validation=validation and not world_url,
+            passthrough=passthrough,
+            local=local,
+            local_environment={STDIO_ROOT_ENV: str(target.parent), "ALK_WORLD_DOOR_URL": door_url},
+            local_interpreter=str(own_interpreter) if own_interpreter.is_file() else "",
         )
+        if validation and not world_url:
+            logger.info(
+                "stdio MCP servers in %s rewritten in validation mode for %s",
+                config,
+                process.name,
+            )
     except (ValueError, UnicodeDecodeError) as exc:
         raise refuse(
             f"{config} is not a valid MCP server file ({exc})", FailureDomain.AGENT
@@ -1841,9 +1926,9 @@ def _rewrite_stdio_servers(
     except OSError as exc:
         raise refuse(str(exc)) from exc
     try:
-        if not stand_in.exists():
-            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
-            stand_in.chmod(0o444)
+        user_files.place_file(
+            stand_in, Path(__file__).with_name(STDIO_STAND_IN).read_bytes(), 0o444
+        )
         # The copy may be a link into the shared build tree; replace it rather than write through it.
         target.unlink()
         target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
@@ -1852,6 +1937,7 @@ def _rewrite_stdio_servers(
             chown(target, resolved_user.pw_uid, resolved_user.pw_gid)
     except OSError as exc:
         raise refuse(str(exc)) from exc
+    return needs_world or not local
 
 
 def _copytree_preserving_symlinks(src: Path, dst: Path) -> None:
@@ -1991,6 +2077,201 @@ def _build_step_evidence(
     return evidence
 
 
+def _classify_build_step_failure(
+    build_dir: Path, working_directory: str, build_log: str
+) -> FailureReason | None:
+    """Classify deterministic source build failures from build output and project metadata."""
+    npm_reason = classify_npm_lockfile(build_log)
+    if npm_reason is not None:
+        return npm_reason
+
+    pyproject_path = build_dir / "pyproject.toml"
+    requires_python: str | None = None
+    pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
+    if pyproject_path.is_file():
+        from ._toml import tomllib
+
+        try:
+            doc = (
+                {}
+                if tomllib is None
+                else tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            )
+        except (OSError, ValueError):
+            doc = {}
+        project_table = doc.get("project") if isinstance(doc, dict) else None
+        if isinstance(project_table, dict):
+            raw_requires = project_table.get("requires-python")
+            if isinstance(raw_requires, str) and raw_requires.strip():
+                requires_python = raw_requires.strip()
+        rel_dir = working_directory.strip().strip("/")
+        rel_pyproject = (
+            "pyproject.toml"
+            if rel_dir in ("", ".")
+            else f"{rel_dir}/pyproject.toml"
+        )
+        line_no = find_pyproject_line(pyproject_path, "requires-python")
+        if is_portable_relative_path(rel_pyproject) and line_no is not None:
+            pyproject_evidence = (
+                DiagnosticLocation(source_path=rel_pyproject, line=line_no),
+            )
+
+    py_reason = classify_python_version(
+        requires_python,
+        build_log=build_log,
+        evidence=pyproject_evidence,
+    )
+    if py_reason is not None:
+        return py_reason
+    if requires_python:
+        return classify_python_version(build_log=build_log, evidence=pyproject_evidence)
+    return None
+
+
+def _run_ladder_tier(
+    tier: Any,
+    *,
+    process_name: str,
+    build_dir: Path,
+    build_root: Path,
+    env: dict[str, str],
+    run: Callable[..., subprocess.CompletedProcess],
+    build_step_timeout_seconds: float,
+    build_step_network_retries: int,
+    sleep: Callable[[float], None],
+    spawn_uid: int | None,
+    spawn_gid: int | None,
+    secret_values: dict[str, str] | None,
+    retain_process_log: Callable[[Path], None] | None,
+    remaining_budget: Callable[[], float] | None = None,
+) -> bool | None:
+    """Execute one validated install ladder tier.
+
+    Returns ``True`` when every command in ``tier`` succeeds, ``False`` on a non-zero
+    exit / missing binary so the next tier can be tried, or ``None`` on a timeout or
+    exhausted budget so no further tiers run.
+    """
+
+    def _effective_timeout() -> float | None:
+        if remaining_budget is None:
+            return build_step_timeout_seconds
+        rem = remaining_budget()
+        if rem <= 0:
+            return None
+        return min(build_step_timeout_seconds, rem)
+
+    for rel_dir in tier.reset:
+        target = build_dir / rel_dir
+        _ensure_within(target, build_dir, process_name=process_name, stage="build")
+        step_timeout = _effective_timeout()
+        if step_timeout is None:
+            return None
+        reset_cmd = ["rm", "-rf", "--one-file-system", rel_dir]
+        try:
+            reset_result = run(
+                reset_cmd,
+                cwd=build_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=step_timeout,
+                user=spawn_uid,
+                group=spawn_gid,
+            )
+        except subprocess.TimeoutExpired as exc:
+            _build_step_evidence(
+                exc.stdout,
+                exc.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return None
+        except FileNotFoundError:
+            return False
+        if reset_result.returncode != 0:
+            _build_step_evidence(
+                reset_result.stdout,
+                reset_result.stderr,
+                step=reset_cmd,
+                process=process_name,
+                attempt=0,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            return False
+
+    for tier_cmd_tuple in tier.commands:
+        tier_cmd = list(tier_cmd_tuple)
+        tier_result: subprocess.CompletedProcess | None = None
+        for network_attempt in range(max(0, build_step_network_retries) + 1):
+            step_timeout = _effective_timeout()
+            if step_timeout is None:
+                return None
+            try:
+                tier_result = run(
+                    tier_cmd,
+                    cwd=build_dir,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=step_timeout,
+                    user=spawn_uid,
+                    group=spawn_gid,
+                )
+            except subprocess.TimeoutExpired as exc:
+                _build_step_evidence(
+                    exc.stdout,
+                    exc.stderr,
+                    step=tier_cmd,
+                    process=process_name,
+                    attempt=network_attempt,
+                    directory=build_root.parent,
+                    secret_values=secret_values,
+                    retain_log=retain_process_log,
+                )
+                return None
+            except FileNotFoundError:
+                return False
+            if tier_result.returncode == 0:
+                break
+            _build_step_evidence(
+                tier_result.stdout,
+                tier_result.stderr,
+                step=tier_cmd,
+                process=process_name,
+                attempt=network_attempt,
+                directory=build_root.parent,
+                secret_values=secret_values,
+                retain_log=retain_process_log,
+            )
+            if network_attempt < max(
+                0, build_step_network_retries
+            ) and _is_transient_build_network_failure(tier_result):
+                delay = min(8.0, 2.0**network_attempt)
+                if remaining_budget is not None and remaining_budget() <= delay:
+                    return None
+                logger.warning(
+                    "transient package-network failure building %s (ladder %s); retrying %r in %.1fs (%d/%d)",
+                    process_name,
+                    tier.id,
+                    tier_cmd,
+                    delay,
+                    network_attempt + 1,
+                    build_step_network_retries,
+                )
+                sleep(delay)
+                continue
+            break
+        if tier_result is None or tier_result.returncode != 0:
+            return False
+    return True
+
+
 def build_process_tree(
     process: SourceProcess,
     *,
@@ -2006,6 +2287,7 @@ def build_process_tree(
     sleep: Callable[[float], None] = time.sleep,
     secret_values: dict[str, str] | None = None,
     retain_process_log: Callable[[Path], None] | None = None,
+    ladder: Any = None,
 ) -> Path:
     """§2b: copy `source_root/<working_directory>` to `build_root/<name>/`, chowned to the
     process's `user` (F1), then argv-exec each `build_commands` step there under that same user —
@@ -2097,6 +2379,11 @@ def build_process_tree(
             "build_failed",
             "could not prepare build caches",
             process=process.name,
+            domain=FailureDomain.INFRASTRUCTURE,
+            reason=FailureReason(
+                code=ReasonCode.BUILD_CACHE_UNAVAILABLE,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
         ) from exc
     if resolved_user is not None:
         user_files.own_tree(
@@ -2216,13 +2503,92 @@ def build_process_tree(
                 process=process.name,
                 domain=FailureDomain.ENVIRONMENT,
             )
+        if result.returncode == 0:
+            if ladder is not None and hasattr(ladder, "silent_empty_venv_evidence"):
+                silent_evidence = ladder.silent_empty_venv_evidence(step, build_dir)
+                if silent_evidence is not None:
+                    tier_succeeded = False
+                    remaining_budget = (
+                        (lambda: ladder.remaining_seconds(process.name))
+                        if hasattr(ladder, "remaining_seconds")
+                        else None
+                    )
+                    for tier in ladder.next(process, step, silent_evidence, build_dir):
+                        outcome = _run_ladder_tier(
+                            tier,
+                            process_name=process.name,
+                            build_dir=build_dir,
+                            build_root=build_root,
+                            env=env,
+                            run=run,
+                            build_step_timeout_seconds=build_step_timeout_seconds,
+                            build_step_network_retries=build_step_network_retries,
+                            sleep=sleep,
+                            spawn_uid=spawn_uid,
+                            spawn_gid=spawn_gid,
+                            secret_values=secret_values,
+                            retain_process_log=retain_process_log,
+                            remaining_budget=remaining_budget,
+                        )
+                        if outcome is True:
+                            ladder.record(process.name, tier, step)
+                            tier_succeeded = True
+                            break
+                        if outcome is None:
+                            break
+                    if not tier_succeeded:
+                        raise ProcessRuntimeError(
+                            "build",
+                            "build_failed",
+                            f"install ladder exhausted after empty uv sync on non-PEP-621 pyproject.toml: {step!r}",
+                            process=process.name,
+                            domain=FailureDomain.AGENT,
+                        )
+            continue
         if result.returncode != 0:
+            raw_build_log = f"{result.stderr or ''}\n{result.stdout or ''}"
+            if ladder is not None and not _is_transient_build_network_failure(result):
+                tier_succeeded = False
+                remaining_budget = (
+                    (lambda: ladder.remaining_seconds(process.name))
+                    if hasattr(ladder, "remaining_seconds")
+                    else None
+                )
+                for tier in ladder.next(process, step, raw_build_log, build_dir):
+                    outcome = _run_ladder_tier(
+                        tier,
+                        process_name=process.name,
+                        build_dir=build_dir,
+                        build_root=build_root,
+                        env=env,
+                        run=run,
+                        build_step_timeout_seconds=build_step_timeout_seconds,
+                        build_step_network_retries=build_step_network_retries,
+                        sleep=sleep,
+                        spawn_uid=spawn_uid,
+                        spawn_gid=spawn_gid,
+                        secret_values=secret_values,
+                        retain_process_log=retain_process_log,
+                        remaining_budget=remaining_budget,
+                    )
+                    if outcome is True:
+                        ladder.record(process.name, tier, step)
+                        tier_succeeded = True
+                        break
+                    if outcome is None:
+                        break
+                if tier_succeeded:
+                    continue
+            build_reason = _classify_build_step_failure(
+                build_dir, process.working_directory, raw_build_log
+            )
             raise ProcessRuntimeError(
                 "build",
                 "build_failed",
                 f"build step exited {result.returncode}: {evidence[-2000:]}",
                 process=process.name,
                 domain=FailureDomain.AGENT,
+                reason=build_reason,
             )
     return build_dir
 
@@ -2304,6 +2670,9 @@ class PopenProcess:
 
     def is_running(self) -> bool:
         return self.popen.poll() is None
+
+    def exit_code(self) -> int | None:
+        return self.popen.poll()
 
     def captured_output(self) -> str:
         if self.log_thread and self.popen.poll() is not None:
@@ -3078,6 +3447,7 @@ class SpawnedWorldProcess:
     # does: the agent's sealed handlers (`ProcessRuntimeProvider.agent_process`). Empty for a managed engine.
     environment: dict[str, str] = field(default_factory=dict, repr=False)
     cwd: Path | None = None
+    stubbed_stdio_mcp: bool = False
 
 
 @dataclass(frozen=True)
@@ -3158,6 +3528,43 @@ def _resolve_postgres_binary(name: str) -> str:
     return name
 
 
+def preflight_host_engine_binaries(bundle: EnvironmentBundleV2) -> None:
+    """Reject missing local managed engines before building or starting any process."""
+    requirements = {
+        ManagedEngine.POSTGRES: (("postgres", "initdb"), "postgresql"),
+        ManagedEngine.REDIS: (("redis-server",), "redis"),
+        ManagedEngine.RABBITMQ: (("rabbitmq-server",), "rabbitmq"),
+    }
+    for process in bundle.processes:
+        if not isinstance(process, ManagedProcess):
+            continue
+        binaries, package = requirements[process.engine]
+        for binary in binaries:
+            resolved = (
+                _resolve_postgres_binary(binary)
+                if process.engine is ManagedEngine.POSTGRES
+                else binary
+            )
+            if shutil.which(resolved) is not None:
+                continue
+            message = (
+                f"{binary} not on PATH; install it (e.g. brew install {package}) "
+                "and add its bin directory to PATH"
+            )
+            diagnostic = HarnessDiagnostic.create(
+                stage=HarnessStage.BUILDING_ENVIRONMENT,
+                component="managed_engine",
+                code="host_engine_binary_missing",
+                message=message,
+                location=DiagnosticLocation(process=process.name),
+            )
+            raise ProcessRuntimeError(
+                "environment", "host_engine_binary_missing", message,
+                process=process.name, domain=FailureDomain.INFRASTRUCTURE,
+                diagnostics=(diagnostic,),
+            )
+
+
 def postgres_bootstrap_argv(
     *, data_dir: Path, credentials: EngineCredentials, pwfile: Path
 ) -> list[str]:
@@ -3184,21 +3591,28 @@ def postgres_bootstrap_argv(
     ]
 
 
-def postgres_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
+def postgres_daemon_argv(
+    *, data_dir: Path, port: int, socket_dir: Path | None = None
+) -> list[str]:
     # n1, p6-review-r1: every connection this module makes is TCP `-h localhost` (seed, sentinel,
     # canary, probes) — nothing ever dials the unix socket, so `-k ""` closes that listening
-    # surface entirely instead of leaving it open at `data_dir` unused.
-    return [
+    # surface entirely instead of leaving it open at `data_dir` unused. When a caller explicitly
+    # requests a unix socket directory (e.g. live schema capture across a network namespace),
+    # listen on that directory with world-connectable socket permissions.
+    argv = [
         _resolve_postgres_binary("postgres"),
         "-D",
         str(data_dir),
         "-p",
         str(port),
         "-k",
-        "",
+        str(socket_dir) if socket_dir is not None else "",
         "-h",
         "localhost",
     ]
+    if socket_dir is not None:
+        argv.extend(["-c", "unix_socket_permissions=0777"])
+    return argv
 
 
 def redis_daemon_argv(*, data_dir: Path, port: int) -> list[str]:
@@ -3589,6 +4003,8 @@ def spawn_source_process(
     customer_code_environment: dict[str, str] | None = None,
     egress_environment: dict[str, str] | None = None,
     site_key: str | None = None,
+    runtime_validation: bool = False,
+    build_inputs: Mapping[str, str] | None = None,
 ) -> SpawnedWorldProcess:
     """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
     is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
@@ -3625,27 +4041,30 @@ def spawn_source_process(
             or "ALK_LANGGRAPH_POSTGRES_SETUP" in process.environment
             or "ALK_WORLD_DOOR_URL" in process.environment
         )
-        mark_hook_due = "FI_SIMULATION_EXPORT" in customer_code_environment
+        from fi.alk import _mode
+
+        mark_hook_due = (
+            "FI_SIMULATION_EXPORT" in customer_code_environment
+            # Only an explicit off drops it: hosted sandboxes carry no FI_* keys and may queue sync locally.
+            and _mode.current().telemetry is not _mode.Telemetry.OFF
+        )
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
-            # so preserve an existing copy instead of overwriting a 0444 file after ownership
-            # has already moved from svc-control to svc-agent. One job's hooks never change
-            # between attempts, so a copy of the other kind is not expected here.
-            if not sitecustomize_hook.exists():
-                if livekit_hook_due:
-                    # The LiveKit file carries the mark hook's guarded import itself, so
-                    # both hooks share this one file.
-                    sitecustomize_hook.write_bytes(
-                        Path(__file__)
-                        .with_name("livekit_tool_trace_bootstrap.py")
-                        .read_bytes()
-                    )
-                else:
-                    sitecustomize_hook.write_text(
-                        _SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
-                    )
-                sitecustomize_hook.chmod(0o444)
+            # so place_file keeps an existing copy instead of overwriting a 0444 file after
+            # ownership has already moved from svc-control to svc-agent. One job's hooks never
+            # change between attempts, so a copy of the other kind is not expected here. The
+            # agent's user can leave a link at any of these names, so none is written through
+            # one: place_file refuses it, failing the spawn below.
+            user_files.place_file(
+                sitecustomize_hook,
+                # The LiveKit file carries the mark hook's guarded import itself, so
+                # both hooks share this one file.
+                Path(__file__).with_name("livekit_tool_trace_bootstrap.py").read_bytes()
+                if livekit_hook_due
+                else _SIMULATION_MARK_SITECUSTOMIZE.encode("utf-8"),
+                0o444,
+            )
         if (
             sitecustomize_hook is not None
             or process.environment.get("ALK_OBSERVE_FRAMEWORKS") == "1"
@@ -3658,56 +4077,42 @@ def spawn_source_process(
                 "simulation_worker_events.py",
                 "simulation_measure.py",
             ):
-                mark_module = world_dir / module_name
-                if not mark_module.exists():
-                    mark_module.write_bytes(
-                        Path(__file__).with_name(module_name).read_bytes()
-                    )
-                    mark_module.chmod(0o444)
+                user_files.place_file(
+                    world_dir / module_name,
+                    Path(__file__).with_name(module_name).read_bytes(),
+                    0o444,
+                )
         if mark_hook_due:
             # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
-            node_hook = world_dir / _NODE_MARK_HOOK
-            if not node_hook.exists():
-                node_hook.write_bytes(
-                    Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes()
-                )
-                node_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / _NODE_MARK_HOOK,
+                Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
+                0o444,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
-            door_hook = world_dir / "in_process_door_bootstrap.py"
-            if not door_hook.exists():
-                door_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("in_process_door_bootstrap.py")
-                    .read_bytes()
-                )
-                door_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "in_process_door_bootstrap.py",
+                Path(__file__).with_name("in_process_door_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if process.environment.get("ALK_CREWAI_TOOL_TRACE") == "1":
-            observer = world_dir / "crewai_runtime_observer_bootstrap.py"
-            if not observer.exists():
-                observer.write_bytes(
-                    Path(__file__)
-                    .with_name("crewai_runtime_observer_bootstrap.py")
-                    .read_bytes()
-                )
-                observer.chmod(0o444)
+            user_files.place_file(
+                world_dir / "crewai_runtime_observer_bootstrap.py",
+                Path(__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
-            lg_hook = world_dir / "langgraph_postgres_bootstrap.py"
-            if not lg_hook.exists():
-                lg_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("langgraph_postgres_bootstrap.py")
-                    .read_bytes()
-                )
-                lg_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "langgraph_postgres_bootstrap.py",
+                Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                0o444,
+            )
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
             # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
             # before world_dir is chowned to svc-tools, so the harness can update it in-place
             # under PER_USER isolation while svc-tools reads it.
-            proxy_target = world_dir / "benchmark_world_url.txt"
-            if not proxy_target.exists():
-                proxy_target.write_text("", encoding="utf-8")
-                proxy_target.chmod(0o644)
+            user_files.place_file(world_dir / "benchmark_world_url.txt", b"", 0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -3733,13 +4138,22 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    # Validation may start a bundle without its world-mcp; the stand-in is stubbed then, so the address it would
+    # have been given renders empty instead of failing the render.
+    from .releases import WORLD_MCP_CAPABILITY
+
+    effective_addresses = (
+        {f"{WORLD_MCP_CAPABILITY.upper()}_URL": "", **configuration_addresses}
+        if runtime_validation
+        else configuration_addresses
+    )
     rendered = render_environment(
         process,
         job_id=job_id,
         world_index=world_index,
         world_dir=world_dir,
         port_plan=port_plan,
-        configuration_addresses=configuration_addresses,
+        configuration_addresses=effective_addresses,
         site_key=site_key,
     )
     injected = select_process_secrets(
@@ -3804,6 +4218,22 @@ def spawn_source_process(
     # world (`_rewrite_stdio_servers`), so it always runs from a private copy: the shared build
     # tree, and the customer's file in it, are never changed.
     stdio_plan = process.environment.get(STDIO_PLAN_ENV)
+    validation = runtime_validation or process.environment.get(STDIO_VALIDATION_ENV) == "1"
+    if not stdio_plan and runtime_validation:
+        from .mcp_stdio_plan import plan_process_stdio_servers
+
+        result = plan_process_stdio_servers(build_dir, process.run_command)
+        if result.outside_root:
+            logger.warning(
+                "stdio MCP servers in %s for %s could not be stubbed during validation because %s is outside %s",
+                result.config_file,
+                process.name,
+                result.start,
+                result.root,
+            )
+        elif result.plan is not None and not result.plan.unreadable:
+            stdio_plan = result.plan.as_environment()
+            validation = True
     private_tree = bool(
         port_plan.effective_instances > 1
         or process.workspaces
@@ -3820,10 +4250,11 @@ def spawn_source_process(
                 raise OSError("runtime directory must not be a symlink")
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
-            _copytree_preserving_symlinks(build_dir, runtime_dir)
-            for path in (runtime_dir, *runtime_dir.rglob("*")):
-                if not path.is_symlink():
-                    path.chmod(path.stat().st_mode | 0o200)
+            # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
+            # copy goes by descriptor and never follows one. Copies come out writable.
+            user_files.copy_tree(
+                build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
+            )
             from .runtime_files import relocate_runtime_files
 
             relocate_runtime_files(build_dir, runtime_dir)
@@ -3836,23 +4267,31 @@ def spawn_source_process(
                 )
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
+            if not runtime_dir.is_symlink():
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
                 "could not isolate runtime files",
                 process=process.name,
             ) from exc
+    stubbed_stdio_mcp = False
     if stdio_plan:
-        _rewrite_stdio_servers(
+        world_url = rendered.get(WORLD_MCP_URL_ENV, "")
+        stubbed_without_world = _rewrite_stdio_servers(
             process,
             stdio_plan,
             runtime_dir=runtime_dir,
             world_dir=world_dir,
-            world_url=rendered.get(WORLD_MCP_URL_ENV, ""),
+            world_url=world_url,
             search_path=rendered.get("PATH") or os.environ.get("PATH", ""),
             resolved_user=resolved_user,
             chown=chown,
+            validation=validation,
+            door_url=rendered.get("ALK_WORLD_DOOR_URL", ""),
         )
+        # A tool the agent's own function serves runs for real in validation too.
+        stubbed_stdio_mcp = validation and not world_url and stubbed_without_world
     from .runtime_files import prepare_runtime_environment
 
     try:
@@ -3920,11 +4359,25 @@ def spawn_source_process(
             process=process.name,
             domain=FailureDomain.AGENT,
         ) from exc
+    safe_build_inputs: dict[str, str] = {}
+    if build_inputs and process.user is ProcessUser.SVC_AGENT:
+        from .input_requests import is_allowed_input_env_name, is_secret_env_name
+
+        safe_build_inputs = {
+            str(key): str(value)
+            for key, value in build_inputs.items()
+            if isinstance(key, str)
+            and isinstance(value, str)
+            and value
+            and is_allowed_input_env_name(key)
+            and not is_secret_env_name(key)
+        }
     env = _base_process_env(
         runtime_dir,
         {
             **(process.build_environment or {}),
             **rendered,
+            **safe_build_inputs,
             **injected,
             **config_environment,
             **authoritative_endpoints,
@@ -4011,10 +4464,11 @@ def spawn_source_process(
         )
     if resolved_user is not None:
         env["HOME"] = _declared_home(resolved_user, process)
-    command = list(process.run_command)
+    command = harness_interpreter(list(process.run_command))
     env, command = expand_surface_placeholders(env, command)
-    # The plan and the world's address went into the rewritten file; the agent itself needs neither.
+    # The plan, validation flag, and the world's address went into the rewritten file; the agent itself needs none of them.
     env.pop(STDIO_PLAN_ENV, None)
+    env.pop(STDIO_VALIDATION_ENV, None)
     env.pop(WORLD_MCP_URL_ENV, None)
     if private_tree:
         for name, directory in (
@@ -4040,12 +4494,13 @@ def spawn_source_process(
             part for part in (str(world_dir), existing_pythonpath) if part
         )
     if env.get("HARNESS_TOOL_TRACE"):
-        # The mark hook notes beside the trace which framework span sources this start turned on;
-        # a note left by an earlier start never speaks for this one.
-        try:
-            Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
-        except OSError:
-            pass
+        # The mark hook notes beside the trace which framework span sources this start turned on, and the tool
+        # tracer which declared tools it is in place for; a note left by an earlier start never speaks for this one.
+        for note in (".observing", ".armed"):
+            try:
+                Path(env["HARNESS_TOOL_TRACE"] + note).unlink(missing_ok=True)
+            except OSError:
+                pass
     if env.get("ALK_WORLD_DOOR_MARK"):
         # The door's mark speaks for the start that wrote it, never for this one.
         try:
@@ -4107,6 +4562,7 @@ def spawn_source_process(
         local_auth_values=dict(local_auth_values or {}) if process.local_auth else {},
         environment=env,
         cwd=runtime_dir,
+        stubbed_stdio_mcp=stubbed_stdio_mcp,
     )
 
 
@@ -4349,6 +4805,49 @@ def default_capability_prober(
     return _tcp_probe(host, port)
 
 
+def _unwrap_process_handle(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> SpawnedProcess | None:
+    if handle is None:
+        return None
+    inner = getattr(handle, "handle", None)
+    return inner if inner is not None else handle
+
+
+def _observed_exit_code(
+    handle: SpawnedProcess | SpawnedWorldProcess | None,
+) -> int | None:
+    """Return an observed integer exit code if ``handle`` exposes one, else ``None``."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return None
+    exit_code_fn = getattr(raw, "exit_code", None)
+    if callable(exit_code_fn):
+        code = exit_code_fn()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    returncode = getattr(raw, "returncode", None)
+    if isinstance(returncode, int) and not isinstance(returncode, bool):
+        return returncode
+    popen = getattr(raw, "popen", None)
+    poll = getattr(popen, "poll", None) if popen is not None else None
+    if callable(poll):
+        code = poll()
+        if isinstance(code, int) and not isinstance(code, bool):
+            return code
+    return None
+
+
+def _handle_exited(handle: SpawnedProcess | SpawnedWorldProcess | None) -> bool:
+    """Return True when ``handle`` has an observed exit code or is no longer running."""
+    raw = _unwrap_process_handle(handle)
+    if raw is None:
+        return False
+    if _observed_exit_code(raw) is not None:
+        return True
+    return not raw.is_running()
+
+
 def _poll_until(
     condition: Callable[[], bool],
     *,
@@ -4470,28 +4969,70 @@ def wait_for_dependency(
                         else FailureDomain.INFRASTRUCTURE
                     ),
                     cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                    reason=(
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                        if isinstance(dependency, SourceProcess)
+                        else None
+                    ),
                 )
             return False
 
         combined_timeout = max(probe.timeout_seconds for probe in probes)
+
+        def _probe_timeout_error() -> ProcessRuntimeError:
+            exited_source = isinstance(dependency, SourceProcess) and _handle_exited(
+                spawned.handle
+            )
+            return ProcessRuntimeError(
+                "depends_on",
+                "depends_on_timeout",
+                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
+                process=dependency_name,
+                domain=(
+                    FailureDomain.AGENT
+                    if exited_source
+                    else FailureDomain.INFRASTRUCTURE
+                ),
+                cause=(
+                    FailureCause.AGENT_NOT_READY_IN_TIME
+                    if is_agent
+                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+                ),
+                reason=(
+                    (
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
+                    )
+                    if exited_source
+                    else FailureReason(
+                        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                        owner=RepairOwner.INFRASTRUCTURE,
+                    )
+                ),
+            )
+
         _poll_until(
             probe_ready_or_exited,
             timeout=combined_timeout,
             interval=min(probe.interval_seconds for probe in probes),
             clock=clock,
             sleep=sleep,
-            timeout_error=lambda: ProcessRuntimeError(
-                "depends_on",
-                "depends_on_timeout",
-                f"{dependency_name}: readiness probe did not pass within {combined_timeout}s{given}",
-                process=dependency_name,
-                domain=FailureDomain.INFRASTRUCTURE,
-                cause=(
-                    FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent
-                    else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-                ),
-            ),
+            timeout_error=_probe_timeout_error,
         )
         return
 
@@ -4531,8 +5072,54 @@ def wait_for_dependency(
                 process=dependency_name,
                 domain=FailureDomain.AGENT,
                 cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                reason=(
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                ),
             )
         return False
+
+    def _started_check_timeout_error() -> ProcessRuntimeError:
+        exited = _handle_exited(spawned.handle)
+        return ProcessRuntimeError(
+            "depends_on",
+            "depends_on_timeout",
+            f"{dependency_name}: started_check did not pass within "
+            f"{started_check.timeout_seconds}s{given}"
+            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
+            process=dependency_name,
+            domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
+            cause=(
+                FailureCause.AGENT_NOT_READY_IN_TIME
+                if is_agent
+                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
+            ),
+            reason=(
+                (
+                    FailureReason(
+                        code=ReasonCode.AGENT_CRASHED_ON_START,
+                        owner=RepairOwner.AGENT,
+                    )
+                    if is_agent
+                    else FailureReason(
+                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                        owner=RepairOwner.SOURCE,
+                    )
+                )
+                if exited
+                else FailureReason(
+                    code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                    owner=RepairOwner.INFRASTRUCTURE,
+                )
+            ),
+        )
 
     _poll_until(
         condition_or_exited,
@@ -4540,20 +5127,7 @@ def wait_for_dependency(
         interval=0.25,
         clock=clock,
         sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
-            "depends_on",
-            "depends_on_timeout",
-            f"{dependency_name}: started_check did not pass within "
-            f"{started_check.timeout_seconds}s{given}"
-            f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
-            process=dependency_name,
-            domain=FailureDomain.INFRASTRUCTURE,
-            cause=(
-                FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent
-                else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
-            ),
-        ),
+        timeout_error=_started_check_timeout_error,
     )
 
 
@@ -5112,27 +5686,21 @@ def apply_postgres_sqlite_world(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
+        source = _inspect_and_compose_seed_source_model(
+            postgres,
+            inspect_postgres=inspect_postgres,
+            source_digest=canonical_source_digest,
+            seed_file=file,
+            artifact_root=artifact_root,
+        )
         if artifact_root is not None:
             from .certification import GenericHarnessArtifactStore
 
             artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
-        )
+        unsupported = _unsupported_source_diagnostics(source)
         if unsupported:
             raise GenericWorldSeedError(unsupported)
         try:
@@ -5279,6 +5847,66 @@ def _compose_seed_source_model(source, seed_file: Path, artifact_root: Path | No
     return source
 
 
+def _has_source_model_conflict(error: GenericWorldSeedError) -> bool:
+    return any(item.code == "source_model_conflict" for item in error.diagnostics)
+
+
+def _has_fingerprint_mismatch(error: Exception) -> bool:
+    issues = getattr(error, "issues", ())
+    return any(
+        getattr(issue, "code", None) == "source_model_fingerprint_mismatch"
+        for issue in issues
+    )
+
+
+def _inspect_and_compose_seed_source_model(
+    postgres: Any,
+    *,
+    inspect_postgres: Callable[..., Any],
+    source_digest: str,
+    seed_file: Path,
+    artifact_root: Path | None,
+):
+    """Inspect and compose the live schema, retrying once with legacy schema visibility.
+
+    Environments recorded before ``PINNED_SEARCH_PATH`` stored PostgreSQL defaults,
+    enums, and check constraints without a ``public.`` prefix. Retry once with
+    ``include_schema_in_search_path=True`` when composition hits ``source_model_conflict``,
+    keeping the pinned error when the schema genuinely drifted.
+    """
+    source = inspect_postgres(postgres, source_digest=source_digest)
+    try:
+        return _compose_seed_source_model(source, seed_file, artifact_root)
+    except GenericWorldSeedError as first_error:
+        if not _has_source_model_conflict(first_error):
+            raise
+        try:
+            legacy = inspect_postgres(
+                postgres,
+                source_digest=source_digest,
+                include_schema_in_search_path=True,
+            )
+            return _compose_seed_source_model(legacy, seed_file, artifact_root)
+        except GenericWorldSeedError:
+            raise first_error from None
+
+
+def _unsupported_source_diagnostics(source) -> tuple[HarnessDiagnostic, ...]:
+    return tuple(
+        HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component=item.component,
+            code="unsupported_source_construct",
+            message=f"unsupported source construct: {item.code}",
+            location=DiagnosticLocation(source_path=item.location)
+            if item.location
+            else None,
+            evidence_refs=("artifact://source-model",),
+        )
+        for item in source.unsupported
+    )
+
+
 def apply_postgres_world_ir(
     file: Path,
     *,
@@ -5330,36 +5958,33 @@ def apply_postgres_world_ir(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
+        artifacts = (
+            GenericHarnessArtifactStore(artifact_root)
+            if artifact_root is not None
+            else None
         )
-        if unsupported:
-            raise GenericWorldSeedError(unsupported)
-        try:
-            if artifact_root is not None:
-                artifacts.write_source_model(source)
-                artifacts.write_world_ir(world)
-            compiled = compile_postgres(source, world, reconcile_existing=True)
-        except WorldIRValidationError as error:
-            raise GenericWorldSeedError(diagnose_world_ir_error(error)) from error
-        except PostgresCompileError as error:
-            raise GenericWorldSeedError(
+
+        def _prepare(include_schema_in_search_path: bool):
+            inspected = (
+                inspect_postgres(
+                    postgres,
+                    source_digest=canonical_source_digest,
+                    include_schema_in_search_path=True,
+                )
+                if include_schema_in_search_path
+                else inspect_postgres(postgres, source_digest=canonical_source_digest)
+            )
+            composed = _compose_seed_source_model(inspected, file, artifact_root)
+            unsupported = _unsupported_source_diagnostics(composed)
+            if unsupported:
+                raise GenericWorldSeedError(unsupported)
+            return composed
+
+        def _wrap_compile_error(error: PostgresCompileError) -> GenericWorldSeedError:
+            return GenericWorldSeedError(
                 (
                     HarnessDiagnostic.create(
                         stage=HarnessStage.VALIDATING_ENVIRONMENT,
@@ -5372,7 +5997,70 @@ def apply_postgres_world_ir(
                         ),
                     ),
                 )
-            ) from error
+            )
+
+        def _write_artifacts(candidate) -> None:
+            if artifacts is not None and candidate is not None:
+                artifacts.write_source_model(candidate)
+                artifacts.write_world_ir(world)
+
+        def _retry_legacy(
+            *,
+            on_unresolved: Callable[[], None],
+        ):
+            try:
+                legacy_source = _prepare(True)
+            except GenericWorldSeedError:
+                on_unresolved()
+                raise
+            try:
+                return legacy_source, compile_postgres(
+                    legacy_source, world, reconcile_existing=True
+                )
+            except WorldIRValidationError as legacy_error:
+                if _has_fingerprint_mismatch(legacy_error):
+                    on_unresolved()
+                    raise
+                _write_artifacts(legacy_source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(legacy_error)
+                ) from legacy_error
+            except PostgresCompileError as legacy_error:
+                _write_artifacts(legacy_source)
+                raise _wrap_compile_error(legacy_error) from legacy_error
+
+        source = None
+        compiled = None
+        try:
+            source = _prepare(False)
+            compiled = compile_postgres(source, world, reconcile_existing=True)
+        except GenericWorldSeedError as first_error:
+            if not _has_source_model_conflict(first_error):
+                raise
+
+            def _raise_first_conflict() -> None:
+                raise first_error from None
+
+            source, compiled = _retry_legacy(on_unresolved=_raise_first_conflict)
+        except WorldIRValidationError as first_error:
+            if _has_fingerprint_mismatch(first_error):
+
+                def _raise_first_validation() -> None:
+                    _write_artifacts(source)
+                    raise GenericWorldSeedError(
+                        diagnose_world_ir_error(first_error)
+                    ) from first_error
+
+                source, compiled = _retry_legacy(on_unresolved=_raise_first_validation)
+            else:
+                _write_artifacts(source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(first_error)
+                ) from first_error
+        except PostgresCompileError as error:
+            _write_artifacts(source)
+            raise _wrap_compile_error(error) from error
+        _write_artifacts(source)
         try:
             apply_postgres(postgres, compiled)
         except Exception as error:
@@ -5389,10 +6077,7 @@ def apply_postgres_world_ir(
                     ),
                 )
             ) from error
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-            artifacts.write_source_model(source)
-            artifacts.write_world_ir(world)
+        _write_artifacts(source)
 
 
 class GenericWorldSeedError(ValueError):
@@ -5694,10 +6379,13 @@ def _sql_state_after(line: str, state: str | None) -> str | None:
             state = f"/*{depth}" if depth else None
 
 
-def _without_ownership(file: Path) -> tuple[Path, int]:
-    """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+def _rewrite_sql_lines(
+    file: Path,
+    *,
+    prefix: str,
+    transform: Callable[[str, str | None], str | None],
+) -> tuple[Path, int]:
+    """Rewrite matching top-level SQL lines outside strings, comments, and dollar-quoted blocks."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
@@ -5706,24 +6394,38 @@ def _without_ownership(file: Path) -> tuple[Path, int]:
         return file, 0
     kept: list[str] = []
     state: str | None = None
-    skipped = 0
+    changed = 0
     for line in lines:
-        if state is None and _OWNERSHIP_ONLY.match(line):
-            skipped += 1
-            kept.append(
-                "-- left out by the harness (ownership): " + line.strip() + "\n"
-            )
+        replacement = transform(line, state)
+        if replacement is not None:
+            changed += 1
+            kept.append(replacement)
             continue
         kept.append(line)
         state = _sql_state_after(line, state)
-    if not skipped:
+    if not changed:
         return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="migration-", suffix=".sql")
+    descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.writelines(kept)
     # The store's own user runs psql on it.
     os.chmod(name, 0o644)
-    return Path(name), skipped
+    return Path(name), changed
+
+
+def _without_ownership(file: Path) -> tuple[Path, int]:
+    """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
+    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
+    considered."""
+    return _rewrite_sql_lines(
+        file,
+        prefix="migration-",
+        transform=lambda line, state: (
+            "-- left out by the harness (ownership): " + line.strip() + "\n"
+            if state is None and _OWNERSHIP_ONLY.match(line)
+            else None
+        ),
+    )
 
 
 # A data dump's `--disable-triggers` lines, as pg_dump writes them: only a superuser may suspend the system's own
@@ -5737,33 +6439,15 @@ _TRIGGER_TOGGLE = re.compile(
 def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     """A file whose dump DISABLE / ENABLE TRIGGER ALL lines each become a replica-mode switch in place (replica mode
     suspends the same triggers and foreign-key checks), and how many it changed. The file itself when it has none."""
-    if file.suffix.lower() != ".sql":
-        return file, 0
-    try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
-    except (OSError, UnicodeDecodeError):
-        return file, 0
-    kept: list[str] = []
-    state: str | None = None
-    changed = 0
-    for line in lines:
+
+    def _transform(line: str, state: str | None) -> str | None:
         toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
-        if toggle:
-            changed += 1
-            mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
-            kept.append(
-                f"SET session_replication_role = {mode};  -- was: {line.strip()}\n"
-            )
-            continue
-        kept.append(line)
-        state = _sql_state_after(line, state)
-    if not changed:
-        return file, 0
-    descriptor, name = tempfile.mkstemp(prefix="seed-", suffix=".sql")
-    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-        handle.writelines(kept)
-    os.chmod(name, 0o644)
-    return Path(name), changed
+        if not toggle:
+            return None
+        mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
+        return f"SET session_replication_role = {mode};  -- was: {line.strip()}\n"
+
+    return _rewrite_sql_lines(file, prefix="seed-", transform=_transform)
 
 
 def _run_sql_as_login(
@@ -5777,9 +6461,24 @@ def _run_sql_as_login(
 ) -> None:
     """Run one of a bundle's SQL files as the restricted login (`bundle_sql.run_bundle_sql`); a refusal fails the
     build naming the file and what to change."""
+
+    def _warn_pg_warning(message: str, line_no: int) -> None:
+        logger.warning(
+            "seed_sql_warning process=%s file=%s line=%d message=%s",
+            process_name,
+            relative_path,
+            line_no,
+            message,
+        )
+
     try:
         run_bundle_sql(
-            file, port=port, dbname=dbname, user=login.username, password=login.password
+            file,
+            port=port,
+            dbname=dbname,
+            user=login.username,
+            password=login.password,
+            on_warning=_warn_pg_warning,
         )
     except BundleSqlRefused as refused:
         raise ProcessRuntimeError(
@@ -5795,7 +6494,12 @@ def _run_sql_as_login(
 _LOGIN_REFUSALS = (
     (
         "permission denied to create role",
-        "roles are the harness's own: drop CREATE ROLE and the grants to it",
+        "only CREATE ROLE <name> [WITH] NOLOGIN [NO*...] is allowed; "
+        "drop SUPERUSER, CREATEDB, REPLICATION, and other role attributes",
+    ),
+    (
+        "permission denied to set role",
+        "the seed runs as its own login; the agent switches to the role at run time",
     ),
     (
         "must be owner of schema public",
@@ -5819,7 +6523,11 @@ _LOGIN_REFUSALS = (
     ),
     (
         "must be able to SET ROLE",
-        "drop the OWNER TO lines: the tables stay the login's own",
+        "drop OWNER TO, AUTHORIZATION, and ALTER DEFAULT PRIVILEGES FOR ROLE: objects stay the login's own",
+    ),
+    (
+        "permission denied to change default privileges",
+        "drop ALTER DEFAULT PRIVILEGES FOR ROLE: objects stay the login's own",
     ),
     ("event trigger", "drop the event trigger"),
     ("untrusted", "use a trusted language (plpgsql or sql) instead"),
@@ -5845,6 +6553,13 @@ def _refused_as_login(relative_path: str, failure: str) -> str:
         for marker, hint in _LOGIN_REFUSALS
         if any(marker.lower() in error.lower() for error in errors)
     ]
+    if any(
+        "role " in error.lower() and "already exists" in error.lower()
+        for error in errors
+    ):
+        hints.append(
+            "roles outlive a build on the same server: wrap CREATE ROLE in IF NOT EXISTS"
+        )
     permission = any(
         marker in error.lower()
         for error in errors
@@ -5946,6 +6661,7 @@ def apply_store_seed(
                     domain=failed.domain or FailureDomain.ENVIRONMENT,
                     diagnostics=failed.diagnostics,
                     cause=failed.cause,
+                    reason=failed.reason,
                 ) from failed
         if files is store.migrations and after_migrations is not None:
             after_migrations()
@@ -6125,6 +6841,7 @@ class SpawnContext:
     require_declared_user: bool = False
     chown: user_files.Chown = user_files.chown_no_follow
     build_step_timeout_seconds: float = _DEFAULT_BUILD_STEP_TIMEOUT_SECONDS
+    runtime_validation: bool = False
     # §2c/§5 store command seams (below) — defaulted so every existing `SpawnContext(...)` call
     # in P5's own tests keeps working unchanged; Phase 6 callers override them with spies.
     sql_runner: SqlRunner = default_sql_runner
@@ -6139,6 +6856,9 @@ class SpawnContext:
     rabbitmq_import: RabbitmqDefinitionsImporter = default_rabbitmq_definitions_importer
     bundle_dir: Path | None = None
     generic_artifact_root: Path | None = None
+    kit_root: Path | None = None
+    ladder: Any = None
+    job_metadata: Mapping[str, Any] = field(default_factory=dict, repr=False)
     retain_process_log: Callable[[Path], None] | None = None
     local_auth_values: dict[int, dict[str, str]] = field(
         default_factory=dict, repr=False
@@ -6146,6 +6866,7 @@ class SpawnContext:
     local_auth_redactions: dict[str, str] = field(default_factory=dict, repr=False)
     site_keys: dict[int, str] = field(default_factory=dict, repr=False)
     site_tls: dict[int, Any] = field(default_factory=dict, repr=False)
+    build_inputs: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass
@@ -6335,6 +7056,11 @@ def spawn_world(
                     site_key=world_site_key
                     if process.user is ProcessUser.SVC_TOOLS
                     else None,
+                    runtime_validation=(
+                        context.runtime_validation
+                        and name == manifest.runtime.control_service
+                    ),
+                    build_inputs=context.build_inputs or None,
                 )
             handles[name] = handle
             if isinstance(process, SourceProcess) and process.started_check is not None:
@@ -6366,6 +7092,13 @@ def build_process_trees(
     """Builds every `source` process's tree once — the caller invokes this exactly once per job,
     before the first `spawn_world` call for any world (§2b: `build_commands` run "once per
     job")."""
+    from . import install_ladder
+
+    ladder = (
+        context.ladder
+        if context.ladder is not None
+        else install_ladder.for_context(context)
+    )
     return {
         process.name: build_process_tree(
             process,
@@ -6381,6 +7114,7 @@ def build_process_trees(
             build_step_timeout_seconds=context.build_step_timeout_seconds,
             secret_values=context.secret_values,
             retain_process_log=context.retain_process_log,
+            ladder=ladder,
         )
         for process in manifest.processes
         if isinstance(process, SourceProcess)
@@ -6628,6 +7362,7 @@ def _wait_for_store_ready(
     *,
     port: int,
     context: SpawnContext,
+    handle: SpawnedProcess | SpawnedWorldProcess | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
@@ -6686,20 +7421,31 @@ def _wait_for_store_ready(
                 return False
         return True
 
-    _poll_until(
-        ready,
-        timeout=timeout,
-        interval=interval,
-        clock=clock,
-        sleep=sleep,
-        timeout_error=lambda: ProcessRuntimeError(
+    def _store_timeout_error() -> ProcessRuntimeError:
+        # Kit-managed stores (Postgres, Redis, RabbitMQ) are infrastructure — even if the
+        # store process exited before becoming ready, match wait_for_dependency's treatment
+        # of ManagedProcess and never blame user source.
+        _ = handle
+        return ProcessRuntimeError(
             "baseline",
             "depends_on_timeout",
             f"{process.name}: did not become ready within {timeout}s",
             process=process.name,
             domain=FailureDomain.INFRASTRUCTURE,
             cause=FailureCause.DEPENDENCY_NOT_READY_IN_TIME,
-        ),
+            reason=FailureReason(
+                code=ReasonCode.DEPENDS_ON_TIMEOUT,
+                owner=RepairOwner.INFRASTRUCTURE,
+            ),
+        )
+
+    _poll_until(
+        ready,
+        timeout=timeout,
+        interval=interval,
+        clock=clock,
+        sleep=sleep,
+        timeout_error=_store_timeout_error,
     )
 
 
@@ -6766,9 +7512,11 @@ class StoreBaselineRecord:
     # The sealed seed's records as one hash per table (`world_snapshot.digest`), taken before a template closes to
     # connections: what each trial's start is compared against. Empty when it could not be read.
     seed_digest: dict[str, str] = field(default_factory=dict)
+    # Non-harness NOLOGIN roles created by the seed and referenced in the baseline, granted to alk_wN at world reset.
+    declared_roles: tuple[str, ...] = ()
 
     def to_json(self) -> dict[str, JsonValue]:
-        return {
+        payload: dict[str, JsonValue] = {
             "capability": self.capability,
             "process_name": self.process_name,
             "engine": self.engine.value,
@@ -6778,6 +7526,9 @@ class StoreBaselineRecord:
             "row_counts": dict(self.row_counts),
             "seed_digest": dict(self.seed_digest),
         }
+        if self.declared_roles:
+            payload["declared_roles"] = list(self.declared_roles)
+        return payload
 
 
 @dataclass
@@ -6943,7 +7694,9 @@ def _freeze_one_store(
     try:
         # B4, p6-review-r1: the engine has just been `exec`'d — the very next thing this function
         # does is talk to it.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=handle
+        )
 
         baseline_dbname = (
             _template_database_name(process.name)
@@ -6967,6 +7720,7 @@ def _freeze_one_store(
             )
         # Migrations and seed as the restricted login, the harness's tables compared and taken over, and every check
         # before the sentinel is read: a session on the system's own search path must find nothing the seed planted.
+        declared_roles: list[str] = []
         login = seed_store_safely(
             store,
             engine=process.engine,
@@ -6984,6 +7738,7 @@ def _freeze_one_store(
             generic_artifact_root=context.generic_artifact_root,
             complete=(manifest.metadata or {}).get(HARNESS_TABLES_KEY)
             == HARNESS_TABLES_COMPLETE,
+            declared_roles_out=declared_roles,
         )
         # m3, p6-review-r1: §2c defines the sentinel as a check "against the freshly seeded
         # baseline" — checked here, before sealing, so a seed that silently produced the wrong
@@ -7165,6 +7920,7 @@ def _freeze_one_store(
             baseline_reference=baseline_reference,
             row_counts=row_counts,
             seed_digest=seed_digest,
+            declared_roles=tuple(declared_roles),
         )
         return record, result_handle
     except BaseException:
@@ -7235,6 +7991,7 @@ def _seal_world_store(
             reader=reader_role(credentials, world_index)
             if has_world_reader(manifest)
             else None,
+            declared_roles=record.declared_roles,
         )
         return None
 
@@ -7284,7 +8041,9 @@ def _seal_world_store(
         )
         # B4, p6-review-r1: fresh spawn from a just-restored data directory — the next line talks
         # to it immediately.
-        _wait_for_store_ready(manifest, process, port=port, context=context)
+        _wait_for_store_ready(
+            manifest, process, port=port, context=context, handle=new_handle
+        )
         if process.engine is ManagedEngine.POSTGRES:
             credentials = _require_credentials(
                 credentials, stage="reset", process_name=process.name
@@ -7342,7 +8101,7 @@ def _seal_world_store(
     )
     # B4, p6-review-r1: fresh spawn over a wiped data directory — the CREATE DATABASE/apply_
     # store_seed below talk to it immediately.
-    _wait_for_store_ready(manifest, process, port=port, context=context)
+    _wait_for_store_ready(manifest, process, port=port, context=context, handle=handle)
     if store is not None and strategy is BaselineStrategy.EMPTY:
         dbname = f"w{world_index}" if process.engine is ManagedEngine.POSTGRES else ""
         if process.engine is ManagedEngine.POSTGRES:
@@ -7738,9 +8497,8 @@ def _adopt_harness_tables(
     )
 
 
-# The login a source's migrations run as: it owns only what its migrations make, so code a migration makes runs with
-# no more than this role's rights, and no right on the harness's tables is ever its.
-MIGRATOR_ROLE = "alk_migrator"
+# A seed may create roles only where a CREATEROLE login needs ADMIN OPTION to grant a role (Postgres 16 and later).
+_SEED_ROLES_SERVER = "current_setting('server_version_num')::int >= 160000"
 
 
 def migrator_credentials(
@@ -7752,8 +8510,9 @@ def migrator_credentials(
     process_name: str,
 ) -> EngineCredentials:
     """Make (or refresh) the migrations' login with a new password and let it create in the superuser's baseline and
-    its `public`. It is no superuser and can make no role or database: a migration that needs more is refused
-    by Postgres itself."""
+    its `public`, and (Postgres 16 and later) create NOLOGIN roles checked after the seed. It is no superuser and can
+    make no database or superuser/createdb/replication role: a migration that needs more is refused by Postgres
+    itself."""
     password = secrets.token_hex(24)
 
     def run(dbname: str, statement: str) -> None:
@@ -7775,7 +8534,9 @@ def migrator_credentials(
         f'THEN CREATE ROLE "{MIGRATOR_ROLE}"; END IF; '
         # The group a release's seed grants its attached servers' tables to, which the seed's login cannot make.
         f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{READER_ROLE}') "
-        f'THEN CREATE ROLE "{READER_ROLE}" NOLOGIN; END IF; END $$',
+        f'THEN CREATE ROLE "{READER_ROLE}" NOLOGIN; END IF; '
+        f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{DECLARED_ROLES_MARKER}') "
+        f'THEN CREATE ROLE "{DECLARED_ROLES_MARKER}" NOLOGIN; END IF; END $$',
     )
     # Whatever an earlier build's files set on the login (`ALTER ROLE ... SET`), gone before these run.
     run("postgres", _without_settings(MIGRATOR_ROLE))
@@ -7801,6 +8562,23 @@ def migrator_credentials(
         f"EXECUTE 'GRANT SET ON PARAMETER session_replication_role TO \"{MIGRATOR_ROLE}\"'; END IF; END $$",
     )
     run(baseline_db, f'GRANT USAGE, CREATE ON SCHEMA public TO "{MIGRATOR_ROLE}"')
+    # Postgres 16 and later only: CREATEROLE while the migrations and the seed run, so they can create NOLOGIN roles
+    # (taken away again in `seed_store_safely`). Before 16 CREATEROLE can grant itself any non-superuser role, so
+    # the login stays NOCREATEROLE there. On a rebuild in the same cluster, roles created by an earlier build's
+    # migrator are recorded on DECLARED_ROLES_MARKER; the migrator gets ADMIN OPTION on them for the same window.
+    run(
+        "postgres",
+        f"DO $$ DECLARE r record; BEGIN IF {_SEED_ROLES_SERVER} THEN "
+        f'ALTER ROLE "{MIGRATOR_ROLE}" CREATEROLE; FOR r IN '
+        "SELECT role.rolname AS grp FROM pg_auth_members a "
+        "JOIN pg_authid role ON role.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
+        f"WHERE m.rolname = '{DECLARED_ROLES_MARKER}' AND gr.rolname = current_user "
+        f"AND NOT {harness_role_sql('role')} AND role.rolname NOT LIKE 'pg\\_%' LOOP "
+        f"EXECUTE format('GRANT %I TO %I WITH ADMIN OPTION', r.grp, '{MIGRATOR_ROLE}'); "
+        "END LOOP; END IF; END $$",
+    )
     return EngineCredentials(MIGRATOR_ROLE, password)
 
 
@@ -7885,15 +8663,31 @@ def _settle_harness_rows(
         )
 
 
-# Every membership of a per-world role but its own group, revoked.
+# Every membership of a harness role not granted by the harness superuser, and any superuser-granted membership
+# outside its own group (other than alk_wN in a role still admin'd by the migrator), revoked.
 _NORMALISE_MEMBERSHIPS = (
-    "DO $$ DECLARE r record; BEGIN FOR r IN SELECT m.rolname AS member, g.rolname AS grp FROM pg_auth_members a "
-    "JOIN pg_roles m ON m.oid = a.member JOIN pg_roles g ON g.oid = a.roleid WHERE "
-    f"(m.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}') "
+    "DO $$ DECLARE r record; BEGIN FOR r IN "
+    "SELECT m.rolname AS member, g.rolname AS grp, gr.rolname AS grantor "
+    "FROM pg_auth_members a "
+    "JOIN pg_roles m ON m.oid = a.member "
+    "JOIN pg_roles g ON g.oid = a.roleid "
+    "JOIN pg_roles gr ON gr.oid = a.grantor "
+    f"WHERE ({harness_role_sql('m')} AND gr.rolname <> current_user) "
+    f"OR (m.rolname = '{MIGRATOR_ROLE}' AND g.rolname NOT LIKE 'pg\\_%') "
+    "OR (gr.rolname = current_user AND ("
+    f"(m.rolname ~ '^{WORLD_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}' "
+    "AND NOT EXISTS (SELECT 1 FROM pg_auth_members am "
+    "JOIN pg_roles mg ON mg.oid = am.member JOIN pg_roles mgr ON mgr.oid = am.grantor "
+    f"WHERE am.roleid = g.oid AND mgr.rolname = current_user "
+    f"AND (mg.rolname = '{DECLARED_ROLES_MARKER}' OR (mg.rolname = '{MIGRATOR_ROLE}' AND am.admin_option)))) "
     f"OR (m.rolname ~ '^{STORE_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{WORLD_ROLE_GROUP}') "
     f"OR (m.rolname ~ '^{LOG_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{LOG_ROLE_GROUP}') "
     f"OR (m.rolname ~ '^{DOOR_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{DOOR_ROLE_GROUP}') "
-    "LOOP EXECUTE format('REVOKE %I FROM %I', r.grp, r.member); END LOOP; END $$"
+    f"OR (m.rolname ~ '^{READER_ROLE_PREFIX}[0-9]+$' AND g.rolname <> '{READER_ROLE}') "
+    f"OR (m.rolname IN ('{WORLD_ROLE_GROUP}', '{DOOR_ROLE_GROUP}', '{LOG_ROLE_GROUP}', '{READER_ROLE}') "
+    "AND g.rolname NOT LIKE 'pg\\_%' "
+    f"AND NOT (m.rolname = '{DOOR_ROLE_GROUP}' AND g.rolname = '{WORLD_ROLE_GROUP}')))) "
+    "LOOP EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, r.member, r.grantor); END LOOP; END $$"
 )
 
 
@@ -7914,6 +8708,7 @@ def seed_store_safely(
     source_digest: str | None = None,
     generic_artifact_root: Path | None = None,
     complete: bool = False,
+    declared_roles_out: list[str] | None = None,
 ) -> EngineCredentials | None:
     """The one way a store's own files reach a database: on Postgres, migrations and seed run as the restricted
     login (`store_login`), the harness's tables are compared with what its own statements make and taken over once
@@ -7983,45 +8778,58 @@ def seed_store_safely(
                     )
                 )
 
-        apply_store_seed(
-            store,
-            engine=engine,
-            bundle_dir=bundle_dir,
-            port=port,
-            dbname=dbname,
-            credentials=credentials,
-            process_name=process_name,
-            sync_run=sync_run,
-            user=user,
-            group=group,
-            rabbitmq_import=rabbitmq_import,
-            source_digest=source_digest,
-            generic_artifact_root=generic_artifact_root,
-            after_migrations=after_migrations,
-            migration_credentials=login,
-        )
-        if login is not None:
-            _call_sql(
-                sql_runner,
-                stage="baseline",
-                process_name=process_name,
-                host="localhost",
+        try:
+            apply_store_seed(
+                store,
+                engine=engine,
+                bundle_dir=bundle_dir,
                 port=port,
-                user=credentials.username,
-                password=credentials.password,
-                dbname="postgres",
-                statement=f'ALTER ROLE "{login.username}" NOBYPASSRLS',
+                dbname=dbname,
+                credentials=credentials,
+                process_name=process_name,
+                sync_run=sync_run,
+                user=user,
+                group=group,
+                rabbitmq_import=rabbitmq_import,
+                source_digest=source_digest,
+                generic_artifact_root=generic_artifact_root,
+                after_migrations=after_migrations,
+                migration_credentials=login,
             )
-        # No session of the login's outlives its files: none can act after the checks below.
-        _end_sessions_of(
-            login,
-            port=port,
-            credentials=credentials,
-            sql_runner=sql_runner,
-            process_name=process_name,
-        )
+        finally:
+            if login is not None and credentials is not None:
+                _call_sql(
+                    sql_runner,
+                    stage="baseline",
+                    process_name=process_name,
+                    host="localhost",
+                    port=port,
+                    user=credentials.username,
+                    password=credentials.password,
+                    dbname="postgres",
+                    statement=f'ALTER ROLE "{login.username}" NOCREATEROLE NOBYPASSRLS',
+                )
+                _call_sql(
+                    sql_runner,
+                    stage="baseline",
+                    process_name=process_name,
+                    host="localhost",
+                    port=port,
+                    user=credentials.username,
+                    password=credentials.password,
+                    dbname="postgres",
+                    statement=_without_settings(login.username),
+                )
+            # No session of the login's outlives its files: none can act after the checks below.
+            _end_sessions_of(
+                login,
+                port=port,
+                credentials=credentials,
+                sql_runner=sql_runner,
+                process_name=process_name,
+            )
         if postgres:
-            _refuse_seed_escalation(
+            declared_roles = _refuse_seed_escalation(
                 port=port,
                 credentials=credentials,
                 baseline_db=dbname,
@@ -8030,6 +8838,50 @@ def seed_store_safely(
                 before_seed=before_seed,
                 complete=complete,
             )
+            if declared_roles_out is not None and declared_roles:
+                declared_roles_out.extend(declared_roles)
+            if login is not None:
+                # Record newly created roles on the harness marker role, then revoke all memberships and ADMIN
+                # OPTION from the migrator so no migrator-owned SECURITY DEFINER function can GRANT roles later.
+                _call_sql(
+                    sql_runner,
+                    stage="baseline",
+                    process_name=process_name,
+                    host="localhost",
+                    port=port,
+                    user=credentials.username,
+                    password=credentials.password,
+                    dbname="postgres",
+                    statement=(
+                        # Below Postgres 16 the migrator created no role, and the columns read here do not exist.
+                        f"DO $$ DECLARE r record; kept jsonb; BEGIN IF NOT {_SEED_ROLES_SERVER} THEN RETURN; END IF; "
+                        f"{_record_declared_roles_plpgsql(login.username)}"
+                        "SELECT coalesce(jsonb_agg(jsonb_build_object("
+                        "'grp', role.rolname, 'mbr', m.rolname, "
+                        "'inh', a.inherit_option, 'can_set', a.set_option)), '[]'::jsonb) "
+                        "INTO kept FROM pg_auth_members a "
+                        "JOIN pg_authid role ON role.oid = a.roleid "
+                        "JOIN pg_roles m ON m.oid = a.member "
+                        "JOIN pg_roles gr ON gr.oid = a.grantor "
+                        f"WHERE gr.rolname = {_literal(login.username)} AND NOT a.admin_option "
+                        f"AND NOT {harness_role_sql('role')} AND NOT {harness_role_sql('m')} "
+                        f"AND m.rolname <> {_literal(login.username)} "
+                        "AND role.rolname NOT LIKE 'pg\\_%' AND m.rolname NOT LIKE 'pg\\_%'; "
+                        "FOR r IN SELECT role.rolname AS grp, gr.rolname AS grantor FROM pg_auth_members a "
+                        "JOIN pg_authid role ON role.oid = a.roleid "
+                        "JOIN pg_roles m ON m.oid = a.member "
+                        "JOIN pg_roles gr ON gr.oid = a.grantor "
+                        f"WHERE m.rolname = {_literal(login.username)} AND role.rolname NOT LIKE 'pg\\_%' LOOP "
+                        f"EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, {_literal(login.username)}, r.grantor); "
+                        "END LOOP; "
+                        "FOR r IN SELECT x.grp, x.mbr, x.inh, x.can_set "
+                        "FROM jsonb_to_recordset(kept) AS x(grp name, mbr name, inh bool, can_set bool) LOOP "
+                        "EXECUTE format('GRANT %I TO %I WITH INHERIT %s, SET %s', "
+                        "r.grp, r.mbr, CASE WHEN r.inh THEN 'TRUE' ELSE 'FALSE' END, "
+                        "CASE WHEN r.can_set THEN 'TRUE' ELSE 'FALSE' END); "
+                        "END LOOP; END $$"
+                    ),
+                )
             _settle_harness_rows(
                 port=port,
                 credentials=credentials,
@@ -8065,16 +8917,42 @@ def seed_store_safely(
                     f'GRANT SELECT ON public.harness_seed_sentinel TO "{login.username}"; END IF; END $$',
                 )
     except BaseException:
-        # A build that fails anywhere after the login was made leaves it unable to log in, holding nothing.
+        # A build that fails anywhere after the login was made leaves it unable to log in, holding nothing, and
+        # leaves none of the roles that attempt created.
         retire_login(
             login,
             port=port,
             credentials=credentials,
             sql_runner=sql_runner,
             process_name=process_name,
+            failed=True,
         )
         raise
     return login
+
+
+def _record_declared_roles_plpgsql(login_username: str) -> str:
+    """PL/pgSQL statements (inside a DO block declaring `r record`) that record on the harness marker every
+    non-harness role the migrator `login_username` holds ADMIN on, granted by the current (harness) user: the
+    roles this store's seed created. Run before any revoke of the migrator's memberships."""
+    return (
+        f"IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{DECLARED_ROLES_MARKER}') THEN "
+        f'CREATE ROLE "{DECLARED_ROLES_MARKER}" NOLOGIN; END IF; '
+        "FOR r IN SELECT role.rolname AS grp FROM pg_auth_members a "
+        "JOIN pg_authid role ON role.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
+        f"WHERE m.rolname = {_literal(login_username)} AND a.admin_option "
+        f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
+        "AND role.rolname NOT LIKE 'pg\\_%' "
+        # Only a role the seed may keep is recorded: NOLOGIN and no privileged attribute.
+        "AND NOT role.rolcanlogin AND NOT role.rolsuper AND NOT role.rolcreaterole AND NOT role.rolcreatedb "
+        "AND NOT role.rolreplication AND NOT role.rolbypassrls "
+        "AND NOT EXISTS (SELECT FROM pg_auth_members d JOIN pg_roles dm ON dm.oid = d.member "
+        f"WHERE d.roleid = role.oid AND dm.rolname = '{DECLARED_ROLES_MARKER}') LOOP "
+        f"EXECUTE format('GRANT %I TO %I WITH INHERIT FALSE, SET FALSE', r.grp, '{DECLARED_ROLES_MARKER}'); "
+        "END LOOP; "
+    )
 
 
 def retire_login(
@@ -8084,11 +8962,38 @@ def retire_login(
     credentials: EngineCredentials | None,
     sql_runner: SqlRunner,
     process_name: str,
+    failed: bool = False,
 ) -> None:
     """Once the store's files ran and its sentinel was read: the restricted login can no longer log in, so nothing
-    reaches the tables it owns in the baseline, and every world copied from it, through it."""
+    reaches the tables it owns in the baseline, and every world copied from it, through it. After a `failed` seed,
+    the roles that attempt created are dropped (the next attempt creates them again), so a refused seed leaves no
+    role behind; one that can't be dropped loses LOGIN, its password and every privileged attribute."""
     if login is None or credentials is None:
         return
+    drop_created = (
+        (
+            "FOR r IN SELECT role.rolname AS grp FROM pg_auth_members a "
+            "JOIN pg_authid role ON role.oid = a.roleid "
+            "JOIN pg_roles m ON m.oid = a.member "
+            "JOIN pg_roles gr ON gr.oid = a.grantor "
+            f"WHERE m.rolname = {_literal(login.username)} AND a.admin_option "
+            f"AND gr.rolname = current_user AND NOT {harness_role_sql('role')} "
+            "AND role.rolname NOT LIKE 'pg\\_%' "
+            # Not a role an earlier build or another bundle recorded: this attempt's are not recorded yet.
+            "AND NOT EXISTS (SELECT FROM pg_auth_members d JOIN pg_roles dm ON dm.oid = d.member "
+            f"WHERE d.roleid = role.oid AND dm.rolname = '{DECLARED_ROLES_MARKER}') LOOP "
+            "BEGIN "
+            "EXECUTE format('DROP OWNED BY %I', r.grp); "
+            "EXECUTE format('DROP ROLE %I', r.grp); "
+            "EXCEPTION WHEN OTHERS THEN "
+            "EXECUTE format('ALTER ROLE %I NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION "
+            "NOBYPASSRLS PASSWORD NULL', r.grp); "
+            "END; "
+            "END LOOP; "
+        )
+        if failed
+        else ""
+    )
     _call_sql(
         sql_runner,
         stage="baseline",
@@ -8098,7 +9003,22 @@ def retire_login(
         user=credentials.username,
         password=credentials.password,
         dbname="postgres",
-        statement=f'ALTER ROLE "{login.username}" NOLOGIN NOBYPASSRLS PASSWORD NULL',
+        statement=(
+            f'ALTER ROLE "{login.username}" NOLOGIN NOCREATEROLE NOBYPASSRLS PASSWORD NULL; '
+            f"{_without_settings(login.username)}; "
+            "DO $$ DECLARE r record; BEGIN "
+            f"{drop_created}"
+            # Record the roles this store's seed created before the revoke below drops the migrator's
+            # ADMIN on them, so a corrected seed can build again in the same cluster after a failed one.
+            f"{_record_declared_roles_plpgsql(login.username)}"
+            "FOR r IN SELECT role.rolname AS grp, gr.rolname AS grantor FROM pg_auth_members a "
+            "JOIN pg_authid role ON role.oid = a.roleid "
+            "JOIN pg_roles m ON m.oid = a.member "
+            "JOIN pg_roles gr ON gr.oid = a.grantor "
+            f"WHERE m.rolname = {_literal(login.username)} AND role.rolname NOT LIKE 'pg\\_%' LOOP "
+            f"EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, {_literal(login.username)}, r.grantor); "
+            "END LOOP; END $$"
+        ),
     )
     _end_sessions_of(
         login,
@@ -8234,6 +9154,192 @@ def seed_escalation_snapshot(
     )[1]
 
 
+def _validate_and_collect_declared_roles(
+    *,
+    port: int,
+    credentials: EngineCredentials,
+    baseline_db: str,
+    sql_runner: SqlRunner,
+    process_name: str,
+) -> list[str]:
+    """Validate migrator-created and baseline-referenced roles, ownership, and default privileges (R2, R3c-e, R7),
+    returning the sorted list of declared NOLOGIN roles to grant to ``alk_wN`` at world reset."""
+    from psycopg import sql
+
+    def query(dbname: str, statement: str) -> list[tuple[object, ...]]:
+        rows = _call_sql(
+            sql_runner,
+            stage="baseline",
+            process_name=process_name,
+            host="localhost",
+            port=port,
+            user=credentials.username,
+            password=credentials.password,
+            dbname=dbname,
+            statement=statement,
+            read_only=True,
+        )
+        if not rows or isinstance(rows, str):
+            return []
+        return [tuple(row) for row in rows if isinstance(row, (tuple, list)) and row]
+
+    role_errors: list[str] = []
+    migrator_rows = query(
+        "postgres",
+        "SELECT r.rolname, "
+        "(r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb "
+        "OR r.rolreplication OR r.rolbypassrls OR r.rolpassword IS NOT NULL) "
+        "FROM pg_auth_members a "
+        "JOIN pg_authid r ON r.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles gr ON gr.oid = a.grantor "
+        f"WHERE ((m.rolname = '{MIGRATOR_ROLE}' AND a.admin_option) OR m.rolname = '{DECLARED_ROLES_MARKER}') "
+        "AND gr.rolname = current_user "
+        f"AND NOT {harness_role_sql('r')} AND r.rolname NOT LIKE 'pg\\_%' "
+        "ORDER BY r.rolname",
+    )
+    migrator_role_names: set[str] = set()
+    for row in migrator_rows:
+        rolname = str(row[0])
+        migrator_role_names.add(rolname)
+        if len(row) > 1 and bool(row[1]):
+            role_errors.append(
+                f"create role {rolname} NOLOGIN with no other attributes; the agent switches to it with SET ROLE"
+            )
+
+    admin_rows = query(
+        "postgres",
+        "SELECT r.rolname, m.rolname "
+        "FROM pg_auth_members a "
+        "JOIN pg_authid r ON r.oid = a.roleid "
+        "JOIN pg_roles m ON m.oid = a.member "
+        "WHERE a.admin_option "
+        f"AND m.rolname <> '{MIGRATOR_ROLE}' "
+        "AND m.rolname <> current_user "
+        f"AND NOT {harness_role_sql('m')} "
+        "AND r.rolname NOT LIKE 'pg\\_%' "
+        "AND m.rolname NOT LIKE 'pg\\_%' "
+        "ORDER BY r.rolname, m.rolname",
+    )
+    for row in admin_rows:
+        rolname = str(row[0])
+        member = str(row[1]) if len(row) > 1 else ""
+        role_errors.append(
+            f"role {member} has ADMIN OPTION on {rolname}: drop WITH ADMIN OPTION"
+        )
+
+    referenced_rows = query(
+        baseline_db,
+        "SELECT DISTINCT r.rolname, "
+        "(r.rolcanlogin OR r.rolsuper OR r.rolcreaterole OR r.rolcreatedb "
+        "OR r.rolreplication OR r.rolbypassrls OR r.rolpassword IS NOT NULL) "
+        "FROM pg_shdepend d "
+        "JOIN pg_authid r ON r.oid = d.refobjid "
+        "WHERE d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "AND d.refclassid = 'pg_authid'::regclass "
+        "AND d.deptype IN ('a', 'r') "
+        f"AND NOT {harness_role_sql('r', include_migrator=True)} "
+        "AND r.rolname NOT LIKE 'pg\\_%' "
+        "ORDER BY r.rolname",
+    )
+    declared_roles: list[str] = []
+    for row in referenced_rows:
+        rolname = str(row[0])
+        if rolname not in migrator_role_names:
+            role_errors.append(
+                f"role {rolname} already exists in this database server and was not created by this store's seed: "
+                "create it with IF NOT EXISTS in a fresh environment, or rename it"
+            )
+            continue
+        if len(row) > 1 and bool(row[1]):
+            role_errors.append(
+                f"create role {rolname} NOLOGIN with no other attributes; the agent switches to it with SET ROLE"
+            )
+        declared_roles.append(rolname)
+
+    if migrator_role_names:
+        role_literals = sql.SQL(", ").join(
+            sql.Literal(name) for name in sorted(migrator_role_names)
+        )
+        owned_rows = query(
+            baseline_db,
+            sql.SQL(
+                "SELECT pg_describe_object(d.classid, d.objid, d.objsubid), r.rolname "
+                "FROM pg_shdepend d "
+                "JOIN pg_authid r ON r.oid = d.refobjid "
+                "WHERE d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+                "AND d.refclassid = 'pg_authid'::regclass "
+                "AND d.deptype = 'o' "
+                "AND r.rolname IN ({roles}) "
+                "ORDER BY 1"
+            )
+            .format(roles=role_literals)
+            .as_string(None),
+        )
+        for row in owned_rows:
+            obj_desc = str(row[0])
+            owner = str(row[1]) if len(row) > 1 else ""
+            role_errors.append(
+                f"{obj_desc} is owned by role {owner}: an owner can ALTER or DROP it at run time past "
+                "_NO_CREATE_IN_WORLD; have the migrations login own it instead"
+            )
+        default_acl_query = sql.SQL(
+            "SELECT 'default privileges for role ' || owner_r.rolname "
+            "FROM pg_default_acl da "
+            "JOIN pg_roles owner_r ON owner_r.oid = da.defaclrole "
+            "WHERE owner_r.rolname IN ({roles}) "
+            "UNION ALL "
+            "SELECT 'default privileges grant to harness role ' || grantee_r.rolname "
+            "FROM pg_default_acl da, aclexplode(da.defaclacl) acl "
+            "JOIN pg_roles grantee_r ON grantee_r.oid = acl.grantee "
+            "WHERE "
+        ).format(roles=role_literals).as_string(None) + harness_role_sql("grantee_r")
+    else:
+        default_acl_query = (
+            "SELECT 'default privileges grant to harness role ' || grantee_r.rolname "
+            "FROM pg_default_acl da, aclexplode(da.defaclacl) acl "
+            "JOIN pg_roles grantee_r ON grantee_r.oid = acl.grantee "
+            f"WHERE {harness_role_sql('grantee_r')}"
+        )
+
+    for row in query(baseline_db, default_acl_query):
+        role_errors.append(f"{row[0]} is not allowed; drop ALTER DEFAULT PRIVILEGES")
+
+    if role_errors:
+        raise ProcessRuntimeError(
+            "baseline",
+            "seed_failed",
+            f"{process_name}: " + "; ".join(dict.fromkeys(role_errors)),
+            process=process_name,
+            domain=FailureDomain.ENVIRONMENT,
+        )
+
+    if declared_roles:
+        declared_literals = sql.SQL(", ").join(
+            sql.Literal(name) for name in declared_roles
+        )
+        for row in query(
+            "postgres",
+            sql.SQL(
+                "SELECT r.rolname FROM pg_roles r "
+                "WHERE r.rolname IN ({roles}) "
+                "AND (r.rolconfig IS NOT NULL "
+                "OR EXISTS (SELECT 1 FROM pg_db_role_setting s WHERE s.setrole = r.oid)) "
+                "ORDER BY r.rolname"
+            )
+            .format(roles=declared_literals)
+            .as_string(None),
+        ):
+            logger.warning(
+                "seed_declared_role_settings_ignored process=%s role=%s reason=%s",
+                process_name,
+                str(row[0]),
+                "role settings never apply to a role used with SET ROLE; set it in the session",
+            )
+
+    return declared_roles
+
+
 def _refuse_seed_escalation(
     *,
     port: int,
@@ -8243,7 +9349,7 @@ def _refuse_seed_escalation(
     process_name: str,
     before_seed: set[SeedEscalation] | None = None,
     complete: bool = False,
-) -> None:
+) -> list[str]:
     """After the seed, which runs as the superuser: the build fails when the seed left a way to act with more rights
     than a world's role has, before any world is made from it. What the source's migrations already made
     (``before_seed``) is the source's own and passes unless the seed changed it; anything on the harness's roles is
@@ -8299,6 +9405,13 @@ def _refuse_seed_escalation(
             process=process_name,
             domain=FailureDomain.ENVIRONMENT,
         )
+    return _validate_and_collect_declared_roles(
+        port=port,
+        credentials=credentials,
+        baseline_db=baseline_db,
+        sql_runner=sql_runner,
+        process_name=process_name,
+    )
 
 
 def _make_harness_tables(
@@ -8491,10 +9604,13 @@ def _only_member_of(role: str, group: str) -> list[str]:
     """A per-world role in its one group and no other, and with no setting of its own: roles outlive a build, and a
     group or a setting an older harness, or the world's code, gave one would otherwise stay."""
     return [
-        "DO $$ DECLARE g text; BEGIN FOR g IN SELECT gr.rolname FROM pg_auth_members a "
-        "JOIN pg_roles gr ON gr.oid = a.roleid JOIN pg_roles r ON r.oid = a.member "
-        f"WHERE r.rolname = {_literal(role)} AND gr.rolname <> {_literal(group)} LOOP "
-        f"EXECUTE format('REVOKE %I FROM %I', g, {_literal(role)}); END LOOP; END $$",
+        "DO $$ DECLARE r record; BEGIN FOR r IN "
+        "SELECT gr.rolname AS grp, grantor.rolname AS grantor FROM pg_auth_members a "
+        "JOIN pg_roles gr ON gr.oid = a.roleid JOIN pg_roles m ON m.oid = a.member "
+        "JOIN pg_roles grantor ON grantor.oid = a.grantor "
+        f"WHERE m.rolname = {_literal(role)} "
+        f"AND (gr.rolname <> {_literal(group)} OR grantor.rolname <> current_user) LOOP "
+        f"EXECUTE format('REVOKE %I FROM %I GRANTED BY %I CASCADE', r.grp, {_literal(role)}, r.grantor); END LOOP; END $$",
         f'GRANT "{group}" TO "{role}"',
         _without_settings(role),
     ]
@@ -8542,21 +9658,7 @@ def _reader_login_statements(
     ]
 
 
-_TEMPLATE_DB_LOCKS_GUARD = threading.Lock()
-_TEMPLATE_DB_LOCKS: dict[tuple[str, int], threading.Lock] = {}
-
-
-def _template_db_lock(host: str, port: int) -> threading.Lock:
-    """Serialize template-database resets per `(host, port)` so parallel world resets do not
-    contend on cluster-wide PostgreSQL catalogs (e.g. `pg_parameter_acl` during `REVOKE SET ON
-    PARAMETER`) with `tuple concurrently updated`."""
-    key = (host, port)
-    with _TEMPLATE_DB_LOCKS_GUARD:
-        lock = _TEMPLATE_DB_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _TEMPLATE_DB_LOCKS[key] = lock
-        return lock
+# Shared per-(host, port) lock lives in `world.stores.postgres.template_db_lock`.
 
 
 def _reset_template_database(
@@ -8572,6 +9674,7 @@ def _reset_template_database(
     role: EngineCredentials | None = None,
     door: EngineCredentials | None = None,
     reader: EngineCredentials | None = None,
+    declared_roles: Iterable[str] = (),
 ) -> None:
     """§4.2 `template_database`: "drop + recreate the world's logical DB from the template." The
     admin connection targets `postgres` (never `world_db` itself or the template — postgres
@@ -8611,6 +9714,13 @@ def _reset_template_database(
             **admin,
             statement=f'DROP DATABASE IF EXISTS "{world_db}"',
         )
+        _call_sql(
+            sql_runner,
+            stage="reset",
+            process_name=process_name,
+            **admin,
+            statement=_NORMALISE_MEMBERSHIPS,
+        )
         if not isolate:
             for statement in [
                 f'CREATE DATABASE "{world_db}" TEMPLATE "{template_db}"',
@@ -8631,18 +9741,34 @@ def _reset_template_database(
         if role is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f"{_literal(role.username)}) THEN CREATE ROLE \"{role.username}\" LOGIN IN ROLE "
+                f'{_literal(role.username)}) THEN CREATE ROLE "{role.username}" LOGIN IN ROLE '
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{role.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(role.password)}",
                 f'GRANT CONNECT ON DATABASE "{world_db}" TO "{role.username}"',
                 *_only_member_of(role.username, WORLD_ROLE_GROUP),
             ]
+            # Postgres 16 and later only: below that no seed can create a role, so none is ever declared.
+            declared_list = [name for name in declared_roles if name]
+            if declared_list:
+                from psycopg import sql
+
+                role_ident = sql.Identifier(role.username)
+                for declared_role in declared_list:
+                    statements.append(
+                        sql.SQL(
+                            "GRANT {declared} TO {target} WITH INHERIT FALSE, SET TRUE"
+                        )
+                        .format(
+                            declared=sql.Identifier(declared_role), target=role_ident
+                        )
+                        .as_string(None)
+                    )
             # The world's store role: the world group's rights, past row security, and replica mode for a reset.
             store = _store_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f"{_literal(store.username)}) THEN CREATE ROLE \"{store.username}\" LOGIN IN ROLE "
+                f'{_literal(store.username)}) THEN CREATE ROLE "{store.username}" LOGIN IN ROLE '
                 f'"{WORLD_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{store.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE BYPASSRLS '
                 f"PASSWORD {_literal(store.password)}",
@@ -8658,7 +9784,7 @@ def _reset_template_database(
             log = _log_role_of(credentials, role)
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f"{_literal(log.username)}) THEN CREATE ROLE \"{log.username}\" LOGIN IN ROLE "
+                f'{_literal(log.username)}) THEN CREATE ROLE "{log.username}" LOGIN IN ROLE '
                 f'"{LOG_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{log.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS '
                 f"PASSWORD {_literal(log.password)}",
@@ -8668,7 +9794,7 @@ def _reset_template_database(
         if role is not None and door is not None:
             statements += [
                 "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = "
-                f"{_literal(door.username)}) THEN CREATE ROLE \"{door.username}\" LOGIN IN ROLE "
+                f'{_literal(door.username)}) THEN CREATE ROLE "{door.username}" LOGIN IN ROLE '
                 f'"{DOOR_ROLE_GROUP}"; END IF; END $$',
                 f'ALTER ROLE "{door.username}" WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE '
                 f"PASSWORD {_literal(door.password)}",
@@ -9324,6 +10450,18 @@ def _dispatch_identity(job_id: str, attempt_id: str | None) -> str:
     return f"{job_id}-{attempt[:12]}" if attempt else job_id
 
 
+def _read_job_metadata(work_directory: Path) -> dict[str, Any]:
+    """Read raw ``metadata`` dict from ``work_directory/job.json``, or ``{}`` when absent."""
+    try:
+        raw = json.loads((work_directory / "job.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    metadata = raw.get("metadata")
+    return dict(metadata) if isinstance(metadata, dict) else {}
+
+
 def _read_customer_code_environment(work_directory: Path) -> dict[str, str]:
     """Return the platform's per-run environment for customer processes, or ``{}``.
 
@@ -9870,7 +11008,12 @@ class ProcessRuntimeProvider:
         mem_observer: Callable[[], float | None] = _cgroup_memory_limit_gib,
         listener_probe: Callable[[int], bool] | None = None,
         generic_artifact_root: Path | None = None,
+        kit_root: Path | None = None,
+        check_host_engine_binaries: bool = False,
+        runtime_validation: bool = False,
+        build_inputs_path: Path | None = None,
     ) -> None:
+        self._check_host_engine_binaries = check_host_engine_binaries
         self._runner = runner
         self._sync_run = sync_run
         self._prober = prober
@@ -9908,6 +11051,10 @@ class ProcessRuntimeProvider:
         self._provider_attempt_id = provider_attempt_id
         self._provider_expires_at = provider_expires_at
         self._generic_artifact_root = generic_artifact_root
+        self._kit_root = kit_root
+        self._runtime_validation = runtime_validation
+        self._build_inputs_path = build_inputs_path
+        self._build_input_env: dict[str, str] = {}
         self._diagnostic_work_directory: Path | None = None
         self._diagnostic_logs_retained = 0
         self._diagnostic_engine_secrets: dict[str, str] = {}
@@ -9958,6 +11105,46 @@ class ProcessRuntimeProvider:
         self._degrade_ledger: list[dict[str, JsonValue]] = []
         self._retained_scan_ports: set[int] = set()
         self._frozen_port_plan: PortPlan | None = None
+        self._last_blocked_egress_hosts: tuple[str, ...] = ()
+
+    def blocked_egress_hosts(self, world_index: int | None = None) -> tuple[str, ...]:
+        """Hosts refused by the local EgressProxy during this attempt (survives close())."""
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            hosts = [host for proxy in proxies for host in proxy.blocked_hosts()]
+            if hosts:
+                return tuple(dict.fromkeys(hosts))
+        return self._last_blocked_egress_hosts if world_index is None else ()
+
+    def clear_blocked_egress_hosts(self, world_index: int | None = None) -> None:
+        """Clear refused-host history for one world or all worlds on this provider."""
+        if world_index is None:
+            self._last_blocked_egress_hosts = ()
+        if self._context is not None and self._context.egress_proxies:
+            proxies = (
+                [self._context.egress_proxies[world_index]]
+                if world_index is not None and world_index in self._context.egress_proxies
+                else list(self._context.egress_proxies.values())
+                if world_index is None
+                else []
+            )
+            for proxy in proxies:
+                proxy.clear_blocked()
+
+    @property
+    def stubbed_stdio_mcp(self) -> bool:
+        """Whether any spawned world process stubbed stdio MCP servers during validation."""
+        return any(
+            h.stubbed_stdio_mcp
+            for handles in self._world_handles.values()
+            for h in handles.values()
+        )
 
     async def provision(
         self,
@@ -9973,6 +11160,9 @@ class ProcessRuntimeProvider:
         require_declared_user: bool | None = None,
     ) -> list[EnvironmentRuntime]:
         import asyncio
+
+        if self._check_host_engine_binaries:
+            preflight_host_engine_binaries(bundle)
 
         # None => use the construction-time default (WorldPool passes nothing; the hosted guest
         # constructs the provider with require_declared_user=False for Daytona's fixed-user sandbox).
@@ -10406,10 +11596,25 @@ class ProcessRuntimeProvider:
                     secret_purpose_map=self._secret_purpose_map,
                 )
                 self._secrets_loaded = True
+            from .input_requests import BUILD_INPUTS_RELPATH, load_build_input_env
+
+            # Build inputs always live OUTSIDE the sealed bundle directory so preflight's
+            # strict manifest file-list check (`_verify_path_safety`) stays untouched.
+            merged_build_inputs: dict[str, str] = {}
+            for candidate_inputs in (
+                bundle_dir.parent.parent / BUILD_INPUTS_RELPATH,
+                bundle_dir.parent / BUILD_INPUTS_RELPATH,
+                work_directory / "authoring" / BUILD_INPUTS_RELPATH,
+                self._build_inputs_path,
+            ):
+                if candidate_inputs is not None:
+                    merged_build_inputs.update(load_build_input_env(candidate_inputs))
+            self._build_input_env = merged_build_inputs
             # C2 §4 item 1b / D10: a per-ref resolution gap is a typed JOB FAILURE (fail closed);
             # a corrupt/missing file already raised inside the load above.
             self._verify_secret_refs_resolved(work_directory)
 
+            self.clear_blocked_egress_hosts()
             # A fresh attempt (FIRST BUILD, not a digest rebuild) starts the per-attempt state
             # cleared; a DIGEST REBUILD carries ceiling + ledger + retained port-set FORWARD.
             if not is_digest_rebuild:
@@ -10529,7 +11734,11 @@ class ProcessRuntimeProvider:
                 rabbitmq_import=self._rabbitmq_import,
                 bundle_dir=bundle_dir,
                 generic_artifact_root=self._generic_artifact_root,
+                kit_root=self._kit_root,
+                job_metadata=_read_job_metadata(work_directory),
                 retain_process_log=self._retain_process_log,
+                runtime_validation=self._runtime_validation,
+                build_inputs=dict(self._build_input_env),
             )
             # N3, p6-review-r2 (MAJOR): the job identity (`_manifest`/`_bundle_digest`) is
             # committed only AFTER `build_process_trees`/`freeze_baseline` both succeed —
@@ -10785,6 +11994,28 @@ class ProcessRuntimeProvider:
         }
         return secret_values, policy_env
 
+    def _lifecycle_target_secret_values(
+        self,
+        raw_secret_values: Mapping[str, str],
+        required_secrets: Iterable[str],
+    ) -> dict[str, str]:
+        """Exclude harness-only secrets while preserving keys for missing-secret checks."""
+        return {
+            name: (
+                raw_secret_values.get(name, "")
+                if (
+                    self._secret_purposes.get(name) == SecretPurpose.TARGET_PROVIDER.value
+                    or (
+                        self._context is not None
+                        and self._context.policy_endpoint is not None
+                        and is_known_model_env_var(name)
+                    )
+                )
+                else ""
+            )
+            for name in required_secrets
+        }
+
     def _ensure_provider_target(
         self, world_index: int, runtime: EnvironmentRuntime
     ) -> None:
@@ -10858,8 +12089,13 @@ class ProcessRuntimeProvider:
             or datetime.fromtimestamp(time.time() + 7200, tz=timezone.utc),
         )
         context_path = lifecycle_directory / "context.json"
-        secret_values, policy_env = self._lifecycle_environment(
+        raw_secret_values, policy_env = self._lifecycle_environment(
             world_index, spec.required_secrets, process
+        )
+        # P0-2: provider_lifecycle commands run customer bundle code and must NEVER receive
+        # harness-only secrets (browser_provider, target_site_login, simulator_provider, etc.).
+        secret_values = self._lifecycle_target_secret_values(
+            raw_secret_values, spec.required_secrets
         )
         try:
             # Inside the try: the lifecycle user owns its folder and what it holds from the
@@ -11158,7 +12394,9 @@ class ProcessRuntimeProvider:
                 lifecycle_directory=lifecycle_directory,
                 context_path=lifecycle_directory / "context.json",
                 context=context,
-                required_secret_values=secret_values,
+                required_secret_values=self._lifecycle_target_secret_values(
+                    secret_values, spec.required_secrets
+                ),
                 output_relative_path=spec.output,
                 receipt_path=lifecycle_directory / spec.output,
                 extra_environment=policy_env or None,
@@ -11414,7 +12652,53 @@ class ProcessRuntimeProvider:
         self._runtimes[world_index]._local_auth_values = dict(
             self._context.local_auth_values.get(world_index, {})
         )
+        self._runtimes[world_index]._egress_proxy = self._context.egress_proxies.get(
+            world_index
+        )
         self._runtimes[world_index]._site_key = self._context.site_keys.get(world_index)
+        self._runtimes[world_index]._agent_log_path = self._agent_log_path_for(
+            world_index, result.handles
+        )
+
+    def _agent_log_path_for(
+        self,
+        world_index: int,
+        handles: Mapping[str, SpawnedWorldProcess],
+    ) -> Path | None:
+        """Path to this world's target agent process log, or None when no single agent handle is known."""
+        target: SpawnedWorldProcess | None = None
+        dispatch_name = _dispatch_metadata(handles).get("livekit_agent_name")
+        if isinstance(dispatch_name, str) and dispatch_name:
+            matched = [
+                handle
+                for handle in handles.values()
+                if (handle.dispatch_agent_name or "").strip() == dispatch_name
+            ]
+            if len(matched) == 1:
+                target = matched[0]
+        if (
+            target is None
+            and self._manifest is not None
+            and self._manifest.runtime.control_service is not None
+        ):
+            target = handles.get(self._manifest.runtime.control_service)
+        if target is None or target.world_index is None:
+            return None
+        raw_log_path = getattr(target.handle, "log_path", None)
+        if isinstance(raw_log_path, Path):
+            return raw_log_path
+        if isinstance(raw_log_path, str) and raw_log_path.strip():
+            return Path(raw_log_path)
+        if self._context is not None:
+            return (
+                world_scratch_dir(
+                    self._context.work_directory,
+                    world_index,
+                    target.process_name,
+                )
+                / "process.log"
+            )
+        return None
 
     def _control_metadata(self, world_index: int) -> dict[str, Any]:
         """Per-world facts the CallRunner needs, surfaced on `EnvironmentRuntime.metadata`:
@@ -11751,6 +13035,9 @@ class ProcessRuntimeProvider:
                 "reset() called before provision()",
             )
         world_index = runtime.world_index
+        existing_proxy = self._context.egress_proxies.get(world_index)
+        if existing_proxy is not None:
+            existing_proxy.clear_blocked()
         self._ensure_job_shared_handles_alive(
             current_world_index=world_index
         )  # N11/Q7.
@@ -11826,7 +13113,9 @@ class ProcessRuntimeProvider:
         if current is None:
             current = runtime
             self._runtimes[world_index] = current
+        current._egress_proxy = self._context.egress_proxies.get(world_index)
         current._site_key = self._context.site_keys.get(world_index)
+        current._agent_log_path = self._agent_log_path_for(world_index, handles)
         if not sentinel_ok:
             current.state = RuntimeState.UNHEALTHY
             return
@@ -11942,6 +13231,32 @@ class ProcessRuntimeProvider:
             }
         )
 
+    def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
+        """Whether ``runtime``'s Postgres runs on a job-shared ``template_database`` engine that
+        survives per-world resets (so a cloned scratch database stays readable after world release)."""
+        manifest = self._manifest
+        if (
+            manifest is None
+            or self._context is None
+            or not _stores_reset_in_place(manifest)
+        ):
+            return False
+        stores = _store_by_process_name(manifest)
+        endpoints = [
+            endpoint
+            for endpoint in runtime.endpoints.values()
+            if endpoint.protocol == "postgres"
+        ]
+        if len(stores) != 1 or len(endpoints) != 1:
+            return False
+        process_name = next(iter(stores))
+        capability = manifest.capabilities.get(endpoints[0].capability)
+        return (
+            capability is not None
+            and capability.service == process_name
+            and process_name in self._job_shared_handles
+        )
+
     def policy_calls(self, episode: str, attempt: int | str | None = None) -> int | None:
         """RL path B: the model calls this run's relays forwarded for `episode`; None on a run without a policy
         endpoint, so every other run's receipts stay as they were."""
@@ -12050,6 +13365,15 @@ class ProcessRuntimeProvider:
             self._context.local_auth_values.clear()
             self._context.local_auth_redactions.clear()
             self._context.site_keys.clear()
+            blocked_snapshot = tuple(
+                dict.fromkeys(
+                    host
+                    for proxy in self._context.egress_proxies.values()
+                    for host in proxy.blocked_hosts()
+                )
+            )
+            if blocked_snapshot:
+                self._last_blocked_egress_hosts = blocked_snapshot
             for proxy in list(self._context.egress_proxies.values()):
                 try:
                     proxy.close()
@@ -12070,7 +13394,9 @@ class ProcessRuntimeProvider:
             self._context.policy_relays.clear()
         for runtime in self._runtimes.values():
             runtime._local_auth_values.clear()
+            runtime._egress_proxy = None
             runtime._site_key = None
+            runtime._agent_log_path = None
         self._job_shared_handles = {}
         self._world_handles = {}
         self._runtimes = {}
@@ -12202,7 +13528,13 @@ class ProcessRuntimeProvider:
                 require_declared_user=context.require_declared_user,
                 chown=context.chown,
             )
-            _wait_for_store_ready(self._manifest, process, port=port, context=context)
+            _wait_for_store_ready(
+                self._manifest,
+                process,
+                port=port,
+                context=context,
+                handle=new_handle,
+            )
             if process.engine is ManagedEngine.POSTGRES:
                 record = next(
                     (r for r in build_output.stores if r.process_name == process_name),
@@ -12228,6 +13560,7 @@ class ProcessRuntimeProvider:
                             reader=reader_role(live_credentials, world_index)
                             if has_world_reader(self._manifest)
                             else None,
+                            declared_roles=record.declared_roles,
                         )
                     # Q7, p6-review-r3: the loop above just reset EVERY tracked world's database —
                     # demote every world other than the one the caller is already reconciling so

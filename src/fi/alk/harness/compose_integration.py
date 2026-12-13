@@ -52,7 +52,10 @@ def runtime_capability_briefing() -> str:
         "Generated native process execution supports Python, source-declared pinned Bun, "
         "or Node (single package or npm/pnpm/yarn workspace member): runtime.workdir holds "
         "the package's package.json, and either that folder or its workspace root holds "
-        "exactly one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock). "
+        "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); npm projects "
+        "without a lockfile install natively with npm install --ignore-scripts --no-package-lock "
+        "(pnpm, yarn, and pinned non-npm require their lockfile, and multiple or unsupported "
+        "lockfiles are refused). "
         "packageManager is optional except for Yarn 2+ (unpinned installs use the image's "
         "bundled package manager version). The command may be node, a package.json script "
         "run through npm, pnpm, or yarn, or a local package binary. It runs on the image's "
@@ -545,6 +548,8 @@ async def validate_native(
                     else (),
                     scenario_id=scenario.scenario_id,
                     timeout=_chat_target_timeout_seconds(),
+                    job=job,
+                    runtime=runtime,
                 )
         evidence_path = authoring / "generic-harness" / "native-no-action.json"
         evidence_path.parent.mkdir(parents=True, exist_ok=True)

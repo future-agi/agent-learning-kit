@@ -216,8 +216,6 @@ def test_adk_web_command_in_a_subfolder_is_saved_without_a_written_interface(tmp
         # Two apps: the build can't tell which one `adk web` serves, so it writes nothing.
         (("support_agent", "billing_agent"), ADK_WEB),
         (("",), ADK_WEB),
-        # `adk run` answers once and exits; the build writes no interface for it.
-        (("support_agent",), ["adk", "run", "support_agent"]),
         (("support_agent",), ["python", "-m", "agent_cli"]),
     ],
 )
@@ -788,3 +786,40 @@ def test_save_and_seal_agree_on_framework_servers(tmp_path, kind, expected_ok):
     save_accepts = not save_result.get("is_error")
     assert save_accepts is expected_ok
     assert save_accepts is seal_accepts
+
+
+@pytest.mark.parametrize(
+    ("command", "include_interface"),
+    [
+        (["adk", "run", "llm_auditor"], True),
+        (["adk", "run", "llm_auditor"], False),
+        (["poetry", "run", "adk", "run", "llm_auditor"], True),
+        (["uvx", "--from", "google-adk", "adk", "run", "llm_auditor"], True),
+        (["python", "-m", "google.adk.cli", "eval", "llm_auditor"], True),
+    ],
+)
+def test_adk_run_and_eval_refused_at_contract_save(tmp_path, command, include_interface):
+    source = tmp_path / "source"
+    _adk_source(source, "llm_auditor")
+    out = tmp_path / "out"
+    runtime: dict[str, object] = {"command": command}
+    if include_interface:
+        runtime["interface"] = {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "stdin_text"},
+        }
+    result = accept_contract(
+        payload(
+            data_store={"kind": "none"},
+            runtime=runtime,
+        ),
+        out,
+        source_root=source,
+        require_setup_contract=True,
+    )
+    assert result.get("is_error")
+    text = result["content"][0]["text"]
+    assert "adk-interactive-cli-unsupported" in text
+    assert "adk api_server" in text
+    assert not (out / "contract.json").exists()

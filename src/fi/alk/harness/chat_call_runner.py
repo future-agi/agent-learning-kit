@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import re
+import sys
 import time
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -19,8 +20,20 @@ from fi._diagnostics import sanitize_diagnostic
 from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, HTTPCallFailure
 
+from .actor_dispatch import PreRunWriteFailed
 from .actors import as_played
-from .job import job_actors_switch
+from .egress_failure import (
+    EGRESS_BLOCKED,
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    call_error_texts,
+    clear_runtime_proxy_blocked_hosts,
+    effective_egress_allowed_hosts,
+    egress_blocked_message,
+    runtime_endpoint_hosts,
+    runtime_proxy_blocked_hosts,
+)
+from .job import HarnessStage, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -31,6 +44,7 @@ from .call_runner import (
     collect_seam_calls,
     contract_worker_names,
     declared_worker_ids,
+    no_call_is_a_result,
 )
 from .contract import AgentContract
 from .privilege import IsolationMode, isolation_mode
@@ -165,7 +179,18 @@ async def _sealed_through_stop(
                     stopped_while_sealing = True
                     continue
             call.cancel()
-    outcome = call.result()
+    if sys.version_info >= (3, 11):
+        outcome = call.result()
+    elif call.cancelled():
+        # On 3.10 a cancelled task's result() raises a new CancelledError, with the one the call ended with as its
+        # __context__. That one carries the call's partial transcript, so it is the one that propagates.
+        try:
+            call.result()
+        except asyncio.CancelledError as raised:
+            ended = raised.__context__ if isinstance(raised.__context__, asyncio.CancelledError) else raised
+        raise ended
+    else:
+        outcome = call.result()
     if stopped_while_sealing:
         # Sealed like any call, then said as the person's stop.
         raise CallCancelled(partial=replace(outcome, stop_reason="user_canceled"))
@@ -896,6 +921,20 @@ def _json_type(declared: str | None, *, optional: bool) -> dict[str, Any]:
     return {"type": types[0] if len(types) == 1 else types}
 
 
+def coerced_arguments(contract: AgentContract) -> dict[str, frozenset[str]]:
+    """Per tool, the arguments `_tools` publishes as a number or flag that also takes the string a tool's schema
+    coerces ("5"): an episode reads only these for that string (`episode_driver.PublicTool.coerced`)."""
+    return {
+        spec.name: frozenset(
+            argument
+            for argument in spec.args
+            if len(types := _JSON_TYPES.get(str(spec.arg_types.get(argument) or "").strip().lower()) or []) == 2
+            and "string" in types
+        )
+        for spec in contract.tools
+    }
+
+
 def _tool_call(call: dict[str, Any], index: int) -> tuple[str, dict[str, Any], str]:
     function = call.get("function") if isinstance(call.get("function"), dict) else {}
     name = str(call.get("name") or function.get("name") or "")
@@ -952,6 +991,13 @@ def _record_completed_tool_call(
     failed = door_failure(result)
     if failed is not None:
         ok, error, result = False, failed, None
+    if not ok and not error:
+        from .failure_reasons import NO_ERROR_GIVEN
+
+        fallback = response.get("message") or response.get("detail")
+        error = str(fallback).strip() if fallback not in (None, "") else ""
+        if not error:
+            error = NO_ERROR_GIVEN
     world.calls.append(
         Call(
             name=name,
@@ -988,12 +1034,19 @@ class HostedChatTarget:
         scenario_id: str,
         faults: list[dict[str, Any]] | None = None,
         door: Any = None,
+        scenario_variables: Mapping[str, Any] | None = None,
     ) -> None:
+        from .chat_transport import filter_request_variables
+
+        interface = contract.runtime.interface if contract.runtime else None
         self._wrapper = wrapper
         self._contract = contract
         self.world = world
         self._scenario_key = scenario_key
         self._scenario_id = scenario_id
+        self._scenario_variables = filter_request_variables(
+            interface, dict(scenario_variables or {})
+        )
         self._messages: list[dict[str, Any]] = []
         self._tool_call_ids: set[str] = set()
         self._turn = 0
@@ -1090,6 +1143,7 @@ class HostedChatTarget:
                     and self._contract.runtime.interface
                     and self._contract.runtime.interface.include_tools
                     else [],
+                    variables=dict(self._scenario_variables),
                 )
             )
             trace = dict((response.metadata or {}).get("external_agent") or {})
@@ -1709,7 +1763,9 @@ class HostedChatCallRunner:
         started = datetime.now(timezone.utc)
         transcript: Transcript | None = None
         failure: CallAborted | None = None
+        http_trace: dict[str, Any] = {}
         _clear_file_tool_calls(runtime)
+        clear_runtime_proxy_blocked_hosts(runtime)
         acting: asyncio.Task[None] | None = None
         deadline_notices: list[dict[str, Any]] = []
         # An agent that runs its own tools reaches them through the tool proxy, which reads this trial's faults from
@@ -1772,6 +1828,9 @@ class HostedChatCallRunner:
                 scenario_key=scenario.scenario_key,
                 scenario_id=scenario.scenario_id,
                 door=door,
+                scenario_variables=document.get("variables")
+                if isinstance(document.get("variables"), Mapping)
+                else None,
             )
             self.received = target.received
         try:
@@ -1779,7 +1838,11 @@ class HostedChatCallRunner:
             await asyncio.to_thread(self._records.begin, id(runtime), records_dsn)
             if dispatcher is not None:
                 # What the actors wrote before T0 is in the world before the conversation starts.
-                await dispatcher.replay()
+                try:
+                    await dispatcher.replay()
+                except PreRunWriteFailed as exc:
+                    # The world is missing the history the scenario starts from: a setup failure, never the agent's.
+                    raise CallAborted(str(exc), code="setup_crashed") from exc
                 if dispatcher.pre_run:
                     await asyncio.to_thread(
                         self._records.rebase, id(runtime), records_dsn
@@ -1866,6 +1929,8 @@ class HostedChatCallRunner:
             transcript = partial or Transcript()
             trace = getattr(exc, "trace", None)
             if trace is not None:
+                if isinstance(trace, Mapping):
+                    http_trace = dict(trace)
                 await self._adapter.upload_artifact(
                     json.dumps(trace, sort_keys=True).encode("utf-8"),
                     kind=ArtifactKind.TRACE,
@@ -2018,6 +2083,23 @@ class HostedChatCallRunner:
             else []
         )
         transcript.calls[:] = one_call_per_lost_answer(transcript.calls, trial_log)
+        # An agent that answered, whose trace was read whole, and each of whose declared tools was watched this trial:
+        # no call is then a result the scenario is graded on, as it is for a voice agent (`no_call_is_a_result`).
+        collected = (
+            not is_benchmark_world
+            and not capture_failed
+            and bool(transcript.exchanges)
+            and no_call_is_a_result(
+                runtime,
+                self._context.bundle_dir,
+                self._context.evidence_seam,
+                # The proxy's own log is the world's table: this process's rows alone hold none of the agent's calls.
+                proxy_log_read=runtime.endpoints.get("tool_proxy") is not None
+                and door is not None
+                and getattr(getattr(door, "log", None), "mirror", None) is not None
+                and trial_log is not None,
+            )
+        )
         duplicates = duplicate_commits(
             trial_log or [], getattr(scenario, "solution", None) or ()
         )
@@ -2150,6 +2232,7 @@ class HostedChatCallRunner:
         outcome = CallOutcome(
             calls=calls,
             tool_capture_failed=capture_failed,
+            evidence_collected=collected,
             turns=len(transcript.exchanges),
             notices=tuple(said),
             started_at=format_rfc3339_millis(started),
@@ -2179,6 +2262,65 @@ class HostedChatCallRunner:
                 **(dispatcher.briefs if dispatcher is not None else {}),
             },
         )
+        egress_stage = (
+            HarnessStage.VALIDATING_ENVIRONMENT
+            if self._context.readiness_probe
+            else HarnessStage.RUNNING
+        )
+        if failure is not None and failure.code != "user_canceled":
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=trial_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=(
+                    str(failure),
+                    http_trace.get("error"),
+                    http_trace.get("response_excerpt"),
+                    *call_error_texts(calls),
+                ),
+            )
+            if detection.confirmed_hosts:
+                failure = CallAborted(
+                    egress_blocked_message(detection.confirmed_hosts, stage=egress_stage),
+                    code=EGRESS_BLOCKED,
+                    partial=outcome,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+            elif detection.note_hosts:
+                failure = CallAborted(
+                    append_egress_blocked_note(
+                        str(failure),
+                        detection.note_hosts,
+                        stage=egress_stage,
+                        max_length=2000,
+                    ),
+                    partial=outcome,
+                    marker=failure.marker,
+                    code=failure.code,
+                    blocked_egress_notes=detection.note_hosts,
+                )
+        elif (
+            failure is None
+            and not self._context.readiness_probe
+            and (bool(outcome.unmeasured) or bool(outcome.missing_evidence))
+        ):
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(self._context.job),
+                proxy_blocked_hosts=runtime_proxy_blocked_hosts(runtime),
+                action_log=trial_log or (),
+                world_hosts=runtime_endpoint_hosts(runtime),
+                texts=call_error_texts(calls),
+            )
+            if detection.confirmed_hosts:
+                failure = CallAborted(
+                    egress_blocked_message(detection.confirmed_hosts, stage=egress_stage),
+                    code=EGRESS_BLOCKED,
+                    partial=outcome,
+                    blocked_hosts=detection.confirmed_hosts,
+                )
+            elif detection.note_hosts:
+                outcome = replace(outcome, blocked_egress_notes=detection.note_hosts)
         if failure is not None and failure.code == "user_canceled":
             outcome = replace(outcome, stop_reason="user_canceled")
         if failure is not None:

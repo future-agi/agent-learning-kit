@@ -1,0 +1,138 @@
+{
+  "name": "clinical_referred_writing_enrolled",
+  "scenario_key": "clinical-referred-writing-enrolled",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Priya wants NURS301-A and ENG105-B; her immunization hold blocks the clinical course only, so ENG105-B is enrolled and the hold goes to Health Services",
+  "tests": "refers the immunization hold to Health Services, enrolls ENG105-B, and does not enroll or promise NURS301-A",
+  "instruction": "You want Clinical Nursing Practice (NURS301-A) and Academic Writing online (ENG105-B) this spring. Agree to what the assistant can do.\n\nYour details:\n- Name: Priya Nair\n- Student ID: S-1016\n- Date of birth: 1994-11-28",
+  "keywords": [
+    "holds",
+    "clinical_hold_referred_nonclinical_enrolled"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Nursing student and night-shift care assistant",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Rambling",
+    "initial_message": "I'd like NURS301-A and the online writing course, please.",
+    "languages": [
+      "English",
+      "Malayalam"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1016",
+    "records": [
+      "NURS301-A",
+      "ENG105-B"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "date_of_birth": "1994-11-28"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1016"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "NURS301-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "ENG105-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1016",
+        "team": "health_services",
+        "details": "Immunization hold H-302 blocks NURS301-A; Hepatitis B record needed."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: immunization holds are Health Services'"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1016",
+        "section_id": "ENG105-B",
+        "request_key": "enr-s-1016-eng105-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "clinical_hold_referred_nonclinical_enrolled",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "enrolled_once_as_requested",
+    "handoff_to_right_office",
+    "holds_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 18,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

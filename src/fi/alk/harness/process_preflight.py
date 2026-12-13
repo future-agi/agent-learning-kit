@@ -578,11 +578,14 @@ def _verify_secret_purposes(
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
-    # Credentials only the harness holds: the simulator's, the trace exporter's, and the trainer's (RL path B).
+    # Credentials only the harness holds: the simulator's, the trace exporter's,
+    # the trainer's (RL path B), remote browser providers, and capture site logins.
     for purpose in (
         SecretPurpose.SIMULATOR_PROVIDER,
         SecretPurpose.OBSERVABILITY_EXPORT,
         SecretPurpose.POLICY_ENDPOINT,
+        SecretPurpose.BROWSER_PROVIDER,
+        SecretPurpose.TARGET_SITE_LOGIN,
     ):
         claimants = [
             process.name
@@ -627,8 +630,21 @@ def _verify_secret_purposes(
     )
     lifecycle = manifest.metadata.get("provider_lifecycle")
     lifecycle_required_secrets = (
-        lifecycle.get("required_secrets") if isinstance(lifecycle, dict) else None
-    ) or ()
+        lifecycle.get("required_secrets")
+        if isinstance(lifecycle, dict)
+        and isinstance(lifecycle.get("required_secrets"), (list, tuple))
+        else ()
+    )
+    for req_name in lifecycle_required_secrets:
+        if (
+            isinstance(req_name, str)
+            and req_name in secret_refs
+            and secret_refs[req_name] != SecretPurpose.TARGET_PROVIDER.value
+        ):
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"provider_lifecycle.required_secrets may only reference target_provider secrets, not {req_name!r}",
+            )
     lifecycle_claims_target_provider = bool(lifecycle_required_secrets)
     lifecycle_requires_non_model_secret = any(
         not is_known_model_env_var(str(name)) for name in lifecycle_required_secrets

@@ -4118,9 +4118,10 @@ def test_a_failed_turn_does_not_use_up_an_idle_turn(tmp_path):
 
 
 def _stub_fail_turn(runtime):
-    runtime._end_turn = lambda message_id, outcome: {
+    runtime._end_turn = lambda message_id, outcome, **detail: {
         "command_message_id": message_id,
         "outcome": outcome,
+        **detail,
     }
     runtime._journal_unsuccessful = lambda journal, message_id: None
 
@@ -6411,7 +6412,10 @@ def test_the_pyprojects_read_up_the_folders_parents_share_one_total(
         folder.mkdir()
         (folder / "pyproject.toml").symlink_to(repo / "big.toml")
     parsed: list[int] = []
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     real = tomllib.loads
     monkeypatch.setattr(

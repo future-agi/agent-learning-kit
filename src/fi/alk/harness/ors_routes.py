@@ -327,6 +327,15 @@ def ors_router(
         except OrsError as exc:
             raise _refuse(exc) from exc
 
+    @router.get("/episode_log")
+    def episode_log(  # sync: trace-log reads can query Postgres, so run off the event loop
+        x_session_id: str | None = Header(default=None, alias="X-Session-ID"),
+    ) -> dict[str, Any]:
+        try:
+            return ors_adapter.episode_log(sessions, x_session_id)
+        except OrsError as exc:
+            raise _refuse(exc) from exc
+
     @router.post("/create")
     def create(  # sync: opening restores a world and waits on the customer, so it runs off the event loop
         body: _CreateBody,
@@ -450,6 +459,10 @@ def ors_router(
             except KeyError as exc:
                 raise HTTPException(status_code=404, detail=f"unknown checkpoint: {exc}") from exc
             session.finished = False
+            session.episode_log_snapshot = None
+            door = getattr(episode, "door", None)
+            if hasattr(door, "episode_log_snapshot"):
+                door.episode_log_snapshot = None
             session.results.clear()
             session.requests.clear()
             return result

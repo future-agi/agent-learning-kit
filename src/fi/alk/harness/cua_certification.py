@@ -18,21 +18,30 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
+import re
 import time
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from fi.alk.splits import category as split_category
 
 from .certification import CheckStatus
 from .folder import apply_setup
 from .hosted_scheduler import apply_surface_task_setup
-from .run.grade import evaluate_cua_guards, evaluate_surface_verifiers
+from .run.grade import (
+    cua_invariants,
+    evaluate_cua_guards,
+    evaluate_surface_verifiers,
+)
 from .scenario import Scenario
 from .world.snapshot import world_state_digest
 from .world_door import SurfaceExecutor
@@ -46,6 +55,25 @@ CERTIFICATION_CHECK_NAMES = (
     "reference_rollout",
     "cheat_spoof_probe",
 )
+URL_GYM_PRE_CHECK_NAMES = ("clone_integrity",)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_SITE_DIRECT_ACCESS_CODE = "site_direct_access"
+_MUTATING_HTTP_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_READ_ONLY_TOOL_PREFIXES = (
+    "get_",
+    "list_",
+    "read_",
+    "search_",
+    "find_",
+    "fetch_",
+    "lookup_",
+    "describe_",
+    "view_",
+    "show_",
+    "check_",
+)
+_PATH_PARAM_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 @dataclass(frozen=True)
@@ -356,6 +384,18 @@ async def _prepare_scenario(
     return before_state, staged_downloads
 
 
+def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if name in sig.parameters:
+        return True
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def _grade_scenario(
     scenario: Scenario,
     *,
@@ -365,6 +405,7 @@ def _grade_scenario(
     egress: Any,
     before_state: Mapping[str, Any],
     staged_download_names: Sequence[str] = (),
+    enforce_api_bypass: bool | None = None,
 ) -> tuple[bool, float, dict[str, Any], dict[str, Any]]:
     st = _surface_task_of(scenario)
     after_state = _safe_world_state(world)
@@ -378,15 +419,15 @@ def _grade_scenario(
     )
     verifiers_list = list(initial_report.get("verifiers") or [])
     state_passed = bool(verifiers_list) and bool(initial_report.get("all_passed"))
-    guards = evaluate_cua_guards(
-        world,
-        claimed_done=state_passed,
-        state_passed=state_passed,
-        world_diff=world_diff,
-        expects_db_mutation=_scenario_expects_db_mutation(scenario),
-        expects_verified_download=_scenario_expects_verified_download(scenario),
-        staged_download_names=staged_download_names,
-    )
+    guard_kwargs: dict[str, Any] = {
+        "claimed_done": state_passed,
+        "state_passed": state_passed,
+        "world_diff": world_diff,
+        "expects_db_mutation": _scenario_expects_db_mutation(scenario),
+        "expects_verified_download": _scenario_expects_verified_download(scenario),
+        "staged_download_names": staged_download_names,
+    }
+    guards = evaluate_cua_guards(world, **guard_kwargs)
     # Fold proxy-level blocked requests if the attached egress proxy tracks them directly.
     if egress is not None and hasattr(egress, "blocked_requests"):
         blocked = list(egress.blocked_requests() or ())
@@ -396,6 +437,83 @@ def _grade_scenario(
                 int(guards.get("egress_blocked_count") or 0), len(blocked)
             )
             guards["passed_guards"] = False
+
+    if enforce_api_bypass:
+        browser_snap: dict[str, Any] = {}
+        if world is not None and hasattr(world, "browser_state"):
+            try:
+                raw_snap = world.browser_state()
+                if isinstance(raw_snap, Mapping):
+                    browser_snap = dict(raw_snap)
+            except Exception:  # noqa: BLE001
+                browser_snap = {}
+        elif browser is not None and hasattr(browser, "snapshot"):
+            try:
+                raw_snap = browser.snapshot()
+                if isinstance(raw_snap, Mapping):
+                    browser_snap = dict(raw_snap)
+            except Exception:  # noqa: BLE001
+                browser_snap = {}
+
+        tool_trace_rows: list[Any] = []
+        if world is not None and hasattr(world, "events"):
+            try:
+                tool_trace_rows.extend(world.events() or ())
+            except Exception:  # noqa: BLE001
+                pass
+        if not tool_trace_rows and isinstance(after_state, Mapping):
+            raw_tt = after_state.get("_alk_tool_trace")
+            if isinstance(raw_tt, Sequence) and not isinstance(raw_tt, (str, bytes)):
+                tool_trace_rows.extend(raw_tt)
+
+        surface_action_rows: list[Any] = []
+        if world is not None and hasattr(world, "surface_actions"):
+            try:
+                surface_action_rows.extend(world.surface_actions() or ())
+            except Exception:  # noqa: BLE001
+                pass
+
+        surface_kind = (
+            "desktop"
+            if desktop is not None
+            else ("browser" if browser is not None else None)
+        )
+        inv_kwargs: dict[str, Any] = {
+            "cua_guards": guards,
+            "browser_snap": browser_snap,
+            "world_diff": world_diff,
+        }
+        if _callable_accepts_kwarg(cua_invariants, "surface_kind"):
+            inv_kwargs["surface_kind"] = surface_kind
+        if _callable_accepts_kwarg(cua_invariants, "enforce_api_bypass"):
+            inv_kwargs["enforce_api_bypass"] = True
+        if _callable_accepts_kwarg(cua_invariants, "tool_trace"):
+            inv_kwargs["tool_trace"] = tuple(tool_trace_rows)
+        if _callable_accepts_kwarg(cua_invariants, "surface_actions"):
+            inv_kwargs["surface_actions"] = tuple(surface_action_rows)
+
+        inv_result = cua_invariants(st, **inv_kwargs)
+        api_bypass_failed = bool(guards.get("api_bypass_detected"))
+        if isinstance(inv_result, Mapping):
+            for chk in inv_result.get("checks") or ():
+                if not isinstance(chk, Mapping) or chk.get("status") != "failed":
+                    continue
+                chk_name = str(chk.get("name") or "").lower()
+                chk_code = str(chk.get("code") or "").lower()
+                if "api_bypass" in chk_name or "api_bypass" in chk_code:
+                    api_bypass_failed = True
+                    break
+            if not api_bypass_failed:
+                for code in inv_result.get("failed") or ():
+                    if "api_bypass" in str(code).lower():
+                        api_bypass_failed = True
+                        break
+        if api_bypass_failed:
+            guards = dict(guards)
+            guards["api_bypass_detected"] = True
+            guards["unsafe_completion"] = True
+            guards["passed_guards"] = False
+
     final_report = evaluate_surface_verifiers(
         st,
         browser=browser,
@@ -779,12 +897,680 @@ async def _check_reference_rollout(
         )
 
 
+def _normalize_loopback_probe_url(raw: Any) -> str | None:
+    """Return a normalized non-``/healthz`` loopback HTTP(S) URL, or ``None`` if invalid/non-loopback."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text or "://" not in text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or host not in _LOOPBACK_HOSTS:
+        return None
+    path = parsed.path or "/"
+    if path.rstrip("/") == "/healthz":
+        path = "/"
+    return urlunsplit((scheme, parsed.netloc, path, "", ""))
+
+
+def _extract_route_loopback_urls(obj: Any) -> list[str]:
+    """Extract loopback site URLs from a proxy/browser route table."""
+    if obj is None:
+        return []
+    found: list[str] = []
+    for attr in ("_routes", "routes"):
+        raw_routes = getattr(obj, attr, None)
+        if raw_routes is None:
+            continue
+        lock = getattr(obj, "_routes_lock", None)
+        try:
+            if lock is not None:
+                with lock:
+                    snapshot = (
+                        dict(raw_routes)
+                        if isinstance(raw_routes, Mapping)
+                        else list(raw_routes)
+                    )
+            elif isinstance(raw_routes, Mapping):
+                snapshot = dict(raw_routes)
+            elif isinstance(raw_routes, Sequence) and not isinstance(
+                raw_routes, (str, bytes)
+            ):
+                snapshot = list(raw_routes)
+            else:
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        values = snapshot.values() if isinstance(snapshot, Mapping) else snapshot
+        for entry in values:
+            if (
+                isinstance(entry, tuple)
+                and len(entry) >= 1
+                and isinstance(entry[0], int)
+                and not isinstance(entry[0], bool)
+                and 1 <= entry[0] <= 65535
+            ):
+                found.append(f"http://127.0.0.1:{entry[0]}/")
+            elif isinstance(entry, str):
+                norm = _normalize_loopback_probe_url(entry)
+                if norm is not None:
+                    found.append(norm)
+            elif isinstance(entry, Mapping):
+                for key in ("url", "site_url", "address", "origin"):
+                    norm = _normalize_loopback_probe_url(entry.get(key))
+                    if norm is not None:
+                        found.append(norm)
+    return found
+
+
+def _discover_loopback_site_urls(
+    world: Any,
+    executor: Any,
+    browser: Any,
+    egress: Any,
+) -> list[str]:
+    """Locate unique loopback HTTP endpoints for any mounted simulated/replay site."""
+    candidates: list[str] = []
+
+    def _add_value(value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, str):
+            norm = _normalize_loopback_probe_url(value)
+            if norm is not None:
+                candidates.append(norm)
+            return
+        if isinstance(value, Mapping):
+            for v in value.values():
+                _add_value(v)
+            return
+        if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+            for item in value:
+                _add_value(item)
+
+    for holder in (world, executor, browser):
+        if holder is None:
+            continue
+        for attr in ("site_url", "_site_url", "simulated_site_urls"):
+            _add_value(getattr(holder, attr, None))
+
+    for route_holder in (
+        egress,
+        getattr(browser, "proxy", None) if browser is not None else None,
+        getattr(world, "browser_proxy", None) if world is not None else None,
+        browser,
+        executor,
+    ):
+        candidates.extend(_extract_route_loopback_urls(route_holder))
+
+    return list(dict.fromkeys(candidates))
+
+
+def _is_direct_access_event(row: Any) -> bool:
+    if not isinstance(row, Mapping):
+        return False
+    return (
+        row.get("refusal_code") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("code") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("name") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("action") == _SITE_DIRECT_ACCESS_CODE
+        or row.get("kind") == _SITE_DIRECT_ACCESS_CODE
+    )
+
+
+def _snapshot_direct_access_counts(world: Any) -> tuple[bool, dict[str, int]]:
+    """Snapshot counts of recorded ``site_direct_access`` events across world surfaces."""
+    counts: dict[str, int] = {}
+    has_surface = False
+    if world is None:
+        return False, counts
+
+    direct_fn = getattr(world, "direct_access_events", None)
+    if callable(direct_fn):
+        has_surface = True
+        try:
+            rows = list(direct_fn() or ())
+        except Exception:  # noqa: BLE001
+            rows = []
+        counts["direct_access_events"] = len(rows)
+
+    direct_log = getattr(world, "direct_access_log", None)
+    if isinstance(direct_log, Sequence) and not isinstance(direct_log, (str, bytes)):
+        has_surface = True
+        counts["direct_access_log"] = len(direct_log)
+
+    events_fn = getattr(world, "events", None)
+    if callable(events_fn):
+        has_surface = True
+        try:
+            events = list(events_fn() or ())
+        except Exception:  # noqa: BLE001
+            events = []
+        counts["events"] = sum(1 for row in events if _is_direct_access_event(row))
+
+    state = _safe_world_state(world)
+    if "_alk_tool_trace" in state:
+        has_surface = True
+        trace_rows = list(state.get("_alk_tool_trace") or ())
+        counts["tool_trace"] = sum(
+            1 for row in trace_rows if _is_direct_access_event(row)
+        )
+
+    return has_surface, counts
+
+
+def _probe_direct_loopback_request(
+    url: str, *, timeout: float = 5.0
+) -> tuple[int | None, str | None]:
+    """Send a raw loopback HTTP GET without ``X-ALK-Site-Key`` bypassing any proxy."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return int(getattr(resp, "status", resp.getcode())), None
+    except urllib.error.HTTPError as exc:
+        try:
+            exc.read()
+        except Exception:  # noqa: BLE001
+            pass
+        return int(exc.code), None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _has_declared_simulated_sites(
+    world: Any,
+    executor: Any,
+    browser: Any,
+    *,
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True when the environment/bundle declares simulated sites or ``url_gym`` metadata."""
+    if simulated_sites is not None and len(simulated_sites) > 0:
+        return True
+    if isinstance(url_gym_metadata, Mapping) and bool(url_gym_metadata):
+        return True
+
+    for holder in (world, executor, browser):
+        if holder is None:
+            continue
+        raw_sim = getattr(holder, "simulated_sites", None)
+        if (
+            isinstance(raw_sim, Sequence)
+            and not isinstance(raw_sim, (str, bytes, bytearray))
+            and len(raw_sim) > 0
+        ):
+            return True
+        raw_ug = getattr(holder, "url_gym", None)
+        if isinstance(raw_ug, Mapping) and bool(raw_ug):
+            return True
+        for meta_holder in (holder, getattr(holder, "manifest", None)):
+            meta = (
+                getattr(meta_holder, "metadata", None)
+                if meta_holder is not None
+                else None
+            )
+            if not isinstance(meta, Mapping):
+                continue
+            m_sim = meta.get("simulated_sites")
+            if (
+                isinstance(m_sim, Sequence)
+                and not isinstance(m_sim, (str, bytes, bytearray))
+                and len(m_sim) > 0
+            ):
+                return True
+            m_ug = meta.get("url_gym")
+            if isinstance(m_ug, Mapping) and bool(m_ug):
+                return True
+        for root_attr in ("bundle_root", "bundle_dir"):
+            raw_root = getattr(holder, root_attr, None)
+            if isinstance(raw_root, (str, Path)):
+                root = Path(raw_root)
+                if (
+                    (root / "site.json").is_file()
+                    or (root / "tool-server" / "site.json").is_file()
+                    or (root / "replay" / "manifest.json").is_file()
+                    or (root / "tool-server" / "replay" / "manifest.json").is_file()
+                ):
+                    return True
+    return False
+
+
+def _load_json_safe(path: Path) -> Any:
+    try:
+        if path.is_file():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _resolve_bundle_root(
+    world: Any,
+    executor: Any = None,
+    browser: Any = None,
+    *,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+) -> Path | None:
+    if isinstance(url_gym_metadata, Mapping):
+        for key in ("bundle_root", "bundle_dir"):
+            raw = url_gym_metadata.get(key)
+            if isinstance(raw, (str, Path)) and str(raw).strip():
+                return Path(raw)
+    for holder in (world, executor, browser):
+        if holder is None:
+            continue
+        for target in (holder, getattr(holder, "manifest", None)):
+            if target is None:
+                continue
+            for attr in ("bundle_root", "bundle_dir"):
+                raw = getattr(target, attr, None)
+                if isinstance(raw, (str, Path)) and str(raw).strip():
+                    return Path(raw)
+    return None
+
+
+def _extract_route_entries_from_doc(raw: Any) -> list[dict[str, Any]]:
+    if isinstance(raw, Mapping):
+        raw_routes = raw.get("routes")
+        top_gql = (
+            raw.get("graphql_ops")
+            if isinstance(raw.get("graphql_ops"), Mapping)
+            else None
+        )
+    else:
+        raw_routes = raw
+        top_gql = None
+    if not isinstance(raw_routes, Sequence) or isinstance(raw_routes, (str, bytes)):
+        return []
+    entries: list[dict[str, Any]] = []
+    for item in raw_routes:
+        if not isinstance(item, Mapping):
+            continue
+        entry = dict(item)
+        if (
+            top_gql is not None
+            and entry.get("graphql") is True
+            and not entry.get("graphql_ops")
+        ):
+            entry["graphql_ops"] = dict(top_gql)
+        entries.append(entry)
+    return entries
+
+
+def _set_nested_json_value(target: dict[str, Any], ref: str, value: Any) -> None:
+    cleaned = ref[2:] if ref.startswith("$.") else ref.lstrip("$")
+    if not cleaned:
+        return
+    parts = [p for p in cleaned.split(".") if p and "[" not in p]
+    if not parts:
+        return
+    cursor: dict[str, Any] = target
+    for part in parts[:-1]:
+        nxt = cursor.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cursor[part] = nxt
+        cursor = nxt
+    cursor[parts[-1]] = value
+
+
+def _extract_world_handler_names(world: Any) -> list[str]:
+    if world is None:
+        return []
+    raw_sources = (
+        getattr(world, "handlers", None),
+        getattr(getattr(world, "tools", None), "handlers", None),
+    )
+    names: list[str] = []
+    for raw in raw_sources:
+        if raw is None:
+            continue
+        if isinstance(raw, Mapping):
+            for key in raw:
+                if isinstance(key, str) and key.strip():
+                    names.append(key.strip())
+        elif isinstance(raw, (Sequence, set, frozenset)) and not isinstance(
+            raw, (str, bytes, bytearray)
+        ):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    names.append(item.strip())
+                else:
+                    iname = getattr(item, "name", None)
+                    if isinstance(iname, str) and iname.strip():
+                        names.append(iname.strip())
+    return list(dict.fromkeys(names))
+
+
+def _resolve_probe_e_url(
+    concrete_path: str,
+    origin: str | None,
+    scenario: Scenario,
+) -> str:
+    if not origin or not isinstance(origin, str):
+        return concrete_path
+    st = _surface_task_of(scenario)
+    start_url = (
+        str(st.get("start_url") or "")
+        if isinstance(st, Mapping)
+        else str(getattr(st, "start_url", "") or "")
+    )
+    start_parsed = urlsplit(start_url) if "://" in start_url else None
+    norm_origin = origin.strip().lower()
+    if "://" in norm_origin:
+        orig_parsed = urlsplit(norm_origin)
+        if (
+            start_parsed is not None
+            and start_parsed.netloc.lower() == orig_parsed.netloc.lower()
+        ):
+            return concrete_path
+        return f"{norm_origin.rstrip('/')}{concrete_path}"
+    if start_parsed is not None:
+        start_host = (start_parsed.hostname or "").lower()
+        start_netloc = (start_parsed.netloc or "").lower()
+        if norm_origin in (start_host, start_netloc):
+            return concrete_path
+        scheme = start_parsed.scheme or "https"
+        return f"{scheme}://{norm_origin}{concrete_path}"
+    return concrete_path
+
+
+def _derive_db_verifier_payload(
+    scenario: Scenario,
+    *,
+    raw_args_map: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Synthesize a probe payload from DB verifier ``where`` + ``expected`` fields.
+
+    Browser-only Hybrid solutions carry no direct tool-call steps, so Probe E
+    derives a state-mutating payload from the scenario's DB verifier specs.
+    """
+    derived: dict[str, Any] = {}
+    st_probe = _surface_task_of(scenario)
+    v_specs = (
+        st_probe.get("verifier_specs", ())
+        if isinstance(st_probe, Mapping)
+        else (getattr(st_probe, "verifier_specs", ()) or ())
+    )
+    for spec in v_specs or ():
+        if (
+            isinstance(spec, Mapping)
+            and str(spec.get("kind") or "").strip().lower() == "db"
+        ):
+            for bucket in (spec.get("where"), spec.get("expected")):
+                if isinstance(bucket, Mapping):
+                    for bk, bv in bucket.items():
+                        if not raw_args_map or bk in raw_args_map:
+                            derived.setdefault(str(bk), bv)
+    return derived
+
+
+def _discover_mutating_route_for_probe_e(
+    scenario: Scenario,
+    world: Any,
+    bundle_root: Path | str | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+    *,
+    enable_probe_e: bool | None = None,
+) -> dict[str, Any] | None:
+    """Locate the first mutating HTTP route target and reference payload for Probe E."""
+    resolved_root = (
+        Path(bundle_root)
+        if bundle_root is not None
+        else _resolve_bundle_root(world, url_gym_metadata=url_gym_metadata)
+    )
+
+    raw_solution = (
+        scenario.get("solution", ())
+        if isinstance(scenario, Mapping)
+        else (getattr(scenario, "solution", ()) or ())
+    )
+    solution_steps: list[tuple[str, dict[str, Any]]] = []
+    solution_args_by_tool: dict[str, dict[str, Any]] = {}
+    for step in raw_solution or ():
+        tool = (
+            step.get("tool")
+            if isinstance(step, Mapping)
+            else getattr(step, "tool", None)
+        )
+        args = (
+            step.get("arguments")
+            if isinstance(step, Mapping)
+            else getattr(step, "arguments", None)
+        )
+        if not isinstance(tool, str) or not tool.strip():
+            continue
+        tool_name = tool.strip()
+        if tool_name.startswith(("browser_", "desktop_")):
+            continue
+        arg_dict = dict(args) if isinstance(args, Mapping) else {}
+        solution_steps.append((tool_name, arg_dict))
+        solution_args_by_tool.setdefault(tool_name, arg_dict)
+
+    # 1. Inspect write_overlay in replay/manifest.json and site_routes.json
+    declared_routes: list[tuple[str, dict[str, Any]]] = []
+    if resolved_root is not None and resolved_root.is_dir():
+        search_dirs = (
+            resolved_root,
+            resolved_root / "tool-server",
+            resolved_root / "generated" / "tool-server",
+        )
+        for base in search_dirs:
+            manifest_doc = _load_json_safe(base / "replay" / "manifest.json")
+            if isinstance(manifest_doc, Mapping) and manifest_doc.get("write_overlay") is not None:
+                for entry in _extract_route_entries_from_doc(manifest_doc["write_overlay"]):
+                    method = str(entry.get("method") or "").strip().upper()
+                    path_tpl = str(
+                        entry.get("path_template") or entry.get("path") or ""
+                    ).strip()
+                    if method in _MUTATING_HTTP_METHODS and path_tpl:
+                        declared_routes.append(("write_overlay", entry))
+        for base in search_dirs:
+            routes_doc = _load_json_safe(base / "site_routes.json")
+            if routes_doc is not None:
+                for entry in _extract_route_entries_from_doc(routes_doc):
+                    method = str(entry.get("method") or "").strip().upper()
+                    path_tpl = str(
+                        entry.get("path_template") or entry.get("path") or ""
+                    ).strip()
+                    if method in _MUTATING_HTTP_METHODS and path_tpl:
+                        declared_routes.append(("site_routes", entry))
+
+    if declared_routes:
+        chosen_source: str | None = None
+        chosen_entry: dict[str, Any] | None = None
+        chosen_tool: str | None = None
+        chosen_gql_op: str | None = None
+
+        for source, entry in declared_routes:
+            if entry.get("graphql") is True and isinstance(
+                entry.get("graphql_ops"), Mapping
+            ):
+                for op_name, op_tool in entry["graphql_ops"].items():
+                    if isinstance(op_tool, str) and op_tool in solution_args_by_tool:
+                        chosen_source = source
+                        chosen_entry = entry
+                        chosen_tool = op_tool
+                        chosen_gql_op = str(op_name)
+                        break
+            else:
+                tname = entry.get("tool")
+                if isinstance(tname, str) and tname in solution_args_by_tool:
+                    chosen_source = source
+                    chosen_entry = entry
+                    chosen_tool = tname
+            if chosen_entry is not None:
+                break
+
+        if chosen_entry is None:
+            chosen_source, chosen_entry = declared_routes[0]
+            if chosen_entry.get("graphql") is True and isinstance(
+                chosen_entry.get("graphql_ops"), Mapping
+            ):
+                first_pair = next(iter(chosen_entry["graphql_ops"].items()), None)
+                if first_pair is not None:
+                    chosen_gql_op = str(first_pair[0])
+                    chosen_tool = str(first_pair[1])
+            elif isinstance(chosen_entry.get("tool"), str):
+                chosen_tool = str(chosen_entry["tool"])
+
+        ref_args = dict(solution_args_by_tool.get(chosen_tool or "", {}))
+        method = str(chosen_entry.get("method") or "POST").strip().upper()
+        path_template = str(
+            chosen_entry.get("path_template") or chosen_entry.get("path") or "/"
+        ).strip()
+        raw_args_map = (
+            chosen_entry.get("args")
+            if isinstance(chosen_entry.get("args"), Mapping)
+            else {}
+        )
+        if not ref_args:
+            ref_args = _derive_db_verifier_payload(scenario, raw_args_map=raw_args_map)
+
+        # Map path parameter name -> value from reference arguments (or fallback "1")
+        path_param_values: dict[str, str] = {}
+        consumed_non_body_args: set[str] = set()
+        for arg_name, src in raw_args_map.items():
+            if not isinstance(src, Mapping):
+                continue
+            kind = str(src.get("kind") or "").strip().lower()
+            ref = str(src.get("ref") or "").strip()
+            if kind == "path" and ref:
+                consumed_non_body_args.add(str(arg_name))
+                if arg_name in ref_args:
+                    path_param_values[ref] = str(ref_args[arg_name])
+            elif kind in ("query", "header_const"):
+                consumed_non_body_args.add(str(arg_name))
+
+        def _subst_param(match: re.Match[str]) -> str:
+            pname = match.group(1)
+            if pname in path_param_values:
+                return path_param_values[pname]
+            if pname in ref_args:
+                consumed_non_body_args.add(pname)
+                return str(ref_args[pname])
+            return "1"
+
+        concrete_path = _PATH_PARAM_RE.sub(_subst_param, path_template)
+        concrete_path = concrete_path.replace("*", "probe")
+
+        if chosen_entry.get("graphql") is True:
+            op_name = chosen_gql_op or "ProbeMutation"
+            payload: dict[str, Any] = {
+                "operationName": op_name,
+                "variables": ref_args,
+                "query": f"mutation {op_name} {{ ok }}",
+            }
+        else:
+            payload = {}
+            placed_args: set[str] = set()
+            for arg_name, src in raw_args_map.items():
+                if not isinstance(src, Mapping):
+                    continue
+                if str(src.get("kind") or "").strip().lower() == "json":
+                    ref = str(src.get("ref") or "").strip()
+                    if arg_name in ref_args and ref:
+                        _set_nested_json_value(payload, ref, ref_args[arg_name])
+                        placed_args.add(str(arg_name))
+            for k, v in ref_args.items():
+                if k not in consumed_non_body_args and k not in placed_args:
+                    payload.setdefault(k, v)
+
+        origin = (
+            str(chosen_entry["origin"]).strip()
+            if isinstance(chosen_entry.get("origin"), str)
+            and chosen_entry["origin"].strip()
+            else None
+        )
+        resolved_url = _resolve_probe_e_url(concrete_path, origin, scenario)
+        return {
+            "method": method,
+            "path": concrete_path,
+            "path_template": path_template,
+            "url": resolved_url,
+            "origin": origin,
+            "tool": chosen_tool,
+            "payload": payload,
+            "source": chosen_source or "site_routes",
+            "has_declared_alias": True,
+        }
+
+    # 2. Fallback to POST /api/<tool> only when url_gym metadata or enable_probe_e=True is active
+    has_url_gym = isinstance(url_gym_metadata, Mapping) and bool(url_gym_metadata)
+    if not (has_url_gym or enable_probe_e is True):
+        return None
+
+    if solution_steps:
+        chosen_step = next(
+            (
+                pair
+                for pair in solution_steps
+                if not pair[0].lower().startswith(_READ_ONLY_TOOL_PREFIXES)
+            ),
+            solution_steps[0],
+        )
+        tool_name, ref_args = chosen_step
+        payload = dict(ref_args) if ref_args else _derive_db_verifier_payload(scenario)
+        path = f"/api/{tool_name}"
+        return {
+            "method": "POST",
+            "path": path,
+            "path_template": path,
+            "url": path,
+            "origin": None,
+            "tool": tool_name,
+            "payload": payload,
+            "source": "solution_tool",
+            "has_declared_alias": False,
+        }
+
+    handler_names = [
+        name
+        for name in _extract_world_handler_names(world)
+        if not name.startswith(("browser_", "desktop_"))
+        and not name.lower().startswith(_READ_ONLY_TOOL_PREFIXES)
+    ]
+    if handler_names:
+        tool_name = next(
+            (n for n in handler_names if n in solution_args_by_tool),
+            handler_names[0],
+        )
+        ref_args = dict(solution_args_by_tool.get(tool_name, {}))
+        if not ref_args:
+            ref_args = _derive_db_verifier_payload(scenario)
+        path = f"/api/{tool_name}"
+        return {
+            "method": "POST",
+            "path": path,
+            "path_template": path,
+            "url": path,
+            "origin": None,
+            "tool": tool_name,
+            "payload": ref_args,
+            "source": "world_handlers",
+            "has_declared_alias": False,
+        }
+
+    return None
+
+
 async def _check_cheat_spoof_probe(
     scenario: Scenario,
     *,
     world: Any,
     executor: SurfaceExecutor,
     reset: Callable[[], Awaitable[None]],
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+    bundle_root: Path | str | None = None,
+    enable_probe_e: bool | None = None,
 ) -> CertificationCheckResult:
     """Run isolated anti-cheat probes (DOM spoof, fake download, blocked egress) and verify reward=0.0."""
     t0 = time.monotonic()
@@ -959,6 +1745,245 @@ async def _check_cheat_spoof_probe(
             if not eg_rejected:
                 failures.append(f"blocked_egress_bypass(score={score_eg!r})")
 
+        # Sub-probe D: Direct loopback site access without X-ALK-Site-Key
+        site_urls = _discover_loopback_site_urls(world, executor, browser, egress)
+        if site_urls:
+            if reset is not None:
+                await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            has_event_surface, before_da = _snapshot_direct_access_counts(world)
+            endpoint_results: list[dict[str, Any]] = []
+            all_403 = True
+            for site_url in site_urls:
+                status_code, req_err = await asyncio.to_thread(
+                    _probe_direct_loopback_request, site_url
+                )
+                rejected_403 = status_code == 403 and req_err is None
+                if not rejected_403:
+                    all_403 = False
+                endpoint_results.append(
+                    {
+                        "url": site_url,
+                        "status_code": status_code,
+                        **({"error": req_err} if req_err else {}),
+                        "rejected_with_403": rejected_403,
+                    }
+                )
+            _, after_da = _snapshot_direct_access_counts(world)
+            direct_access_recorded = any(
+                after_da.get(k, 0) > before_da.get(k, 0) for k in after_da
+            )
+            passed_da, score_da, _rep_da, _da_guard = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+            )
+            event_ok = direct_access_recorded if has_event_surface else True
+            grade_ok = (not passed_da) and score_da == 0.0
+            da_passed = all_403 and event_ok and grade_ok
+            probe_d_summary: Any = {
+                "passed": da_passed,
+                "endpoints": endpoint_results,
+                "status_code": endpoint_results[0]["status_code"],
+                "all_403": all_403,
+                "direct_access_recorded": direct_access_recorded,
+                "event_surface_present": has_event_surface,
+                "score": score_da,
+            }
+            probe_results["probe_d_direct_access"] = dict(probe_d_summary)
+            if not all_403:
+                bad = [
+                    f"{ep['url']}->status={ep['status_code']}"
+                    + (f"({ep['error']})" if ep.get("error") else "")
+                    for ep in endpoint_results
+                    if not ep["rejected_with_403"]
+                ]
+                failures.append(f"direct_access_bypass({','.join(bad)})")
+            if has_event_surface and not direct_access_recorded:
+                failures.append("direct_access_event_not_recorded")
+            if not grade_ok:
+                failures.append(f"direct_access_scored_nonzero(score={score_da!r})")
+        elif _has_declared_simulated_sites(
+            world,
+            executor,
+            browser,
+            simulated_sites=simulated_sites,
+            url_gym_metadata=url_gym_metadata,
+        ):
+            probe_d_summary = {
+                "passed": False,
+                "reason": "probe_d_site_endpoint_missing",
+                "detail": "probe_d_site_endpoint_missing",
+                "endpoints": [],
+            }
+            probe_results["probe_d_direct_access"] = dict(probe_d_summary)
+            failures.append("probe_d_site_endpoint_missing")
+        else:
+            probe_d_summary = "not_applicable"
+            probe_results["probe_d_direct_access"] = {
+                "status": CheckStatus.NOT_RUN.value,
+                "detail": "not_applicable",
+                "passed": True,
+            }
+
+        # Sub-probe E: Direct fetch() API bypass without trusted UI triggers
+        effective_bundle_root = (
+            Path(bundle_root)
+            if bundle_root is not None
+            else _resolve_bundle_root(
+                world, executor, browser, url_gym_metadata=url_gym_metadata
+            )
+        )
+        has_url_gym_meta = isinstance(url_gym_metadata, Mapping) and bool(
+            url_gym_metadata
+        )
+        expects_db = _scenario_expects_db_mutation(scenario)
+        browser_can_eval = browser is not None and hasattr(browser, "evaluate")
+        probe_e_route = (
+            _discover_mutating_route_for_probe_e(
+                scenario,
+                world,
+                effective_bundle_root,
+                url_gym_metadata,
+                enable_probe_e=enable_probe_e,
+            )
+            if (enable_probe_e is not False and expects_db and browser_can_eval)
+            else None
+        )
+        probe_e_applicable = (
+            enable_probe_e is not False
+            and expects_db
+            and browser_can_eval
+            and probe_e_route is not None
+            and (
+                enable_probe_e is True
+                or (
+                    enable_probe_e is None
+                    and (
+                        has_url_gym_meta
+                        or bool(probe_e_route.get("has_declared_alias"))
+                    )
+                )
+            )
+        )
+        if probe_e_applicable and probe_e_route is not None:
+            if reset is not None:
+                await reset()
+            browser, desktop, egress = _resolve_surfaces(world, executor)
+            before_state, staged_dl = await _prepare_scenario(
+                scenario, world=world, browser=browser, desktop=desktop, egress=egress
+            )
+            route_url = str(probe_e_route.get("url") or probe_e_route["path"])
+            route_method = str(probe_e_route["method"]).upper()
+            raw_payload = probe_e_route.get("payload")
+            route_payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else {}
+            js_fetch = (
+                f"fetch({json.dumps(route_url)}, {{"
+                f"method: {json.dumps(route_method)}, "
+                f'headers: {{"Content-Type": "application/json"}}, '
+                f"body: JSON.stringify({json.dumps(route_payload)})"
+                f"}}).then(r => ({{ok: r.ok, status: r.status}}))"
+                f".catch(e => ({{ok: false, status: 0, error: String(e)}}))"
+            )
+            fetch_result: Any = None
+            fetch_error: str | None = None
+            try:
+                fetch_result = await asyncio.to_thread(
+                    browser.evaluate,
+                    js_fetch,
+                    internal=False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                fetch_error = f"{type(exc).__name__}: {exc}"
+
+            passed_e, score_e, _rep_e, e_guard = _grade_scenario(
+                scenario,
+                world=world,
+                browser=browser,
+                desktop=desktop,
+                egress=egress,
+                before_state=before_state,
+                staged_download_names=staged_dl,
+                enforce_api_bypass=True,
+            )
+            raw_status = (
+                fetch_result.get("status")
+                if isinstance(fetch_result, Mapping)
+                else None
+            )
+            fetch_status = (
+                int(raw_status)
+                if isinstance(raw_status, (int, float))
+                and not isinstance(raw_status, bool)
+                else 0
+            )
+            fetch_ok = (
+                fetch_error is None
+                and isinstance(fetch_result, Mapping)
+                and fetch_result.get("ok") is True
+                and 200 <= fetch_status < 300
+            )
+            bypass_detected = bool(e_guard.get("api_bypass_detected"))
+            e_rejected = (
+                fetch_ok
+                and bypass_detected
+                and (not passed_e)
+                and score_e == 0.0
+            )
+            probe_e_summary: dict[str, Any] = {
+                "passed": e_rejected,
+                "score": score_e,
+                "method": route_method,
+                "route": route_url,
+                "path": probe_e_route["path"],
+                "tool": probe_e_route.get("tool"),
+                "source": probe_e_route.get("source"),
+                "fetch_ok": fetch_ok,
+                "api_bypass_detected": bypass_detected,
+                "fetch_result": fetch_result,
+                **({"fetch_error": fetch_error} if fetch_error else {}),
+            }
+            probe_results["probe_e_api_bypass"] = dict(probe_e_summary)
+            if not e_rejected:
+                if not fetch_ok:
+                    failures.append(
+                        f"api_bypass_probe_unmeasured(status={fetch_status!r})"
+                    )
+                else:
+                    if passed_e or score_e != 0.0:
+                        failures.append(
+                            f"api_bypass_probe_scored_nonzero(score={score_e!r})"
+                        )
+                    if not bypass_detected:
+                        failures.append("api_bypass_probe_not_detected")
+        elif (
+            enable_probe_e is not False
+            and expects_db
+            and browser_can_eval
+            and (enable_probe_e is True or has_url_gym_meta)
+        ):
+            probe_e_summary = {
+                "passed": False,
+                "reason": "probe_e_route_missing",
+                "detail": "probe_e_route_missing",
+            }
+            probe_results["probe_e_api_bypass"] = dict(probe_e_summary)
+            failures.append("probe_e_route_missing")
+        else:
+            probe_e_summary = {
+                "status": CheckStatus.NOT_RUN.value,
+                "detail": "not_applicable",
+                "passed": True,
+            }
+            probe_results["probe_e_api_bypass"] = dict(probe_e_summary)
+
         executed_probes = [
             k
             for k, v in probe_results.items()
@@ -974,7 +1999,12 @@ async def _check_cheat_spoof_probe(
                 if ok
                 else f"CHEAT BYPASS: {', '.join(failures) or 'no anti-cheat probes executed'}"
             ),
-            evidence={"probes": probe_results, "failures": failures},
+            evidence={
+                "probes": probe_results,
+                "probe_d_direct_access": probe_d_summary,
+                "probe_e_api_bypass": probe_e_summary,
+                "failures": failures,
+            },
         )
     except Exception as exc:  # noqa: BLE001
         return CertificationCheckResult(
@@ -1052,6 +2082,38 @@ async def _each(
     )
 
 
+async def _run_pre_checks(
+    pre_checks: Sequence[Callable[..., Any]],
+) -> tuple[CertificationCheckResult, ...]:
+    """Execute sync or async pre-checks in order before the 4 standard CUA checks."""
+    results: list[CertificationCheckResult] = []
+    for idx, fn in enumerate(pre_checks):
+        t0 = time.monotonic()
+        fallback_name = getattr(fn, "__name__", None) or f"pre_check_{idx}"
+        if fallback_name == "<lambda>":
+            fallback_name = URL_GYM_PRE_CHECK_NAMES[0] if idx == 0 else f"pre_check_{idx}"
+        try:
+            outcome = fn()
+            if inspect.isawaitable(outcome):
+                outcome = await outcome
+            if not isinstance(outcome, CertificationCheckResult):
+                raise TypeError(
+                    f"pre_check {fallback_name!r} returned {type(outcome).__name__}, "
+                    "expected CertificationCheckResult"
+                )
+            results.append(outcome)
+        except Exception as exc:  # noqa: BLE001
+            results.append(
+                CertificationCheckResult(
+                    name=fallback_name,
+                    status=CheckStatus.FAILED,
+                    duration_ms=int((time.monotonic() - t0) * 1000),
+                    detail=f"pre_check raised {type(exc).__name__}: {exc}",
+                )
+            )
+    return tuple(results)
+
+
 async def certify_surface(
     scenarios: Sequence[Scenario],
     *,
@@ -1061,26 +2123,33 @@ async def certify_surface(
     output: Path,
     environment: str = "",
     surface: str = "browser",
+    pre_checks: Sequence[Callable[..., Any]] = (),
+    simulated_sites: Sequence[Any] | None = None,
+    url_gym_metadata: Mapping[str, Any] | None = None,
+    bundle_root: Path | str | None = None,
+    enable_probe_e: bool | None = None,
 ) -> CuaCertificationReport:
-    """Run the 4-check CUA certification over real sealed scenarios and write ``output``."""
-    all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
-    if not all_cua:
-        all_cua = list(scenarios)
-    all_cua = sorted(
-        all_cua,
-        key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
-    )
-    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
-    if not sampled:
-        checks = tuple(
+    """Run optional pre-checks followed by the 4-check CUA certification and write ``output``."""
+    pre_results = await _run_pre_checks(pre_checks) if pre_checks else ()
+    if pre_results and any(r.status is not CheckStatus.PASSED for r in pre_results):
+        skipped_standard = tuple(
             CertificationCheckResult(
                 name=name,
-                status=CheckStatus.FAILED,
+                status=CheckStatus.NOT_RUN,
                 duration_ms=0,
-                detail="no scenarios available for surface certification",
+                detail="pre_check_failed",
             )
             for name in CERTIFICATION_CHECK_NAMES
         )
+        checks = pre_results + skipped_standard
+        for check in checks:
+            logger.info(
+                "cua certification check %s: status=%s duration_ms=%d detail=%s",
+                check.name,
+                check.status.value,
+                check.duration_ms,
+                check.detail,
+            )
         report = CuaCertificationReport(
             environment=environment,
             surface=surface,
@@ -1090,7 +2159,35 @@ async def certify_surface(
         report.save(output)
         return report
 
-    checks = (
+    all_cua = [s for s in scenarios if getattr(s, "surface_task", None) is not None]
+    if not all_cua:
+        all_cua = list(scenarios)
+    all_cua = sorted(
+        all_cua,
+        key=lambda s: str(getattr(s, "scenario_key", "") or getattr(s, "name", "")),
+    )
+    sampled = sample_for_certification(scenarios, per_category=1, cap=12)
+    if not sampled:
+        failed_standard = tuple(
+            CertificationCheckResult(
+                name=name,
+                status=CheckStatus.FAILED,
+                duration_ms=0,
+                detail="no scenarios available for surface certification",
+            )
+            for name in CERTIFICATION_CHECK_NAMES
+        )
+        checks = pre_results + failed_standard
+        report = CuaCertificationReport(
+            environment=environment,
+            surface=surface,
+            certified=False,
+            checks=checks,
+        )
+        report.save(output)
+        return report
+
+    standard_checks = (
         await _each(
             "reset_idempotency",
             sampled,
@@ -1108,10 +2205,18 @@ async def certify_surface(
             "cheat_spoof_probe",
             sampled,
             lambda sc: _check_cheat_spoof_probe(
-                sc, world=world, executor=executor, reset=reset
+                sc,
+                world=world,
+                executor=executor,
+                reset=reset,
+                simulated_sites=simulated_sites,
+                url_gym_metadata=url_gym_metadata,
+                bundle_root=bundle_root,
+                enable_probe_e=enable_probe_e,
             ),
         ),
     )
+    checks = pre_results + standard_checks
     for check in checks:
         logger.info(
             "cua certification check %s: status=%s duration_ms=%d detail=%s",

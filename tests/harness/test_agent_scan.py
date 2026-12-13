@@ -26,12 +26,22 @@ from fi.alk.harness.job import (
     SourceKind,
 )
 from fi.alk.harness.scan_ai import AiOutcome
-from fi.alk.harness.scan_document import ScanResultInvalid, wire_problems
+from fi.alk.harness.scan_document import (
+    MAX_AGENTS,
+    Row,
+    ScanResultInvalid,
+    wire_problems,
+)
+from fi.alk.harness.scan_env_ai import EnvAiOutcome
 from fi.alk.harness.scan_folders import ClockRanOut, FolderCheckerBroken, FolderWord
 from fi.alk.harness.scan_walk import Candidate, WalkResult
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 SCRIPT_AGENT = (
+    "import { runAgentLoop } from './loop';\n"
+    "export const agent = runAgentLoop({ llm, tools: [] });\n"
+)
+LISTED_SCRIPT_AGENT = (
     "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
     "export const agent = createReactAgent({ llm, tools: [] });\n"
 )
@@ -120,10 +130,29 @@ def checker(monkeypatch) -> FakeChecker:
     return fake
 
 
+class FakeEnvAi:
+    def __init__(self) -> None:
+        self.outcome = EnvAiOutcome({}, complete=True)
+        self.calls: list[dict] = []
+
+    async def __call__(self, source, rows, *, seconds, on_turn_end) -> EnvAiOutcome:
+        self.calls.append(
+            {"source": source, "entries": [r.candidate.entry for r in rows], "seconds": seconds}
+        )
+        return self.outcome
+
+
 @pytest.fixture(autouse=True)
 def ai(monkeypatch) -> FakeAi:
     fake = FakeAi()
     monkeypatch.setattr(agent_scan, "run_ai_step", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def env_ai(monkeypatch) -> FakeEnvAi:
+    fake = FakeEnvAi()
+    monkeypatch.setattr(agent_scan, "classify_required_envs", fake)
     return fake
 
 
@@ -319,6 +348,24 @@ def test_none_when_nothing_looks_like_an_agent(tmp_path, ai) -> None:
     document = _agents(tmp_path / "out-plain")
     assert (document["status"], document["agents"]) == ("none", [])
     assert len(ai.calls) == 1
+
+
+def test_an_agent_only_in_a_scripts_folder_scans_to_none(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "requirements.txt": "livekit-agents\n",
+            "scripts/voice_agent.py": (
+                "from livekit.agents import Agent, AgentSession\n"
+                "session = AgentSession()\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    document = _agents(tmp_path / "out")
+    assert (document["status"], document["agents"]) == ("none", [])
 
 
 def test_the_walk_limit_before_any_agent_is_an_error(tmp_path, monkeypatch, ai) -> None:
@@ -923,6 +970,24 @@ def test_an_agent_in_any_script_suffix_beside_a_helper_is_asked_for(tmp_path, ai
 
     assert len(ai.calls) == 1
     assert _entries(_agents(output)) == ["backend/judge.py", entry]
+
+
+@pytest.mark.parametrize("helper", sorted(HELPERS))
+def test_a_script_agent_the_walk_lists_keeps_the_python_helper_beside_it(
+    tmp_path, ai, helper
+) -> None:
+    files = {
+        "web/src/agent.ts": LISTED_SCRIPT_AGENT,
+        "backend/judge.py": HELPERS[helper],
+    }
+    source = _write(tmp_path / "source", files)
+    output = tmp_path / "out"
+
+    assert _read_mode("github", source, output) == 0
+
+    document = _agents(output)
+    assert ai.calls == []
+    assert sorted(_entries(document)) == ["backend/judge.py", "web/src/agent.ts"]
 
 
 def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(tmp_path, ai) -> None:
@@ -1617,3 +1682,214 @@ def test_the_look_says_why_it_stopped_in_one_line_of_counts(tmp_path, monkeypatc
     assert len(lines) == 1 and lines[0].levelno == logging.INFO
     assert "stopped=limit" in lines[0].getMessage()
     assert os.fspath(source) not in lines[0].getMessage()
+
+
+UNCLEAR_AGENT = GRAPH + "import os\nos.environ['DB_URL']\nos.getenv('MAYBE_KEY')\n"
+
+
+def test_a_forbidden_find_step_asks_no_model_about_settings(
+    tmp_path, ai, env_ai
+) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "app/main.py": PLAIN,
+            "examples/bot.py": CLIENT + "import os\nos.getenv('MAYBE_KEY')\n",
+        },
+    )
+    ai.outcome = _outcome("forbidden")
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 78
+
+    assert env_ai.calls == []
+    assert _read(output, "failure.json")["code"] == "scan_model_forbidden"
+    assert not (output / "agents.json").exists()
+
+
+@pytest.mark.parametrize("asks_the_find_step", [False, True])
+def test_a_forbidden_settings_model_stops_the_scan_as_the_find_step_does(
+    tmp_path, ai, env_ai, asks_the_find_step
+) -> None:
+    files = (
+        {"app/main.py": PLAIN, "examples/bot.py": UNCLEAR_AGENT}
+        if asks_the_find_step
+        else {"agent.py": UNCLEAR_AGENT}
+    )
+    source = _write(tmp_path / "source", files)
+    env_ai.outcome = EnvAiOutcome({}, complete=True, forbidden=True)
+    output = tmp_path / "out"
+
+    assert _scan(_job(), source, output) == 78
+
+    assert len(env_ai.calls) == 1
+    assert len(ai.calls) == int(asks_the_find_step)
+    failure = _read(output, "failure.json")
+    assert (failure["code"], failure["retryable"]) == ("scan_model_forbidden", False)
+    assert not (output / "agents.json").exists()
+
+
+def test_a_settings_model_that_crashes_marks_the_cost_incomplete(
+    tmp_path, monkeypatch
+) -> None:
+    source = _write(tmp_path / "source", {"agent.py": UNCLEAR_AGENT})
+    output = tmp_path / "out"
+
+    async def crash(source, rows, *, seconds, on_turn_end):
+        on_turn_end()
+        raise RuntimeError("the second batch broke")
+
+    monkeypatch.setattr(agent_scan, "classify_required_envs", crash)
+
+    assert _scan(_job(), source, output) == 0
+
+    document = _agents(output)
+    assert document["agents"][0]["required_env_names"] == ["DB_URL"]
+    assert _read(output, "cost.json")["complete"] is False
+
+
+def test_the_settings_model_is_asked_only_about_the_rows_the_document_keeps(
+    tmp_path, env_ai
+) -> None:
+    def row(index: int) -> Row:
+        candidate = Candidate(
+            entry=f"a{index:02d}/agent.py",
+            subfolder=f"a{index:02d}",
+            sign="framework",
+            side=False,
+            builds=("langgraph",),
+            build_may_stop="",
+            partial=False,
+            env_names=("MAYBE_KEY",),
+            tools=0,
+            prompt_files=0,
+            evidence=(),
+            env_reads=(("MAYBE_KEY", "unclear", f"a{index:02d}/agent.py", 2),),
+        )
+        return Row(
+            candidate,
+            {"name": "langgraph", "version": None, "label": None},
+            True,
+            False,
+        )
+
+    scan = agent_scan._Scan(upload=False, walk_rows=[row(index) for index in range(60)])
+
+    asyncio.run(
+        agent_scan._enrich_required_envs(
+            tmp_path, tmp_path, scan, deadline=math.inf, clock=lambda: 0.0
+        )
+    )
+
+    [call] = env_ai.calls
+    assert len(call["entries"]) == MAX_AGENTS
+
+
+SERVER_TS = (
+    "import express from 'express';\n"
+    "const app = express();\n"
+    "app.get('/health', (_req, res) => res.send('ok'));\n"
+    "app.post('/v1/chat/completions', (_req, res) => res.json({}));\n"
+    "app.listen(process.env.PORT);\n"
+)
+BATCH_TS = (
+    "import { readdirSync, writeFileSync } from 'node:fs';\n"
+    "for (const name of readdirSync('data')) writeFileSync(`out/${name}`, name);\n"
+    "process.exit(0);\n"
+)
+CLIENT_TS = "import Anthropic from '@anthropic-ai/sdk';\nexport const client = new Anthropic();\n"
+START_SCRIPT = json.dumps(
+    {
+        "type": "module",
+        "scripts": {"start": "node src/server.ts", "batch": "node src/main.ts"},
+        "dependencies": {"@anthropic-ai/sdk": "^0.40.0", "express": "^4.19.0"},
+    }
+)
+SERVER_CMD = 'FROM node:22-slim\nWORKDIR /app\nCOPY . .\nCMD ["node","src/server.ts"]\n'
+SERVER_AND_BATCH = {
+    "src/agent.ts": CLIENT_TS,
+    "src/main.ts": BATCH_TS,
+    "src/server.ts": SERVER_TS,
+}
+
+
+@pytest.mark.parametrize(
+    "start",
+    [{"Dockerfile": SERVER_CMD}, {"package.json": START_SCRIPT}],
+    ids=["dockerfile-cmd", "start-script"],
+)
+def test_an_uploads_start_command_decides_its_entry_over_the_models_pick(
+    tmp_path, ai, start
+) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, **start})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts")])
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["entry"] == "src/server.ts"
+    assert agent["entry_options"] == [
+        {"path": "src/server.ts", "reason": "start_command"},
+        {"path": "src/main.ts", "reason": "picked"},
+        {"path": "src/agent.ts", "reason": "runnable"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "dockerfile",
+    [
+        "FROM node:22\nCMD node src/server.ts | tee run.log\n",
+        'FROM node:22\nCMD ["node", \n',
+        'FROM node:22\nCMD ["node", "dist/server.js"]\n',
+    ],
+    ids=["shell-pipe", "broken-json", "missing-file"],
+)
+def test_a_dockerfile_the_scan_cannot_use_keeps_the_models_pick(
+    tmp_path, ai, dockerfile
+) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, "Dockerfile": dockerfile})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts")])
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["entry"] == "src/main.ts"
+    assert agent["entry_options"][:2] == [
+        {"path": "src/main.ts", "reason": "picked"},
+        {"path": "src/server.ts", "reason": "serves"},
+    ]
+
+
+def test_agents_sharing_a_folder_keep_their_own_entries(tmp_path, ai) -> None:
+    source = _write(tmp_path / "source", {**SERVER_AND_BATCH, "Dockerfile": SERVER_CMD})
+    ai.outcome = _outcome("pairs", [("", "src/main.ts"), ("", "src/agent.ts")])
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    document = _agents(tmp_path / "out")
+    assert sorted(_entries(document)) == ["src/agent.ts", "src/main.ts"]
+    for agent in document["agents"]:
+        options = agent["entry_options"]
+        assert options[0] == {"path": agent["entry"], "reason": "picked"}
+        assert {"path": "src/server.ts", "reason": "start_command"} in options
+
+
+def test_a_walk_rows_entry_follows_its_folders_dockerfile(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "graph.py": GRAPH,
+            "app.py": "import graph\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "app.py"]\n',
+        },
+    )
+
+    assert _scan(_job("archive"), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert ai.calls == []
+    assert agent["entry"] == "app.py"
+    assert agent["entry_options"] == [
+        {"path": "app.py", "reason": "start_command"},
+        {"path": "graph.py", "reason": "picked"},
+    ]

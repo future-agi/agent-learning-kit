@@ -60,6 +60,7 @@ def test_authoring_receives_actual_execution_capabilities(
         assert "supports Python, source-declared pinned Bun" in prompt
         assert "or Node (single package or npm/pnpm/yarn workspace member)" in prompt
         assert "package-lock.json, pnpm-lock.yaml, or yarn.lock" in prompt
+        assert "npm projects without a lockfile install natively with npm install --ignore-scripts --no-package-lock" in prompt
         assert "packageManager is optional except for Yarn 2+" in prompt
         assert "a package.json script run through npm, pnpm, or yarn, or a local package binary" in prompt
         assert "It runs on the image's Node" in prompt

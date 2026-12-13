@@ -252,13 +252,34 @@ SECRET_REFUSAL = (
 def secret_path(raw: str, cwd: Path | None = None) -> bool:
     """Whether a path leads to where credentials live, judged where it resolves, not how it is written."""
     resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
-    return bool(_SECRET_PATHS.search(raw) or _SECRET_PATHS.search(resolved))
+    return secret_text(raw) or secret_text(resolved)
 
 
 def above_secrets(raw: str, cwd: Path | None = None) -> bool:
     """Whether a search rooted here would reach into where credentials live."""
     root = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
     return bool(_SECRET_ROOTS.match(root + "/")) or root in ("/", "/run", os.path.expanduser("~"))
+
+
+def outside_root(raw: str, root: str | Path, cwd: Path | None = None) -> bool:
+    """Whether a path leads out of ``root``, judged where it resolves with links
+    followed, not how it is written. A relative path resolves in ``cwd``, or in
+    the process's working directory without one, as a relative ``root`` does."""
+    resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
+    base = os.path.realpath(root)
+    return not (resolved == base or resolved.startswith(base.rstrip(os.sep) + os.sep))
+
+
+def outside_refusal(root: str | Path) -> str:
+    """What a session confined to ``root`` is told when a call reaches past it."""
+    return (
+        f"That is outside {root}, the agent's source, and this session reads "
+        "only what is in that folder: an installed package or anything else "
+        "beside it describes itself, not this agent. Work from the files under "
+        "that folder. Where the source calls into code that is not there, "
+        "record what the source itself shows of that call and say what it "
+        "does not show, rather than reading further."
+    )
 
 
 def _walk(root: Path):
@@ -280,8 +301,9 @@ def _walk(root: Path):
                 yield entry
 
 
-def file_tools(cwd: str | None) -> list[ToolSpec]:
-    """Read, Glob and Grep rooted at the session's working directory."""
+def file_tools(cwd: str | None, read_root: str | None = None) -> list[ToolSpec]:
+    """Read, Glob and Grep rooted at the session's working directory. With
+    ``read_root``, none of them reads outside that folder."""
     base = Path(cwd) if cwd else Path.cwd()
 
     async def read(args: dict) -> dict:
@@ -291,6 +313,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         path = _resolved(raw, base)
         if secret_path(raw, base):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(raw, read_root, base):
+            return _error(outside_refusal(read_root))
         if not path.is_file():
             return _error(f"{path} is not a file that exists")
         try:
@@ -316,6 +340,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
+            return _error(outside_refusal(read_root))
         if not root.is_dir():
             return _error(f"{root} is not a directory that exists")
         matches = []
@@ -342,6 +368,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
+            return _error(outside_refusal(read_root))
         wanted = str(args.get("glob") or "")
         hits: list[str] = []
         targets = [root] if root.is_file() else list(_walk(root)) if root.is_dir() else []
