@@ -433,19 +433,42 @@ def _python_markers(root: Path) -> list[Path]:
 
 
 def _nested_components(root: Path) -> list[Path]:
+    """The folders one and two levels below ``root`` that hold a dependency manifest. An ignored
+    folder (``node_modules``, ``.venv``, ``.git`` and the like) is passed over by its name, so
+    nothing in it is listed, and a link to a folder is not followed. A folder that can't be
+    listed or searched holds no component the probe can see."""
     found: set[Path] = set()
-    for marker in ("pyproject.toml", "requirements.txt", "setup.py", "package.json"):
-        for path in root.glob(f"*/*/{marker}"):
-            if not any(
-                part in _IGNORED_DIRECTORIES for part in path.relative_to(root).parts
-            ):
-                found.add(path.parent)
-        for path in root.glob(f"*/{marker}"):
-            if not any(
-                part in _IGNORED_DIRECTORIES for part in path.relative_to(root).parts
-            ):
-                found.add(path.parent)
+    markers = ("pyproject.toml", "requirements.txt", "setup.py", "package.json")
+    for child in _unignored_folders(root):
+        for folder in (child, *_unignored_folders(child)):
+            # os.path.isfile reads a marker it can't reach as absent, where Path.is_file
+            # raises when the folder can't be searched.
+            if any(os.path.isfile(folder / marker) for marker in markers):
+                found.add(folder)
     return sorted(found)
+
+
+def _unignored_folders(folder: Path) -> list[Path]:
+    """The folders directly in ``folder``, less the ignored ones and any link. A link to a folder
+    is not followed, since it can lead out of the tree, so the folder it leads to is neither
+    listed nor taken as a component. A folder that can't be listed has none; an entry whose type
+    can't be read is passed over alone, and the entries after it are still read."""
+    try:
+        with os.scandir(folder) as listing:
+            entries = list(listing)
+    except OSError:
+        return []
+    folders: list[Path] = []
+    for entry in entries:
+        if entry.name in _IGNORED_DIRECTORIES:
+            continue
+        try:
+            # The entry's own type: a link, even one to a folder, is no folder here.
+            if entry.is_dir(follow_symlinks=False):
+                folders.append(folder / entry.name)
+        except OSError:
+            continue
+    return folders
 
 
 def _explicit_command(runtime: Any | None) -> list[str]:
