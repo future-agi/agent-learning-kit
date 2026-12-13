@@ -107,6 +107,7 @@ dependencies = [
     { name = "rich" },
     { name = "rouge-score" },
     { name = "sqlalchemy", extra = ["asyncio"] },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "typer" },
 ]
 
@@ -282,6 +283,7 @@ requires-dist = [
     { name = "sentence-transformers", marker = "extra == 'embeddings'", specifier = ">=5.2.3,<6" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0,<3" },
     { name = "tinker-cookbook", marker = "python_full_version >= '3.11' and extra == 'trainer-tinker'", specifier = "==0.8.0" },
+    { name = "tomli", marker = "python_full_version < '3.11'" },
     { name = "torch", marker = "extra == 'all'", specifier = ">=2.10.0,<3" },
     { name = "torch", marker = "extra == 'nli'", specifier = ">=2.10.0,<3" },
     { name = "traceai-claude-agent-sdk", marker = "extra == 'hosted-tracing'", specifier = ">=0.1.1" },

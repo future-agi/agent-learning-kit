@@ -5277,6 +5277,75 @@ def test_the_voice_call_worker_gets_the_stop_and_hangs_up_at_the_next_turn(tmp_p
     assert seen["stop_when"]([], None) is True
 
 
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_stopped_worker_finishes_sealing_through_a_following_sigterm(python310: bool) -> None:
+    """The stop cancels the worker's call once so it seals; a SIGTERM after it must not cancel that sealing again.
+
+    `python310` runs the stop handler's Python 3.10 branch on this interpreter, with Task.cancelling() and
+    Task.uncancel() hidden as they are on 3.10, so the branch CI cannot otherwise reach is the one exercised.
+    """
+    import signal
+
+    from fi.alk.harness import isolated_process
+
+    script = (
+        "import asyncio, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('worker', {isolated_process.__file__!r})\n"
+        "worker = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(worker)\n"
+        f"if {python310!r}:\n"
+        " class Python310:\n"
+        "  version_info = (3, 10, 18, 'final', 0)\n"
+        "  def __getattr__(self, name):\n"
+        "   return getattr(sys, name)\n"
+        " worker.sys = Python310()\n"
+        " class Task310(asyncio.Task):\n"
+        "  def __getattribute__(self, name):\n"
+        "   if name in ('cancelling', 'uncancel'):\n"
+        "    raise AttributeError(name)\n"
+        "   return super().__getattribute__(name)\n"
+        " class Policy(asyncio.DefaultEventLoopPolicy):\n"
+        "  def new_event_loop(self):\n"
+        "   loop = super().new_event_loop()\n"
+        "   loop.set_task_factory(lambda loop, coro, **kwargs: Task310(coro, loop=loop, **kwargs))\n"
+        "   return loop\n"
+        " asyncio.set_event_loop_policy(Policy())\n"
+        "async def main():\n"
+        " try:\n"
+        "  print('ready', flush=True)\n"
+        "  await asyncio.sleep(30)\n"
+        " except asyncio.CancelledError:\n"
+        "  if not worker.stop_requested(): raise\n"
+        " finally:\n"
+        "  print('cleaning', flush=True)\n"
+        "  await asyncio.sleep(.1)\n"
+        "  print('cleaned', flush=True)\n"
+        "worker.run_worker(main, cancel_on_stop=True)\n"
+    )
+
+    async def run() -> None:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            assert await asyncio.wait_for(process.stdout.readline(), 5) == b"ready\n"
+            process.send_signal(isolated_process.STOP_SIGNAL)
+            assert await asyncio.wait_for(process.stdout.readline(), 5) == b"cleaning\n"
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
+            assert stdout == b"cleaned\n", stderr
+            assert process.returncode == 0, stderr  # The stopped worker returned after sealing.
+        finally:
+            await isolated_process._reap(process, grace_seconds=0.1)
+
+    asyncio.run(run())
+
+
 def test_a_call_the_voice_worker_places_reaches_the_hook_under_its_scenario(tmp_path: Path, monkeypatch) -> None:
     _job_obj, context = _context(tmp_path=tmp_path)
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
@@ -6885,7 +6954,16 @@ def test_a_call_the_world_failed_on_with_no_test_condition_makes_the_trial_ours_
     assert cr.world_failure_notices(None) == []
 
 
-def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",), *, bound=True):
+def _bound_voice_run(
+    tmp_path,
+    monkeypatch,
+    read_trace,
+    reported=("find_orders",),
+    *,
+    bound=True,
+    adapter=None,
+    endpoints=None,
+):
     """One imported Retell voice trial whose provider reports `reported`. The world is
     request-bound and its agent's `find_orders` is mapped onto the environment's
     `search_orders`, unless `bound` is False."""
@@ -6943,10 +7021,12 @@ def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",
         return report
 
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    if adapter is None:
+        adapter = FakeAdapter()
     return _run(
-        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
         _FakeScenario("k1"),
-        _runtime(metadata={"provider_target_id": "c"}),
+        _runtime(metadata={"provider_target_id": "c"}, endpoints=endpoints),
     )
 
 
@@ -6978,6 +7058,67 @@ def test_a_bound_voice_call_with_no_world_call_keeps_the_platforms_own_actions(t
     assert outcome.tool_capture_failed is False
     assert outcome.evidence_collected is True
     assert outcome.unmeasured == ()
+
+
+@pytest.mark.parametrize("reported", [("end_call",), ("find_orders", "end_call")])
+def test_a_bound_voice_call_keeps_the_platforms_own_actions_beside_the_worlds_calls(
+    tmp_path, monkeypatch, reported
+) -> None:
+    # The world ran the agent's one call; the platform ended the call itself.
+    ran = (Call(name="search_orders", arguments={"zip": "30301"}, ok=True, at=1.0),)
+
+    outcome = _bound_voice_run(
+        tmp_path, monkeypatch, lambda _r, **_k: ran, reported=reported
+    )
+
+    assert [call.name for call in outcome.calls] == ["search_orders", "end_call"]
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is True
+    assert outcome.unmeasured == ()
+
+
+def test_a_bound_voice_call_s_world_calls_keep_their_action_ids_beside_its_end_call(
+    tmp_path, monkeypatch
+) -> None:
+    # An actor acted, so each of the world's calls carries its row's action id.
+    _with_actors(tmp_path / "bundle")
+    columns = [
+        "name",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "action_id",
+        "actor_id",
+        "outcome",
+    ]
+    rows = [
+        ("search_orders", {}, None, True, "", 1.0, "a1", "agent", "committed"),
+        ("approve", {}, None, True, "", 2.0, "a2", "reviewer", "committed"),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    ran = (Call(name="search_orders", arguments={}, ok=True, at=1.0),)
+    adapter = FakeAdapter()
+
+    _bound_voice_run(
+        tmp_path,
+        monkeypatch,
+        lambda _r, **_k: ran,
+        reported=("end_call",),
+        adapter=adapter,
+        endpoints={"database": _postgres_endpoint()},
+    )
+
+    sealed = {kind: data for kind, _key, data in adapter.uploads}
+    trace = [
+        json.loads(line)
+        for line in sealed[cr.ArtifactKind.TOOL_TRACE].decode().splitlines()
+    ]
+    assert [(one["name"], one.get("action_id")) for one in trace if "name" in one] == [
+        ("search_orders", "a1"),
+        ("end_call", None),
+    ]
 
 
 def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tmp_path, monkeypatch) -> None:
