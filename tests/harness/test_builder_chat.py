@@ -5573,7 +5573,7 @@ def test_a_restored_pending_question_still_matches_the_question_asked_again(
 def test_a_resubmitted_scenario_is_not_a_change_because_the_saved_copy_was_cleaned(
     tmp_path, monkeypatch
 ):
-    from fi.alk.harness.folder import clean_scenario_document
+    from fi.alk.harness.folder import saved_document
     from fi.alk.harness.scenario import Scenario
 
     key = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
@@ -5591,10 +5591,7 @@ def test_a_resubmitted_scenario_is_not_a_change_because_the_saved_copy_was_clean
     }
     # As an earlier kit saved it: this one refuses to write a key the run would replay.
     saved = tmp_path / "scenarios" / "one" / "scenario.json"
-    saved.parent.mkdir(parents=True)
-    saved.write_text(
-        json.dumps(clean_scenario_document(Scenario.model_validate(raw).model_dump()))
-    )
+    saved.write_text(json.dumps(saved_document(Scenario.model_validate(raw))))
     assert key not in saved.read_text()
 
     assert not runtime._changes_situation(raw)
