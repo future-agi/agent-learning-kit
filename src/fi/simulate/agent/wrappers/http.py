@@ -437,6 +437,7 @@ class HTTPAgentWrapper(AgentWrapper):
                         urllib.error.URLError,
                         httpx.HTTPError,
                         TimeoutError,
+                        asyncio.TimeoutError,
                         ConnectionError,
                     ),
                 )

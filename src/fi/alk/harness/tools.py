@@ -1341,6 +1341,8 @@ def _stop_message(destination: Path) -> str:
 
 # alk.yaml and the Compose files together; the largest real Compose file seen is 53 KB.
 _SAVE_YAML_BYTES = 128 * 1024
+# The save reads a Dockerfile only for its CMD; one larger than this is not read.
+_SAVE_DOCKERFILE_BYTES = 64 * 1024
 
 
 def _launch_command(
@@ -1348,10 +1350,16 @@ def _launch_command(
 ) -> list[str]:
     """The command the planner starts: ``runtime.command``, else, with no language either, the
     Dockerfile CMD it reads. That is the start folder's (the repository root, or the bound workdir
-    in a subfolder), then the one in ``runtime.workdir``."""
+    in a subfolder), then the one in ``runtime.workdir``. Each folder is in the tree, and its
+    Dockerfile is read only when it is a regular file, not a link, of at most
+    ``_SAVE_DOCKERFILE_BYTES``. A folder with no Dockerfile, or one with no CMD, passes to the
+    next; so does one whose Dockerfile is a folder or a link that leads to no regular file, since
+    bundling reads neither. A Dockerfile left unread (a link to a file, or one past the budget or
+    unreadable) ends the walk with no command: bundling may read it and start its CMD, so the
+    planner's manifests decide, not the next folder's CMD."""
     if runtime.command or runtime.language.strip():
         return list(runtime.command)
-    from .bundle_author_v2 import BundleAuthorError, _dockerfile_run
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
 
     root = source_root.resolve()
     workdir = (
@@ -1361,7 +1369,9 @@ def _launch_command(
         if not folder.is_relative_to(root) or not folder.is_dir():
             continue
         try:
-            command = _dockerfile_run(folder)
+            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+        except DockerfileUnread:
+            return []
         except BundleAuthorError:
             # A CMD the planner refuses (shell form, not JSON) names no runtime to read by;
             # the save's evidence falls back to the folder's own files.

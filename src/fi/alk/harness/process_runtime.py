@@ -2089,10 +2089,14 @@ def _classify_build_step_failure(
     requires_python: str | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
     if pyproject_path.is_file():
-        try:
-            import tomllib
+        from ._toml import tomllib
 
-            doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        try:
+            doc = (
+                {}
+                if tomllib is None
+                else tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            )
         except (OSError, ValueError):
             doc = {}
         project_table = doc.get("project") if isinstance(doc, dict) else None
@@ -4055,7 +4059,7 @@ def spawn_source_process(
             # ownership has already moved from svc-control to svc-agent. One job's hooks never
             # change between attempts, so a copy of the other kind is not expected here. The
             # agent's user can leave a link at any of these names, so none is written through
-            # one (TH-12544): place_file refuses it, failing the spawn below.
+            # one: place_file refuses it, failing the spawn below.
             user_files.place_file(
                 sitecustomize_hook,
                 # The LiveKit file carries the mark hook's guarded import itself, so
@@ -4255,7 +4259,7 @@ def spawn_source_process(
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
             # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
-            # copy goes by descriptor and never follows one (TH-12542). Copies come out writable.
+            # copy goes by descriptor and never follows one. Copies come out writable.
             user_files.copy_tree(
                 build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
             )
@@ -4498,12 +4502,13 @@ def spawn_source_process(
             part for part in (str(world_dir), existing_pythonpath) if part
         )
     if env.get("HARNESS_TOOL_TRACE"):
-        # The mark hook notes beside the trace which framework span sources this start turned on;
-        # a note left by an earlier start never speaks for this one.
-        try:
-            Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
-        except OSError:
-            pass
+        # The mark hook notes beside the trace which framework span sources this start turned on, and the tool
+        # tracer which declared tools it is in place for; a note left by an earlier start never speaks for this one.
+        for note in (".observing", ".armed"):
+            try:
+                Path(env["HARNESS_TOOL_TRACE"] + note).unlink(missing_ok=True)
+            except OSError:
+                pass
     if env.get("ALK_WORLD_DOOR_MARK"):
         # The door's mark speaks for the start that wrote it, never for this one.
         try:

@@ -917,6 +917,55 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp
     assert "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
 
 
+def test_a_pre_run_conversation_its_model_could_not_write_is_refused_and_kept_on_retry(tmp_path, monkeypatch):
+    from fi.alk.harness import pre_run
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, save_actors
+
+    handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
+    save_actors(
+        tmp_path,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["notes.put"])]),
+    )
+    accepted: list[dict[str, Any]] = []
+
+    def accept(args: dict[str, Any], *, kept: list[Scenario], **more: Any) -> dict[str, Any]:
+        accepted.append(args)
+        return _kept_as_given(args, kept=kept, **more)
+
+    monkeypatch.setattr(tools_module, "accept_scenario", accept)
+    model = {"answers": False, "lines": 0}
+
+    async def write(brief, actor):
+        if not model["answers"]:
+            raise ActorModelFailed("model route answered 429")
+        model["lines"] += 1
+        return '{"text": "Acme wants 20%"}' if model["lines"] == 1 else '{"text": null}'
+
+    monkeypatch.setattr(pre_run, "_model_writer", lambda default_model: write)
+    case = _case(
+        "acme",
+        ("t1", "hurried"),
+        pre_run=[
+            {
+                "actors": ["priya"],
+                "where": {"action": "notes.put", "arguments": {}},
+                "about": "Acme asked for 20% off",
+            }
+        ],
+    )
+
+    refused = asyncio.run(handlers["submit_scenario"](case))
+    assert refused.get("is_error") is True
+    assert "again" in _text(refused)
+    assert kept == [] and accepted == []
+
+    model["answers"] = True
+    assert "kept" in _text(asyncio.run(handlers["submit_scenario"](case)))
+    (thread,) = [one["thread"] for one in accepted[-1]["pre_run"]]
+    assert [one["arguments"]["text"] for one in thread] == ["Acme wants 20%"]
+
+
 def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatch):
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_WRITER", "4")
     monkeypatch.setenv("ALK_HARNESS_DEAL_ABOVE", "4")

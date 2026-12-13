@@ -4492,6 +4492,32 @@ def test_stale_pre_run_sessions_are_written_again_before_the_bundle_is_compiled(
         assert order == [("refresh", authoring), ("compile", None)]
 
 
+def test_a_pre_run_session_its_model_could_not_write_fails_validation_before_the_compile(tmp_path, monkeypatch):
+    from fi.alk.harness import bundle_author_v2, pre_run
+    from fi.alk.harness.actor_model import ActorModelFailed
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}")
+    compiled = []
+
+    async def refresh(root, write=None):
+        raise ActorModelFailed("model route answered 429")
+
+    def compile_bundle(**kwargs):
+        compiled.append(kwargs)
+        raise AssertionError("a bundle was compiled from a pre-run session that was not written")
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError) as failed:
+        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=secrets, local_runtime=True))
+    assert "ActorModelFailed" in str(failed.value)
+    assert compiled == []
+
+
 def _door_manifest(*users_by_name):
     return SimpleNamespace(
         provenance=SimpleNamespace(source_digest="a" * 64),

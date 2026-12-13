@@ -862,7 +862,16 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
                 "; ".join(
                     f"{run['run_id'][:8]} {run['state']} ({run['completed']} done, "
                     f"{run['failed']} failed of {run['calls']} calls)"
-                    + (f", {run['failure'].get('code')}" if run.get("failure") else "")
+                    # The reason code comes from the run's failure, else from the failure the
+                    # platform shows its audience; a value with no code adds nothing.
+                    + next(
+                        (
+                            f", {reason['code']}"
+                            for reason in (run.get("failure"), run.get("public_failure"))
+                            if isinstance(reason, dict) and reason.get("code")
+                        ),
+                        "",
+                    )
                     for run in runs
                 )
                 or "none yet"

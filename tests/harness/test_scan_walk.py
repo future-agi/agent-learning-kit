@@ -3353,6 +3353,34 @@ def test_a_tool_only_root_pyproject_does_not_pull_a_subfolder_agent_to_the_root(
     assert _agent(result, "other-agent/agent.py").subfolder == "other-agent"
 
 
+def test_a_tool_only_pyproject_is_not_a_project_with_tomli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the standard library's TOML reader, as on Python 3.10, the shared reader falls
+    back to tomli: a tool-only pyproject.toml is still not a project and a [project] one is."""
+    import types
+    from importlib import reload
+
+    from fi.alk.harness import _toml
+
+    try:
+        import tomli
+    except ModuleNotFoundError:  # Python 3.11+: a stand-in backed by the stdlib reader
+        import tomllib as stdlib_tomllib
+
+        tomli = types.ModuleType("tomli")
+        tomli.loads = stdlib_tomllib.loads
+        tomli.TOMLDecodeError = stdlib_tomllib.TOMLDecodeError
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", tomli)
+    monkeypatch.delattr(_toml, "tomllib")
+    reload(_toml)
+
+    assert _toml.tomllib is tomli
+    assert not scan_walk._is_project_pyproject(b"[tool.ruff]\nline-length = 100\n")
+    assert scan_walk._is_project_pyproject(b'[project]\nname = "demo"\n')
+
+
 def test_a_tool_only_pyproject_falls_through_to_requirements_in_the_same_folder(
     tmp_path: Path,
 ) -> None:
@@ -5481,6 +5509,23 @@ def test_a_settings_subclass_is_read_only_when_its_base_may_be_base_settings() -
 
     assert from_import is not None and from_import["FEATURE_API_KEY"][0] == "required"
     assert from_local == {}
+
+
+def test_a_local_base_model_settings_class_keeps_the_files_plain_env_reads() -> None:
+    code = (
+        "import os\n"
+        "from pydantic import BaseModel\n"
+        "class BaseWidgetSettings(BaseModel):\n"
+        "    theme: str\n"
+        "class UserWidgetSettings(BaseWidgetSettings):\n"
+        "    locale: str\n"
+        "REAL_ENV = os.getenv('REAL_ENV', 'x')\n"
+    )
+
+    facts = scan_walk._python_facts(code.encode(), frozenset())
+
+    assert {name for name, *_ in facts.env_reads} == {"REAL_ENV"}
+    assert facts.env_reads == (("REAL_ENV", "optional", 7),)
 
 
 @pytest.mark.parametrize(

@@ -30,6 +30,7 @@ from .contract import (
     AmendmentRecord,
     RecordRefusal,
     RuleSource,
+    ToolEntry,
     rule_id,
     known_modalities,
     validate_contract,
@@ -844,6 +845,21 @@ def cases_citing(
         "is listed after every reply, and shows Source changed until it is reviewed. Other cases may restate the old wording without citing it: search the suite for it too.\n  - "
         + "\n  - ".join(lines)
     )
+
+
+def bind_in_process(
+    contract: AgentContract, destination: Path, *, tool_name: str, module: str, called: str, server: str
+) -> None:
+    """Record that a module-level function of the agent's own code serves a tool of stdio MCP server `server`, one
+    the sandbox can't start, as an `import` entrypoint, and persist it. The tool is then served by that function
+    inside the agent's process, where its code imports, rather than by a world handler that calls the agent's code
+    from a world process, where it does not. `stdio_server` keeps the tool on that server in the stdio plan."""
+    kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
+    contract.tool_entrypoints = [
+        *kept,
+        ToolEntry(tool=tool_name, mode="import", module=module, callable=called, stdio_server=server),
+    ]
+    _persist(contract, destination)
 
 
 def _persist(contract: AgentContract, destination: Path) -> None:

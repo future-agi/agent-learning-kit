@@ -24,6 +24,7 @@ agent are two sessions rather than one overwriting the other.
 from __future__ import annotations
 
 import json
+import os
 import re
 import secrets
 import shutil
@@ -249,7 +250,14 @@ def save(session: Session) -> None:
 
 
 def load(identifier: str, base: Path | None = None) -> Session | None:
-    path = root(base) / identifier
+    # Same rule as remove(): only a folder directly inside the sessions root is a session, so an
+    # id like "..", "../x" or an absolute path can never open some other directory. The id comes
+    # from a request, so the path is resolved and checked before anything on disk is touched.
+    parent = os.path.realpath(root(base))
+    resolved = os.path.realpath(os.path.join(parent, identifier))
+    if not resolved.startswith(parent + os.sep) or os.path.dirname(resolved) != parent:
+        return None
+    path = Path(resolved)
     if not path.is_dir():
         return None
     body: dict[str, Any] = {}

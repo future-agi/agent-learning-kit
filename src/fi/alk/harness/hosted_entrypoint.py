@@ -43,7 +43,7 @@ from . import observability
 from . import outbound as ob
 from . import user_files
 from .actors import ACTOR_RULES_FILE, ACTORS_FILE
-from .artifact_masking import mask_artifact
+from .artifact_masking import mask_artifact, mask_call_content
 from .backends import GOOGLE_ADK_APPROVAL_ENV
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -1349,9 +1349,14 @@ class OutboundAdapter:
         self._stage_started = False
         self._current_stage = HarnessStage.QUEUED
         self._uploaded_digests: set[str] = set()
+        self._receipt_dropped_digests: set[str] = set()
         # Uploads the platform did not take, kept (as the offline mirror keeps them) to be tried again before a
         # receipt drops one and before the final manifest: a backend restarted mid-run comes back within a minute.
-        self._failed_uploads: dict[str, tuple[bytes, ob.ArtifactKind, str | None]] = {}
+        # Stores `None` for bytes once the offline `.bin` mirror is written so queued retries do not pin gigabytes
+        # in RAM; keeps the bytes in memory only if writing the mirror failed.
+        self._failed_uploads: dict[
+            str, tuple[bytes | None, ob.ArtifactKind, str | None]
+        ] = {}
         self._upload_retry_backoff: tuple[float, ...] = UPLOAD_RETRY_BACKOFF_SECONDS
         self._offline_artifact_digests: set[str] = set()
         self._manifest_entries: list[dict[str, Any]] = []
@@ -1384,11 +1389,15 @@ class OutboundAdapter:
         # after this adapter is built, so the provenance echo is wired through
         # the same post-parse hook pattern as `configure_artifacts`.
         self._certification_metadata: dict[str, Any] | None = None
+        # Per-attempt budget tracker (each attempt's guest starts at 0, matching the platform).
+        # `protected_evidence_bytes` comes from `job.artifacts` once job.json is parsed (see
+        # `configure_artifacts`), reserving a share of the attempt budget for tier-0 evidence.
         # `recording_headroom_bytes` stays 0 -- this adapter has no visibility into how many
         # scenarios are still to run (or how large their recordings will be) at construction time,
         # unlike the scheduler; sizing it here would be a guess dressed up as enforcement.
         self._budget_tracker = ob.ArtifactBudgetTracker(
-            self._artifacts_policy.max_artifact_bytes
+            self._artifacts_policy.max_artifact_bytes,
+            protected_evidence_bytes=self._artifacts_policy.protected_evidence_bytes,
         )
         # `would_admit` (check) and `record` (reserve) must run as one atomic step -- two
         # concurrent scenarios at W>1 racing the same remaining budget could otherwise both pass
@@ -1433,7 +1442,7 @@ class OutboundAdapter:
         data: bytes,
         kind: ob.ArtifactKind,
         scenario_key: str | None,
-    ) -> None:
+    ) -> bool:
         root = self._spool.root / "artifacts"
         body_path = root / f"{digest}.bin"
         temporary = root / f".{digest}.{uuid.uuid4().hex}.tmp"
@@ -1456,12 +1465,14 @@ class OutboundAdapter:
                     "scenario_key": scenario_key,
                 },
             )
+            return True
         except OSError as exc:
             logger.warning("offline artifact mirror failed for %s: %s", digest, exc)
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+            return False
 
     @property
     def is_fenced(self) -> bool:
@@ -1493,7 +1504,10 @@ class OutboundAdapter:
 
     def configure_artifacts(self, policy: HarnessArtifactPolicy) -> None:
         self._artifacts_policy = policy
-        self._budget_tracker = ob.ArtifactBudgetTracker(policy.max_artifact_bytes)
+        self._budget_tracker = ob.ArtifactBudgetTracker(
+            policy.max_artifact_bytes,
+            protected_evidence_bytes=policy.protected_evidence_bytes,
+        )
 
     def arm_flush_window(self) -> None:
         if self._flush_window_start is None:
@@ -1512,8 +1526,27 @@ class OutboundAdapter:
             return None
         return deadline - self._flush_window_seconds * _MANIFEST_RESERVE_FRACTION
 
-    def _acknowledged(self, entry: dict[str, Any]) -> bool:
-        return entry["artifact_id"].removeprefix("sha256:") in self._uploaded_digests
+    def acknowledged(self, artifact_id: str) -> bool:
+        return artifact_id.removeprefix("sha256:") in self._uploaded_digests
+
+    def _acked(self, digest: str) -> None:
+        """The platform holds it now: drop the queued bytes and the offline copy. A digest a receipt already
+        left out stays mirrored, since offline replay is what links it to that call."""
+        self._uploaded_digests.add(digest)
+        self._failed_uploads.pop(digest, None)
+        if digest in self._receipt_dropped_digests:
+            return
+        root = self._spool.root / "artifacts"
+        # Unlink .json first and abort before .bin on OSError: platform offline replay opens .bin
+        # for every .json it finds, so an orphan .json without its .bin would crash replay.
+        for path in (root / f"{digest}.json", root / f"{digest}.bin"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "offline artifact mirror not removed for %s: %s", digest, exc
+                )
+                return
 
     def _record_channel_error(self, exc: Exception) -> None:
         if isinstance(exc, ob.HostedFencedError):
@@ -1752,6 +1785,7 @@ class OutboundAdapter:
             if transcript_artifact is not None:
                 bare = transcript_artifact.split(":", 1)[-1]
                 if bare not in self._uploaded_digests:
+                    self._receipt_dropped_digests.add(bare)
                     # null it rather than shipping a receipt the platform will 422
                     # (`artifact_unknown`) wholesale -- the contract explicitly blesses a null
                     # `transcript_artifact` "named in a log event."
@@ -1767,6 +1801,8 @@ class OutboundAdapter:
             for artifact_id in receipt.call.recording_artifacts:
                 bare = artifact_id.split(":", 1)[-1] if artifact_id else None
                 if artifact_id and bare not in self._uploaded_digests:
+                    if bare is not None:
+                        self._receipt_dropped_digests.add(bare)
                     await self.log(
                         level="error",
                         message=(
@@ -1833,22 +1869,19 @@ class OutboundAdapter:
             )
         failure: dict[str, Any] | None = None
         if receipt.failure is not None:
-            # Redact before capping -- truncating first can cut a secret in half at
-            # the boundary and leave exact-substring redaction unable to find the surviving piece.
-            redacted_failure_message = ob.redact_outbound_text(
-                receipt.failure.message, self._extra_secret_values
+            failure = self._clean_failure(
+                {
+                    "domain": receipt.failure.domain,
+                    "stage": receipt.failure.stage,
+                    "code": receipt.failure.code,
+                    "message": receipt.failure.message,
+                    **(
+                        {"details": receipt.failure.details}
+                        if receipt.failure.details is not None
+                        else {}
+                    ),
+                }
             )
-            failure = {
-                "domain": receipt.failure.domain,
-                "stage": receipt.failure.stage,
-                "code": receipt.failure.code,
-                "message": _cap_failure_message(redacted_failure_message),
-                **(
-                    {"details": receipt.failure.details}
-                    if receipt.failure.details is not None
-                    else {}
-                ),
-            }
         wire = ob.build_result_receipt(
             job_id=self._capabilities.job_id,
             attempt_id=self._capabilities.attempt_id,
@@ -1959,7 +1992,7 @@ class OutboundAdapter:
                 )
                 return None
             self._budget_tracker.record(kind, len(data), digest=digest)
-        self._persist_offline_artifact(
+        mirrored = self._persist_offline_artifact(
             digest=digest,
             data=data,
             kind=kind,
@@ -2000,9 +2033,13 @@ class OutboundAdapter:
             )
             if not transient:
                 return None
-            self._failed_uploads[digest] = (data, kind, scenario_key)
+            self._failed_uploads[digest] = (
+                None if mirrored else data,
+                kind,
+                scenario_key,
+            )
             return f"sha256:{digest}"
-        self._uploaded_digests.add(digest)
+        self._acked(digest)
         return f"sha256:{digest}"
 
     async def retry_failed_uploads(
@@ -2021,6 +2058,18 @@ class OutboundAdapter:
                 # Another receipt's retry took it meanwhile.
                 continue
             data, kind, scenario_key = queued
+            if data is None:
+                body_path = self._spool.root / "artifacts" / f"{digest}.bin"
+                try:
+                    data = await asyncio.to_thread(body_path.read_bytes)
+                except OSError as exc:
+                    logger.warning(
+                        "queued offline artifact mirror unreadable for %s: %s",
+                        digest,
+                        exc,
+                    )
+                    self._failed_uploads.pop(digest, None)
+                    continue
             for wait in (0.0, *self._upload_retry_backoff):
                 if self.is_fenced or (
                     deadline is not None and time.monotonic() + wait >= deadline
@@ -2039,8 +2088,7 @@ class OutboundAdapter:
                     ),
                 )
                 if result is not None and result.error is None:
-                    self._uploaded_digests.add(digest)
-                    self._failed_uploads.pop(digest, None)
+                    self._acked(digest)
                     break
             else:
                 await self.log(
@@ -2071,7 +2119,9 @@ class OutboundAdapter:
         self._persist_offline_json(Path("manifest.json"), build(entries=entries))
         if complete:
             await self._reupload_required_artifacts(entries, deadline=deadline)
-        acknowledged = [entry for entry in entries if self._acknowledged(entry)]
+        acknowledged = [
+            entry for entry in entries if self.acknowledged(entry["artifact_id"])
+        ]
         if len(acknowledged) < len(entries):
             logger.warning(
                 "artifact manifest omits %d unacknowledged artifact(s)",
@@ -2100,7 +2150,7 @@ class OutboundAdapter:
         """Give each required kind that has no acknowledged artifact one more upload, from the
         offline mirror. A complete manifest without that kind is refused."""
         acknowledged_kinds = {
-            entry["kind"] for entry in entries if self._acknowledged(entry)
+            entry["kind"] for entry in entries if self.acknowledged(entry["artifact_id"])
         }
         for entry in entries:
             kind = ob.ArtifactKind(entry["kind"])
@@ -2125,6 +2175,28 @@ class OutboundAdapter:
             ):
                 acknowledged_kinds.add(kind.value)
 
+    def _clean_failure(
+        self, failure: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if failure is None:
+            return None
+        cleaned = dict(failure)
+        if isinstance(cleaned.get("code"), str):
+            cleaned["code"] = ob.redact_outbound_text(
+                cleaned["code"], self._extra_secret_values
+            )
+        if isinstance(cleaned.get("message"), str):
+            # Redact before capping so exact-substring matching sees full values.
+            redacted = ob.redact_outbound_text(
+                cleaned["message"], self._extra_secret_values
+            )
+            cleaned["message"] = _cap_failure_message(redacted)
+        if cleaned.get("details") is not None:
+            cleaned["details"] = mask_call_content(
+                cleaned["details"], self._extra_secret_values
+            )
+        return cleaned
+
     async def ensure_terminal_artifacts(
         self,
         *,
@@ -2144,11 +2216,12 @@ class OutboundAdapter:
             if build_path.is_file()
             else b'{"status":"build metadata unavailable"}\n'
         )
+        cleaned_failure = self._clean_failure(failure)
         result = (
             json.dumps(
                 {
                     "stage": stage.value,
-                    "failure": failure,
+                    "failure": cleaned_failure,
                     "scenario_counts": self.scenario_counts,
                 },
                 sort_keys=True,
@@ -2181,13 +2254,7 @@ class OutboundAdapter:
         gated on `is_fenced` instead; kept `bool` since a future caller may still want it."""
         if self._terminal_emitted or self.is_fenced:
             return False
-        if failure is not None and isinstance(failure.get("message"), str):
-            # redact BEFORE truncating -- the inverse order can cut a secret in half at the 4KB
-            # boundary, and exact-substring redaction can no longer find the surviving fragment.
-            redacted = ob.redact_outbound_text(
-                failure["message"], self._extra_secret_values
-            )
-            failure = {**failure, "message": _cap_failure_message(redacted)}
+        failure = self._clean_failure(failure)
         # the latch is set AFTER a successful append (below), not before -- a raise inside
         # `_emit_event` (an oversized payload, an invalid `failure.domain`) must not permanently
         # disable the terminal event.

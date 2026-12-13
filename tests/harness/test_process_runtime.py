@@ -11291,7 +11291,7 @@ def test_crewai_observer_is_copied_per_world_and_preserved_on_reset(tmp_path: Pa
     ],
 )
 def test_reset_does_not_write_hooks_through_symlinks(tmp_path: Path, hook: str) -> None:
-    # TH-12544: the agent's user owns world_dir and may leave a link where a hook was.
+    # the agent's user owns world_dir and may leave a link where a hook was.
     process = _source_process(environment={"HARNESS_TOOL_TRACE": "{{WORLD_DIR}}/calls.jsonl"})
     root = tmp_path / "root"
     captured = _spawn(root, process, _EXPORT)
@@ -11326,7 +11326,7 @@ def test_reset_reuses_existing_hook_files_unchanged(tmp_path: Path) -> None:
 def test_world_copy_refuses_build_entries_swapped_for_links(
     tmp_path: Path, monkeypatch, swapped: str
 ) -> None:
-    # TH-12542: the declared user owns the build tree and can swap an entry for a link while the
+    # the declared user owns the build tree and can swap an entry for a link while the
     # harness copies it into a world; the copy must never follow that link.
     build = tmp_path / "build"
     (build / "workspace" / "data").mkdir(parents=True)

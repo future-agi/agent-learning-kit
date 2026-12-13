@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -9,6 +11,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, request
@@ -1306,3 +1309,297 @@ def test_browser_proxy_rejects_invalid_simulated_site_routes_fail_closed(
 ) -> None:
     with pytest.raises(ValueError):
         BrowserProxy([], MemoryLog(), routes=bad_routes)
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only the builtin
+    would pass every test here and still miss the deadline on a real 3.10. Each wait is cut to a tenth of a second:
+    a call the browser answers is answered already, and one it never answers reaches its deadline at once."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import builtins
+
+        try:
+            return await asyncio.wait_for(
+                awaitable, 0.1 if timeout is None else min(timeout, 0.1)
+            )
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+class _CdpPipe:
+    """The browser's CDP pipe behind a CdpProxy: it answers each call at once, except the calls `silent` picks,
+    which it never answers. Call ids count from 1 in the order the calls were sent."""
+
+    def __init__(self, silent, answers=None) -> None:
+        self._silent = silent
+        self._answers = answers or {}
+        self._lock = threading.Lock()
+        self._listeners: list = []
+        self._sent: list[str] = []
+        self._cancelled: list[int] = []
+        self.is_closed = False
+
+    def add_listener(self, listener) -> None:
+        self._listeners.append(listener)
+
+    def remove_listener(self, listener) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
+    def call(self, method, params=None, **_options):
+        return dict(self._answers.get(method, {}))
+
+    def send_async_call(self, method, params=None, *, session_id=None, loop):
+        params = dict(params or {})
+        with self._lock:
+            self._sent.append(method)
+            call_id = len(self._sent)
+        answer = loop.create_future()
+        if not self._silent(method, params):
+            answer.set_result(dict(self._answers.get(method, {})))
+        return call_id, answer
+
+    def cancel_async_call(self, call_id) -> None:
+        with self._lock:
+            self._cancelled.append(call_id)
+
+    def ids(self, method) -> list[int]:
+        with self._lock:
+            return [n for n, sent in enumerate(self._sent, start=1) if sent == method]
+
+    def cancelled(self) -> list[int]:
+        with self._lock:
+            return list(self._cancelled)
+
+
+@contextlib.contextmanager
+def _cdp_proxy_on_python310(monkeypatch, pipe, **options):
+    """A started CdpProxy over `pipe`, its module seeing `asyncio` as Python 3.10 has it."""
+    from fi.alk.harness import browser_door
+
+    monkeypatch.setattr(browser_door, "asyncio", _Python310Asyncio())
+    proxy = browser_door.CdpProxy(pipe, **options)
+    proxy.start()
+    try:
+        yield proxy
+    finally:
+        proxy.close()
+
+
+def _over_devtools_socket(url, frames, *, replies, until=lambda: True):
+    """Send `frames` on the DevTools socket at `url` and read `replies` replies, keeping the socket open until
+    `until()` holds or five seconds pass."""
+    import aiohttp
+
+    async def exchange():
+        got = []
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(url) as ws:
+                for frame in frames:
+                    await ws.send_json(frame)
+                for _ in range(replies):
+                    got.append(await ws.receive_json(timeout=5.0))
+                deadline = time.monotonic() + 5.0
+                while not until() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+        return got
+
+    return asyncio.run(exchange())
+
+
+def _within_five_seconds(check) -> bool:
+    deadline = time.monotonic() + 5.0
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return bool(check())
+
+
+def test_on_python310_a_target_check_past_its_deadline_says_so_and_cancels_the_call(
+    monkeypatch,
+) -> None:
+    """On 3.10 `asyncio.wait_for` raises asyncio's own TimeoutError: a target check the browser never answers is
+    reported as timed out, and its call cancelled, rather than passed off as some other failure."""
+    from fi.alk.harness import browser_door
+
+    monkeypatch.setattr(browser_door, "asyncio", _Python310Asyncio())
+    pipe = _CdpPipe(lambda method, _params: method == "Target.getTargets")
+    proxy = browser_door.CdpProxy(pipe)
+
+    async def check():
+        return await proxy._verify_page_target(
+            pipe, "page-1", loop=asyncio.get_running_loop()
+        )
+
+    try:
+        assert asyncio.run(check()) == "target verification timed out"
+    finally:
+        proxy.close()
+    assert pipe.cancelled() == pipe.ids("Target.getTargets") == [1]
+
+
+def test_on_python310_a_page_socket_whose_attach_times_out_says_so_and_cancels_the_attach(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(
+        lambda method, _params: method == "Target.attachToTarget",
+        {"Target.getTargets": {"targetInfos": [{"targetId": "page-1", "type": "page"}]}},
+    )
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            f"ws://127.0.0.1:{proxy.port}/t/{proxy.token}/devtools/page/page-1",
+            [],
+            replies=1,
+        )
+    assert replies == [
+        {"error": {"code": -32000, "message": "Target.attachToTarget timed out"}}
+    ]
+    assert pipe.cancelled() == pipe.ids("Target.attachToTarget") == [2]
+
+
+def test_on_python310_a_call_the_browser_never_answers_is_answered_as_timed_out(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("ALK_CDP_CALL_TIMEOUT_SECONDS", raising=False)
+    pipe = _CdpPipe(lambda method, _params: method == "DOM.getDocument")
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [{"id": 7, "method": "DOM.getDocument", "params": {}}],
+            replies=1,
+        )
+    assert replies == [
+        {
+            "id": 7,
+            "error": {
+                "code": -32000,
+                "message": "CDP pipe call DOM.getDocument timed out after 30.0s",
+            },
+        }
+    ]
+    assert pipe.cancelled() == pipe.ids("DOM.getDocument") == [1]
+
+
+def test_on_python310_a_context_download_setting_that_times_out_is_cancelled(
+    monkeypatch, tmp_path
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    pipe = _CdpPipe(
+        lambda method, params: method == "Browser.setDownloadBehavior"
+        and "browserContextId" in params
+    )
+    with _cdp_proxy_on_python310(
+        monkeypatch,
+        pipe,
+        downloads_dir=downloads,
+        active_context_id=lambda: "context-1",
+    ) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 3,
+                    "method": "Browser.setDownloadBehavior",
+                    "params": {"behavior": "allow", "downloadPath": str(downloads)},
+                }
+            ],
+            replies=1,
+        )
+    # The agent's own call is answered; the copy for the isolated context never is, and is cancelled.
+    assert replies == [{"id": 3, "result": {}}]
+    assert pipe.ids("Browser.setDownloadBehavior") == [1, 2]
+    assert pipe.cancelled() == [2]
+
+
+class _Frames:
+    """A visual recorder that numbers every step 1 and keeps the steps given a frame."""
+
+    def __init__(self) -> None:
+        self.framed: list[int] = []
+
+    def record_step(self, **_step):
+        return {"step": 1}
+
+    def attach_frame(self, step, png) -> None:
+        self.framed.append(step)
+
+
+def test_on_python310_a_screenshot_after_typing_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(lambda method, _params: method == "Page.captureScreenshot")
+    frames = _Frames()
+    with _cdp_proxy_on_python310(monkeypatch, pipe, recorder=frames) as proxy:
+        proxy._key_capture_quiet_s = 0.0
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 4,
+                    "method": "Input.insertText",
+                    "params": {"text": "a"},
+                    "sessionId": "agent-session",
+                }
+            ],
+            replies=1,
+            until=lambda: bool(pipe.cancelled()),
+        )
+    assert replies == [{"id": 4, "result": {}, "sessionId": "agent-session"}]
+    assert pipe.cancelled() == pipe.ids("Page.captureScreenshot") == [2]
+    assert frames.framed == []
+
+
+def test_on_python310_a_fetch_disable_on_close_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(lambda method, _params: method == "Fetch.disable")
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [{"id": 5, "method": "Fetch.enable", "params": {}}],
+            replies=1,
+        )
+        # The socket is closed: the proxy turns the client's Fetch off as it cleans up.
+        assert _within_five_seconds(lambda: bool(pipe.cancelled()))
+    assert replies == [{"id": 5, "result": {}}]
+    assert pipe.cancelled() == pipe.ids("Fetch.disable") == [2]
+
+
+def test_on_python310_a_detach_on_close_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(
+        lambda method, _params: method == "Target.detachFromTarget",
+        {"Target.attachToTarget": {"sessionId": "agent-session"}},
+    )
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 6,
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": "page-1", "flatten": True},
+                }
+            ],
+            replies=1,
+        )
+        # The socket is closed: the proxy detaches the session the client attached as it cleans up.
+        assert _within_five_seconds(lambda: bool(pipe.cancelled()))
+    assert replies == [{"id": 6, "result": {"sessionId": "agent-session"}}]
+    assert pipe.cancelled() == pipe.ids("Target.detachFromTarget") == [2]

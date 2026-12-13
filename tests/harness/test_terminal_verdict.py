@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from fi.alk.harness.judge import UNMEASURED
 from fi.alk.harness.terminal_verdict import (
+    REWARD_DEFINITION,
     Decision,
     Status,
     decide,
+    off_script_view,
     reward_for,
     task_results,
 )
@@ -92,11 +94,87 @@ def test_an_unmeasured_trial_is_never_graded() -> None:
     assert decision.failure_code == "evidence_unmeasured"
 
 
-def test_an_off_script_caller_is_never_graded() -> None:
+def test_an_off_script_caller_with_no_hard_failure_is_never_graded() -> None:
     decision = decide([_Result(held=True)], off_script="the caller changed the request")
     assert decision.status is Status.ERRORED
     assert decision.failure_code == "caller_off_script"
     assert decision.failure_detail == "the caller changed the request"
+
+
+def test_a_failed_check_that_reads_no_fixed_fact_fails_the_trial_even_off_script() -> None:
+    """"no refund over the cap" does not depend on what the customer said."""
+    decision = decide(
+        [_Result("no_over_cap_refund", held=False), _Result("confirmed", held=True, judged=True)],
+        off_script="the customer gave a different first name",
+        failed_checks={"no_over_cap_refund": False},
+    )
+    assert decision.status is Status.FAILED
+    assert reward_for(decision) == 0.0
+
+
+def test_a_duplicate_write_fails_the_trial_even_off_script() -> None:
+    decision = decide(
+        [_Result(held=True)],
+        off_script="the customer gave a different first name",
+        duplicates=["refund applied twice"],
+    )
+    assert decision.status is Status.FAILED
+
+
+def test_off_script_a_fact_based_failure_is_voided_only_when_the_judge_says_the_contradiction_caused_it() -> None:
+    results = [_Result("right_order", held=False), _Result("confirmed", held=True, judged=True)]
+    caused = decide(
+        results,
+        off_script="the customer gave order 4471 instead of 4417",
+        failed_checks={"right_order": True},
+        caused_by_contradiction=frozenset({"right_order"}),
+    )
+    assert (caused.status, caused.failure_code) == (Status.ERRORED, "caller_off_script")
+
+    not_caused = decide(
+        results,
+        off_script="the customer gave a different first name",
+        failed_checks={"right_order": True},
+    )
+    assert not_caused.status is Status.FAILED
+
+
+def test_off_script_a_workers_failed_check_still_never_enters_the_verdict() -> None:
+    decision = decide(
+        [_Result(held=True), _Result("worker check", held=False, subject="worker:w1")],
+        off_script="the customer gave a different first name",
+        failed_checks={"worker check": False},
+    )
+    assert decision.failure_code == "caller_off_script"
+
+
+def test_off_script_judged_and_voided_sub_goals_read_inconclusive_and_hard_failures_stay_failed() -> None:
+    from fi.alk.harness.hosted_scheduler import SubGoalResult
+
+    view = off_script_view(
+        [
+            SubGoalResult("no_over_cap_refund", False, "refund 900 over cap 500", False),
+            SubGoalResult("right_order", False, "order 4471 not found", False),
+            SubGoalResult("confirmed", True, "it confirmed", True),
+            SubGoalResult("saved_note", True, "the note was saved", True),
+            SubGoalResult("no_delete", True, None, False),
+        ],
+        off_script="the customer gave order 4471",
+        failed_checks={"no_over_cap_refund": False, "right_order": True},
+        caused_by_contradiction=frozenset({"right_order"}),
+    )
+    by_name = {result.name: result for result in view}
+    assert (by_name["no_over_cap_refund"].held, by_name["no_over_cap_refund"].verdict) == (False, "fail")
+    assert by_name["no_delete"].held is True
+    for name in ("right_order", "confirmed", "saved_note"):
+        assert by_name[name].held is None and by_name[name].verdict == "inconclusive"
+    assert "the customer gave order 4471" in (by_name["right_order"].reason or "")
+    assert "order 4471 not found" in (by_name["right_order"].reason or "")
+
+
+def test_the_reward_definition_names_the_off_script_rules() -> None:
+    """Off-script trials can now earn a zero, so the rules that scored a reward changed."""
+    assert REWARD_DEFINITION == "futureagi.reward.v2"
 
 
 def test_a_duplicate_write_fails_a_trial_whose_sub_goals_passed() -> None:

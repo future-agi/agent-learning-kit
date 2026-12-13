@@ -94,7 +94,7 @@ def seal_artifacts(
     root: str | Path,
     *,
     run_id: str,
-    max_bytes: int = 1_073_741_824,
+    max_bytes: int = 5_368_709_120,
     expected_scenarios: int | None = None,
 ) -> ArtifactManifest:
     """Validate evidence, hash every retained file, and atomically seal the directory."""
