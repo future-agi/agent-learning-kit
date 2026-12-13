@@ -1,0 +1,17 @@
+{
+  "schema_version": "futureagi.source-model.v2",
+  "source_digest": "sha256:2a88f4ed2d0e5cb02c9c72620766c3efe079ef54c82cc51ede5b08b97656bf56",
+  "engine": "postgres",
+  "engine_version": null,
+  "tables": [],
+  "processes": [],
+  "interfaces": [],
+  "actions": [],
+  "configuration_names": [],
+  "migrations": [],
+  "seeds": [],
+  "evidence": [],
+  "unsupported": [],
+  "schema_manifest_complete": false,
+  "fingerprint": "sha256:b311473e41998aaa9e43df7466fde6beeae46f66ac68b6bc9efb8f10f778dc2f"
+}

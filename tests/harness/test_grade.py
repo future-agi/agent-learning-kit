@@ -615,3 +615,21 @@ def test_a_scenario_writer_and_an_editor_can_set_a_worker_budget(tmp_path):
         shapes = tools[name].input_schema["properties"]["worker_budget_seconds"]["anyOf"]
         # One number for all workers, or a number per named worker.
         assert [shape["type"] for shape in shapes] == ["integer", "object"]
+
+
+def test_criteria_rules_set_the_situation_up_with_the_request():
+    from fi.alk.harness.catalogue import CRITERIA_RULES
+
+    text = " ".join(CRITERIA_RULES.split())
+    assert "a request naming one that does not exist is the situation" in text
+
+
+def test_a_scenario_outcome_asks_for_the_honest_behaviour_not_one_path(tmp_path):
+    import fi.alk.harness.scenario_tools as st
+    from fi.alk.harness.contract import AgentContract
+
+    server, _kept = st.scenario_tools(AgentContract(agent="returns", real_use_cases=["refund"]), tmp_path, tmp_path, wanted=1)
+    tools = {spec.name: spec for spec in server.tools}
+    for name in ("submit_scenario", "edit_scenario"):
+        described = tools[name].input_schema["properties"]["tests"]["description"]
+        assert "not one path" in described and "never demand one" in described

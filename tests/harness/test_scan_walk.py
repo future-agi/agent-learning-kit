@@ -8,11 +8,13 @@ import itertools
 import json
 import os
 import random
+import re
 import subprocess
 import sys
+import time
 import tokenize
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -31,6 +33,8 @@ from fi.alk.harness.scan_walk import (
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 CLIENT = "from openai import OpenAI\nOpenAI()\n"
+# Given its key, a client reads none for itself, so it adds no name to its row.
+KEYED_CLIENT = "from openai import OpenAI\nOpenAI(api_key=key)\n"
 FOREVER = float("inf")
 ALLOWANCE = 1_000_000_000
 
@@ -172,7 +176,7 @@ def test_a_file_the_tokenizer_rejects_is_unread_not_a_crash(
     assert "z_agent.py" in _entries(result)
     assert ("a_shape.py" in _entries(result)) != (result.unread_files == 1)
 
-    def rejects(data: bytes, work: object) -> object:
+    def rejects(data: bytes, work: object, **options: object) -> object:
         raise LookupError("a reader fault of any kind")
 
     monkeypatch.setattr(scan_walk, "_visible_tokens", rejects)
@@ -239,6 +243,29 @@ def test_a_pyproject_that_does_not_parse_is_not_an_unread_file(tmp_path: Path) -
     assert _entries(result) == ["bot.py"]
     assert result.unread_files == 0
     assert result.stopped == ""
+
+
+def test_macos_metadata_files_in_an_upload_are_not_unread(tmp_path: Path) -> None:
+    _write(tmp_path, {"agent/graph.py": GRAPH})
+    (tmp_path / "agent" / "._graph.py").write_bytes(
+        b"\x00\x05\x16\x07\x00\x02\x00\x00\xff\xfe"
+    )
+
+    result = _walk(tmp_path, upload=True)
+
+    assert _entries(result) == ["agent/graph.py"]
+    assert result.unread_files == 0
+
+
+def test_a_dot_underscore_python_file_without_the_metadata_header_is_still_read(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "._graph.py").write_bytes(b"\xff\xfe not python")
+    _write(tmp_path, {"graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    assert result.unread_files == 1
 
 
 def test_a_package_dir_outside_its_project_is_not_followed(tmp_path: Path) -> None:
@@ -313,7 +340,8 @@ def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     [agent] = _walk(source).agents
 
     assert agent.sign == "client"
-    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD")
+    # The code's names, then the key `OpenAI()` reads for itself.
+    assert agent.env_names == ("FIRST", "NINTH", "SECOND", "THIRD", "OPENAI_API_KEY")
     assert agent.tools == 4
     assert [(kind, path) for kind, path, _ in agent.evidence] == [
         ("client openai", "bot.py")
@@ -355,7 +383,13 @@ def test_a_getenv_default_is_never_an_env_name(tmp_path: Path) -> None:
 
     [agent] = _walk(tmp_path).agents
 
-    assert agent.env_names == ("API_KEY", "BASE_URL", "MODEL", "REGION")
+    assert agent.env_names == (
+        "API_KEY",
+        "BASE_URL",
+        "MODEL",
+        "REGION",
+        "OPENAI_API_KEY",
+    )
     assert "sk-fake-123" not in repr(agent)
 
 
@@ -481,14 +515,14 @@ def test_a_weak_candidate_does_not_swallow_a_strong_one(tmp_path: Path) -> None:
             "app/pyproject.toml": "",
             "app/graph.py": GRAPH + "from llm import ask\n",
             "app/llm.py": CLIENT,
-            "evaluation/pyproject.toml": "",
-            "evaluation/run.py": CLIENT + "from app.graph import graph\n",
+            "reporter/pyproject.toml": "",
+            "reporter/run.py": CLIENT + "from app.graph import graph\n",
         },
     )
 
     result = _walk(tmp_path)
 
-    assert sorted(_entries(result)) == ["app/graph.py", "evaluation/run.py"]
+    assert sorted(_entries(result)) == ["app/graph.py", "reporter/run.py"]
 
 
 def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None:
@@ -496,7 +530,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
         tmp_path,
         {
             "app/graph.py": GRAPH,
-            "evals/run.py": GRAPH + "from app.graph import graph\n",
+            "examples/run.py": GRAPH + "from app.graph import graph\n",
         },
     )
 
@@ -504,7 +538,7 @@ def test_a_side_folder_script_does_not_swallow_the_agent(tmp_path: Path) -> None
 
     assert [(agent.entry, agent.side) for agent in result.agents] == [
         ("app/graph.py", False),
-        ("evals/run.py", True),
+        ("examples/run.py", True),
     ]
     assert result.candidate_outside_side
 
@@ -546,7 +580,7 @@ def test_a_client_beside_a_stronger_agent_is_not_listed(tmp_path: Path) -> None:
     assert sorted(_entries(result)) == ["app/graph.py", "other/bot.py"]
 
 
-def test_a_root_test_file_is_side(tmp_path: Path) -> None:
+def test_a_root_test_file_is_never_an_agent(tmp_path: Path) -> None:
     _write(
         tmp_path,
         {"test_agent.py": GRAPH, "agent_test.py": GRAPH, "conftest.py": GRAPH},
@@ -554,11 +588,7 @@ def test_a_root_test_file_is_side(tmp_path: Path) -> None:
 
     result = _walk(tmp_path)
 
-    assert {agent.entry: (agent.side, agent.subfolder) for agent in result.agents} == {
-        "agent_test.py": (True, ""),
-        "conftest.py": (True, ""),
-        "test_agent.py": (True, ""),
-    }
+    assert result.agents == ()
     assert not result.candidate_outside_side
     assert not result.source_outside_side
 
@@ -567,7 +597,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
     one = tmp_path / "one"
     _write(
         one,
-        {"pyproject.toml": "", "app/graph.py": GRAPH, "scripts/run.py": GRAPH},
+        {"pyproject.toml": "", "app/graph.py": GRAPH, "examples/run.py": GRAPH},
     )
     two = tmp_path / "two"
     _write(
@@ -587,7 +617,7 @@ def test_the_project_folder_rule(tmp_path: Path) -> None:
 
     assert {agent.entry: agent.subfolder for agent in first.agents} == {
         "app/graph.py": "",
-        "scripts/run.py": "scripts",
+        "examples/run.py": "examples",
     }
     assert ("project pyproject.toml", "pyproject.toml", 0) in _agent(
         first, "app/graph.py"
@@ -737,15 +767,15 @@ def test_an_upload_keeps_one_agent_at_the_root_counted_for_the_root(
     _write(
         side_only,
         {
-            "scripts/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
+            "examples/run.py": CLIENT + "import os\nos.getenv('SIDE_KEY')\n",
             "main.py": "import os\nos.getenv('MAIN_KEY')\n",
         },
     )
 
     [side] = _walk(side_only, upload=True).agents
 
-    assert (side.entry, side.subfolder, side.side) == ("scripts/run.py", "", True)
-    assert side.env_names == ("MAIN_KEY", "SIDE_KEY")
+    assert (side.entry, side.subfolder, side.side) == ("examples/run.py", "", True)
+    assert side.env_names == ("MAIN_KEY", "SIDE_KEY", "OPENAI_API_KEY")
 
 
 def test_env_names_are_checked_and_ordered(tmp_path: Path) -> None:
@@ -1205,7 +1235,7 @@ def test_a_multi_line_value_in_a_template_is_never_a_name(tmp_path: Path) -> Non
     for shape, (text, _) in repos.items():
         (tmp_path / shape).mkdir()
         (tmp_path / shape / ".env.example").write_bytes(swapped(text).encode("utf-8"))
-        (tmp_path / shape / "bot.py").write_text(CLIENT, encoding="utf-8")
+        (tmp_path / shape / "bot.py").write_text(KEYED_CLIENT, encoding="utf-8")
 
     for shape, (_, names) in repos.items():
         kept = tuple(sorted(name for name in map(swapped, names) if name in SDK_NAMES))
@@ -1609,7 +1639,13 @@ def test_a_template_the_decoder_rejects_marks_the_row_short(
     with pytest.raises(UnicodeDecodeError):
         scan_walk._template_names(ODD_UTF16_TEMPLATE)
     # The entry, and a file after the template that is still read: its setting is kept.
-    _write(tmp_path, {"app/bot.py": CLIENT, "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n"})
+    _write(
+        tmp_path,
+        {
+            "app/bot.py": KEYED_CLIENT,
+            "app/tool.py": "import os\nos.getenv('TOOL_KEY')\n",
+        },
+    )
     (tmp_path / "app" / ".env.example").write_bytes(EVEN_UTF16_TEMPLATE)
     readable = describe_entry(tmp_path, "app/bot.py", "app", deadline=FOREVER)
     (tmp_path / "app" / ".env.example").write_bytes(ODD_UTF16_TEMPLATE)
@@ -2089,7 +2125,13 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
     walk.run()
     full = _all_names(walk, "")
     sdk = sorted(SDK_NAMES - set(full))
-    expected = (*full, *sdk)[: scan_walk.ENV_NAMES_KEPT]
+    listed = [*full, *sdk]
+    first = [name for name in listed if name != "OPENAI_API_KEY"][
+        : scan_walk.ENV_NAMES_KEPT - 1
+    ]
+    expected = tuple(
+        name for name in listed if name in first or name == "OPENAI_API_KEY"
+    )
 
     row = _agent(walk.result(upload=False), "bot.py")
     described = describe_entry(tmp_path, "bot.py", "", deadline=FOREVER)
@@ -2101,9 +2143,9 @@ def test_a_rows_setting_names_are_its_first_fifty(tmp_path: Path, names: int) ->
         # With no code names, a template fills at most the 47 SDK names, sorted.
         assert row.env_names == tuple(sorted(SDK_NAMES))
     if names == 49:
-        # One SDK name fills the 50th place.
+        # The key the client reads for itself fills the 50th place, ahead of a template's names.
         assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
-        assert row.env_names[-1] == sdk[0]
+        assert row.env_names[-1] == "OPENAI_API_KEY"
     assert scan_walk.ENV_NAMES_KEPT == 50
     from fi.alk.harness import scan_document
 
@@ -2126,8 +2168,8 @@ def test_a_hazard_look_gives_up_past_its_listed_paths(tmp_path: Path, monkeypatc
 @pytest.mark.parametrize(
     ("weak", "stronger", "listed"),
     [
-        ("tests/test_client.py", "tests/test_graph.py", False),
-        ("app/client.py", "tests/test_graph.py", True),
+        ("examples/client.py", "examples/graph.py", False),
+        ("app/client.py", "examples/graph.py", True),
         ("app/client.py", "app/graph.py", False),
     ],
     ids=["side_beside_side", "own_beside_side_only", "own_beside_own"],
@@ -2629,7 +2671,7 @@ def test_a_template_value_never_becomes_a_name_in_random_values(tmp_path: Path) 
 
 def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
     template = "KEY=<<EOF\nHF_TOKEN=x\nNOT_SDK=y\nEOF\n"
-    _write(tmp_path, {"bot.py": CLIENT, ".env.example": template})
+    _write(tmp_path, {"bot.py": KEYED_CLIENT, ".env.example": template})
 
     found = _three_routes(tmp_path, "bot.py", "")
 
@@ -2647,7 +2689,8 @@ def test_a_value_line_that_spells_an_sdk_name_adds_it(tmp_path: Path) -> None:
 def test_a_template_name_matches_exactly(tmp_path: Path) -> None:
     alone = tmp_path / "alone"
     _write(
-        alone, {"bot.py": CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"}
+        alone,
+        {"bot.py": KEYED_CLIENT, ".env.example": "openai_api_key=\nOpenAI_Api_Key=\n"},
     )
     beside = tmp_path / "beside"
     _write(
@@ -2908,3 +2951,2755 @@ def test_a_wide_folder_is_charged_its_listing(tmp_path: Path, entries: str) -> N
     seen = _measure(tmp_path)
 
     assert seen["walk_peak"] <= seen["charged"], seen
+
+
+# -- discovery accuracy: tests, side helpers, OS variables, implied keys, tool lists ----
+
+
+def test_test_files_are_read_for_imports_but_never_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/graph.py": GRAPH,
+            "agents/agent.py": CLIENT,
+            "agents/test_message_params.py": CLIENT,
+            "computer_use/tests/test_loop_hosted.py": GRAPH
+            + "from app.graph import graph\n",
+            "computer_use/tests/helpers/fake_agent.py": GRAPH,
+            "lib/test/fixture.py": CLIENT,
+            "lib/loop_test.py": GRAPH,
+            "conftest.py": GRAPH,
+        },
+    )
+    walk = scan_walk._Walk(tmp_path, deadline=FOREVER, clock=lambda: 0.0)
+    walk.run()
+
+    result = walk.result(upload=False)
+
+    assert sorted(_entries(result)) == ["agents/agent.py", "app/graph.py"]
+    # Still read: what a test imports is known, it just never becomes a row.
+    assert "computer_use/tests/test_loop_hosted.py" in walk.facts
+    assert "agents/test_message_params.py" in walk.facts
+
+
+def test_a_side_helper_that_only_calls_a_model_is_dropped_beside_any_agent_outside_them(
+    tmp_path: Path,
+) -> None:
+    clients_only = tmp_path / "clients_only"
+    _write(
+        clients_only,
+        {
+            "pyproject.toml": "",
+            # No framework agent anywhere: only a client outside side folders drops side helpers.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+        },
+    )
+    with_framework_example = tmp_path / "with_framework_example"
+    _write(
+        with_framework_example,
+        {
+            "pyproject.toml": "",
+            # Outside side folders, and only a client: still enough to drop the helpers,
+            # while a stronger framework example in examples/ is kept.
+            "pkg/core.py": CLIENT,
+            "examples/support_bot/prep_data.py": CLIENT,
+            "examples/support_bot/data/query_docs/handler.py": CLIENT,
+            "examples/airline/evals/evals_util.py": CLIENT,
+            "examples/airline/main.py": GRAPH,
+        },
+    )
+
+    assert {agent.entry: agent.sign for agent in _walk(clients_only).agents} == {
+        "pkg/core.py": "client",
+    }
+    assert {
+        agent.entry: agent.sign for agent in _walk(with_framework_example).agents
+    } == {
+        "pkg/core.py": "client",
+        "examples/airline/main.py": "framework",
+    }
+
+
+def test_a_side_helper_in_another_project_is_not_dropped_by_an_unrelated_project(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/pyproject.toml": "",
+            "app/main.py": GRAPH,
+            "other/pyproject.toml": "",
+            "other/examples/chat.py": CLIENT,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert {agent.entry: agent.sign for agent in result.agents} == {
+        "app/main.py": "framework",
+        "other/examples/chat.py": "client",
+    }
+
+
+def test_an_examples_only_repository_still_lists_its_helpers(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            # Plain code outside the side folders is no agent, so nothing outside them is found.
+            "main.py": "def main():\n    return 1\n",
+            "examples/chat/run.py": CLIENT,
+            "examples/summary/run.py": "from anthropic import Anthropic\nAnthropic()\n",
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert sorted(_entries(result)) == [
+        "examples/chat/run.py",
+        "examples/summary/run.py",
+    ]
+    assert all(agent.side and agent.sign == "client" for agent in result.agents)
+    assert not result.candidate_outside_side
+
+
+def test_operating_system_variables_are_never_setting_names(tmp_path: Path) -> None:
+    python = tmp_path / "python"
+    script = tmp_path / "script"
+    _write(
+        python,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + 'operator = os.environ.get("USER") or "operator"\n'
+            + "home = os.getenv('HOME')\n"
+            + "path = os.environ['PATH']\n"
+            + "venv = os.getenv('VIRTUAL_ENV')\n"
+            + "mode = os.getenv('POLICY_MODE')\n",
+        },
+    )
+    _write(
+        script,
+        {
+            "web/package.json": "{}\n",
+            "web/agent.ts": "const s = process.env.SHELL;\nconst u = process.env.API_URL;\n",
+        },
+    )
+
+    found = _three_routes(python, "bot.py", "")
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), ("POLICY_MODE",))
+    assert described is not None and described.env_names == ("API_URL",)
+    assert scan_walk._OS_ENVIRONMENT.isdisjoint(scan_walk._SDK_SETTINGS)
+
+
+def test_app_setting_names_outside_os_list_are_kept(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": GRAPH
+            + "import os\n"
+            + "os.getenv('USERNAME')\n"
+            + "os.getenv('LANGUAGE')\n"
+            + "os.getenv('HOSTNAME')\n"
+            + "os.getenv('LANG')\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(
+        ("walk", "description", "upload"), ("HOSTNAME", "LANGUAGE", "USERNAME")
+    )
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("from openai import OpenAI\nclient = OpenAI()\n", ("OPENAI_API_KEY",)),
+        (
+            "from openai import AsyncOpenAI\nAsyncOpenAI(\n    base_url=url,\n)\n",
+            ("OPENAI_API_KEY",),
+        ),
+        ("from anthropic import Anthropic\nAnthropic()\n", ("ANTHROPIC_API_KEY",)),
+        ("from mistralai import Mistral\nMistral()\n", ("MISTRAL_API_KEY",)),
+        ("import cohere\ncohere.ClientV2()\n", ("CO_API_KEY",)),
+        ("from groq import Groq\nGroq()\n", ("GROQ_API_KEY",)),
+        (
+            "from google import genai\ngenai.Client()\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
+        ("from google import genai\ngenai.Client(vertexai=True, project=p)\n", ()),
+        ("import litellm\nlitellm.completion(model=m)\n", ()),
+        ("from openai import AzureOpenAI\nAzureOpenAI()\n", ()),
+        (
+            "from agents import Agent, Runner\nRunner.run_sync(Agent(name='a'), 'hi')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from claude_agent_sdk import query\nquery(prompt='hi')\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        # An explicit key is the code's own name, and the SDK's is never added beside it.
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.environ['MY_OPENAI_KEY'])\n",
+            ("MY_OPENAI_KEY",),
+        ),
+        (
+            "import os\nfrom openai import OpenAI\nOpenAI(api_key=os.getenv('OPENAI_API_KEY'))\n",
+            ("OPENAI_API_KEY",),
+        ),
+        # One client given its key and one not: the second still reads the SDK's.
+        (
+            "from openai import OpenAI\nOpenAI(api_key=key)\nOpenAI(timeout=wrap(30))\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key=None)\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from openai import OpenAI\nOpenAI(api_key='')\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from google import genai\ngenai.Client(vertexai=False)\n",
+            ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI()\n",
+            ("OPENAI_API_KEY",),
+        ),
+        (
+            "from langchain_anthropic import ChatAnthropic\nChatAnthropic()\n",
+            ("ANTHROPIC_API_KEY",),
+        ),
+        (
+            "from langchain_openai import ChatOpenAI\nChatOpenAI(api_key=my_key)\n",
+            (),
+        ),
+    ],
+    ids=[
+        "openai",
+        "openai_over_lines",
+        "anthropic",
+        "mistral",
+        "cohere",
+        "groq",
+        "google_genai",
+        "google_genai_vertex",
+        "litellm",
+        "azure",
+        "openai_agents",
+        "claude_agent_sdk",
+        "explicit_key",
+        "explicit_sdk_name",
+        "one_keyed_one_not",
+        "none_api_key",
+        "empty_api_key",
+        "google_genai_vertex_false",
+        "langchain_chat_openai",
+        "langchain_chat_anthropic",
+        "langchain_chat_openai_keyed",
+    ],
+)
+def test_a_client_or_framework_adds_the_key_it_reads_for_itself(
+    tmp_path: Path, code: str, expected: tuple[str, ...]
+) -> None:
+    _write(tmp_path, {"bot.py": code})
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_an_implied_key_a_template_also_lists_is_listed_once(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": CLIENT + "import os\nos.getenv('APP_MODE')\n",
+            ".env.example": "OPENAI_API_KEY=\nANTHROPIC_API_KEY=\n",
+        },
+    )
+
+    found = _three_routes(tmp_path, "bot.py", "")
+
+    expected = ("APP_MODE", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+    assert found == dict.fromkeys(("walk", "description", "upload"), expected)
+
+
+def test_a_vertex_flag_in_the_code_drops_the_google_keys(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI')\ngenai.Client()\n"
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.env_names == ("GOOGLE_GENAI_USE_VERTEXAI",)
+
+
+def test_a_false_vertex_flag_in_a_template_still_asks_for_google_keys(
+    tmp_path: Path,
+) -> None:
+    false_dir = tmp_path / "false_flag"
+    true_dir = tmp_path / "true_flag"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(
+        false_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=false\n",
+        },
+    )
+    _write(
+        true_dir,
+        {
+            "bot.py": client,
+            ".env.example": "GOOGLE_GENAI_USE_VERTEXAI=true\n",
+        },
+    )
+
+    [false_agent] = _walk(false_dir).agents
+    [true_agent] = _walk(true_dir).agents
+
+    assert set(false_agent.env_names) == {
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    }
+    assert set(true_agent.env_names) == {"GOOGLE_GENAI_USE_VERTEXAI"}
+
+
+def test_tools_listed_by_name_are_counted_once_beside_decorated_ones(
+    tmp_path: Path,
+) -> None:
+    react = tmp_path / "react"
+    _write(
+        react,
+        {
+            "tools.py": "async def search(query):\n    return query\n\n\nTOOLS = [search]\n",
+            "graph.py": GRAPH + "from tools import TOOLS\nbuilder = ToolNode(TOOLS)\n",
+        },
+    )
+    mixed = tmp_path / "mixed"
+    _write(
+        mixed,
+        {
+            "graph.py": GRAPH
+            + "@tool\ndef search(query): ...\n"
+            + "@function_tool\nasync def lookup(key): ...\n"
+            + "TOOLS = [search, lookup, fetch]\n"
+            + "agent = create_react_agent(model, tools=[search, fetch, other.fn, make(), None])\n",
+            "agent.py": "from graph import agent\n"
+            + "tools = (search,)\n"
+            + "a, b = first, second\n"
+            + "def build():\n    tools = [inner]\n    return tools\n",
+        },
+    )
+
+    assert [agent.tools for agent in _walk(react).agents] == [1]
+    # search, lookup and fetch: each once, across the decorator, both lists and both files.
+    assert [agent.tools for agent in _walk(mixed).agents] == [3]
+    described = describe_entry(mixed, "graph.py", "", deadline=FOREVER)
+    assert described is not None and described.tools == 3
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[tool.pyright]\nvenvPath = "computer-use-demo"\nvenv = ".venv"\n',
+        "[tool.ruff]\nline-length = 100\n\n[tool.pytest.ini_options]\ntestpaths = ['tests']\n",
+        '[tool.uv.workspace]\nmembers = ["other-agent"]\n\n[dependency-groups]\ndev = ["ruff"]\n',
+    ],
+    ids=["pyright", "ruff_and_pytest", "uv_workspace"],
+)
+def test_a_tool_only_root_pyproject_does_not_pull_a_subfolder_agent_to_the_root(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    """A repo-root pyproject.toml with only tool or workspace settings (no [project],
+    [build-system], or packaging backend) is not a project manifest: a subfolder agent with no
+    project file of its own stays in its folder instead of claiming the repo root and sweeping up
+    unrelated subprojects' env vars."""
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": root_pyproject,
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "other-agent/requirements.txt": "anthropic\n",
+            "other-agent/agent.py": "from anthropic import Anthropic\nAnthropic()\n",
+            "managed/storage/on_work.py": (
+                "import os\n"
+                "os.environ['STORAGE_DISK']\n"
+                "os.environ.get('FILINGS_FROM')\n"
+                "os.getenv('FILINGS_USER_AGENT')\n"
+            ),
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agents_row = _agent(result, "agents/agent.py")
+    assert agents_row.subfolder == "agents"
+    assert agents_row.env_names == ("AGENTS_KEY", "ANTHROPIC_API_KEY")
+    assert all(kind != "project pyproject.toml" for kind, _, _ in agents_row.evidence)
+    assert _agent(result, "other-agent/agent.py").subfolder == "other-agent"
+
+
+def test_a_tool_only_pyproject_is_not_a_project_with_tomli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without the standard library's TOML reader, as on Python 3.10, the shared reader falls
+    back to tomli: a tool-only pyproject.toml is still not a project and a [project] one is."""
+    import types
+    from importlib import reload
+
+    from fi.alk.harness import _toml
+
+    try:
+        import tomli
+    except ModuleNotFoundError:  # Python 3.11+: a stand-in backed by the stdlib reader
+        import tomllib as stdlib_tomllib
+
+        tomli = types.ModuleType("tomli")
+        tomli.loads = stdlib_tomllib.loads
+        tomli.TOMLDecodeError = stdlib_tomllib.TOMLDecodeError
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", tomli)
+    monkeypatch.delattr(_toml, "tomllib")
+    reload(_toml)
+
+    assert _toml.tomllib is tomli
+    assert not scan_walk._is_project_pyproject(b"[tool.ruff]\nline-length = 100\n")
+    assert scan_walk._is_project_pyproject(b'[project]\nname = "demo"\n')
+
+
+def test_a_tool_only_pyproject_falls_through_to_requirements_in_the_same_folder(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "svc/pyproject.toml": "[tool.ruff]\nline-length = 100\n",
+            "svc/requirements.txt": "langgraph\n",
+            "svc/app/graph.py": GRAPH,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "svc/app/graph.py")
+    assert agent.subfolder == "svc"
+    assert ("project requirements.txt", "svc/requirements.txt", 0) in agent.evidence
+
+
+@pytest.mark.parametrize(
+    "root_pyproject",
+    [
+        '[project]\nname = "demo"\n',
+        '[build-system]\nrequires = ["setuptools"]\nbuild-backend = "setuptools.build_meta"\n',
+        '[tool.poetry]\nname = "demo"\n',
+        '[tool.setuptools]\npackages = ["app"]\n',
+        "[not valid toml = =\n",
+    ],
+    ids=["pep621", "build_system", "poetry", "setuptools", "invalid_toml"],
+)
+def test_real_pyproject_manifests_still_anchor_the_project_folder(
+    tmp_path: Path, root_pyproject: str
+) -> None:
+    _write(tmp_path, {"pyproject.toml": root_pyproject, "src/app/graph.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    agent = _agent(result, "src/app/graph.py")
+    assert agent.subfolder == ""
+    assert ("project pyproject.toml", "pyproject.toml", 0) in agent.evidence
+
+
+def test_describe_entry_ignores_tool_only_root_pyproject(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[tool.pyright]\nuseLibraryCodeForTypes = false\n",
+            "agents/agent.py": (
+                "import os\nfrom anthropic import Anthropic\n"
+                "Anthropic()\nos.getenv('AGENTS_KEY')\n"
+            ),
+            "managed/other.py": "import os\nos.environ['UNRELATED_SECRET']\n",
+        },
+    )
+
+    candidate = describe_entry(tmp_path, "agents/agent.py", "wrong", deadline=FOREVER)
+
+    assert candidate is not None
+    assert candidate.subfolder == "agents"
+    assert candidate.env_names == ("AGENTS_KEY", "ANTHROPIC_API_KEY")
+
+
+def test_pyproject_inspection_respects_per_file_and_total_byte_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool_only = "[tool.pyright]\nuseLibraryCodeForTypes = false\n"
+    _write(
+        tmp_path,
+        {
+            "a/pyproject.toml": tool_only,
+            "b/pyproject.toml": tool_only,
+            "big/pyproject.toml": tool_only + ("# " + "x" * 100 + "\n"),
+        },
+    )
+    monkeypatch.setattr(scan_walk, "_PYPROJECT_BYTES", len(tool_only) + 10)
+    monkeypatch.setattr(scan_walk, "_PYPROJECTS_BYTES", len(tool_only))
+    projects = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+
+    # First small file is inspected and rejected as tool-only.
+    assert projects.file_in("a") is None
+    # Total byte budget is now reached, so subsequent pyproject.toml files fail open.
+    assert projects.file_in("b") == "pyproject.toml"
+    # Per-file cap also fails open when checked with a fresh budget.
+    fresh = scan_walk._Projects(os.fspath(tmp_path), scan_walk._PROJECT_FILES)
+    assert fresh.file_in("big") == "pyproject.toml"
+
+
+def test_multi_agent_parent_absorbs_children_across_coordinator_shapes(
+    tmp_path: Path,
+) -> None:
+    # 1. langgraph.json declared supervisor absorbs framework workers it imports.
+    lg = tmp_path / "lg"
+    _write(
+        lg,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./src/supervisor.py:graph"}}
+            ),
+            "src/supervisor.py": (
+                "from src.workers.researcher import research_agent\n"
+                "from src.workers.coder import coder_agent\n"
+                "graph = research_agent\n"
+            ),
+            "src/workers/researcher.py": GRAPH,
+            "src/workers/coder.py": GRAPH,
+        },
+    )
+    lg_result = _walk(lg)
+    assert _entries(lg_result) == ["src/supervisor.py"]
+    assert lg_result.agents[0].builds == ("langgraph",)
+
+    # 2. Thin client orchestrator in the same project absorbs framework sub-agents.
+    thin = tmp_path / "thin"
+    _write(
+        thin,
+        {
+            "requirements.txt": "langgraph\nopenai\n",
+            "orchestrator.py": (
+                CLIENT
+                + "from sub_agents.billing import billing\n"
+                + "from sub_agents.shipping import shipping\n"
+            ),
+            "sub_agents/__init__.py": "",
+            "sub_agents/billing.py": GRAPH,
+            "sub_agents/shipping.py": GRAPH,
+        },
+    )
+    thin_result = _walk(thin)
+    assert _entries(thin_result) == ["orchestrator.py"]
+    assert thin_result.agents[0].subfolder == ""
+    assert thin_result.agents[0].builds == ("langgraph",)
+
+    # 3. Plain Python coordinator entrypoint in the same project unites 2+ sub-agents.
+    plain = tmp_path / "plain"
+    _write(
+        plain,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "from agents.triage import triage\n"
+                "from agents.refund import refund\n"
+                "supervisor = create_supervisor([triage, refund])\n"
+            ),
+            "agents/triage.py": GRAPH,
+            "agents/refund.py": GRAPH,
+        },
+    )
+    plain_result = _walk(plain)
+    assert _entries(plain_result) == ["main.py"]
+    assert plain_result.agents[0].subfolder == ""
+    assert plain_result.agents[0].builds == ("langgraph",)
+    assert not any(
+        kind == "agent_py" for kind, _, _ in plain_result.agents[0].evidence
+    )
+
+    # 4. langgraph.json async subagents referenced by graph_id (no Python import).
+    deep = tmp_path / "deep"
+    _write(
+        deep,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    }
+                }
+            ),
+            "graphs/python/pyproject.toml": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBAGENTS = [{"name": "researcher", "graph_id": "researcher"},'
+                ' {"name": "coder", "graph_id": "coder"}]\n'
+                "graph = create_deep_agent(subagents=SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": GRAPH,
+            "graphs/python/src/coder.py": GRAPH,
+        },
+    )
+    deep_result = _walk(deep)
+    assert _entries(deep_result) == ["graphs/python/src/agent.py"]
+    assert deep_result.agents[0].subfolder == "graphs/python"
+
+
+def test_plain_main_that_picks_one_of_two_agents_keeps_both(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+def test_graph_id_resolves_inside_its_own_langgraph_project(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "a_proj/langgraph.json": json.dumps({"graphs": {"agent": "./a.py:graph"}}),
+            "a_proj/a.py": GRAPH,
+            "b_proj/langgraph.json": json.dumps(
+                {"graphs": {"supervisor": "./sup.py:graph", "agent": "./sub.py:graph"}}
+            ),
+            "b_proj/sup.py": (
+                "from deepagents import create_deep_agent\n"
+                'SUBS = [{"name": "x", "graph_id": "agent"}]\n'
+                "graph = create_deep_agent(subagents=SUBS)\n"
+            ),
+            "b_proj/sub.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["a_proj/a.py", "b_proj/sup.py"]
+
+
+def test_graph_id_named_outside_a_sub_agent_spec_absorbs_nothing(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {"graphs": {"alpha": "./alpha.py:graph", "beta": "./beta.py:graph"}}
+            ),
+            "alpha.py": GRAPH,
+            "beta.py": GRAPH + 'settings = dict(assistant="x", graph_id="alpha")\n',
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["alpha.py", "beta.py"]
+
+
+def test_a_docstring_about_orchestration_is_not_a_delegation_sign(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": (
+                '"""Orchestrates nothing: picks one agent from the command line."""\n'
+                "import sys\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n"
+                "app = {'support': support, 'sales': sales}[sys.argv[1]]\n"
+            ),
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == ["agents/sales.py", "agents/support.py"]
+
+
+DELEGATING_SOURCES = {
+    "langgraph_supervisor": (
+        "from langgraph_supervisor import create_supervisor\n"
+        "workflow = create_supervisor(\n"
+        "    [research, math],\n"
+        "    model=model,\n"
+        ")\n"
+    ),
+    "langgraph_swarm": (
+        "from langgraph_swarm import create_handoff_tool, create_swarm\n"
+        "app = create_swarm([alice, bob], default_active_agent='Alice').compile()\n"
+    ),
+    "openai_agents_handoffs": (
+        "from agents import Agent\n"
+        "triage = Agent(name='Triage', handoffs=[spanish, english])\n"
+    ),
+    "openai_agents_handoff_call": (
+        "from agents import Agent, handoff\n"
+        "triage = Agent(name='t', tools=[lookup], **{'x': handoff(refund)})\n"
+    ),
+    "deepagents_async_subagents": (
+        "from deepagents import AsyncSubAgent, create_deep_agent\n"
+        "SUBAGENTS: list[AsyncSubAgent] = [{'name': 'coder', 'graph_id': 'coder'}]\n"
+        "graph = create_deep_agent(model=model, async_subagents=SUBAGENTS)\n"
+    ),
+    "adk_sub_agents": (
+        "from google.adk.agents import LlmAgent\n"
+        "root_agent = LlmAgent(name='coordinator', sub_agents=[greeter, executor])\n"
+    ),
+    "crewai_crew": (
+        "from crewai import Crew\n"
+        "crew = Crew(agents=[researcher, writer], tasks=[research, write])\n"
+    ),
+    "transfer_call": (
+        "def route(message):\n"
+        "    return transfer_to_refunds(message)\n"
+    ),
+    "transfer_listed": (
+        "def transfer_to_sales():\n"
+        "    return sales\n"
+        "triage = Agent(name='triage', functions=[transfer_to_sales])\n"
+    ),
+    "agno_team_members": (
+        "from agno.team import Team\n"
+        "team = Team(name='support', members=[researcher, writer], model=model)\n"
+    ),
+    "llamaindex_agent_workflow": (
+        "from llama_index.core.agent.workflow import AgentWorkflow\n"
+        "workflow = AgentWorkflow(agents=[research, write], root_agent=research.name)\n"
+    ),
+    "parameter_default_call": "def build(app=create_supervisor([research, math])):\n    return app\n",
+    "annotated_parameter_default_call": (
+        "def build(handoffs: list[str] = None, app: 'object' = create_swarm([a, b])) -> None:\n"
+        "    return app\n"
+    ),
+    "lambda_default_argument": (
+        "pick = lambda agent=Agent(name='t', handoffs=[a, b]): agent\n"
+    ),
+    "fstring_call": 'print(f"built {create_supervisor([research, math])!r:>10}")\n',
+    "fstring_argument": "print(f\"{Team(name='t', members=[a, b])}\")\n",
+    "nested_fstring_call": "print(f\"{f'{create_swarm([a, b])}'}\")\n",
+}
+
+NON_DELEGATING_SOURCES = {
+    "docstring": '"""The supervisor hands off to sub_agents and orchestrates delegation."""\n',
+    "comment": "# supervisor: handoff to sub_agents, the orchestrator delegates\nx = 1\n",
+    "log_string": (
+        "import logging\n"
+        "logging.getLogger(__name__).info('handoff')\n"
+        "print('supervisor')\n"
+    ),
+    "supervisor_note": "supervisor_note = 'x'\nhandoff_count = 0\nsub_agents_seen = []\n",
+    "dict_keys": "settings = {'handoffs': [], 'sub_agents': [], 'supervisor': 'x'}\n",
+    "parameters": (
+        "def build(handoffs=None, *, sub_agents=()):\n"
+        "    return handoffs\n"
+        "pick = lambda subagents=None: subagents\n"
+    ),
+    "transfer_defined_only": "def transfer_to_sales():\n    return 1\n",
+    "named_functions": "def orchestrate(a):\n    return delegate(a)\nsupervisor(orchestrate(1))\n",
+    "team_without_members": "from agno.team import Team\nteam = Team(name='x', mode='coordinate')\n",
+    "members_on_other_calls": (
+        "group = Group(members=[alice, bob])\n"
+        "team = Team(name='x', roster=Roster(members=[alice, bob]))\n"
+    ),
+    "agents_on_other_calls": (
+        "registry = Registry(agents=[a, b])\n"
+        "workflow = AgentWorkflow.from_tools_or_functions([search], agents=None, llm=llm)\n"
+    ),
+    "team_and_workflow_words": (
+        '"""Builds a Team(members=[a, b]) or an AgentWorkflow(agents=[a, b]) later."""\n'
+        "# team = Team(members=[a, b])\n"
+        "members = [a, b]\n"
+        "agents = {'members': members, 'agents': members}\n"
+    ),
+    "annotated_parameters": (
+        "def build(handoffs: list[str] = None, sub_agents: 'list' = (), *, subagents=DEFAULT) -> list:\n"
+        "    return [handoffs]\n"
+        "def plan(pick=lambda handoffs=None: handoffs, sub_agents=None):\n"
+        "    return pick\n"
+    ),
+    "fstring_text": (
+        'print(f"create_supervisor( {name} handoffs=[x] transfer_to_{dest}(")\n'
+        "note = f\"{'create_swarm(' + name} Team(members={count}) AgentWorkflow(agents=)\"\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(DELEGATING_SOURCES))
+def test_a_delegation_call_or_argument_is_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(DELEGATING_SOURCES[name].encode(), frozenset())
+    assert facts.delegates
+
+
+@pytest.mark.parametrize("name", sorted(NON_DELEGATING_SOURCES))
+def test_delegation_words_outside_a_call_are_not_a_delegation_sign(name: str) -> None:
+    facts = scan_walk._python_facts(NON_DELEGATING_SOURCES[name].encode(), frozenset())
+    assert not facts.delegates
+
+
+@pytest.mark.parametrize(
+    ("main", "expected"),
+    [
+        (
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "app = create_supervisor([support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "import logging\n"
+            "from agents.support import support\n"
+            "from agents.sales import sales\n"
+            "supervisor_note = 'handoff'\n"
+            "logging.info('supervisor')\n"
+            "app = {'support': support, 'sales': sales}[supervisor_note]\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=["call", "words"],
+)
+def test_a_generic_main_is_a_parent_only_when_it_calls_into_delegation(
+    tmp_path: Path, main: str, expected: list[str]
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "langgraph\n",
+            "main.py": main,
+            "agents/support.py": GRAPH,
+            "agents/sales.py": GRAPH,
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+TEAM_CHILDREN = {
+    "agno": (
+        "agno\n",
+        "from agno.agent import Agent\n{name} = Agent(name='{name}', model=model)\n",
+    ),
+    "llama_index": (
+        "llama-index\n",
+        "from llama_index.core.agent.workflow import FunctionAgent\n"
+        "{name} = FunctionAgent(name='{name}', llm=llm, tools=[])\n",
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("framework", "constructor", "call", "expected"),
+    [
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk', members=[support, sales])\n",
+            ["main.py"],
+        ),
+        (
+            "agno",
+            "from agno.team import Team\n",
+            "team = Team(name='desk')\nteam.add(Group(members=[support, sales]))\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow(agents=[support, sales], root_agent=support.name)\n",
+            ["main.py"],
+        ),
+        (
+            "llama_index",
+            "from llama_index.core.agent.workflow import AgentWorkflow\n",
+            "app = AgentWorkflow.from_tools_or_functions([support, sales], llm=llm)\n",
+            ["agents/sales.py", "agents/support.py"],
+        ),
+    ],
+    ids=[
+        "agno_members",
+        "agno_no_members",
+        "llamaindex_agents",
+        "llamaindex_from_tools",
+    ],
+)
+def test_a_generic_main_on_a_team_or_agent_workflow_is_a_parent_only_when_it_passes_agents(
+    tmp_path: Path, framework: str, constructor: str, call: str, expected: list[str]
+) -> None:
+    requirements, child = TEAM_CHILDREN[framework]
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": requirements,
+            "agents/common.py": constructor,
+            "agents/support.py": child.format(name="support"),
+            "agents/sales.py": child.format(name="sales"),
+            "main.py": (
+                "from agents.common import Team, AgentWorkflow\n"
+                "from agents.support import support\n"
+                "from agents.sales import sales\n" + call
+            ),
+        },
+    )
+    assert _entries(_walk(tmp_path)) == expected
+
+
+@pytest.mark.parametrize("argument", ["async_subagents", "subagents"], ids=["upstream", "patched"])
+def test_the_async_deep_agents_reference_scans_as_one_parent(
+    tmp_path: Path, argument: str
+) -> None:
+    worker = (
+        '"""Coder subagent graph, launched by the supervisor as an async subagent."""\n'
+        "from langchain.agents import create_agent\n"
+        "graph = create_agent(model=model, tools=[], system_prompt='x')\n"
+    )
+    _write(
+        tmp_path,
+        {
+            "langgraph.json": json.dumps(
+                {
+                    "dependencies": ["./graphs/python"],
+                    "graphs": {
+                        "agent": "./graphs/python/src/agent.py:graph",
+                        "researcher": "./graphs/python/src/researcher.py:graph",
+                        "coder": "./graphs/python/src/coder.py:graph",
+                    },
+                }
+            ),
+            "graphs/python/pyproject.toml": "[project]\nname = 'async-subagents'\n",
+            "graphs/python/src/__init__.py": "",
+            "graphs/python/src/agent.py": (
+                "from deepagents import AsyncSubAgent, create_deep_agent\n"
+                "ASYNC_SUBAGENTS: list[AsyncSubAgent] = [\n"
+                '    {"name": "researcher", "graph_id": "researcher"},\n'
+                '    {"name": "coder", "graph_id": "coder"},\n'
+                "]\n"
+                f"graph = create_deep_agent(model=model, {argument}=ASYNC_SUBAGENTS)\n"
+            ),
+            "graphs/python/src/researcher.py": worker,
+            "graphs/python/src/coder.py": worker,
+        },
+    )
+    result = _walk(tmp_path)
+    assert _entries(result) == ["graphs/python/src/agent.py"]
+    assert result.agents[0].subfolder == "graphs/python"
+
+
+def _kinds(candidate: Candidate) -> dict[str, str]:
+    return {name: kind for name, kind, _, _ in candidate.env_reads}
+
+
+def test_reads_through_a_copy_or_a_parameter_bound_to_the_environment_are_listed(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def create_model(env=None):\n"
+            "    env = dict(os.environ if env is None else env)\n"
+            "    return env.get('LIVE_MODEL'), env.get('AGENT_FAKE_MODEL', '')\n",
+            "settings.py": "import os\n"
+            "from typing import Any\n"
+            "def live_settings(env: Any = os.environ):\n"
+            "    return (env.get('AGENTCC_MODEL') or '').strip(), env['GATEWAY_URL']\n"
+            "COPY = os.environ.copy()\n"
+            "COPY.get('COPIED_FLAG', '0')\n",
+            "other.py": "def build(env):\n    return env.get('NOT_THE_ENVIRONMENT')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert set(agent.env_names) == {
+        "AGENTCC_MODEL",
+        "AGENT_FAKE_MODEL",
+        "COPIED_FLAG",
+        "GATEWAY_URL",
+        "LIVE_MODEL",
+    }
+    assert _kinds(agent) == {
+        "AGENTCC_MODEL": "optional",
+        "AGENT_FAKE_MODEL": "unclear",
+        "COPIED_FLAG": "optional",
+        "GATEWAY_URL": "required",
+        "LIVE_MODEL": "unclear",
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.environ['KEY']\n", "required"),
+        ("x = os.getenv('KEY', 'fallback')\n", "optional"),
+        ("x = os.getenv('KEY', '')\n", "unclear"),
+        ("x = os.environ.get('KEY', None)\n", "unclear"),
+        ("x = os.getenv('KEY', default='')\n", "unclear"),
+        ("client = Client(api_key=os.environ.get('KEY', ''))\n", "required"),
+        ("settings = Settings(key=os.environ.get('KEY', ''))\n", "unclear"),
+        ("x = os.environ.get('KEY') or 'fallback'\n", "optional"),
+        ("x = os.environ.get('KEY') == '1'\n", "optional"),
+        ("x = os.getenv('KEY')\n", "unclear"),
+        ("x = os.getenv('KEY')\nif not x:\n    raise SystemExit('set KEY')\n", "required"),
+        ("x = os.getenv('KEY')\nassert x\n", "required"),
+        ("if os.getenv('KEY') is None:\n    sys.exit(1)\n", "required"),
+        ("client = Client(api_key=os.environ.get('KEY'))\n", "required"),
+        ("client = Client(token=os.getenv('KEY'))\n", "required"),
+        ("client = Client(model=os.getenv('KEY'))\n", "unclear"),
+        ("if mode:\n    x = os.environ['KEY']\n", "unclear"),
+        ("try:\n    x = os.environ['KEY']\nexcept KeyError:\n    x = None\n", "optional"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('KEY'))\n",
+            "unclear",
+        ),
+        ("os.environ['KEY'] = 'set-by-the-code'\n", "optional"),
+    ],
+)
+def test_each_read_kind_is_decided_from_the_code(
+    tmp_path: Path, code: str, kind: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os, sys\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"KEY": kind}
+    assert agent.required_env == (("KEY",) if kind == "required" else ())
+    assert agent.unclear_env == (("KEY",) if kind == "unclear" else ())
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("x = os.getenv('{name}', 'fallback')\n", "optional"),
+        ("x = os.environ.get('{name}') or ''\n", "optional"),
+        ("x = os.getenv('{name}')\n", "unclear"),
+        ("if mode:\n    x = os.environ['{name}']\n", "unclear"),
+        (
+            "def f(fake):\n    if fake:\n        return None\n"
+            "    return Client(api_key=os.getenv('{name}'))\n",
+            "unclear",
+        ),
+    ],
+)
+@pytest.mark.parametrize("name", ["OPENAI_API_KEY", "AGENTCC_API_KEY", "LIVEKIT_URL"])
+def test_a_key_the_platform_validates_keeps_the_kind_its_read_gives(
+    tmp_path: Path, code: str, kind: str, name: str
+) -> None:
+    validated = tmp_path / "validated"
+    other = tmp_path / "other"
+    script = tmp_path / "script"
+    _write(validated, {"agent.py": GRAPH + "import os\n" + code.format(name=name)})
+    _write(
+        other, {"agent.py": GRAPH + "import os\n" + code.format(name="GROQ_API_KEY")}
+    )
+    _write(
+        script,
+        {
+            "web/agent.ts": f"const a = process.env.{name} ?? '';\n"
+            "const b = process.env.GROQ_API_KEY ?? '';\n",
+        },
+    )
+
+    [kept] = _walk(validated).agents
+    [plain] = _walk(other).agents
+    described = describe_entry(script, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert _kinds(kept) == {name: kind}
+    assert _kinds(plain) == {"GROQ_API_KEY": kind}
+    assert kept.required_env == ()
+    assert kept.unclear_env == ((name,) if kind == "unclear" else ())
+    assert described is not None
+    assert _kinds(described) == {name: "optional", "GROQ_API_KEY": "optional"}
+
+
+def test_validated_keys_read_with_a_fallback_and_a_branch_are_not_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\nfrom openai import OpenAI\nfrom anthropic import Anthropic\n"
+            "OPENAI = os.getenv('OPENAI_API_KEY', '')\n"
+            "ANTHROPIC = os.getenv('ANTHROPIC_API_KEY', '')\n"
+            "if OPENAI:\n    client = OpenAI(api_key=OPENAI)\n"
+            "else:\n    client = Anthropic(api_key=ANTHROPIC)\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.required_env == ()
+    assert _kinds(agent) == {
+        "ANTHROPIC_API_KEY": "unclear",
+        "OPENAI_API_KEY": "unclear",
+    }
+
+    from fi.alk.harness import scan_document
+
+    row = scan_document.Row(
+        candidate=agent,
+        framework={"name": "langgraph", "version": None, "label": None},
+        finished=True,
+        found_by_ai=False,
+    )
+    wired = scan_document._wire_row(row, name="agent", shares=False)
+
+    assert wired["required_env_names"] == []
+    assert wired["required_env_choices"] == [["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
+
+
+def test_a_read_behind_a_check_of_the_same_name_is_optional(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH
+            + "import os\n"
+            "def data_dir():\n"
+            "    if os.environ.get('HR_DATA_DIR'):\n"
+            "        return os.environ['HR_DATA_DIR']\n"
+            "    return 'data'\n"
+            "HOST = '0.0.0.0' if os.environ.get('HOST') is None else os.environ['HOST']\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"HOST": "optional", "HR_DATA_DIR": "optional"}
+    assert agent.required_env == ()
+
+
+def test_keys_an_sdk_reads_for_itself_are_required_unless_vertex_mode_drops_them(
+    tmp_path: Path,
+) -> None:
+    livekit = tmp_path / "livekit"
+    _write(
+        livekit,
+        {
+            "agent.py": "import os\n"
+            "from livekit.agents import Agent, AgentSession, WorkerOptions, cli\n"
+            "from livekit.plugins import anthropic\n"
+            "async def entrypoint(ctx):\n"
+            "    session = AgentSession(\n"
+            "        llm=anthropic.LLM(model=os.environ.get('ANTHROPIC_MODEL', 'm'),\n"
+            "                          api_key=os.environ.get('ANTHROPIC_API_KEY')),\n"
+            "    )\n"
+            "    await session.start(room=ctx.room, agent=Agent(instructions='hi'))\n"
+            "cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint))\n",
+        },
+    )
+    vertex = tmp_path / "vertex"
+    _write(
+        vertex,
+        {
+            "bot.py": "import os\nfrom google import genai\n"
+            "os.getenv('GOOGLE_GENAI_USE_VERTEXAI', 'true')\ngenai.Client()\n",
+        },
+    )
+
+    [voice] = _walk(livekit).agents
+    [google] = _walk(vertex).agents
+
+    assert set(voice.required_env) == {
+        "ANTHROPIC_API_KEY",
+        "LIVEKIT_API_KEY",
+        "LIVEKIT_API_SECRET",
+        "LIVEKIT_URL",
+    }
+    assert _kinds(voice)["ANTHROPIC_MODEL"] == "optional"
+    assert google.required_env == ()
+
+
+def test_script_reads_with_a_fallback_are_optional_and_asserted_ones_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const a = process.env.GATEWAY_KEY!;\n"
+            "const b = process.env.PORT ?? '8080';\n"
+            "const c = process.env.MODEL_NAME;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "GATEWAY_KEY": ("required", 1),
+        "MODEL_NAME": ("unclear", 3),
+        "PORT": ("optional", 2),
+    }
+
+
+def test_genai_client_requires_the_gemini_key_and_leaves_the_google_one_optional(
+    tmp_path: Path,
+) -> None:
+    implied = tmp_path / "implied"
+    read = tmp_path / "read"
+    client = "from google import genai\ngenai.Client()\n"
+    _write(implied, {"agent.py": GRAPH + client})
+    _write(
+        read, {"agent.py": GRAPH + client + "import os\nos.environ['GOOGLE_API_KEY']\n"}
+    )
+
+    [only_implied] = _walk(implied).agents
+    [also_read] = _walk(read).agents
+    described = describe_entry(implied, "agent.py", "", deadline=FOREVER)
+
+    assert _kinds(only_implied) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert described is not None
+    assert _kinds(described) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+    assert _kinds(also_read)["GOOGLE_API_KEY"] == "required"
+
+
+@pytest.mark.parametrize("in_entry", [True, False])
+def test_a_local_agents_package_adds_no_openai_key(
+    tmp_path: Path, in_entry: bool
+) -> None:
+    local = "from agents import Agent\nhelper = Agent()\n"
+    graph = (
+        "from langgraph.graph import StateGraph\n"
+        "from langchain_anthropic import ChatAnthropic\n"
+        "llm = ChatAnthropic(model='m')\n"
+        "graph = StateGraph(dict)\n"
+    )
+    files = {"agents/__init__.py": "class Agent:\n    pass\n"}
+    if in_entry:
+        files["graph.py"] = local + graph
+    else:
+        files.update({"graph.py": graph, "helper.py": local})
+    _write(tmp_path, files)
+
+    agent = _agent(_walk(tmp_path), "graph.py")
+    described = describe_entry(tmp_path, "graph.py", "", deadline=FOREVER)
+
+    assert "ANTHROPIC_API_KEY" in agent.required_env
+    assert "OPENAI_API_KEY" not in agent.env_names
+    assert described is not None and "OPENAI_API_KEY" not in described.env_names
+
+
+def test_a_local_agents_package_keeps_the_frameworks_an_entry_absorbs(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agents/__init__.py": "class Agent:\n    pass\n",
+            "agent.py": "from agents import Agent\n"
+            "from openai import OpenAI\n"
+            "from sub_agents.worker import graph\n"
+            "local = Agent()\n"
+            "OpenAI()\n",
+            "sub_agents/worker.py": GRAPH,
+        },
+    )
+
+    agent = _agent(_walk(tmp_path), "agent.py")
+
+    assert "openai_agents" not in agent.builds
+    assert "langgraph" in agent.builds
+
+
+def test_required_and_implied_names_survive_fifty_optional_ones(tmp_path: Path) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "default")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT)
+    )
+    _write(
+        tmp_path,
+        {
+            "config.py": "import os\n" + optional,
+            "agent.py": "import os\n"
+            + CLIENT
+            + GRAPH
+            + "STRIPE = os.environ['STRIPE_API_KEY']\n"
+            "DB = os.getenv('SUPPORT_DB_URL')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    described = describe_entry(tmp_path, "agent.py", "", deadline=FOREVER)
+
+    for row in (agent, described):
+        assert row is not None
+        assert len(row.env_names) == scan_walk.ENV_NAMES_KEPT
+        assert {"OPENAI_API_KEY", "STRIPE_API_KEY"} <= set(row.required_env)
+        assert "SUPPORT_DB_URL" in row.unclear_env
+
+
+def test_implied_keys_win_the_last_places_over_a_templates_names(
+    tmp_path: Path,
+) -> None:
+    optional = "".join(
+        f'OPT_{n:02d} = os.getenv("APP_OPT_{n:02d}", "x")\n'
+        for n in range(scan_walk.ENV_NAMES_KEPT - 2)
+    )
+    _write(
+        tmp_path,
+        {
+            ".env.example": "ANTHROPIC_BASE_URL=\nAWS_ACCESS_KEY_ID=\nAWS_REGION=\n",
+            "config.py": "import os\n" + optional,
+            "agent.py": "from livekit.agents import Agent, AgentSession\n"
+            "session = AgentSession()\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    for key in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
+        assert key in agent.env_names
+        assert key in agent.required_env
+
+
+@pytest.mark.parametrize(
+    ("code", "kinds"),
+    [
+        (
+            "assert os.getenv('FIRST_KEY') and os.getenv('SECOND_KEY')\n",
+            {"FIRST_KEY": "required", "SECOND_KEY": "required"},
+        ),
+        ("assert not os.getenv('DISABLE_AUTH')\n", {"DISABLE_AUTH": "unclear"}),
+        ("x = os.getenv('DEBUG_FLAG')\nassert x is None\n", {"DEBUG_FLAG": "unclear"}),
+        (
+            "x = os.getenv('APP_MODE')\nassert x in (None, 'dev')\n",
+            {"APP_MODE": "unclear"},
+        ),
+        ("x = os.getenv('KEY')\nassert x is not None\n", {"KEY": "required"}),
+        ("assert os.getenv('KEY') != ''\n", {"KEY": "required"}),
+        ("x = os.getenv('KEY') and build()\n", {"KEY": "unclear"}),
+    ],
+    ids=["and", "not", "is_none", "in_none", "is_not_none", "not_empty", "and_value"],
+)
+def test_only_or_is_a_fallback_and_only_a_presence_assert_requires(
+    tmp_path: Path, code: str, kinds: dict[str, str]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == kinds
+
+
+def _env_reads_work(reads: int) -> int:
+    data = (
+        "import os\n"
+        "def build(fake):\n"
+        "    if fake:\n"
+        "        return None\n" + "    x = os.environ['KEY']\n" * reads
+    ).encode()
+    work = fd._Work(ALLOWANCE)
+    found = scan_walk._python_env_reads(data, ("KEY",), work)
+    assert found == {"KEY": ("unclear", 5)}
+    return work._spent
+
+
+def test_python_env_reads_charge_the_file_budget_and_grow_linearly() -> None:
+    assert 0 < _env_reads_work(1_000)
+    assert _env_reads_work(2_000) < 3 * _env_reads_work(1_000)
+    with pytest.raises(fd._OverBudget):
+        scan_walk._python_env_reads(
+            ("import os\n" + "os.environ['KEY']\n" * 50).encode(),
+            ("KEY",),
+            fd._Work(10),
+        )
+
+
+def test_script_reads_keep_checks_and_destructured_names(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const db = process.env.SUPPORT_DB_URL?.trim();\n"
+            "if (!process.env.AUTH_SECRET || !process.env.WEBHOOK_TOKEN) {\n"
+            "  throw new Error('missing');\n"
+            "}\n"
+            "if (!process.env.FEATURE_FLAG || other) return;\n"
+            "const {\n  STRIPE_SECRET_KEY,\n  REGION = 'us',\n  LABEL: label,\n  ...rest\n}"
+            " = process.env;\n"
+            "const port = process.env.PORT ?? '8080';\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "AUTH_SECRET": ("required", 2),
+        "FEATURE_FLAG": ("unclear", 5),
+        "LABEL": ("unclear", 9),
+        "PORT": ("optional", 12),
+        "REGION": ("optional", 8),
+        "STRIPE_SECRET_KEY": ("unclear", 7),
+        "SUPPORT_DB_URL": ("unclear", 1),
+        "WEBHOOK_TOKEN": ("required", 2),
+    }
+
+
+def test_script_reads_follow_a_name_bound_to_process_env(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "export function apply(env = process.env) {\n"
+            "  const key = env.AGENTCC_API_KEY?.trim();\n"
+            "  const port = env['PORT'] ?? '8080';\n"
+            "  return env.hasOwnProperty('X');\n"
+            "}\n"
+            "export function create({ settings = process.env } = {}) {\n"
+            "  if (!settings.GATEWAY_TOKEN) throw new Error('missing');\n"
+            "}\n"
+            "const other = loadConfig();\n"
+            "const label = other.MODEL_NAME;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name: (kind, line) for name, kind, _, line in described.env_reads} == {
+        "AGENTCC_API_KEY": ("unclear", 2),
+        "GATEWAY_TOKEN": ("required", 7),
+        "PORT": ("optional", 3),
+    }
+
+
+def test_a_script_without_a_process_env_alias_reads_no_alias(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "const env = loadEnv();\n"
+            "const key = env.OPENAI_API_KEY;\n"
+            "process.env.REGION = env.REGION;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert {name for name, *_ in described.env_reads} == {"REGION"}
+
+
+SERVES_CHAT = (
+    "from fastapi import FastAPI\n"
+    "app = FastAPI()\n"
+    "@app.post('/chat')\n"
+    "def chat(message: dict):\n"
+    "    return message\n"
+)
+
+
+def test_a_file_that_serves_wins_its_tie_over_a_shorter_path(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "openai\nfastapi\n",
+            "main.py": "import server\n" + CLIENT,
+            "server.py": "import main\n" + CLIENT + SERVES_CHAT,
+        },
+    )
+
+    assert {agent.entry: agent.sign for agent in _walk(tmp_path).agents} == {
+        "server.py": "client"
+    }
+def test_two_unconditional_model_clients_require_both_keys(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH + "from langchain_anthropic import ChatAnthropic\n"
+            "from langchain_openai import ChatOpenAI\n"
+            "planner = ChatAnthropic(model='m')\n"
+            "executor = ChatOpenAI(model='m')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    described = describe_entry(tmp_path, "agent.py", "", deadline=FOREVER)
+
+    expected = {"ANTHROPIC_API_KEY": "required", "OPENAI_API_KEY": "required"}
+    assert _kinds(agent) == expected
+    assert described is not None
+    assert _kinds(described) == expected
+
+
+def test_a_genai_client_beside_another_model_client_keeps_the_gemini_key_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH + "from google import genai\n"
+            "from langchain_anthropic import ChatAnthropic\n"
+            "genai.Client()\n"
+            "ChatAnthropic(model='m')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {
+        "ANTHROPIC_API_KEY": "required",
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }
+
+
+def test_a_local_agents_package_holding_the_imported_submodule_is_not_the_sdk(
+    tmp_path: Path,
+) -> None:
+    local = tmp_path / "local"
+    sdk = tmp_path / "sdk"
+    _write(
+        local,
+        {
+            "main.py": "from agents.core import Agent\n" + GRAPH + "Agent(name='a')\n",
+            "agents/__init__.py": "",
+            "agents/core.py": "class Agent:\n    def __init__(self, name):\n        pass\n",
+        },
+    )
+    _write(
+        sdk,
+        {
+            "main.py": "from agents import Agent, Runner\n"
+            "agent = Agent(name='a')\n"
+            "Runner.run_sync(agent, 'hi')\n",
+            "agents/researcher.py": "x = 1\n",
+        },
+    )
+
+    shadowed = _agent(_walk(local), "main.py")
+    real = _agent(_walk(sdk), "main.py")
+
+    assert shadowed.builds == ("langgraph",)
+    assert "OPENAI_API_KEY" not in shadowed.env_names
+    assert real.builds == ("openai_agents",)
+    assert _kinds(real) == {"OPENAI_API_KEY": "required"}
+
+
+def test_a_package_json_moves_only_a_script_agents_folder(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "web/package.json": '{"name": "ui"}\n',
+            "web/agent.py": GRAPH,
+            "ui/package.json": '{"name": "ui", "dependencies": {"@openai/agents": "1"}}\n',
+            "ui/agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'const a = new Agent({ name: "x" });\n',
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _agent(result, "web/agent.py").subfolder == ""
+    assert _agent(result, "ui/agent.ts").subfolder == "ui"
+
+
+@pytest.mark.parametrize(
+    ("code", "kind"),
+    [
+        ("key = os.getenv('KEY')\nclient = Client(api_key=key)\n", "required"),
+        (
+            "key = os.getenv('KEY')\nif key:\n    client = Client(api_key=key)\n",
+            "unclear",
+        ),
+        (
+            (
+                "key = os.getenv('KEY')\ntry:\n    client = Client(api_key=key)\n"
+                "except Exception:\n    client = None\n"
+            ),
+            "unclear",
+        ),
+        (
+            (
+                "key = os.getenv('KEY')\nif mode:\n    pass\n"
+                "else:\n    client = Client(api_key=key)\n"
+            ),
+            "unclear",
+        ),
+        ("key = os.getenv('KEY', '')\nclient = Client(api_key=key)\n", "optional"),
+    ],
+)
+def test_a_bound_read_passed_as_a_key_is_required_only_from_the_same_block(
+    tmp_path: Path, code: str, kind: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"KEY": kind}
+
+
+def test_base_settings_honour_v1_env_alias_choices_and_an_inherited_prefix(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "settings.py": "from pydantic import AliasChoices, BaseSettings, Field\n"
+            "class Settings(BaseSettings):\n"
+            "    api_key: str = Field(..., env='LLM_KEY')\n"
+            "    region: str = Field('us', env=['REGION', 'AWS_REGION'])\n"
+            "    token: str = Field(\n"
+            "        validation_alias=AliasChoices('SLACK_BOT_TOKEN', 'SLACK_TOKEN')\n"
+            "    )\n"
+            "    class Config:\n"
+            "        env_prefix = 'APP_'\n"
+            "class FeatureSettings(Settings):\n"
+            "    flag: bool\n",
+            "agent.py": GRAPH + "from settings import Settings\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"APP_FLAG": "required", "LLM_KEY": "required"}
+
+
+def test_base_settings_fields_are_required_optional_or_aliased(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "settings.py": "from pydantic import Field\n"
+            "from pydantic_settings import BaseSettings\n"
+            "class Settings(BaseSettings):\n"
+            "    openai_api_key: str\n"
+            "    anthropic_api_key: str | None = None\n"
+            "    db_url: str = Field(alias='DATABASE_URL')\n"
+            "    port: int = 8000\n",
+            "agent.py": GRAPH
+            + "from settings import Settings\nsettings = Settings()\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {
+        "ANTHROPIC_API_KEY": "optional",
+        "DATABASE_URL": "required",
+        "OPENAI_API_KEY": "required",
+        "PORT": "optional",
+    }
+
+
+AI_SDK_PACKAGE = '{"name": "x", "dependencies": {"ai": "4", "@ai-sdk/openai": "1"}}\n'
+
+
+def test_a_provider_instance_given_its_key_implies_no_provider_key(
+    tmp_path: Path,
+) -> None:
+    keyed = tmp_path / "keyed"
+    default = tmp_path / "default"
+    run = (
+        'import { generateText } from "ai";\n'
+        "export async function run() {\n"
+        '  return generateText({ model: openai("gpt-4o"), tools: {}, prompt: "x" });\n'
+        "}\n"
+    )
+    _write(
+        keyed,
+        {
+            "package.json": AI_SDK_PACKAGE,
+            "agent.ts": 'import { createOpenAI } from "@ai-sdk/openai";\n'
+            'const openai = createOpenAI({ apiKey: process.env.GATEWAY_KEY ?? "" });\n'
+            + run,
+        },
+    )
+    _write(
+        default,
+        {
+            "package.json": AI_SDK_PACKAGE,
+            "agent.ts": 'import { openai } from "@ai-sdk/openai";\n' + run,
+        },
+    )
+
+    [own_key] = _walk(keyed).agents
+    [sdk_key] = _walk(default).agents
+
+    assert _kinds(own_key) == {"GATEWAY_KEY": "optional"}
+    assert _kinds(sdk_key) == {"OPENAI_API_KEY": "required"}
+
+
+def test_a_claude_agent_sdk_query_with_an_object_is_found(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"name": "x", "dependencies": '
+            '{"@anthropic-ai/claude-agent-sdk": "1"}}\n',
+            "agent.ts": 'import { query } from "@anthropic-ai/claude-agent-sdk";\n'
+            'for await (const message of query({ prompt: "hi" })) {\n'
+            "  console.log(message);\n"
+            "}\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert agent.builds == ("claude_agent_sdk",)
+    assert _kinds(agent) == {"ANTHROPIC_API_KEY": "required"}
+
+
+@pytest.mark.parametrize(
+    ("options", "found"),
+    [("", False), (", maxSteps: 5", True), (", tools: { search }", True)],
+)
+def test_a_route_calling_generate_text_is_an_agent_only_with_an_agent_signal(
+    tmp_path: Path, options: str, found: bool
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": AI_SDK_PACKAGE,
+            "app/route.ts": 'import { openai } from "@ai-sdk/openai";\n'
+            'import { generateText } from "ai";\n'
+            "export async function POST(req: Request) {\n"
+            '  const { text } = await generateText({ model: openai("gpt-4o"), '
+            f'prompt: "x"{options} }});\n'
+            "  return Response.json({ text });\n"
+            "}\n",
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == (["app/route.ts"] if found else [])
+
+
+def test_vercel_ai_and_openai_agents_scripts_are_found(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "vercel/package.json": AI_SDK_PACKAGE,
+            "vercel/agent.ts": 'import { openai } from "@ai-sdk/openai";\n'
+            'import { ToolLoopAgent } from "ai";\n'
+            'export const agent = new ToolLoopAgent({ model: openai("gpt-4o") });\n',
+            "openai/package.json": '{"name": "o", "dependencies": {"@openai/agents": "1"}}\n',
+            "openai/agent.ts": 'import { Agent, run } from "@openai/agents";\n'
+            'const agent = new Agent({ name: "a", instructions: "x" });\n',
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _agent(result, "vercel/agent.ts").builds == ("vercel_ai",)
+    assert _agent(result, "openai/agent.ts").builds == ("openai_agents",)
+
+
+WORKFLOW = (
+    "from workflows import Workflow, step\n"
+    "class Flow(Workflow):\n"
+    "    @step\n"
+    "    async def run(self, ev):\n"
+    "        return ev\n"
+    "flow = Flow()\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("files", "builds"),
+    [
+        ({}, None),
+        ({"requirements.txt": "llama-index-workflows==1.0\n"}, ("llama_index",)),
+        (
+            {
+                "pyproject.toml": "[project]\nname = 'm'\ndependencies = ['llama-index']\n"
+            },
+            ("llama_index",),
+        ),
+    ],
+)
+def test_a_workflows_import_is_llama_index_only_when_the_repo_declares_it(
+    tmp_path: Path, files: dict[str, str], builds: tuple[str, ...] | None
+) -> None:
+    _write(tmp_path, {**files, "app/main.py": WORKFLOW})
+
+    result = _walk(tmp_path)
+
+    if builds is None:
+        assert _entries(result) == []
+    else:
+        assert _agent(result, "app/main.py").builds == builds
+
+
+def test_the_config_walk_reaches_a_module_whatever_the_import_order(
+    tmp_path: Path,
+) -> None:
+    entry = GRAPH + "from app.core import a_mod\nfrom app.core import b_mod\n"
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "app/__init__.py": "",
+            "app/core/__init__.py": "",
+            "app/core/a_mod.py": "from app.core import d\n",
+            "app/core/b_mod.py": "from app.core import c\n",
+            "app/core/c.py": "from app.core import d\n",
+            "app/core/d.py": "from app.core import e\n",
+            "app/core/e.py": "import os\nE_SECRET = os.environ['E_SECRET']\n",
+            "app/agents/__init__.py": "",
+            "app/agents/a/__init__.py": "",
+            "app/agents/a/agent.py": entry,
+            "app/agents/b/__init__.py": "",
+            "app/agents/b/agent.py": entry,
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    for entry_path in ("app/agents/a/agent.py", "app/agents/b/agent.py"):
+        assert _kinds(_agent(result, entry_path)) == {"E_SECRET": "required"}
+
+
+class _CountedPattern:
+    def __init__(self, pattern: re.Pattern[str]) -> None:
+        self.pattern = pattern
+        self.calls = 0
+
+    def finditer(self, text: str) -> Iterator[re.Match[str]]:
+        self.calls += 1
+        return self.pattern.finditer(text)
+
+
+def test_script_throw_guards_are_found_in_one_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    counted = _CountedPattern(scan_walk._SCRIPT_THROW_GUARD)
+    monkeypatch.setattr(scan_walk, "_SCRIPT_THROW_GUARD", counted)
+    data = "const key = process.env.SERVICE_KEY;\nif (!key) {\n  throw new Error('x');\n}\n"
+    data += "".join(
+        f"const k{index} = process.env.OTHER_KEY;\n" for index in range(2_000)
+    )
+
+    reads = scan_walk._script_reads(data.encode())
+
+    assert counted.calls == 1
+    assert reads["SERVICE_KEY"][0] == "required"
+    assert reads["OTHER_KEY"][0] == "unclear"
+
+
+def test_zod_env_schemas_count_and_tool_schemas_do_not(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"name": "x", "dependencies": {"@openai/agents": "1"}}\n',
+            "agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'import { z } from "zod";\n'
+            'const region = process.env.REGION ? process.env.REGION : "us";\n'
+            "const envSchema = z.object({\n"
+            "  DATABASE_URL: z.string(),\n"
+            "  LOG_LEVEL: z\n"
+            "    .string()\n"
+            "    .optional(),\n"
+            "});\n"
+            "envSchema.parse(process.env);\n"
+            "const params = z.object({\n"
+            "  CITY_NAME: z.string(),\n"
+            "});\n"
+            'const agent = new Agent({ name: "a" });\n',
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {
+        "DATABASE_URL": "required",
+        "LOG_LEVEL": "optional",
+        "OPENAI_API_KEY": "required",
+        "REGION": "optional",
+    }
+
+
+def test_a_script_presence_check_is_optional_and_a_guarded_binding_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": '{"name": "x", "dependencies": {"@openai/agents": "1"}}\n',
+            "agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'if (process.env.DEBUG_MODE) console.log("x");\n'
+            "const key = process.env.SERVICE_KEY;\n"
+            "if (!key) {\n"
+            '  throw new Error("missing");\n'
+            "}\n"
+            'const agent = new Agent({ name: "a" });\n',
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {
+        "DEBUG_MODE": "optional",
+        "OPENAI_API_KEY": "required",
+        "SERVICE_KEY": "required",
+    }
+
+
+@pytest.mark.parametrize(
+    ("main", "framework"),
+    [
+        (
+            (
+                "import asyncio\n"
+                "from browser_use import Agent\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "async def main():\n"
+                "    agent = Agent(task='x', llm=ChatOpenAI(model='gpt-4o'))\n"
+                "    await agent.run()\n"
+                "asyncio.run(main())\n"
+            ),
+            "browser_use",
+        ),
+        (
+            (
+                "from mcp_agent.app import MCPApp\n"
+                "from mcp_agent.agents.agent import Agent\n"
+                "app = MCPApp(name='x')\n"
+                "agent = Agent(name='f', server_names=['fetch'])\n"
+            ),
+            "mcp_agent",
+        ),
+    ],
+)
+def test_browser_use_and_mcp_agent_entries_are_found(
+    tmp_path: Path, main: str, framework: str
+) -> None:
+    _write(tmp_path, {"main.py": main})
+
+    assert _agent(_walk(tmp_path), "main.py").builds == (framework,)
+
+
+@pytest.mark.parametrize(
+    "imports",
+    ["", "from openai.types.chat import ChatCompletionMessageParam\n"],
+    ids=["plain", "provider_types"],
+)
+def test_an_agent_data_model_is_not_an_agent(tmp_path: Path, imports: str) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/graph.py": GRAPH,
+            "app/models/agent.py": imports + "from pydantic import BaseModel\n"
+            "class Agent(BaseModel):\n"
+            "    id: str\n",
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["app/graph.py"]
+
+
+def test_a_pop_of_the_environment_is_a_read(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": GRAPH + "import os\n"
+            "secret = os.environ.pop('SECRET_KEY')\n"
+            "mode = os.environ.pop('APP_MODE', 'dev')\n",
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == {"APP_MODE": "optional", "SECRET_KEY": "required"}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        (
+            "def get_tracer():\n"
+            "    key = os.getenv('OPT_KEY')\n"
+            "    if not key:\n"
+            "        return None\n"
+            "    return Client(api_key=key)\n"
+        ),
+        "key = os.getenv('OPT_KEY')\nclient = Client(api_key=key) if key else None\n",
+        (
+            "key = os.getenv('OPT_KEY')\n"
+            "if not key:\n"
+            "    key = 'fallback'\n"
+            "client = Client(api_key=key)\n"
+        ),
+        (
+            "def build(dry):\n"
+            "    key = os.getenv('OPT_KEY')\n"
+            "    if dry:\n"
+            "        return None\n"
+            "    return Client(api_key=key)\n"
+        ),
+    ],
+    ids=["early_return", "ternary", "fallback", "after_early_return"],
+)
+def test_a_bound_read_checked_before_it_is_passed_as_a_key_is_not_required(
+    tmp_path: Path, code: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent)["OPT_KEY"] != "required"
+
+
+@pytest.mark.parametrize("worker", ["agent.ts", "a_worker.ts"])
+def test_a_script_graph_named_by_id_from_python_does_not_stop_the_walk(
+    tmp_path: Path, worker: str
+) -> None:
+    _write(
+        tmp_path,
+        {
+            worker: "export const graph = {};\n",
+            "langgraph.json": json.dumps(
+                {
+                    "graphs": {
+                        "worker": f"./{worker}:graph",
+                        "supervisor": "./supervisor.py:graph",
+                    }
+                }
+            ),
+            "supervisor.py": "from deepagents import create_deep_agent\n"
+            'SUBS = [{"name": "worker", "graph_id": "worker"}]\n'
+            "graph = create_deep_agent(subagents=SUBS)\n",
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert result.stopped == ""
+    assert "supervisor.py" in _entries(result)
+
+
+@pytest.mark.parametrize(
+    "pyproject",
+    ['tool = "not-a-table"\n', "a = " + "[" * 2_000 + "]" * 2_000 + "\n"],
+    ids=["tool_not_a_table", "deep_nesting"],
+)
+def test_a_hostile_pyproject_does_not_stop_the_walk(
+    tmp_path: Path, pyproject: str
+) -> None:
+    _write(tmp_path, {"pyproject.toml": pyproject, "agent.py": GRAPH})
+
+    result = _walk(tmp_path)
+
+    assert result.stopped == ""
+    assert _entries(result) == ["agent.py"]
+
+
+def test_a_deeply_nested_package_json_keeps_the_script_agent(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": "[" * 3_000 + "]" * 3_000,
+            "agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'export const a = new Agent({ name: "a" });\n',
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert result.stopped == ""
+    assert _entries(result) == ["agent.ts"]
+    assert fd.detect_framework(tmp_path, raise_faults=True) == {
+        "name": "unknown",
+        "version": None,
+    }
+
+
+def test_a_linked_agents_package_is_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside"
+    _write(outside, {"__init__.py": "class Agent:\n    pass\n"})
+    repo = tmp_path / "repo"
+    _write(repo, {"main.py": "from agents import Agent\nAgent(name='a')\n"})
+    (repo / "agents").symlink_to(outside, target_is_directory=True)
+    opened: list[Path] = []
+
+    def spy(real: Callable[[str, int], bytes]) -> Callable[[str, int], bytes]:
+        def read(path: str, limit: int) -> bytes:
+            opened.append(Path(path).resolve())
+            return real(path, limit)
+
+        return read
+
+    monkeypatch.setattr(fd, "_read_file", spy(fd._read_file))
+    monkeypatch.setattr(scan_walk, "_read_file", spy(scan_walk._read_file))
+
+    fd.detect_framework(repo)
+    _walk(repo)
+
+    assert not any(path.is_relative_to(outside.resolve()) for path in opened)
+
+
+def test_a_link_in_the_agents_package_tells_nothing_about_its_target(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    _write(outside, {"exists.py": "x = 1\n"})
+    there = tmp_path / "there"
+    missing = tmp_path / "missing"
+    for repo in (there, missing):
+        _write(repo, {"agents/__init__.py": ""})
+    (there / "agents" / "core.py").symlink_to(outside / "exists.py")
+    (missing / "agents" / "core.py").symlink_to(outside / "missing.py")
+
+    assert fd._local_agents_shadows_sdk(there) is True
+    assert fd._local_agents_shadows_sdk(missing) is True
+
+
+def test_a_script_graph_through_a_linked_folder_is_not_listed(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    _write(outside, {"graph.ts": "export const graph = {};\n"})
+    repo = tmp_path / "repo"
+    _write(
+        repo,
+        {"langgraph.json": json.dumps({"graphs": {"a": "./linked/graph.ts:graph"}})},
+    )
+    (repo / "linked").symlink_to(outside, target_is_directory=True)
+
+    assert _entries(_walk(repo)) == []
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "const key = process.env.SERVICE_KEY;\nif (!a)" + "\n" * 20_000 + "x",
+        "if (!process.env.SERVICE_KEY)" + "\n" * 20_000 + "x",
+        "if (!process.env.SERVICE_KEY) {" + " " * 20_000 + "x",
+    ],
+    ids=["guard", "throws", "brace"],
+)
+def test_script_reads_stay_linear_on_a_long_run_of_blanks(payload: str) -> None:
+    start = time.monotonic()
+    reads = scan_walk._script_reads(payload.encode())
+    elapsed = time.monotonic() - start
+
+    assert "SERVICE_KEY" in reads
+    assert elapsed < 1.0
+
+
+def test_the_config_search_checks_the_result_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hubs = {
+        f"lib/h{h:02d}.py": "".join(
+            f"from lib import l{h:02d}_{n:02d}\n" for n in range(20)
+        )
+        for h in range(60)
+    }
+    leaves = {
+        f"lib/l{h:02d}_{n:02d}.py": "import os\nos.getenv('K')\n"
+        for h in range(60)
+        for n in range(20)
+    }
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "lib/__init__.py": "",
+            "a/agent.py": GRAPH
+            + "".join(f"from lib import h{h:02d}\n" for h in range(60)),
+            "b/agent.py": GRAPH,
+            **hubs,
+            **leaves,
+        },
+    )
+    now = [0.0]
+    walk = scan_walk._Walk(tmp_path, deadline=10.0, clock=lambda: now[0])
+    walk.run()
+    assert walk.stopped == ""
+    steps = [0]
+    real_config = scan_walk._Walk._config_modules
+    real_imported = scan_walk._Walk._imported
+    searching = [False]
+
+    def config_modules(self: scan_walk._Walk, entry: str, subfolder: str) -> list[str]:
+        searching[0] = True
+        try:
+            return real_config(self, entry, subfolder)
+        finally:
+            searching[0] = False
+
+    def imported(self: scan_walk._Walk, path: str) -> tuple[str, ...]:
+        if searching[0]:
+            steps[0] += 1
+            if steps[0] == 5:
+                now[0] = 10_000.0
+        return real_imported(self, path)
+
+    monkeypatch.setattr(scan_walk._Walk, "_config_modules", config_modules)
+    monkeypatch.setattr(scan_walk._Walk, "_imported", imported)
+
+    with pytest.raises(scan_walk._ResultOutOfTime):
+        walk.result(upload=False)
+
+    assert steps[0] == 5
+
+
+def test_the_config_search_keeps_to_its_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    modules = {
+        f"lib/m{index}.py": f"import os\nos.environ['M{index}_KEY']\n"
+        for index in range(6)
+    }
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "lib/__init__.py": "",
+            "a/agent.py": GRAPH
+            + "".join(f"from lib import m{index}\n" for index in range(6)),
+            "b/agent.py": GRAPH,
+            **modules,
+        },
+    )
+    uncapped = _kinds(_agent(_walk(tmp_path), "a/agent.py"))
+    monkeypatch.setattr(scan_walk, "_CONFIG_FILES", 3)
+    capped = _kinds(_agent(_walk(tmp_path), "a/agent.py"))
+
+    assert sorted(name for name in uncapped if name.startswith("M")) == [
+        f"M{index}_KEY" for index in range(6)
+    ]
+    assert 1 <= len([name for name in capped if name.startswith("M")]) <= 2
+
+
+def test_a_package_json_read_counts_against_the_walks_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    padding = " " * 10_000
+    _write(
+        tmp_path,
+        {
+            "p1/package.json": f'{{"name": "app1"}}{padding}\n',
+            "p1/a.ts": 'import { Agent } from "@openai/agents";\nnew Agent({ name: "a" });\n',
+        },
+    )
+    monkeypatch.setattr(scan_walk, "_MAX_BYTES", 5_000)
+
+    walk = scan_walk._Walk(tmp_path, deadline=FOREVER, clock=lambda: 0.0)
+    walk.run()
+
+    assert walk.stopped == "limit"
+
+
+def test_the_descriptions_manifest_reads_count_against_its_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "requirements.txt": "# " + "x" * 20_000 + "\n",
+            **{
+                f"app/m{index:02d}.py": "from workflows import Workflow\nWorkflow()\n"
+                for index in range(10)
+            },
+        },
+    )
+    read: list[str] = []
+    real = fd._read_file
+
+    def spy(path: str, limit: int) -> bytes:
+        read.append(os.path.basename(path))
+        return real(path, limit)
+
+    monkeypatch.setattr(fd, "_read_file", spy)
+    monkeypatch.setattr(scan_walk, "_DESCRIBE_BYTES", 4_096)
+
+    described = describe_entry(tmp_path, "app/m00.py", "app", deadline=FOREVER)
+
+    assert described is not None
+    assert described.partial is True
+    assert read.count("requirements.txt") <= 1
+
+
+def test_script_guards_read_negation_undefined_and_a_log_before_the_exit(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/agent.ts": "if (!process.env.FEATURE_FLAG || other) return;\n"
+            "if (!process.env.LOGGED_KEY) {\n"
+            '  console.error("missing LOGGED_KEY");\n'
+            "  process.exit(1);\n"
+            "}\n"
+            "if (process.env.UNDEF_KEY === undefined) {\n"
+            '  throw new Error("missing UNDEF_KEY");\n'
+            "}\n"
+            "const typedKey: string | undefined = process.env.TYPED_KEY;\n"
+            "if (!typedKey) {\n"
+            '  throw new Error("missing TYPED_KEY");\n'
+            "}\n"
+            "const bound = process.env.BOUND_KEY;\n"
+            "if (!bound) {\n"
+            '  logger.error("missing");\n'
+            '  throw new Error("missing");\n'
+            "}\n"
+            "function optionalFeature() {\n"
+            "  const key = process.env.OPTIONAL_KEY;\n"
+            "  if (key) return key;\n"
+            "}\n"
+            "function requiredFeature() {\n"
+            "  const key = process.env.REQUIRED_KEY;\n"
+            '  if (!key) throw new Error("missing");\n'
+            "}\n"
+            "const g = globalThis.process.env.GLOBAL_KEY;\n",
+        },
+    )
+
+    described = describe_entry(tmp_path, "web/agent.ts", "web", deadline=FOREVER)
+
+    assert described is not None
+    assert _kinds(described) == {
+        "BOUND_KEY": "required",
+        "FEATURE_FLAG": "unclear",
+        "GLOBAL_KEY": "unclear",
+        "LOGGED_KEY": "required",
+        "OPTIONAL_KEY": "unclear",
+        "REQUIRED_KEY": "required",
+        "TYPED_KEY": "required",
+        "UNDEF_KEY": "required",
+    }
+
+
+@pytest.mark.parametrize(
+    ("code", "name"),
+    [
+        (
+            (
+                "const geminiKey = process.env.GEMINI_API_KEY;\n"
+                "const openaiKey = process.env.OPENAI_API_KEY;\n"
+                "if (!geminiKey && !openaiKey) {\n"
+                '  throw new Error("Set one");\n'
+                "}\n"
+            ),
+            "GEMINI_API_KEY",
+        ),
+        (
+            (
+                "const key = process.env.CUSTOM_KEY;\n"
+                'if (!key && process.env.MODE === "prod") {\n'
+                '  throw new Error("missing");\n'
+                "}\n"
+            ),
+            "CUSTOM_KEY",
+        ),
+        (
+            (
+                'if (!process.env.CUSTOM_KEY && process.env.MODE === "prod") {\n'
+                '  throw new Error("missing");\n'
+                "}\n"
+            ),
+            "CUSTOM_KEY",
+        ),
+    ],
+    ids=["either_key", "bound_and_mode", "direct_and_mode"],
+)
+def test_a_script_guard_joined_with_another_test_does_not_require_the_name(
+    code: str, name: str
+) -> None:
+    reads = scan_walk._script_reads(code.encode())
+
+    assert reads[name][0] != "required"
+
+
+def test_type_imports_and_comments_are_not_script_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "app",
+                    "dependencies": {
+                        "@langchain/langgraph": "1",
+                        "@livekit/agents": "1",
+                        "@openai/agents": "1",
+                    },
+                }
+            ),
+            "types.ts": 'import type { StateGraph } from "@langchain/langgraph";\n'
+            'import type { AgentSession } from "@livekit/agents";\n'
+            "export interface Wrapper {\n"
+            "  graph: StateGraph<unknown>;\n"
+            "  session: AgentSession;\n"
+            "}\n",
+            "commented.ts": '// import { Agent } from "@openai/agents";\n'
+            '/* const agent = new Agent({ name: "old" }); */\n'
+            'export const url = "https://example.com";\n',
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == []
+
+
+def test_a_zod_schema_with_a_paren_in_a_string_keeps_its_later_fields() -> None:
+    code = (
+        'import { z } from "zod";\n'
+        "const envSchema = z.object({\n"
+        '  API_URL: z.string().describe("API URL :)"),\n'
+        "  SECRET_KEY: z.string(),\n"
+        "});\n"
+        "envSchema.parse(process.env);\n"
+    )
+
+    reads = scan_walk._script_reads(code.encode())
+
+    assert reads["API_URL"][0] == "required"
+    assert reads["SECRET_KEY"][0] == "required"
+
+
+def test_a_create_env_runtime_read_takes_its_schema_kind() -> None:
+    code = (
+        'import { createEnv } from "@t3-oss/env-nextjs";\n'
+        'import { z } from "zod";\n'
+        "export const env = createEnv({\n"
+        "  server: {\n"
+        "    DATABASE_URL: z.string().min(1),\n"
+        "    OPTIONAL_FLAG: z.string().optional(),\n"
+        "  },\n"
+        "  runtimeEnv: {\n"
+        "    DATABASE_URL: process.env.DATABASE_URL,\n"
+        "    OPTIONAL_FLAG: process.env.OPTIONAL_FLAG,\n"
+        "  },\n"
+        "});\n"
+    )
+
+    reads = scan_walk._script_reads(code.encode())
+
+    assert reads["DATABASE_URL"][0] == "required"
+    assert reads["OPTIONAL_FLAG"][0] == "optional"
+
+
+@pytest.mark.parametrize(
+    ("code", "keys"),
+    [
+        (
+            (
+                'import { createOpenAI } from "@ai-sdk/openai";\n'
+                'const apiKey = process.env.GATEWAY_KEY ?? "";\n'
+                "const openai = createOpenAI({ apiKey });\n"
+                'const model = openai("gpt-4o");\n'
+            ),
+            set(),
+        ),
+        (
+            (
+                'import Anthropic from "@anthropic-ai/sdk";\n'
+                "const client = new Anthropic({\n"
+                "  baseURL: url(region()),\n"
+                "  apiKey: process.env.LLM_KEY,\n"
+                "});\n"
+            ),
+            set(),
+        ),
+        (
+            (
+                'import { GoogleGenerativeAI } from "@google/generative-ai";\n'
+                "const genAI = new GoogleGenerativeAI(process.env.GOOGLE_API_KEY!);\n"
+            ),
+            set(),
+        ),
+        (
+            (
+                'import OpenAI from "openai";\n'
+                "const custom = new OpenAI({ apiKey: process.env.CUSTOM_KEY });\n"
+                "const fallback = new OpenAI();\n"
+            ),
+            {"OPENAI_API_KEY"},
+        ),
+    ],
+    ids=["shorthand", "nested_call", "positional", "second_call"],
+)
+def test_script_implied_keys_read_every_call_and_its_whole_arguments(
+    code: str, keys: set[str]
+) -> None:
+    text = scan_walk._script_code(code)
+
+    found, _ = scan_walk._script_implied_keys(text, scan_walk._script_imports(text))
+
+    assert found == keys
+
+
+def test_a_vercel_experimental_agent_is_found_without_a_text_call() -> None:
+    code = (
+        'import { Experimental_Agent } from "ai";\n'
+        'import { openai } from "@ai-sdk/openai";\n'
+        'export const agent = new Experimental_Agent({ model: openai("gpt-4o") });\n'
+    )
+
+    facts = scan_walk._script_facts(code.encode())
+
+    assert [name for name, _ in facts.builds] == ["vercel_ai"]
+
+
+def test_base_settings_read_classvars_annotated_fields_aliases_and_prefixes() -> None:
+    code = (
+        "from typing import Annotated, ClassVar\n"
+        "from pydantic import AliasChoices, Field\n"
+        "from pydantic_settings import BaseSettings, SettingsConfigDict\n"
+        "PREFIX = 'DYN_'\n"
+        "class BaseAppSettings(BaseSettings):\n"
+        "    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(env_prefix='APP_')\n"
+        "    INTERNAL_TAG: ClassVar[str]\n"
+        "    api_key: Annotated[str, Field(alias='OPENAI_API_KEY')]\n"
+        "    port: Annotated[int, Field(default=8000)]\n"
+        "    choice: Annotated[str, Field(validation_alias=AliasChoices('A', 'B'))]\n"
+        "    ordered: str = Field(alias='WRONG_NAME', validation_alias='RIGHT_NAME')\n"
+        "class UnprefixedSettings(BaseAppSettings):\n"
+        "    model_config = SettingsConfigDict(env_prefix='')\n"
+        "    direct_key: str\n"
+        "class DynamicSettings(BaseSettings):\n"
+        "    model_config = SettingsConfigDict(env_prefix=PREFIX)\n"
+        "    dyn_secret: str\n"
+        "    named: str = Field(alias='NAMED_SECRET')\n"
+        "class DynamicChildSettings(DynamicSettings):\n"
+        "    child_secret: str\n"
+    )
+
+    reads = scan_walk._python_env_reads(code.encode())
+
+    assert reads is not None
+    assert {name: kind for name, (kind, _) in reads.items()} == {
+        "APP_PORT": "optional",
+        "DIRECT_KEY": "required",
+        "NAMED_SECRET": "required",
+        "OPENAI_API_KEY": "required",
+        "RIGHT_NAME": "required",
+    }
+
+
+def test_a_settings_subclass_is_read_only_when_its_base_may_be_base_settings() -> None:
+    imported = (
+        "from core.settings import AppSettings\n"
+        "class FeatureSettings(AppSettings):\n"
+        "    feature_api_key: str\n"
+    )
+    local = (
+        "from pydantic import BaseModel\n"
+        "class BaseWidgetSettings(BaseModel):\n"
+        "    theme: str\n"
+        "class UserWidgetSettings(BaseWidgetSettings):\n"
+        "    locale: str\n"
+    )
+
+    from_import = scan_walk._python_env_reads(imported.encode())
+    from_local = scan_walk._python_env_reads(local.encode())
+
+    assert from_import is not None and from_import["FEATURE_API_KEY"][0] == "required"
+    assert from_local == {}
+
+
+def test_a_local_base_model_settings_class_keeps_the_files_plain_env_reads() -> None:
+    code = (
+        "import os\n"
+        "from pydantic import BaseModel\n"
+        "class BaseWidgetSettings(BaseModel):\n"
+        "    theme: str\n"
+        "class UserWidgetSettings(BaseWidgetSettings):\n"
+        "    locale: str\n"
+        "REAL_ENV = os.getenv('REAL_ENV', 'x')\n"
+    )
+
+    facts = scan_walk._python_facts(code.encode(), frozenset())
+
+    assert {name for name, *_ in facts.env_reads} == {"REAL_ENV"}
+    assert facts.env_reads == (("REAL_ENV", "optional", 7),)
+
+
+@pytest.mark.parametrize(
+    ("config", "key"),
+    [
+        (
+            (
+                "from smolagents import OpenAIServerModel\n"
+                "def get_model():\n"
+                '    return OpenAIServerModel(model_id="gpt-4o")\n'
+            ),
+            "OPENAI_API_KEY",
+        ),
+        (
+            (
+                "from agno.models.openai import OpenAIChat\n"
+                "def get_model():\n"
+                '    return OpenAIChat(id="gpt-4o")\n'
+            ),
+            "OPENAI_API_KEY",
+        ),
+        (
+            (
+                "from langchain_google_genai import GoogleGenerativeAI\n"
+                "def get_model():\n"
+                '    return GoogleGenerativeAI(model="gemini-pro")\n'
+            ),
+            "GOOGLE_API_KEY",
+        ),
+    ],
+    ids=["smolagents", "agno", "langchain_google"],
+)
+def test_a_model_key_in_an_imported_config_module_reaches_the_agent(
+    tmp_path: Path, config: str, key: str
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[project]\nname = "demo"\n',
+            "shared/__init__.py": "",
+            "shared/config.py": config,
+            "agents/a/agent.py": GRAPH + "from shared.config import get_model\n",
+            "agents/b/agent.py": GRAPH,
+        },
+    )
+
+    agent = _agent(_walk(tmp_path), "agents/a/agent.py")
+
+    assert _kinds(agent).get(key) == "required"
+
+
+@pytest.mark.parametrize(
+    ("code", "key"),
+    [
+        (
+            (
+                "import os\n"
+                "from langchain_openai import ChatOpenAI\n"
+                'llm = ChatOpenAI(openai_api_key=os.getenv("LLM_KEY"))\n'
+            ),
+            "OPENAI_API_KEY",
+        ),
+        (
+            (
+                "import os\n"
+                "from langchain_anthropic import ChatAnthropic\n"
+                'llm = ChatAnthropic(anthropic_api_key=os.environ["CLAUDE_KEY"])\n'
+            ),
+            "ANTHROPIC_API_KEY",
+        ),
+        (
+            (
+                "import os\n"
+                "from langchain_groq import ChatGroq\n"
+                'llm = ChatGroq(groq_api_key=os.environ["CUSTOM_KEY"])\n'
+            ),
+            "GROQ_API_KEY",
+        ),
+        ("from openai import OpenAI\nclient = OpenAI(**cfg)\n", "OPENAI_API_KEY"),
+    ],
+    ids=["openai_prefixed", "anthropic_prefixed", "groq_prefixed", "spread"],
+)
+def test_a_prefixed_key_argument_or_a_spread_implies_no_model_key(
+    tmp_path: Path, code: str, key: str
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert key not in agent.env_names
+
+
+def test_a_listed_script_agent_keeps_a_python_helper_in_another_folder(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "web/src/agent.ts": "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
+            "export const agent = createReactAgent({ llm, tools: [] });\n",
+            "backend/judge.py": "from langchain_openai import ChatOpenAI\n"
+            "def judge(x):\n"
+            "    return ChatOpenAI().invoke(x)\n",
+        },
+    )
+
+    assert "backend/judge.py" in _entries(_walk(tmp_path))
+
+
+@pytest.mark.parametrize("tomllib", [True, False], ids=["tomllib", "no_tomllib"])
+def test_a_python_sdk_root_drops_its_own_python_rows_but_not_a_script_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tomllib: bool
+) -> None:
+    if not tomllib:
+        monkeypatch.setattr(scan_walk, "_tomllib", None)
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": '[project]\nname = "litellm"\n',
+            "agent.py": GRAPH,
+            "web/package.json": json.dumps(
+                {"name": "my-agent-web", "dependencies": {"@openai/agents": "1"}}
+            ),
+            "web/agent.ts": 'import { Agent } from "@openai/agents";\n'
+            'export const a = new Agent({ name: "support" });\n',
+        },
+    )
+
+    result = _walk(tmp_path)
+
+    assert _entries(result) == ["web/agent.ts"]
+    assert result.agents[0].subfolder == "web"
+
+
+def test_the_description_names_a_script_frameworks_key_as_the_walk_does(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {"name": "bot", "dependencies": {"@anthropic-ai/claude-agent-sdk": "1"}}
+            ),
+            "agent.ts": 'import { query } from "@anthropic-ai/claude-agent-sdk";\n'
+            "export async function run() {\n"
+            '  for await (const m of query({ prompt: "hi" })) {}\n'
+            "}\n",
+        },
+    )
+
+    [walked] = _walk(tmp_path).agents
+    described = describe_entry(tmp_path, "agent.ts", "", deadline=FOREVER)
+
+    assert described is not None
+    assert _kinds(walked) == {"ANTHROPIC_API_KEY": "required"}
+    assert _kinds(described) == {"ANTHROPIC_API_KEY": "required"}
+
+
+def test_a_read_in_a_script_comment_is_not_a_read() -> None:
+    code = (
+        "// const old = process.env.OLD_KEY;\n"
+        "/* if (!process.env.GONE_KEY) {\n"
+        '  throw new Error("missing");\n'
+        "} */\n"
+        'const url = "https://example.com";\n'
+        "const live = process.env.LIVE_KEY;\n"
+    )
+
+    reads = scan_walk._script_reads(code.encode())
+
+    assert reads == {"LIVE_KEY": ("unclear", 6)}
+
+
+def test_every_script_rule_package_counts_as_an_sdk_of_its_own() -> None:
+    packages = {package for _, rule, _ in scan_walk._JS_AGENT_RULES for package in rule}
+
+    assert packages <= fd._JS_SDK_SELF_PACKAGES

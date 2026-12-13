@@ -30,12 +30,14 @@ from .contract import (
     AmendmentRecord,
     RecordRefusal,
     RuleSource,
+    ToolEntry,
     rule_id,
     known_modalities,
     validate_contract,
     write_contract,
 )
 from .json_file import write_json_atomic
+from .seed_contract import SEED_INSTALLED
 
 CONTRACT = CONTRACT_FILE
 MAX_RULE_CHARS = 2000
@@ -335,10 +337,15 @@ def set_modality(
             f"this agent drives {surface} and runs as a chat agent does, so the type stays "
             f"{contract.modality}."
         )
-    if not why.strip():
-        return False, "say why: modality decides how every scenario is run"
     if named == contract.modality:
         return False, f"the contract already says {named}"
+    if (destination / SEED_INSTALLED).is_file():
+        return False, (
+            "this build started from the agent's reading, which settled the type as "
+            f"{contract.modality}. Read the agent again to change it."
+        )
+    if not why.strip():
+        return False, "say why: modality decides how every scenario is run"
 
     was = contract.modality
     contract.modality = named
@@ -838,6 +845,21 @@ def cases_citing(
         "is listed after every reply, and shows Source changed until it is reviewed. Other cases may restate the old wording without citing it: search the suite for it too.\n  - "
         + "\n  - ".join(lines)
     )
+
+
+def bind_in_process(
+    contract: AgentContract, destination: Path, *, tool_name: str, module: str, called: str, server: str
+) -> None:
+    """Record that a module-level function of the agent's own code serves a tool of stdio MCP server `server`, one
+    the sandbox can't start, as an `import` entrypoint, and persist it. The tool is then served by that function
+    inside the agent's process, where its code imports, rather than by a world handler that calls the agent's code
+    from a world process, where it does not. `stdio_server` keeps the tool on that server in the stdio plan."""
+    kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
+    contract.tool_entrypoints = [
+        *kept,
+        ToolEntry(tool=tool_name, mode="import", module=module, callable=called, stdio_server=server),
+    ]
+    _persist(contract, destination)
 
 
 def _persist(contract: AgentContract, destination: Path) -> None:

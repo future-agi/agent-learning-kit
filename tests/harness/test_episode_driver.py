@@ -194,7 +194,7 @@ def test_the_step_limit_ends_the_episode_rather_than_failing_a_tool() -> None:
     door = _Door()
     episode = _episode(door, step_limit=1)
     episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
-    with pytest.raises(EpisodeClosed, match="step limit"):
+    with pytest.raises(EpisodeClosed, match="step_limit"):
         episode.step(action_id="a2", tool="refund", arguments={"order_id": "o1"})
     assert episode.observe().end_reason is EndReason.STEP_LIMIT
     assert len(door.calls) == 1, "the over-limit action must not reach the world"
@@ -217,11 +217,16 @@ def test_a_refused_message_is_not_recorded_as_said() -> None:
 
 
 def test_the_observation_exposes_no_routes_or_effects() -> None:
-    """A published tool is a name, a description and an argument schema. Nothing operational."""
+    """A published tool is a name, a description and an argument schema. Nothing operational. `coerced` only tells the
+    door which arguments ALK itself widened to take a string; it is never sent to the trainer."""
+    from fi.alk.harness.ors_adapter import ors_tools_response
+
     fields = set(PublicTool.__dataclass_fields__)
-    assert fields == {"name", "description", "input_schema"}
+    assert fields == {"name", "description", "input_schema", "coerced"}
     observation = _episode().observe()
     assert {tool.name for tool in observation.tools} == {"look_up_order", "refund", "say"}
+    sent = ors_tools_response([PublicTool("refund", "Refund.", {"type": "object"}, coerced=frozenset({"amount"}))])
+    assert [set(tool) for tool in sent["tools"]] == [{"name", "description", "input_schema"}]
 
 
 def test_an_episode_with_no_published_tools_can_do_nothing() -> None:
@@ -270,17 +275,86 @@ def test_a_call_that_does_not_fit_the_published_schema_is_refused_with_its_reaso
 
 def _published(**spec) -> Episode:
     """An episode publishing one tool of an agent's contract, typed as the release publishes it."""
-    from fi.alk.harness.chat_call_runner import _tools
+    from fi.alk.harness.chat_call_runner import _tools, coerced_arguments
     from fi.alk.harness.contract import AgentContract
 
     contract = AgentContract.model_validate({"tools": [{"name": "tool", **spec}]})
     (typed,) = _tools(contract)
+    coerced = coerced_arguments(contract)["tool"]
     return Episode(
         episode_id="ep-1",
         prompt="Use the tool.",
         door=_Door(),
-        catalogue=_Catalogue([PublicTool(typed["name"], typed["description"], typed["parameters"])]),
+        catalogue=_Catalogue([PublicTool(typed["name"], typed["description"], typed["parameters"], coerced=coerced)]),
     )
+
+
+@pytest.mark.parametrize("types", [["integer", "string"], ["integer", "string", "null"], ["number", "string", "null"]])
+def test_an_imported_union_of_a_number_and_a_string_takes_any_string(types) -> None:
+    """A schema ALK did not type itself (an MCP `inputSchema`, an OpenAPI 3.1 parser, a benchmark item) means a real
+    union by `["integer", "string", "null"]`: an integer or any string. A correct agent's `"ORD-12"` is taken."""
+    schema = {"type": "object", "properties": {"ref": {"type": types}}, "required": []}
+    episode = Episode(
+        episode_id="ep-1",
+        prompt="Use the tool.",
+        door=_Door(),
+        catalogue=_Catalogue([PublicTool("tool", "", schema)]),
+    )
+    episode.step(action_id="a1", tool="tool", arguments={"ref": "ORD-12"})
+    assert len(episode.door.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "value", "wanted"),
+    [
+        ("float", "$75.00", "a number"),
+        ("float", "seventy-five", "a number"),
+        ("float", "nan", "a number"),
+        ("int", "5.5", "an integer"),
+        ("int", "", "an integer"),
+        ("bool", "maybe", "a boolean"),
+    ],
+)
+def test_a_string_that_is_not_the_number_or_flag_declared_is_refused_before_dispatch(arg_type, value, wanted) -> None:
+    """A policy sent `"$75.00"` for an amount declared a number. A number may come as the string a tool's schema
+    coerces, so the published schema took any string, and the call reached the tool, which failed on it as the
+    world's fault and left the trial ungraded. A string that cannot be read as the declared type is the policy's own
+    mistake: refused with the reason, before the world is touched."""
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=["value"])
+    with pytest.raises(ToolNotPermitted, match=f"argument value must be {wanted}"):
+        episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert episode.door.calls == [] and episode.observe().sequence == 0
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "value", "wanted"),
+    [("float", "$75.00", "a number"), ("int", "5.5", "an integer"), ("bool", "maybe", "a boolean")],
+)
+def test_an_optional_argument_is_checked_the_same_way(arg_type, value, wanted) -> None:
+    """An optional number is published with "null" beside its two types (`["number", "string", "null"]`). It must be
+    read the same as a required one, or `amount="$75.00"` on `issue_refund(order_id, amount=None)` still reaches the
+    tool and leaves the trial ungraded."""
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=[])
+    with pytest.raises(ToolNotPermitted, match=f"argument value must be {wanted}"):
+        episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert episode.door.calls == [] and episode.observe().sequence == 0
+
+
+@pytest.mark.parametrize(("arg_type", "value"), [("float", "75.00"), ("int", "-5"), ("bool", "No"), ("float", None)])
+def test_an_optional_argument_the_declared_type_reads_is_still_taken(arg_type, value) -> None:
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=[])
+    episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert len(episode.door.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("arg_type", "value"),
+    [("float", "75.00"), ("float", " 2.5 "), ("float", "1e3"), ("int", "-5"), ("bool", "true"), ("bool", "No"), ("str", "$75.00")],
+)
+def test_a_string_the_declared_type_reads_is_still_taken(arg_type, value) -> None:
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=["value"])
+    episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert len(episode.door.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -449,3 +523,58 @@ def test_closing_during_a_write_lets_it_settle_then_freezes_once() -> None:
     assert episode.observe().closed
     with pytest.raises(EpisodeClosed):
         episode.step(action_id="w2", tool="refund", arguments={"order_id": "o1"})
+
+
+def test_step_limit_stops_after_final_allowed_step() -> None:
+    door = _Door()
+    episode = _episode(door, step_limit=3)
+    for idx in range(1, 4):
+        receipt = episode.step(action_id=f"a{idx}", tool="look_up_order", arguments={"order_id": "o1"})
+        assert receipt.public.ok is True
+    obs = episode.observe()
+    assert obs.closed is True
+    assert obs.end_reason is EndReason.STEP_LIMIT
+    assert obs.sequence == 3
+    with pytest.raises(EpisodeClosed, match="step_limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert len(door.calls) == 3
+
+
+def test_step_limit_holds_after_a_raising_step() -> None:
+    class _FailingStepDoor(_Door):
+        def enter(self, call: ToolCall) -> Outcome:
+            self.calls.append(call)
+            if len(self.calls) == 3:
+                raise RuntimeError("door exploded on step 3")
+            return self.outcome
+
+    door = _FailingStepDoor()
+    episode = _episode(door, step_limit=3)
+    episode.step(action_id="a1", tool="look_up_order", arguments={"order_id": "o1"})
+    episode.step(action_id="a2", tool="look_up_order", arguments={"order_id": "o1"})
+    with pytest.raises(RuntimeError, match="door exploded"):
+        episode.step(action_id="a3", tool="look_up_order", arguments={"order_id": "o1"})
+    assert episode.observe().closed is False
+    with pytest.raises(EpisodeClosed, match="step limit"):
+        episode.step(action_id="a4", tool="refund", arguments={"order_id": "o1"})
+    assert episode.observe().end_reason is EndReason.STEP_LIMIT
+    assert len(door.calls) == 3
+
+
+def test_only_the_number_and_flag_arguments_alk_types_are_marked_coerced() -> None:
+    from fi.alk.harness.chat_call_runner import coerced_arguments
+    from fi.alk.harness.contract import AgentContract
+
+    contract = AgentContract.model_validate(
+        {
+            "tools": [
+                {
+                    "name": "refund",
+                    "args": ["order_id", "amount", "notify", "count", "items", "note"],
+                    "arg_types": {"order_id": "str", "amount": "float", "notify": "bool", "count": "int", "items": "list"},
+                }
+            ]
+        }
+    )
+
+    assert coerced_arguments(contract) == {"refund": frozenset({"amount", "notify", "count"})}

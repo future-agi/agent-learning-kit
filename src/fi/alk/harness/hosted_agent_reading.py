@@ -19,16 +19,17 @@ import os
 import sys
 from pathlib import Path
 
-from .. import __version__ as _sdk_version
-from ..providers.agent import build_authored_agent
 from . import cli, hosted_authoring_entrypoint, spend
 from .contract import AgentContract
+from .scenario_source import authored_agent_document
+from .secrets import mark_controller_process
 
 AGENT_DOCUMENT = "agent.json"
 
 
 def _read(source: Path, output: Path, name: str) -> None:
     hosted_authoring_entrypoint.configure_authoring_credentials()
+    mark_controller_process()
     output.mkdir(parents=True, exist_ok=True)
     journal = os.environ.get(spend.JOURNAL_ALIAS, "").strip()
     if journal:
@@ -47,10 +48,19 @@ def _read(source: Path, output: Path, name: str) -> None:
     )
     if status != 0:
         raise RuntimeError(f"understand exited {status}")
-    contract = AgentContract.model_validate_json(
-        (output / "contract.json").read_text(encoding="utf-8")
-    ).model_dump(mode="json")
-    document = {"sdk_version": _sdk_version, "agent": build_authored_agent(contract)}
+    contract_text = (output / "contract.json").read_text(encoding="utf-8")
+    validated = AgentContract.model_validate_json(contract_text)
+    subfolder = (
+        validated.runtime.source_subfolder
+        if validated.runtime is not None and validated.runtime.source_subfolder
+        else None
+    )
+    document = authored_agent_document(
+        contract_text,
+        subfolder=subfolder,
+        framework=None,
+        source=source,
+    )
     (output / AGENT_DOCUMENT).write_text(json.dumps(document) + "\n", encoding="utf-8")
 
 

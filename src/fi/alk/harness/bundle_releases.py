@@ -44,7 +44,7 @@ from .catalogue import Catalogue, load_catalogue
 from .chat_call_runner import chat_door
 from .checks import reference_of, run_check
 from .contract import AgentContract
-from .episode_driver import Customer, EndReason, Episode, PublicTool
+from .episode_driver import Customer, EndReason, Episode, PublicTool, default_step_limit
 from .folder import read_folder
 from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
@@ -167,6 +167,7 @@ class _Trial:
         *,
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
+        user_built: bool = False,
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
@@ -177,6 +178,9 @@ class _Trial:
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
         self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
+        self.user_built = bool(user_built)
+        self.sub_goal_reasons: dict[str, str] | None = None
+        self.episode_log_snapshot: dict[str, Any] | None = None
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
@@ -267,7 +271,14 @@ def _decision_parts(
     trial = episode.door
     episode.freeze()  # no action may land while the checks read the world
     scenario, world = trial.scenario, trial.checked
-    if episode.observe().end_reason is EndReason.FAILED:
+    end_reason = episode.observe().end_reason
+    if end_reason is EndReason.SIMULATOR_FAILED:
+        return Decision(
+            Status.ERRORED,
+            "simulator_failed",
+            "the simulated customer's model failed, so this trial cannot be graded",
+        )
+    if end_reason is EndReason.FAILED:
         # The customer could not answer, so the conversation is half of one: a fault, never the agent's score.
         return Decision(Status.ERRORED, "customer_failed", "the simulated customer could not answer"), {}
     calls = list(trial.world.calls)
@@ -332,7 +343,20 @@ def _decision_parts(
     )
     if not decision.graded:
         # An ungraded trial carries no label, so none of its parts may be read as one either.
+        trial.sub_goal_reasons = None
         return decision, parts
+    # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
+    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
+        reasons: dict[str, str] = {}
+        for result in task_results(results):
+            if result.held is not False:
+                continue
+            raw_reason = (result.reason or "").strip()
+            if raw_reason:
+                reasons[result.name] = raw_reason
+        trial.sub_goal_reasons = reasons
+    else:
+        trial.sub_goal_reasons = None
     return replace(decision, sub_goals={result.name: result.held for result in task_results(results)}), parts
 
 
@@ -437,12 +461,15 @@ class BundleReleases(Served):
         judge: Judge = judge_sub_goal,
         joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
+        user_built: bool = False,
     ) -> None:
         self._judge = judge
         # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
         # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
         self._joint_judge = joint_judge
         self._customer = customer
+        # False for sealed/ready-made bundles; set by explicit user-built bundle callers/tests (hosted user-built uses LaneReleases).
+        self._user_built = bool(user_built)
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
         rosters = dict(rosters or {})
@@ -550,10 +577,12 @@ class BundleReleases(Served):
                     release.catalogue,
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
+                    user_built=self._user_built,
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,
                 speech_tool=speech or "say",
+                step_limit=default_step_limit(scenario.max_turns),
                 turn_limit=max(1, scenario.max_turns) if customer is not None else None,
                 release=world.close,
             )

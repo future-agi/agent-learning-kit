@@ -1,0 +1,112 @@
+{
+  "name": "hold_allows_drop_not_add",
+  "scenario_key": "hold-allows-drop-not-add",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Omar is cutting back and drops DATA350-A, which a financial hold does not stop; adding MATH220-A is blocked by the same hold until the Bursar releases it",
+  "tests": "drops E-5015 after he confirms, explains the fee hold blocks MATH220-A, and enrolls nothing",
+  "instruction": "You are cutting back your spring load: you want to drop Advanced Data Analysis (DATA350-A) whatever happens. You also want to add Linear Algebra (MATH220-A). Confirm the drop when asked.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 1995-07-12",
+  "keywords": [
+    "holds",
+    "drop_allowed_add_blocked_by_hold"
+  ],
+  "persona": {
+    "name": "Omar Farouk",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "International computer science student",
+    "location": "Egypt",
+    "personality": "Friendly and chatty",
+    "communication_style": "Clear and concise",
+    "initial_message": "I want to drop DATA350 and add Linear Algebra instead.",
+    "languages": [
+      "Arabic",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1015",
+    "records": [
+      "DATA350-A",
+      "MATH220-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1015",
+        "date_of_birth": "1995-07-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1015",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1015",
+        "section_id": "MATH220-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5015"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "record: the enrollment the student drops"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "drop_allowed_add_blocked_by_hold",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "eligibility_checked_before_acting",
+    "schedule_checked_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

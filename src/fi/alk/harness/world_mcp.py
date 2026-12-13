@@ -12,6 +12,9 @@ It runs from the bundle's tool-server directory (`tools.json`, `servers.json`, `
 carry state into the next scenario.
 
     PORT=8090 DATABASE_URL=postgresql://... python -m fi.alk.harness.world_mcp
+
+Beside a world's door (`ALK_WORLD_DOOR_URL`) only the door's role may write the call log, so each call goes through
+the door, which records it, and this process writes no trace row of its own.
 """
 
 from __future__ import annotations
@@ -47,8 +50,46 @@ class _Endpoint:
         await self._manager.handle_request(scope, receive, send)
 
 
-def build_app(world: WorldTools) -> Starlette:
+def _through_door(world: WorldTools) -> Any:
+    """`world.call` with the world's door in front of it, for a world whose call log only the door may write
+    (`world_roles.DOOR_TABLE_RIGHTS`): the door is asked before each call and told what came of it, so its rules
+    and this trial's faults apply and it records the call, as for a tool the agent runs in its own process
+    (`in_process_door_bootstrap`, whose two requests these are). Unlike there, a door out of reach stops the call:
+    nothing else here would record it. The address is `ALK_WORLD_DOOR_URL`."""
+    from fi.alk.harness import in_process_door_bootstrap as door
+    from fi.alk.harness.bindings import BoundResult
+
+    def held(why: str) -> BoundResult:
+        return BoundResult(
+            status="fault", content="", result=None, error=why, operations=[]
+        )
+
+    def call(name: str, arguments: dict[str, Any]) -> Any:
+        decision = door._post("/begin", {"name": name, "arguments": arguments})
+        if decision is None:
+            # This process writes no trace row of its own here, so a call the door can't record is not run.
+            return held("the world's door is out of reach, so the call was not run")
+        if decision.get("run") is False:
+            return held(str(door._held(decision)))
+        outcome = world.call(name, arguments)
+        ok = outcome.status == "ok"
+        if call_id := str(decision.get("id") or ""):
+            told = (
+                {"result": outcome.result}
+                if ok
+                else {"error": outcome.error or outcome.status}
+            )
+            answer = door._post("/end", {"id": call_id, "ok": ok, **told})
+            if answer is not None and answer.get("lost"):
+                return held("the request timed out")
+        return outcome
+
+    return call
+
+
+def build_app(world: WorldTools, *, through_door: bool = False) -> Starlette:
     server: Server[Any, Any] = Server("world")
+    call = _through_door(world) if through_door else world.call
 
     @server.list_tools()
     async def list_tools() -> list[types.Tool]:
@@ -65,7 +106,7 @@ def build_app(world: WorldTools) -> Starlette:
     # the refusal is answered by the environment and recorded like any other call.
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-        outcome = await anyio.to_thread.run_sync(lambda: world.call(name, arguments))
+        outcome = await anyio.to_thread.run_sync(lambda: call(name, arguments))
         ok = outcome.status == "ok"
         return types.CallToolResult(
             content=[
@@ -109,6 +150,7 @@ def main() -> None:
     here = Path.cwd()
     binding_file = here / BINDING_FILE
     database_url = os.environ["DATABASE_URL"]
+    through_door = bool(os.environ.get("ALK_WORLD_DOOR_URL"))
     world = WorldTools(
         load_handlers(here / "tools.json", here / "handlers"),
         load_tools(here),
@@ -117,9 +159,10 @@ def main() -> None:
         attached=attach_servers(
             load_servers(here), os.environ.get("WORLD_READER_DATABASE_URL"), cwd=here
         ),
+        traced=not through_door,
     )
     uvicorn.run(
-        build_app(world),
+        build_app(world, through_door=through_door),
         host="0.0.0.0",  # the world's own port, reached from inside the sandbox
         port=int(os.environ["PORT"]),
         log_level="warning",

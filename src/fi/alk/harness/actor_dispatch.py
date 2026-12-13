@@ -202,6 +202,8 @@ class ActorDispatcher:
         limits: dict[str, Any] | None = None,
         action_fields: dict[str, frozenset[str]] | None = None,
         columns: Callable[[str], Collection[str]] | None = None,
+        step_mode: bool = False,
+        step_duration_seconds: float = 1.0,
     ) -> None:
         from fi.simulate.simulation.call_actors import LIMIT_DEFAULTS
 
@@ -295,6 +297,13 @@ class ActorDispatcher:
         self.settled: set[str] = set()
         self.fell_back: set[str] = set()
         self.sent = 0
+        self.step_mode = bool(step_mode)
+        self._step_duration_seconds = max(0.0, float(step_duration_seconds))
+        self._step_count = 0
+        self._tick_lock = asyncio.Lock()
+        if self.step_mode and clock is time.monotonic:
+            # Deterministic virtual clock driven strictly by step index (zero wall-clock jitter).
+            self.clock = lambda: float(self._step_count) * self._step_duration_seconds
 
     # -- when --------------------------------------------------------------------------------------------------
 
@@ -917,15 +926,44 @@ class ActorDispatcher:
                 }
             )
 
+    async def on_step(
+        self,
+        step_index: int | None = None,
+        *,
+        flush_fn: Callable[[], None] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Deterministically evaluate & fire due actor rules right on a step/action boundary.
+
+        Flushes any queued door/CDP writes first so triggers see the exact post-action log with
+        zero wall-clock polling jitter. Returns the newly fired actor records from this step.
+        """
+        if flush_fn is not None:
+            await asyncio.to_thread(flush_fn)
+        async with self._tick_lock:
+            if step_index is not None:
+                self._step_count = max(self._step_count, int(step_index))
+            else:
+                self._step_count += 1
+            before = len(self.fired)
+            await self.tick()
+            return list(self.fired[before:])
+
     async def run(self) -> None:
-        """Plays every actor until the trial is over and it is cancelled."""
+        """Plays every actor until the trial is over and it is cancelled.
+
+        When ``step_mode=True``, actors are ticked deterministically by ``on_step()`` hooks instead
+        of a wall-clock polling loop.
+        """
+        if self.step_mode:
+            return
         while (
             self.pending
             or self.reported is not None
             or any(one.id not in self.fell_back for one in self.live)
             or any(one.id not in self.settled for one in self.timed)
         ):
-            await self.tick()
+            async with self._tick_lock:
+                await self.tick()
             await asyncio.sleep(POLL_SECONDS)
 
     async def settle(self, seconds: float = SETTLE_SECONDS) -> None:

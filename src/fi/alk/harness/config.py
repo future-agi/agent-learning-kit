@@ -18,7 +18,15 @@ from typing import Any, Iterable, Mapping
 from fi import agentcc
 
 from .backends import SessionSpec, resolve
-from .backends.files import SECRET_REFUSAL, above_secrets, secret_path
+from .backends.files import (
+    INTERNAL_REFUSAL,
+    SECRET_REFUSAL,
+    above_secrets,
+    internal_path,
+    outside_refusal,
+    outside_root,
+    secret_path,
+)
 
 # The first backend's default, kept importable because callers and tests name it. The model a
 # run actually gets comes from chosen_model, which asks the selected backend.
@@ -123,7 +131,11 @@ def refuse_a_model_we_cannot_afford(model: str) -> None:
 
 def behind_gateway(model: str) -> bool:
     """Whether this model is reached through Agent Command Center rather than the CLI's own route."""
-    return agentcc.gateway() is not None and "claude" not in (model or "").lower()
+    has_gateway = agentcc.gateway() is not None or bool(
+        os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
+        and os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
+    )
+    return has_gateway and "claude" not in (model or "").lower()
 
 
 def gateway_wire_model(model: str) -> str:
@@ -145,6 +157,28 @@ _OTHER_CLAUDE_ROUTES = (
     "CLAUDE_CODE_USE_GATEWAY",
     "ANTHROPIC_UNIX_SOCKET",
 )
+
+
+def _gateway_common_env(wire: str) -> dict[str, str]:
+    """Shared gateway flags that keep prompts cache-stable and non-Claude windows declared."""
+    env = {
+        **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
+        "ANTHROPIC_API_KEY": "",
+        "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+        "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
+        "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+        # Non-Claude models otherwise receive per-turn `<total_tokens>N tokens left</total_tokens>`
+        # mid-conversation system notes, mutating Gemini's systemInstruction prefix every turn and
+        # defeating implicit prompt caching.
+        "CLAUDE_CODE_TOTAL_TOKENS_REMINDER": "off",
+    }
+    if "claude" not in wire.lower():
+        # The SDK cannot look up a non-Claude context window, so it is declared.
+        env["CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT"] = "1"
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = os.environ.get(
+            "ALK_HARNESS_MAX_CONTEXT_TOKENS", "1000000"
+        )
+    return env
 
 
 def provider_env(model: str | None = None) -> dict[str, str]:
@@ -171,18 +205,7 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "ANTHROPIC_BASE_URL": gateway.base_url,
             # ClaudeAgentOptions.env is merged over the parent's, so a parent's Vertex flag must be undone.
             "CLAUDE_CODE_USE_VERTEX": "0",
-            **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
-            # The SDK cannot look up a non-Claude context window, so it is declared.
-            **(
-                {}
-                if "claude" in wire.lower()
-                else {
-                    "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT": "1",
-                    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": os.environ.get(
-                        "ALK_HARNESS_MAX_CONTEXT_TOKENS", "1000000"
-                    ),
-                }
-            ),
+            **_gateway_common_env(wire),
             "ANTHROPIC_MODEL": wire,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": wire,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": wire,
@@ -190,14 +213,6 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "ANTHROPIC_SMALL_FAST_MODEL": wire,
             "CLAUDE_CODE_SUBAGENT_MODEL": wire,
         }
-    env = {
-        "ANTHROPIC_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen,
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen,
-        "ANTHROPIC_SMALL_FAST_MODEL": chosen,
-        "CLAUDE_CODE_SUBAGENT_MODEL": chosen,
-    }
     gateway_url = os.environ.get("ALK_CLAUDE_GATEWAY_URL", "").strip()
     gateway_key = os.environ.get("ALK_CLAUDE_GATEWAY_API_KEY", "").strip()
     if bool(gateway_url) != bool(gateway_key):
@@ -206,19 +221,28 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "must be configured together"
         )
     if gateway_url:
-        env.update(
-            {
-                "CLAUDE_CODE_USE_VERTEX": "",
-                **dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""),
-                "ANTHROPIC_API_KEY": "",
-                "ANTHROPIC_BASE_URL": gateway_url.rstrip("/"),
-                "ANTHROPIC_AUTH_TOKEN": gateway_key,
-                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
-                "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING": "1",
-                "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
-            }
-        )
-        return env
+        wire = gateway_wire_model(chosen)
+        return {
+            "ANTHROPIC_MODEL": wire,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": wire,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": wire,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": wire,
+            "ANTHROPIC_SMALL_FAST_MODEL": wire,
+            "CLAUDE_CODE_SUBAGENT_MODEL": wire,
+            "CLAUDE_CODE_USE_VERTEX": "",
+            "ANTHROPIC_BASE_URL": gateway_url.rstrip("/"),
+            "ANTHROPIC_AUTH_TOKEN": gateway_key,
+            **_gateway_common_env(wire),
+        }
+
+    env = {
+        "ANTHROPIC_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": chosen,
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": chosen,
+        "ANTHROPIC_SMALL_FAST_MODEL": chosen,
+        "CLAUDE_CODE_SUBAGENT_MODEL": chosen,
+    }
 
     env["CLAUDE_CODE_USE_VERTEX"] = "1"
     env.update(dict.fromkeys(_OTHER_CLAUDE_ROUTES, ""))
@@ -248,6 +272,10 @@ def read_only_session(
     The agent under test is somebody's real repository. The harness reads it and writes its own
     artifacts elsewhere, so the built-in write tools are simply not granted; the only way this
     session can produce anything is by calling one of ours.
+
+    It reads nothing outside ``cwd`` either, and nor do its workers. The agent is what
+    was uploaded there; a package installed beside it describes the package, not the
+    agent.
     """
     return SessionSpec(
         system_prompt=system_prompt,
@@ -259,6 +287,7 @@ def read_only_session(
         max_turns=max_turns,
         model=chosen_model(model),
         thinking=True,
+        read_root=str(cwd),
     )
 
 
@@ -340,6 +369,158 @@ def secret_refusal(tool: str, arguments: dict[str, Any], cwd: str | None = None)
         return SECRET_REFUSAL
     if tool in ("Grep", "Glob") and any(above_secrets(one, base) for one in paths):
         return SECRET_REFUSAL
+    if tool in ("Read", "Grep", "Glob") and any(internal_path(one, base) for one in [*paths, pattern] if one):
+        return INTERNAL_REFUSAL
+    return ""
+
+
+# A `..` in a glob, braces included, which resolving the glob as a path does not see.
+_CLIMBS = re.compile(r"(^|[/{,])\.\.($|[/},])")
+# A pair of braces with no braces inside it: a glob's innermost alternatives.
+_INNERMOST_BRACES = re.compile(r"\{([^{}]*)\}")
+# The most patterns a glob's braces may stand for and still be checked one by one.
+_MOST_GLOB_ALTERNATIVES = 64
+
+
+def _glob_alternatives(pattern: str) -> list[str] | None:
+    """Every pattern a glob's braces stand for, the innermost pair expanded first, or
+    None when there would be more than ``_MOST_GLOB_ALTERNATIVES`` of them, a pair
+    holds ``..``, or the pattern holds a backslash. A pair with no comma counts as
+    braces too, which can only add patterns to check."""
+    # A backslash can escape a brace, comma or dot, which this expansion reads as is.
+    if "\\" in pattern:
+        return None
+    found: list[str] = []
+    pending = [pattern]
+    while pending:
+        one = pending.pop()
+        braces = _INNERMOST_BRACES.search(one)
+        if braces is None:
+            found.append(one)
+            continue
+        # A range such as {-..0} can stand for "." and "/", which no one pattern shows.
+        if ".." in braces.group(1):
+            return None
+        parts = braces.group(1).split(",")
+        if len(found) + len(pending) + len(parts) > _MOST_GLOB_ALTERNATIVES:
+            return None
+        head, tail = one[: braces.start()], one[braces.end() :]
+        pending.extend(f"{head}{part}{tail}" for part in parts)
+    return found
+
+
+# The most entries a search's folder may hold and still be checked for links out.
+_MOST_SEARCHED_ENTRIES = 100_000
+
+
+def _link_out_of(folder: Path, root: str) -> bool | None:
+    """Whether any entry under ``folder`` is a link that resolves outside ``root``,
+    or None when the folders searched hold more entries than
+    ``_MOST_SEARCHED_ENTRIES``, too many to check. A link that resolves to a folder
+    inside ``root`` is searched too, at its resolved path and once each, since a
+    tool that follows links goes on through it. A folder that cannot be listed
+    holds nothing a search could read either."""
+    base = os.path.realpath(root)
+    inside = base.rstrip(os.sep) + os.sep
+    pending = [os.path.realpath(folder)]
+    listed: set[str] = set()
+    seen = 0
+    while pending:
+        current = pending.pop()
+        if current in listed:
+            continue
+        listed.add(current)
+        try:
+            with os.scandir(current) as listing:
+                entries = list(listing)
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            if seen > _MOST_SEARCHED_ENTRIES:
+                return None
+            if entry.is_symlink():
+                target = os.path.realpath(entry.path)
+                if not (target == base or target.startswith(inside)):
+                    return True
+                if os.path.isdir(target):
+                    pending.append(target)
+            elif entry.is_dir(follow_symlinks=False):
+                pending.append(os.path.realpath(entry.path))
+    return False
+
+
+def source_refusal(
+    tool: str, arguments: dict[str, Any], root: str, cwd: str | None = None
+) -> str:
+    """Why a file call would read outside ``root``, the one folder its session reads,
+    or empty when it would not. A relative path resolves in ``cwd``, the session's own
+    folder, as the tool itself resolves it, and in ``root`` without one. A search
+    given no path searches that folder, and a Glob is judged by every pattern its
+    braces stand for. A Glob whose braces hold a range is refused, since a range can
+    stand for a folder above, and so is one that holds a backslash, since an escape
+    can do the same. A named path that holds a ``..`` segment is refused too: read
+    through a link inside the source it can resolve inside the source with links
+    followed, yet lead out of it where a tool collapses ``..`` before following
+    links. A Grep or Glob is refused where the folder it searches holds a link
+    that leads outside ``root``, since the tool may follow it, and where that
+    folder holds too many entries to check."""
+    if tool not in _READ_ONLY_TOOLS:
+        return ""
+    base = Path(cwd or root)
+    paths = [
+        str(arguments.get(key) or "")
+        for key in ("file_path", "path", "notebook_path")
+        if arguments.get(key)
+    ]
+    if any(".." in Path(one).parts for one in paths):
+        return outside_refusal(root)
+    if tool in ("Grep", "Glob") and not arguments.get("path"):
+        paths.append(".")
+    if any(outside_root(one, root, base) for one in paths):
+        return outside_refusal(root)
+    pattern = str(arguments.get("pattern") or "") if tool == "Glob" else ""
+    if not pattern:
+        return _search_tree_refusal(tool, arguments, base, root)
+    if _CLIMBS.search(pattern):
+        return outside_refusal(root)
+    searched = base / str(arguments.get("path") or ".")
+    alternatives = _glob_alternatives(pattern)
+    if alternatives is None:
+        return (
+            "That pattern holds a backslash or a brace range, or its braces stand for "
+            f"more than {_MOST_GLOB_ALTERNATIVES} patterns, which cannot be checked "
+            f"against {root}, the agent's source. Search with fewer alternatives at a "
+            "time, each one named in full, without escapes."
+        )
+    if any(
+        _CLIMBS.search(one) or outside_root(one, root, searched) for one in alternatives
+    ):
+        return outside_refusal(root)
+    return _search_tree_refusal(tool, arguments, base, root)
+
+
+def _search_tree_refusal(
+    tool: str, arguments: dict[str, Any], base: Path, root: str
+) -> str:
+    """Why a Grep or Glob would reach outside ``root`` through a link in the folder
+    it searches, or empty when it would not, or is no search."""
+    if tool not in ("Grep", "Glob"):
+        return ""
+    found = _link_out_of(base / str(arguments.get("path") or "."), root)
+    if found is None:
+        return (
+            f"That search covers more than {_MOST_SEARCHED_ENTRIES} entries, too many "
+            f"to check for links leading outside {root}, the agent's source. Search a "
+            "narrower folder under it, naming that folder as the path."
+        )
+    if found:
+        return (
+            f"That search would reach a link that leads outside {root}, the agent's "
+            "source, and this session reads only what is in that folder. Search a "
+            "folder under the source that holds no such link, naming that folder as "
+            "the path."
+        )
     return ""
 
 
@@ -357,7 +538,10 @@ def scrubbed_command(command: str) -> str:
 
 
 def gate_hooks(
-    granted: Iterable[str], workers: Mapping[str, Iterable[str]] | None = None
+    granted: Iterable[str],
+    workers: Mapping[str, Iterable[str]] | None = None,
+    read_root: str | None = None,
+    worker_roots: Mapping[str, str | None] | None = None,
 ) -> dict[str, Any]:
     """Deny anything a stage was not given, at the point the SDK actually asks.
 
@@ -374,6 +558,11 @@ def gate_hooks(
     that worker's tools and a call from the session itself to ``granted``: the CLI offers the
     session every worker's built-ins, so that the workers can have them. A call from a sub-agent
     not named there is refused.
+
+    With ``read_root``, a file call that would read outside that folder is refused with
+    where it may read, whether the session or one of its workers makes it. A worker
+    given a folder in ``worker_roots`` is held to that folder instead, whether or not
+    the session has one.
     """
     from claude_agent_sdk.types import HookMatcher
 
@@ -383,12 +572,18 @@ def gate_hooks(
         if workers is None
         else {name: {*names, "AskUserQuestion"} for name, names in workers.items()}
     )
+    roots: dict[str, str | None] = dict(worker_roots or {})
 
     def tools_of(payload: dict[str, Any]) -> set[str]:
         # The CLI puts agent_id on a call only when a sub-agent makes it.
         if per_worker is None or not payload.get("agent_id"):
             return permitted
         return per_worker.get(str(payload.get("agent_type") or ""), set())
+
+    def root_of(payload: dict[str, Any]) -> str | None:
+        if not payload.get("agent_id"):
+            return read_root
+        return roots.get(str(payload.get("agent_type") or "")) or read_root
 
     async def refuse(
         payload: dict[str, Any], _tool_use_id: Any, _context: Any
@@ -397,7 +592,25 @@ def gate_hooks(
         here = tools_of(payload)
         if name in here:
             arguments = payload.get("tool_input") or {}
-            refusal = secret_refusal(name, arguments, payload.get("cwd"))
+            try:
+                refusal = secret_refusal(name, arguments, payload.get("cwd"))
+                root = root_of(payload)
+                if not refusal and root:
+                    cwd = payload.get("cwd")
+                    if not cwd and name in _READ_ONLY_TOOLS:
+                        # With no folder for the call, a relative path cannot be
+                        # judged where the tool will resolve it.
+                        refusal = outside_refusal(root)
+                    else:
+                        refusal = source_refusal(name, arguments, root, cwd)
+            except Exception:  # noqa: BLE001 - a check that cannot finish refuses
+                # A call that cannot be checked, for a path that cannot be expanded
+                # or resolved, is not made.
+                refusal = (
+                    "That call could not be checked against the folders this "
+                    "session may read, so it is not made. Name a plain path under "
+                    "the agent's source."
+                )
             if refusal:
                 return {
                     "hookSpecificOutput": {

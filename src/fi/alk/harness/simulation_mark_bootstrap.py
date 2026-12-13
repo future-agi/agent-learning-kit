@@ -424,7 +424,7 @@ class _CallFile:
         seen = (stat.st_ino, stat.st_mtime_ns)
         if seen != self._seen:
             with open(self._path, encoding="utf-8") as handle:
-                self._call = handle.read().strip() or None
+                self._call = handle.read().split("\n", 1)[0].strip() or None
             self._seen = seen
         return self._call
 

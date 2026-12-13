@@ -233,6 +233,178 @@ def test_http_server_keeps_source_owned_message_template_argument():
     assert runtime.command == command
 
 
+def test_command_input_accepts_structured_modes():
+    from fi.alk.harness.contract import CommandInputMode, Runtime
+
+    temp_file_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+        },
+    })
+    assert temp_file_runtime.interface.command_input.mode is CommandInputMode.TEMP_FILE
+    assert temp_file_runtime.interface.command_input.resolved_filename == "transcript.txt"
+
+    default_filename_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file"},
+        },
+    })
+    assert default_filename_runtime.interface.command_input.resolved_filename == "input.txt"
+
+    argv_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "--prompt", "{{new_message_content}}", "--json"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "argv"},
+        },
+    })
+    assert argv_runtime.interface.command_input.mode is CommandInputMode.ARGV
+
+    stdin_text_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "stdin_text"},
+        },
+    })
+    assert stdin_text_runtime.interface.command_input.mode is CommandInputMode.STDIN_TEXT
+
+    default_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {"kind": "command", "protocol": "fi.alk"},
+    })
+    assert "command_input" not in default_runtime.model_dump(mode="json")["interface"]
+
+
+@pytest.mark.parametrize(
+    ("command", "interface", "expected_error"),
+    [
+        (
+            ["{{input_file}}", "run"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["python", "cli.py", "--file={{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "--query={{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "stdin_text"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk"},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "../escape.txt"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "/etc/passwd"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "argv", "filename": "transcript.txt"},
+            },
+            "runtime_command_input_filename_requires_temp_file",
+        ),
+        (
+            ["python", "server.py"],
+            {
+                "kind": "http",
+                "protocol": "fi.alk",
+                "port": 8080,
+                "path": "/invoke",
+                "command_input": {"mode": "temp_file"},
+            },
+            "runtime_command_input_requires_command_interface",
+        ),
+    ],
+)
+def test_command_input_rejects_invalid_and_hostile_declarations(command, interface, expected_error):
+    from fi.alk.harness.contract import Runtime
+
+    with pytest.raises(ValueError, match=expected_error):
+        Runtime.model_validate({"execution": "native", "command": command, "interface": interface})
+
+
+def test_command_input_schema_is_inlined_in_submit_contract_without_defs(tmp_path):
+    from fi.alk.harness.tools import contract_tools
+
+    submit = next(tool for tool in contract_tools(tmp_path).tools if tool.name == "submit_contract")
+    command_input_schema = submit.input_schema["properties"]["runtime"]["properties"]["interface"]["properties"]["command_input"]
+    assert "$defs" not in command_input_schema
+    assert command_input_schema["properties"]["mode"]["enum"] == [
+        "stdin_json",
+        "stdin_text",
+        "argv",
+        "temp_file",
+        None,
+    ]
+    assert command_input_schema["properties"]["filename"]["type"] == ["string", "null"]
+
+
 def test_declared_workers_name_contract_tools_and_reach_the_brief():
     contract = AgentContract.model_validate(
         {
@@ -469,3 +641,45 @@ def test_a_use_case_and_rule_removed_after_the_reading_reach_every_stage_over_th
     assert "  - use case removed - Cancel a booking: removed in the design review" in changed[1]
     assert "  - rule removed - Never quote a deposit: removed in the design review" in changed[1]
     assert "CHANGED SINCE" not in AgentContract.model_validate({"agent": "solo"}).brief()
+
+
+def test_worker_parent_and_transitions_name_known_workers() -> None:
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [
+                {"id": "billing", "name": "Billing", "transitions": ["main", "Shipping"]},
+                {"id": "shipping", "name": "Shipping", "parent": "billing"},
+                {"id": "returns", "parent": "nobody", "transitions": ["ghost"]},
+            ],
+        }
+    )
+    unknown = [p for p in validate(contract) if "unknown-workers" in p]
+    assert unknown == [
+        "worker[2]:unknown-workers:ghost,nobody: parent and transitions name another "
+        "worker's id, or main for the agent that hands work out."
+    ]
+
+
+def test_worker_and_prompt_part_counts_are_capped() -> None:
+    from fi.alk.harness.contract import MOST_PROMPT_PARTS, MOST_WORKERS
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [{"id": f"w{n}"} for n in range(MOST_WORKERS + 1)],
+            "system_prompt_from": [
+                {"path": "p.py", "start_line": 1, "end_line": 1}
+                for _ in range(MOST_PROMPT_PARTS + 1)
+            ],
+        }
+    )
+    problems = validate(contract)
+    assert any(p.startswith("too-many-workers:") for p in problems)
+    assert any(p.startswith("too-many-prompt-parts:") for p in problems)
+

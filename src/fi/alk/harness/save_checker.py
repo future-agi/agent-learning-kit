@@ -360,19 +360,24 @@ class SaveChecker:
         payload: dict[str, Any],
         *,
         require_setup_contract: bool,
+        provider_owned_tools: bool = False,
         asked: set[str],
         held: dict[str, str],
         deadline: float,
     ) -> Saved | Refused | NotInTime:
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
-            return await self._thread_check(payload, require_setup_contract, asked, held)
+            return await self._thread_check(
+                payload, require_setup_contract, provider_owned_tools, asked, held
+            )
         self.start()
         seen = self._seen()
         parts = await self._until(lambda: self._parts_ready(seen), deadline, session=True)
         if isinstance(parts, _Thread):
             self._note_closed()
-            return await self._thread_check(payload, require_setup_contract, asked, held)
+            return await self._thread_check(
+                payload, require_setup_contract, provider_owned_tools, asked, held
+            )
         if parts is None:
             logger.warning("save checker: the save's deadline passed in %s; nothing saved", "session")
             return NotInTime(_late(_SAVE_LATE))
@@ -393,12 +398,16 @@ class SaveChecker:
             )
             return NotInTime(_late(_SAVE_LATE))
         try:
-            result = await self._save(payload, require_setup_contract, asked, held, deadline)
+            result = await self._save(
+                payload, require_setup_contract, provider_owned_tools, asked, held, deadline
+            )
         finally:
             lock.release()
         if isinstance(result, _Thread):
             self._note_closed()
-            return await self._thread_check(payload, require_setup_contract, asked, held)
+            return await self._thread_check(
+                payload, require_setup_contract, provider_owned_tools, asked, held
+            )
         return result
 
     def close(self) -> None:
@@ -509,6 +518,7 @@ class SaveChecker:
         self,
         payload: dict[str, Any],
         require_setup_contract: bool,
+        provider_owned_tools: bool,
         asked: set[str],
         held: dict[str, str],
     ) -> Saved | Refused:
@@ -524,6 +534,7 @@ class SaveChecker:
             payload,
             source_root=self._source_root,
             require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
             subfolder=self._subfolder,
             # Only a reach this process walked is whole; a cached scan's reach stayed in the child.
             reached=self._reach
@@ -637,6 +648,7 @@ class SaveChecker:
         self,
         payload: dict[str, Any],
         require_setup_contract: bool,
+        provider_owned_tools: bool,
         asked: set[str],
         held: dict[str, str],
         deadline: float,
@@ -677,6 +689,7 @@ class SaveChecker:
             "source_root": _text(self._source_root),
             "subfolder": self._subfolder,
             "require_setup_contract": require_setup_contract,
+            "provider_owned_tools": provider_owned_tools,
             "instrumentation": instrumentation,
             "asked": sorted(asked),
             "held": dict(held),

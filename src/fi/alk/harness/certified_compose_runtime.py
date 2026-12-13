@@ -835,7 +835,10 @@ class CertifiedComposeRuntimeProvider:
                 if key in public_values and public_values[key] != value:
                     raise ComposeRuntimeError("compose_config_public_value_conflict")
                 public_values[key] = value
-            for key, alias in resource.get("secret_aliases", {}).items():
+            supplied = {
+                key: key for key in values if self.configuration.get(key)
+            }
+            for key, alias in {**supplied, **resource.get("secret_aliases", {})}.items():
                 value = self.configuration.get(alias)
                 if (
                     not value

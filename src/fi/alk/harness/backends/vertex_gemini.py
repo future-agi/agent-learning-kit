@@ -155,7 +155,11 @@ def _flattened(result: Any) -> str:
     return content if isinstance(content, str) else str(result)
 
 
-def _successful_terminal_save(name: str, response: Any) -> bool:
+def _successful_terminal_save(
+    name: str,
+    response: Any,
+    extra_tools: frozenset[str] = frozenset(),
+) -> bool:
     """Whether a tool response proves this authoring stage has persisted its final output.
 
     Save tools deliberately reject incomplete work with ``is_error`` so the model can repair and
@@ -163,7 +167,7 @@ def _successful_terminal_save(name: str, response: Any) -> bool:
     stage budget; the persisted artifact is the stage's actual completion boundary.
     """
     return bool(
-        name in TERMINAL_SAVE_TOOLS
+        (name in TERMINAL_SAVE_TOOLS or name in extra_tools)
         and isinstance(response, dict)
         and not response.get("is_error")
     )
@@ -359,15 +363,18 @@ class VertexGeminiSession:
         self,
         builtins: tuple[str, ...] | None = None,
         servers: dict[str, Any] | None = None,
+        read_root: str | None = None,
     ) -> list[Any]:
         # DELEGATE_TOOL is absent: ADK already exposes each sub-agent as a tool.
         builtins = self._spec.builtins if builtins is None else builtins
         servers = self._spec.servers if servers is None else servers
         offered: list[Any] = []
         wanted = {name for name in builtins if name in FILE_TOOLS}
+        # A worker's own folder to read, where it has one, wins over the session's.
+        confined = read_root or self._spec.read_root
         offered.extend(
             _spec_tool(spec.name, spec)
-            for spec in file_tools(self._spec.cwd)
+            for spec in file_tools(self._spec.cwd, read_root=confined)
             if spec.name in wanted
         )
         if ASK_TOOL in self._spec.builtins and self._spec.ask is not None:
@@ -436,6 +443,7 @@ class VertexGeminiSession:
                     tools=self._tools(
                         worker.builtins or self._spec.builtins,
                         worker.servers or self._spec.servers,
+                        worker.read_root,
                     ),
                     before_model_callback=capped(worker.max_turns),
                 )
@@ -655,7 +663,11 @@ class VertexGeminiSession:
                             response_name = part.function_response.name or ""
                             terminal_save_succeeded = terminal_save_succeeded or (
                                 context is None
-                                and _successful_terminal_save(response_name, response)
+                                and _successful_terminal_save(
+                                    response_name,
+                                    response,
+                                    self._spec.extra_terminal_save_tools,
+                                )
                             )
                             returned.append(
                                 ToolReturned(

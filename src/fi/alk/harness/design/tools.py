@@ -22,7 +22,10 @@ import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
 from pathlib import Path
-from typing import Any, get_args
+from typing import TYPE_CHECKING, Any, get_args
+
+if TYPE_CHECKING:
+    from ..container_image.models import ContainerImageInspection
 
 from pydantic import ValidationError
 
@@ -149,9 +152,9 @@ def approval_question(name: str, proposal: Proposal) -> str:
 
 
 BUILD_IT_NOW = (
-    "Build it now: the schema and seed rows, each tool with define_tool, the rules with "
-    "add_policy_rule, sequences, world checks, sub-goals and the simulator prompt, then "
-    "save_world."
+    "Build it now: the schema and seed rows, each tool with define_tool (change_tool for "
+    "tools already in tools.json), the rules with add_policy_rule, sequences, world checks, "
+    "sub-goals and the simulator prompt, then save_world."
 )
 
 
@@ -288,6 +291,7 @@ class DesignTools:
         attempt_id: str | None = None,
         before_validation: Callable[[], Awaitable[Any]] | None = None,
         validation_update: Callable[[dict[str, Any]], Awaitable[Any]] | None = None,
+        container_image: ContainerImageInspection | None = None,
     ) -> None:
         self.workspace = workspace
         self.world = world
@@ -296,6 +300,7 @@ class DesignTools:
         self.postgres_dsn = postgres_dsn
         self.output = output
         self.attempt_id = attempt_id
+        self.container_image = container_image
         # Proves scenarios that call attached servers' tools on PostgreSQL, and reads what a
         # server offers; the caller owns it across reopenings and closes it.
         self.view_proof = view_proof
@@ -415,7 +420,7 @@ class DesignTools:
         lines.append(
             f"\nTools: {', '.join(tool.name for tool in tools) or 'none yet'}. "
             f"Policy rules: {', '.join(rule.id for rule in self._policy().rules) or 'none yet'}. "
-            f"Scenarios: {len(read_all(self.workspace))}."
+            f"Scenarios: {len(read_all(self.workspace))} (target: {design.scenario_count})."
         )
         if evidence := load_evidence(self.workspace, design):
             lines.append(SOURCE_OUTCOME_GUIDANCE + action_code_guidance(evidence["cases"]) + INDEPENDENT_SCENARIO_GUIDANCE)
@@ -802,6 +807,7 @@ class DesignTools:
                 destination,
                 postgres_dsn=self.postgres_dsn(),
                 on_progress=progress,
+                container_image=self.container_image,
             )
 
         def run() -> tuple[Any, Any]:

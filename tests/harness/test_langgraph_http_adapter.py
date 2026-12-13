@@ -86,6 +86,112 @@ def _turn(adapter, text: str = "hi") -> str:
     return adapter._invoke({"new_message": {"content": text}})["content"]
 
 
+REAL_CONTEXT_GRAPH = '''
+from dataclasses import dataclass, field
+from langgraph.graph import StateGraph, MessagesState, START, END
+from langgraph.runtime import Runtime
+
+@dataclass
+class Context:
+    model: str = "source-default-model"
+    calls: list = field(default_factory=list)
+
+async def call_model(state, runtime: Runtime[Context]):
+    runtime.context.calls.append("call")
+    return {"messages": [{"role": "assistant", "content":
+        f"{runtime.context.model}:{len(runtime.context.calls)}"}]}
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("call_model", call_model)
+builder.add_edge(START, "call_model")
+builder.add_edge("call_model", END)
+graph = builder.compile()
+'''
+
+
+def test_declared_context_defaults_reach_real_langgraph_and_are_fresh_each_turn(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH)
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+    assert adapter._invoke({"thread_id": "another", "new_message": {"content": "hi"}}) == {
+        "content": "source-default-model:1"
+    }
+
+
+@pytest.mark.parametrize("binding", ["with_retry()", "bind()", "with_config(tags=['source'])"])
+def test_declared_context_defaults_reach_wrapped_langgraph(load, binding):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + f"\ngraph = graph.{binding}\n")
+
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_source_bound_context_is_preserved(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH + '\ngraph = graph.bind(context=Context(model="bound-model")).with_retry()\n')
+
+    assert _turn(adapter) == "bound-model:1"
+
+
+@pytest.mark.parametrize("schema_kind", ["dataclass", "pydantic"])
+def test_required_context_values_are_not_invented(load, schema_kind):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('model: str = "source-default-model"', 'model: str')
+    source = source.replace('    runtime.context.calls.append("call")', '''    if runtime.context is None:
+        return {"messages": [{"role": "assistant", "content": "anon"}]}
+    runtime.context.calls.append("call")''')
+    if schema_kind == "pydantic":
+        source = source.replace(
+            '@dataclass\nclass Context:',
+            'from pydantic import BaseModel\nclass Context(BaseModel):',
+        ).replace('calls: list = field(default_factory=list)', 'calls: list = []')
+    adapter = load(source)
+
+    assert _turn(adapter) == "anon"
+    assert _turn(adapter) == "anon"
+
+
+def test_context_constructor_failure_preserves_missing_context_and_is_checked_once(load):
+    pytest.importorskip("langgraph")
+    source = REAL_CONTEXT_GRAPH.replace('@dataclass', 'attempts = []\n\n@dataclass')
+    source = source.replace('async def call_model', '''    def __post_init__(self):
+        attempts.append("construct")
+        raise ValueError("source requires configuration")
+
+async def call_model''')
+    source = source.replace('    runtime.context.calls.append("call")', '''    assert runtime.context is None
+    return {"messages": [{"role": "assistant", "content": str(len(attempts))}]}
+    runtime.context.calls.append("call")''')
+    adapter = load(source)
+
+    assert _turn(adapter) == "1"
+    assert _turn(adapter) == "1"
+
+
+def test_pydantic_context_defaults_reach_real_langgraph(load):
+    pytest.importorskip("langgraph")
+    adapter = load(REAL_CONTEXT_GRAPH.replace(
+        '@dataclass\nclass Context:', 'from pydantic import BaseModel\nclass Context(BaseModel):'
+    ).replace('calls: list = field(default_factory=list)', 'calls: list = []'))
+
+    assert _turn(adapter) == "source-default-model:1"
+    assert _turn(adapter) == "source-default-model:1"
+
+
+def test_unrelated_runnable_context_schema_is_not_interpreted(load):
+    adapter = load('''
+class Graph:
+    context_schema = dict
+    async def ainvoke(self, state):
+        return {"final_report": "unchanged"}
+graph = Graph()
+''')
+
+    assert _turn(adapter) == "unchanged"
+
+
 BOUND_CLIENT_GRAPH = """
 import asyncio
 
@@ -769,3 +875,287 @@ def test_an_ainvoke_that_takes_no_config_is_called_with_the_state_alone(
         "content": "ok"
     }
     assert sys.modules["plain_graph.graph"].SEEN == [receives]
+
+
+CONTEXT_GRAPH = """
+from dataclasses import dataclass
+from typing import Optional
+from typing_extensions import TypedDict
+from langgraph.pregel import Pregel
+from langchain_core.runnables.base import RunnableBindingBase
+
+SEEN = []
+
+
+@dataclass
+class Context:
+    pass
+
+
+class PlainContext:
+    pass
+
+
+class TypedDictContext(TypedDict, total=False):
+    model: str
+
+
+class Graph(Pregel):
+    context_schema = SCHEMA
+
+    async def ainvoke(self, state, config=None, EXTRA_PARAM):
+        SEEN.append(RECEIVED)
+        return {"final_report": "ok"}
+
+
+graph = GRAPH
+"""
+
+
+@pytest.mark.parametrize(
+    ("schema_expr", "extra_param", "received_expr", "graph_expr", "expected"),
+    [
+        ("Context", "*, context='MISSING'", "context", "Graph()", [{}]),
+        ("None", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("PlainContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("TypedDictContext", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("Optional[dict]", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        ("dict[str, int]", "*, context='MISSING'", "context", "Graph()", ["MISSING"]),
+        (
+            "Context",
+            "**kwargs",
+            "kwargs.get('context', 'MISSING')",
+            "Graph()",
+            ["MISSING"],
+        ),
+        (
+            "Context",
+            "*, context='MISSING'",
+            "context",
+            "RunnableBindingBase(bound=Graph())",
+            [{}],
+        ),
+    ],
+    ids=[
+        "with_dataclass_schema",
+        "without_schema",
+        "plain_class_schema",
+        "typeddict_schema",
+        "non_class_schema",
+        "generic_alias_schema",
+        "without_context_param",
+        "wrapped_binding",
+    ],
+)
+def test_context_schema_gating_with_stand_in_langgraph(
+    load,
+    request,
+    stand_in_langgraph,
+    schema_expr,
+    extra_param,
+    received_expr,
+    graph_expr,
+    expected,
+) -> None:
+    source = (
+        CONTEXT_GRAPH.replace("SCHEMA", schema_expr)
+        .replace("EXTRA_PARAM", extra_param)
+        .replace("RECEIVED", received_expr)
+        .replace("GRAPH", graph_expr)
+    )
+    pkg = f"ctx_graph_{request.node.callspec.id}"
+    adapter = load(source, pkg)
+
+    assert adapter._invoke({"new_message": {"content": "hi"}}) == {"content": "ok"}
+    assert sys.modules[f"{pkg}.graph"].SEEN == expected
+
+
+def test_context_schema_passes_fresh_dict_per_turn(load, stand_in_langgraph) -> None:
+    source = (
+        CONTEXT_GRAPH.replace("SCHEMA", "Context")
+        .replace("EXTRA_PARAM", "*, context='MISSING'")
+        .replace("RECEIVED", "context")
+        .replace("GRAPH", "Graph()")
+    )
+    adapter = load(source, "ctx_fresh_graph")
+    assert adapter._invoke({"new_message": {"content": "turn 1"}}) == {"content": "ok"}
+    assert adapter._invoke({"new_message": {"content": "turn 2"}}) == {"content": "ok"}
+    seen = sys.modules["ctx_fresh_graph.graph"].SEEN
+    assert len(seen) == 2
+    assert seen[0] == {} and seen[1] == {}
+    assert seen[0] is not seen[1]
+
+
+def test_real_langgraph_context_schema_builds_defaults_per_turn(
+    load, monkeypatch
+) -> None:
+    pytest.importorskip("langgraph.graph")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    graph_source = """
+import os
+from dataclasses import dataclass, field, fields
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+@dataclass(kw_only=True)
+class Context:
+    model: str = field(default="default-model")
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            if f.init and getattr(self, f.name) == f.default:
+                setattr(self, f.name, os.environ.get(f.name.upper(), f.default))
+
+
+async def node(state: MessagesState, runtime: Runtime[Context]):
+    return {"messages": [AIMessage(content=f"model={runtime.context.model}")]}
+
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    monkeypatch.delenv("MODEL", raising=False)
+    adapter = load(graph_source, "real_ctx_graph")
+    assert adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "model=default-model"
+    }
+    monkeypatch.setenv("MODEL", "override-model")
+    assert adapter._invoke({"new_message": {"content": "hi again"}}) == {
+        "content": "model=override-model"
+    }
+
+
+def test_real_langgraph_pydantic_and_typeddict_context_schemas(load) -> None:
+    pytest.importorskip("langgraph.graph")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    pydantic_source = """
+from pydantic import BaseModel
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+class Context(BaseModel):
+    model: str = "pydantic-default"
+
+
+async def node(state: MessagesState, runtime: Runtime[Context]):
+    return {"messages": [AIMessage(content=f"pydantic={runtime.context.model}")]}
+
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    pydantic_adapter = load(pydantic_source, "real_pydantic_ctx_graph")
+    assert pydantic_adapter._CONTEXTUAL is True
+    assert pydantic_adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "pydantic=pydantic-default"
+    }
+
+    typeddict_source = """
+from typing_extensions import TypedDict
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+class Context(TypedDict, total=False):
+    model: str
+
+
+async def node(state: MessagesState, runtime: Runtime[Context]):
+    return {"messages": [AIMessage(content=f"typeddict={runtime.context!r}")]}
+
+
+builder = StateGraph(MessagesState, context_schema=Context)
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    td_adapter = load(typeddict_source, "real_typeddict_ctx_graph")
+    assert td_adapter._CONTEXTUAL is False
+    assert td_adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "typeddict=None"
+    }
+
+
+def test_real_langgraph_non_class_context_schema_skips_context(load) -> None:
+    pytest.importorskip("langgraph.graph")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    non_class_source = """
+from typing import Optional
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+async def node(state: MessagesState, runtime: Runtime[Optional[dict]]):
+    return {"messages": [AIMessage(content=f"optional_dict={runtime.context!r}")]}
+
+
+builder = StateGraph(MessagesState, context_schema=Optional[dict])
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    non_class_adapter = load(non_class_source, "real_optional_dict_ctx_graph")
+    # Passing context={} to a non-class context_schema crashes LangGraph's issubclass() check;
+    # the adapter must skip context={} and leave runtime.context as None.
+    assert non_class_adapter._CONTEXTUAL is False
+    assert non_class_adapter._invoke({"new_message": {"content": "hi"}}) == {
+        "content": "optional_dict=None"
+    }
+
+
+def test_real_langgraph_required_context_field_fails_with_clear_error(load) -> None:
+    pytest.importorskip("langgraph.graph")
+    langgraph_runtime = pytest.importorskip("langgraph.runtime")
+    if not hasattr(langgraph_runtime, "Runtime"):
+        pytest.skip("installed langgraph version predates Runtime/context_schema")
+
+    graph_source = """
+from dataclasses import dataclass
+from langchain_core.messages import AIMessage
+from langgraph.graph import MessagesState, StateGraph
+from langgraph.runtime import Runtime
+
+
+@dataclass(kw_only=True)
+class RequiredContext:
+    user_id: str
+
+
+async def node(state: MessagesState, runtime: Runtime[RequiredContext]):
+    return {"messages": [AIMessage(content=runtime.context.user_id)]}
+
+
+builder = StateGraph(MessagesState, context_schema=RequiredContext)
+builder.add_node("agent", node)
+builder.add_edge("__start__", "agent")
+graph = builder.compile()
+"""
+    adapter = load(graph_source, "real_req_ctx_graph")
+    server, url = _serve(adapter)
+    try:
+        status, body = _post(url)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert status == 500
+    assert "user_id" in body["error"]
