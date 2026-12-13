@@ -4844,7 +4844,7 @@ _BILLING_WORKERS = [
 
 
 def test_a_separate_worker_call_on_another_worker_s_channel_is_a_bypass_of_both(tmp_path) -> None:
-    # TH-12628: the app's shared tool helper sent the Refunds Agent's call out on the billing channel. The door held
+    # the app's shared tool helper sent the Refunds Agent's call out on the billing channel. The door held
     # it to billing's limits and logged it as billing's; the app's span names the Refunds Agent.
     door = Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing")
     span = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent", channel=None)

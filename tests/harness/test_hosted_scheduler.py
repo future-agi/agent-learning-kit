@@ -5295,7 +5295,7 @@ def test_a_bypass_leaves_that_worker_s_checks_unmeasured_and_grades_the_task() -
 
 
 def test_a_call_on_another_worker_s_channel_leaves_both_workers_checks_unmeasured(tmp_path) -> None:
-    # TH-12628: the Refunds Agent's call went out on billing's channel, so the door logged it as billing's.
+    # the Refunds Agent's call went out on billing's channel, so the door logged it as billing's.
     import json
 
     from fi.alk.harness import call_runner as cr
