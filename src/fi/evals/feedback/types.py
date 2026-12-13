@@ -85,6 +85,14 @@ class CalibrationProfile:
     true_negatives: int = 0
     false_negatives: int = 0
 
+    # Agreement and baseline statistics
+    cohens_kappa: float = 0.0
+    catch_rate: float = 0.0  # specificity on human-failed cases: TN / (TN + FP)
+    precision: float = 0.0
+    recall: float = 0.0
+    f1_score: float = 0.0
+    constant_baseline_accuracy: float = 0.0
+
     metadata: Dict[str, Any] = field(default_factory=dict)
 
 
