@@ -600,13 +600,17 @@ def set_worker_tools(
     if held == was_tools and set(allowed) == set(was_allowed):
         return False, f"{worker} may already use {', '.join(wanted)}"
     found.tools, found.allowed_tools = held, allowed
-    contract.amendments.append(f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}")
+    contract.amendments.append(
+        f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}"
+    )
     problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         found.tools, found.allowed_tools = was_tools, was_allowed
         contract.amendments.pop()
         return False, "the amended contract would not be valid: " + "; ".join(problems)
-    contract.amendment_records.append(AmendmentRecord(kind="worker", key=worker, action="changed"))
+    contract.amendment_records.append(
+        AmendmentRecord(kind="worker", key=worker, action="changed")
+    )
     _persist(contract, destination)
     refused = sorted(set(held) - set(wanted))
     return True, (

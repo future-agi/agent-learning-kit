@@ -2905,7 +2905,8 @@ def _credential_problems(
     """Why the contract may not be saved. A value the `saved` contract already holds in the same
     field is not refused again, so a contract saved by an older kit can still be changed."""
     known = [
-        (where, value) for where, value, _ in (_credentials_held(saved) if saved else [])
+        (where, value)
+        for where, value, _ in (_credentials_held(saved) if saved else [])
     ]
     return [
         problem
