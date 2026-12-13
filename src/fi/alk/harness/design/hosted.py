@@ -23,6 +23,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from ..container_image.hosted import ContainerImageRef, load_hosted_container_image
+from ..container_image.models import ContainerImageError
+from ..container_image.world_builder import prepare_container_image_workspace
 from ..releases import (
     _DIGEST_PATTERN,
     _SLUG_PATTERN,
@@ -32,7 +35,7 @@ from ..releases import (
 )
 from .reviewed_sources import document_manifest
 from .tools import FINISHED_MARKER, RESULT
-from .workspace import DocumentRecord, Modality, marker_matches, open_design
+from .workspace import DESIGN, DocumentRecord, Modality, marker_matches, open_design
 
 OUTPUT = "design-output"
 
@@ -89,6 +92,7 @@ class DesignJob(BaseModel):
     template: DesignTemplateRef | None = None
     resume_from: str | None = None
     documents: list[DesignDocumentRef] = Field(default_factory=list)
+    container_image: ContainerImageRef | None = None
 
 
 def design_job(job: dict) -> DesignJob:
@@ -165,6 +169,18 @@ def run_hosted(args: argparse.Namespace) -> int:
         else None
     )
     try:
+        if job.container_image is not None and not (workspace / DESIGN).is_file():
+            inspection = load_hosted_container_image(workspace, job.container_image)
+            try:
+                prepare_container_image_workspace(
+                    inspection,
+                    workspace,
+                    name=job.name,
+                    modality=job.modality or "chat",
+                    scenario_count=payload.get("scenario_count", 10),
+                )
+            except ContainerImageError as exc:
+                raise ReleaseError(exc.code, exc.detail) from exc
         documents = [
             DocumentRecord(
                 id=doc.id,

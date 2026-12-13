@@ -199,6 +199,9 @@ class WorkerSpec:
     max_turns: int = 40
     # Empty inherits the parent's model.
     model: str = ""
+    # The folder (or folders) this worker's file tools may read, whatever session it runs in.
+    # None takes the parent's (`SessionSpec.read_root`).
+    read_root: str | tuple[str, ...] | None = None
 
     def granted(self, parent: "SessionSpec") -> list[str]:
         """Every tool name this worker may call, falling back to the parent's."""
@@ -269,6 +272,13 @@ class SessionSpec:
     # Workers this session may run at once; zero takes MOST_WORKERS_AT_ONCE. The Claude backend
     # holds it; the Gemini backend has no such bound.
     workers_at_once: int = 0
+    # Additional save tools that end this specific unattended stage once they succeed (beyond the
+    # harness-wide TERMINAL_SAVE_TOOLS). Interactive callers leave this empty.
+    extra_terminal_save_tools: frozenset[str] = frozenset()
+    # The folder (or folders) the file tools may read, for the session and its workers alike.
+    # A call that reaches outside them is refused with where it may read. None leaves
+    # them unconfined. A worker with a folder of its own is held to that one instead.
+    read_root: str | tuple[str, ...] | None = None
 
     def granted(self) -> list[str]:
         """Every tool name this session may call, qualified the way the model calls it."""
@@ -342,6 +352,8 @@ class ToolReturned:
 
 # The outcome of an exchange stopped because the session's call budget was spent.
 CALL_BUDGET_SPENT = "call_budget_spent"
+# The outcome of an exchange stopped because an agent looped on redundant Read calls.
+READ_LOOP = "read_loop"
 
 
 @dataclass

@@ -20,7 +20,7 @@ class Turing(str, Enum):
     LARGE = "turing_large"
 
 
-TURING_MODEL_PREFIXES = ("turing",)
+TURING_MODEL_PREFIXES = ("turing", "decision/")
 
 
 def is_turing_model(model: Optional[str]) -> bool:

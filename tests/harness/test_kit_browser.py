@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import shutil
@@ -9,6 +11,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib import error, request
@@ -314,8 +317,9 @@ def test_the_browser_is_started_with_its_proxy_for_loopback_too_and_no_traffic_a
     assert "--disable-quic" in argv
     assert "--force-webrtc-ip-handling-policy=disable_non_proxied_udp" in argv
     assert f"--user-data-dir={tmp_path}" in argv
-    assert "--remote-debugging-address=127.0.0.1" in argv
-    assert "--remote-debugging-port=0" in argv
+    assert "--remote-debugging-pipe" in argv
+    assert "--remote-debugging-port=0" not in argv
+    assert "--remote-debugging-address=127.0.0.1" not in argv
     # Chromium reads only the last of a repeated switch: the features it must not run are named once.
     assert sum(one.startswith("--disable-features=") for one in argv) == 1
     assert f"--gaia-url=http://{HOUSEKEEPING_HOST}" in argv
@@ -352,17 +356,19 @@ def _kit(tmp_path, profiles):
 def test_a_browser_whose_proxy_cannot_be_made_leaves_no_relay_open(
     tmp_path, monkeypatch
 ) -> None:
-    made: list[DevToolsRelay] = []
-    real = kit_browser.DevToolsRelay
+    from fi.alk.harness import browser_door
 
-    def relay(state_path):
-        made.append(real(state_path))
+    made: list[browser_door.CdpProxy] = []
+    real = browser_door.CdpProxy
+
+    def make_proxy(*args, **kwargs):
+        made.append(real(*args, **kwargs))
         return made[-1]
 
     def no_proxy(*args, **kwargs):
         raise OSError("no port for the proxy")
 
-    monkeypatch.setattr(kit_browser, "DevToolsRelay", relay)
+    monkeypatch.setattr(browser_door, "CdpProxy", make_proxy)
     monkeypatch.setattr(kit_browser, "BrowserProxy", no_proxy)
     with pytest.raises(OSError, match="no port for the proxy"):
         _kit(tmp_path, [])
@@ -381,7 +387,7 @@ def test_closing_a_browser_whose_stop_fails_still_closes_its_relay_and_proxy(
         raise OSError("the browser would not stop")
 
     kit._stop = broken
-    ports = (kit.relay.port, int(kit.proxy.url.rsplit(":", 1)[1].strip("/")))
+    ports = (kit.cdp_proxy.port, int(kit.proxy.url.rsplit(":", 1)[1].strip("/")))
     with pytest.raises(OSError, match="would not stop"):
         kit.close()
     for port in ports:
@@ -750,11 +756,11 @@ def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(
     kit, _ = _held_kit(tmp_path, devtools, log)
     try:
         kit.start()
-        _upgrade(kit.relay.port)
-        assert kit.relay.attached()
+        kit._tracker.on_attach()
+        assert kit._tracker.attached()
         kit.stop()
         # The last page, or the next browser's own start, asks for a site off the list before any client attaches.
-        assert not kit.relay.attached()
+        assert not kit._tracker.attached()
         _through(kit.proxy, "http://update.vendor.example/")
     finally:
         kit.close()
@@ -767,23 +773,23 @@ def test_a_stopped_browser_s_refusals_are_never_the_next_trial_s(
 
 
 def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.2)
-    stopped: list = []
-    handle = _Handle()
+    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.3)
+    binary = tmp_path / "alk-chromium"
+    binary.write_text("#!/bin/sh\nsleep 30\n")
+    binary.chmod(0o755)
     kit = KitBrowser(
-        binary="/opt/alk-chromium",
+        binary=str(binary),
         sites=["shop.test"],
         log=MemoryLog(),
         directory=tmp_path / "browser",
         state_path=tmp_path / "state.json",
-        launch=lambda *args: handle,
-        stop=stopped.append,
     )
     try:
         with pytest.raises(RuntimeError, match="within"):
             kit.start()
         # Stopped by the failed start itself, before anything closes the kit.
-        assert stopped == [handle]
+        assert kit._session is None
+        assert not kit._tracker.running()
     finally:
         kit.close()
 
@@ -792,13 +798,14 @@ def test_a_browser_that_never_opens_its_port_is_stopped(tmp_path, monkeypatch) -
 def test_a_port_file_that_is_not_a_plain_file_is_never_read(
     tmp_path, monkeypatch, kind
 ) -> None:
-    # The browser's own user can write its profile: a pipe there must not hold the start past its time limit, and a
-    # link must not point the relay at a port of that user's choosing.
-    monkeypatch.setattr(kit_browser, "_START_SECONDS", 0.3)
+    # With --remote-debugging-pipe there is no DevToolsActivePort file at all: a malicious FIFO or symlink
+    # placed in the profile directory is never read and can neither hang start() nor redirect CDP traffic.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.write_text("9333\n/devtools/browser/x\n")
 
     def launch(argv, cwd, env, log_path):
+        assert "--remote-debugging-pipe" in argv
+        assert "--remote-debugging-port=0" not in argv
         if kind == "fifo":
             os.mkfifo(cwd / "DevToolsActivePort")
         else:
@@ -814,33 +821,16 @@ def test_a_port_file_that_is_not_a_plain_file_is_never_read(
         launch=launch,
         stop=lambda handle: None,
     )
-    outcome: list = []
-
-    def start() -> None:
-        try:
-            kit.start()
-        except RuntimeError as error:
-            outcome.append(error)
-
-    worker = threading.Thread(target=start, daemon=True)
-    worker.start()
-    worker.join(10)
     try:
-        assert not worker.is_alive(), "the start waited on the port file"
-        assert outcome and "within" in str(outcome[0])
+        kit.start()
+        assert kit.environment()[kit_browser.BROWSER_CDP_URL_ENV] == kit.cdp_proxy.authed_http_url
     finally:
-        if worker.is_alive():
-            # Free the reader the start left waiting, so the test leaves nothing behind.
-            fifo = next((tmp_path / "browser").glob("profile-*/DevToolsActivePort"))
-            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
         kit.close()
 
 
 def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(
     tmp_path,
 ) -> None:
-    from fi.alk.harness.process_runtime import default_process_runner
-
     binary = tmp_path / "alk-chromium"
     binary.write_text(
         "#!/bin/sh\necho 'alk-chromium: error while loading shared libraries: libnss3.so: cannot open shared object "
@@ -854,10 +844,6 @@ def test_a_browser_that_exits_at_once_says_so_with_the_end_of_its_output(
         log=MemoryLog(),
         directory=tmp_path / "browser",
         state_path=tmp_path / "state.json",
-        launch=lambda argv, cwd, env, log_path: default_process_runner(
-            argv, cwd=cwd, env=env, log_path=log_path
-        ),
-        stop=lambda handle: None,
         retain_log=retained.append,
     )
     try:
@@ -1323,3 +1309,297 @@ def test_browser_proxy_rejects_invalid_simulated_site_routes_fail_closed(
 ) -> None:
     with pytest.raises(ValueError):
         BrowserProxy([], MemoryLog(), routes=bad_routes)
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only the builtin
+    would pass every test here and still miss the deadline on a real 3.10. Each wait is cut to a tenth of a second:
+    a call the browser answers is answered already, and one it never answers reaches its deadline at once."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import builtins
+
+        try:
+            return await asyncio.wait_for(
+                awaitable, 0.1 if timeout is None else min(timeout, 0.1)
+            )
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+class _CdpPipe:
+    """The browser's CDP pipe behind a CdpProxy: it answers each call at once, except the calls `silent` picks,
+    which it never answers. Call ids count from 1 in the order the calls were sent."""
+
+    def __init__(self, silent, answers=None) -> None:
+        self._silent = silent
+        self._answers = answers or {}
+        self._lock = threading.Lock()
+        self._listeners: list = []
+        self._sent: list[str] = []
+        self._cancelled: list[int] = []
+        self.is_closed = False
+
+    def add_listener(self, listener) -> None:
+        self._listeners.append(listener)
+
+    def remove_listener(self, listener) -> None:
+        if listener in self._listeners:
+            self._listeners.remove(listener)
+
+    def call(self, method, params=None, **_options):
+        return dict(self._answers.get(method, {}))
+
+    def send_async_call(self, method, params=None, *, session_id=None, loop):
+        params = dict(params or {})
+        with self._lock:
+            self._sent.append(method)
+            call_id = len(self._sent)
+        answer = loop.create_future()
+        if not self._silent(method, params):
+            answer.set_result(dict(self._answers.get(method, {})))
+        return call_id, answer
+
+    def cancel_async_call(self, call_id) -> None:
+        with self._lock:
+            self._cancelled.append(call_id)
+
+    def ids(self, method) -> list[int]:
+        with self._lock:
+            return [n for n, sent in enumerate(self._sent, start=1) if sent == method]
+
+    def cancelled(self) -> list[int]:
+        with self._lock:
+            return list(self._cancelled)
+
+
+@contextlib.contextmanager
+def _cdp_proxy_on_python310(monkeypatch, pipe, **options):
+    """A started CdpProxy over `pipe`, its module seeing `asyncio` as Python 3.10 has it."""
+    from fi.alk.harness import browser_door
+
+    monkeypatch.setattr(browser_door, "asyncio", _Python310Asyncio())
+    proxy = browser_door.CdpProxy(pipe, **options)
+    proxy.start()
+    try:
+        yield proxy
+    finally:
+        proxy.close()
+
+
+def _over_devtools_socket(url, frames, *, replies, until=lambda: True):
+    """Send `frames` on the DevTools socket at `url` and read `replies` replies, keeping the socket open until
+    `until()` holds or five seconds pass."""
+    import aiohttp
+
+    async def exchange():
+        got = []
+        async with aiohttp.ClientSession() as session:
+            async with session.ws_connect(url) as ws:
+                for frame in frames:
+                    await ws.send_json(frame)
+                for _ in range(replies):
+                    got.append(await ws.receive_json(timeout=5.0))
+                deadline = time.monotonic() + 5.0
+                while not until() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.02)
+        return got
+
+    return asyncio.run(exchange())
+
+
+def _within_five_seconds(check) -> bool:
+    deadline = time.monotonic() + 5.0
+    while not check() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return bool(check())
+
+
+def test_on_python310_a_target_check_past_its_deadline_says_so_and_cancels_the_call(
+    monkeypatch,
+) -> None:
+    """On 3.10 `asyncio.wait_for` raises asyncio's own TimeoutError: a target check the browser never answers is
+    reported as timed out, and its call cancelled, rather than passed off as some other failure."""
+    from fi.alk.harness import browser_door
+
+    monkeypatch.setattr(browser_door, "asyncio", _Python310Asyncio())
+    pipe = _CdpPipe(lambda method, _params: method == "Target.getTargets")
+    proxy = browser_door.CdpProxy(pipe)
+
+    async def check():
+        return await proxy._verify_page_target(
+            pipe, "page-1", loop=asyncio.get_running_loop()
+        )
+
+    try:
+        assert asyncio.run(check()) == "target verification timed out"
+    finally:
+        proxy.close()
+    assert pipe.cancelled() == pipe.ids("Target.getTargets") == [1]
+
+
+def test_on_python310_a_page_socket_whose_attach_times_out_says_so_and_cancels_the_attach(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(
+        lambda method, _params: method == "Target.attachToTarget",
+        {"Target.getTargets": {"targetInfos": [{"targetId": "page-1", "type": "page"}]}},
+    )
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            f"ws://127.0.0.1:{proxy.port}/t/{proxy.token}/devtools/page/page-1",
+            [],
+            replies=1,
+        )
+    assert replies == [
+        {"error": {"code": -32000, "message": "Target.attachToTarget timed out"}}
+    ]
+    assert pipe.cancelled() == pipe.ids("Target.attachToTarget") == [2]
+
+
+def test_on_python310_a_call_the_browser_never_answers_is_answered_as_timed_out(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("ALK_CDP_CALL_TIMEOUT_SECONDS", raising=False)
+    pipe = _CdpPipe(lambda method, _params: method == "DOM.getDocument")
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [{"id": 7, "method": "DOM.getDocument", "params": {}}],
+            replies=1,
+        )
+    assert replies == [
+        {
+            "id": 7,
+            "error": {
+                "code": -32000,
+                "message": "CDP pipe call DOM.getDocument timed out after 30.0s",
+            },
+        }
+    ]
+    assert pipe.cancelled() == pipe.ids("DOM.getDocument") == [1]
+
+
+def test_on_python310_a_context_download_setting_that_times_out_is_cancelled(
+    monkeypatch, tmp_path
+) -> None:
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    pipe = _CdpPipe(
+        lambda method, params: method == "Browser.setDownloadBehavior"
+        and "browserContextId" in params
+    )
+    with _cdp_proxy_on_python310(
+        monkeypatch,
+        pipe,
+        downloads_dir=downloads,
+        active_context_id=lambda: "context-1",
+    ) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 3,
+                    "method": "Browser.setDownloadBehavior",
+                    "params": {"behavior": "allow", "downloadPath": str(downloads)},
+                }
+            ],
+            replies=1,
+        )
+    # The agent's own call is answered; the copy for the isolated context never is, and is cancelled.
+    assert replies == [{"id": 3, "result": {}}]
+    assert pipe.ids("Browser.setDownloadBehavior") == [1, 2]
+    assert pipe.cancelled() == [2]
+
+
+class _Frames:
+    """A visual recorder that numbers every step 1 and keeps the steps given a frame."""
+
+    def __init__(self) -> None:
+        self.framed: list[int] = []
+
+    def record_step(self, **_step):
+        return {"step": 1}
+
+    def attach_frame(self, step, png) -> None:
+        self.framed.append(step)
+
+
+def test_on_python310_a_screenshot_after_typing_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(lambda method, _params: method == "Page.captureScreenshot")
+    frames = _Frames()
+    with _cdp_proxy_on_python310(monkeypatch, pipe, recorder=frames) as proxy:
+        proxy._key_capture_quiet_s = 0.0
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 4,
+                    "method": "Input.insertText",
+                    "params": {"text": "a"},
+                    "sessionId": "agent-session",
+                }
+            ],
+            replies=1,
+            until=lambda: bool(pipe.cancelled()),
+        )
+    assert replies == [{"id": 4, "result": {}, "sessionId": "agent-session"}]
+    assert pipe.cancelled() == pipe.ids("Page.captureScreenshot") == [2]
+    assert frames.framed == []
+
+
+def test_on_python310_a_fetch_disable_on_close_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(lambda method, _params: method == "Fetch.disable")
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [{"id": 5, "method": "Fetch.enable", "params": {}}],
+            replies=1,
+        )
+        # The socket is closed: the proxy turns the client's Fetch off as it cleans up.
+        assert _within_five_seconds(lambda: bool(pipe.cancelled()))
+    assert replies == [{"id": 5, "result": {}}]
+    assert pipe.cancelled() == pipe.ids("Fetch.disable") == [2]
+
+
+def test_on_python310_a_detach_on_close_that_times_out_is_cancelled(
+    monkeypatch,
+) -> None:
+    pipe = _CdpPipe(
+        lambda method, _params: method == "Target.detachFromTarget",
+        {"Target.attachToTarget": {"sessionId": "agent-session"}},
+    )
+    with _cdp_proxy_on_python310(monkeypatch, pipe) as proxy:
+        replies = _over_devtools_socket(
+            proxy.authed_ws_url,
+            [
+                {
+                    "id": 6,
+                    "method": "Target.attachToTarget",
+                    "params": {"targetId": "page-1", "flatten": True},
+                }
+            ],
+            replies=1,
+        )
+        # The socket is closed: the proxy detaches the session the client attached as it cleans up.
+        assert _within_five_seconds(lambda: bool(pipe.cancelled()))
+    assert replies == [{"id": 6, "result": {"sessionId": "agent-session"}}]
+    assert pipe.cancelled() == pipe.ids("Target.detachFromTarget") == [2]
