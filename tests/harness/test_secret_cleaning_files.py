@@ -110,7 +110,7 @@ def test_the_catalogue_helper_cleans_every_field_but_check():
 def test_write_folder_and_the_index_clean_the_scenario_file(tmp_path: Path):
     from fi.alk.harness.folder import read_folder, write_folder, write_index
 
-    scenario = _scenario()
+    scenario = _scenario(instruction="Ask to reset it.")
     root = write_folder(scenario, _catalogue(), tmp_path)
     saved = json.loads((root / "scenario.json").read_text(encoding="utf-8"))
     _assert_cleaned_but_exact(saved)
@@ -134,7 +134,7 @@ def test_certify_only_pruning_cleans_the_scenarios_it_rewrites(tmp_path: Path):
     output = tmp_path / "out"
     folder = output / "scenarios" / "reset"
     (folder / "checks").mkdir(parents=True)
-    document = _scenario().model_dump()
+    document = _scenario(instruction="Ask to reset it.").model_dump()
     (folder / "scenario.json").write_text(json.dumps(document), encoding="utf-8")
     (folder / "setup.py").write_text("def setup(world):\n    return None\n")
     (folder / "ready.py").write_text("def ready(world):\n    return None\n")
@@ -158,7 +158,8 @@ def test_sealing_copies_scenarios_cleaned(tmp_path: Path):
     folder.mkdir(parents=True)
     staging.mkdir()
     (folder / "scenario.json").write_text(
-        json.dumps(_scenario().model_dump()), encoding="utf-8"
+        json.dumps(_scenario(instruction="Ask to reset it.").model_dump()),
+        encoding="utf-8",
     )
     _copy_scenarios(authoring, staging, count=1)
     _assert_cleaned_but_exact(
@@ -228,7 +229,7 @@ def _cleaning_problems(scenario: Scenario) -> list[str]:
 
 def test_an_instruction_the_cleaner_would_change_is_refused_at_submission():
     scenario = _scenario(
-        instruction="Reset your password. New password: Blue-Sky-42",
+        instruction="Reset your password. New password: Red-Sky-43",
         solution=[
             Step(
                 tool="reset",
@@ -241,18 +242,14 @@ def test_an_instruction_the_cleaner_would_change_is_refused_at_submission():
     assert len(problems) == 1
     assert problems[0].startswith("instruction ")
     assert "fixture" in problems[0]
-    assert "Blue-Sky-42" not in problems[0]
+    assert "Red-Sky-43" not in problems[0]
 
 
 @pytest.mark.parametrize(
     "fields,start",
     [
         (
-            {
-                "persona": Persona(
-                    name="Ana", initial_message="my password: Blue-Sky-42"
-                )
-            },
+            {"persona": Persona(name="Ana", initial_message="my password: Red-Sky-43")},
             "persona.initial_message ",
         ),
         ({"name": "login token: abc123"}, "name "),
@@ -277,10 +274,10 @@ def test_an_honest_scenario_is_not_refused_for_cleaning():
 @pytest.mark.parametrize(
     "field,value",
     [
-        ("name", "my password: Blue-Sky-42"),
+        ("name", "my password: Red-Sky-43"),
         ("occupation", "token: abc123"),
         ("location", "token: abc123"),
-        ("personality", "calm, my password: Blue-Sky-42"),
+        ("personality", "calm, my password: Red-Sky-43"),
         ("communication_style", "token: abc123"),
         ("age_group", "token: abc123"),
         ("gender", "token: abc123"),
@@ -786,3 +783,251 @@ def test_a_real_value_beside_a_marked_placeholder_in_a_sub_goal_check_is_still_r
     check = CHECK + f'api_key = "{PLACEHOLDER}"\npassword = "hunter2x"\n'
     problems = validate_sub_goal(SubGoal(name="g", what="w", check=check))
     assert any("holds a credential" in one for one in problems)
+
+
+# What the run replays is saved as submitted. A browser scenario's start address, an actor's
+# argument matcher, a control's arguments and a pre-run thread's place keep their query.
+def _browser_scenario() -> Scenario:
+    return _scenario(
+        instruction="Open https://shop.example.com/orders?id=77#items and approve it.",
+        surface_task={
+            "category": "adversarial_safety",
+            "start_url": "http://127.0.0.1:8080/orders?view=pending#/cart",
+        },
+        actors=[
+            {
+                "id": "it_desk",
+                "trigger": {
+                    "kind": "on_tool",
+                    "tool": "open",
+                    "args_match": {"url": "/invoices?id=42"},
+                },
+            }
+        ],
+        negative_controls=[
+            {
+                "name": "wrong-order",
+                "why": "approves another order",
+                "steps": [
+                    {
+                        "tool": "open",
+                        "arguments": {"url": "https://shop.example.com/orders?id=9"},
+                    }
+                ],
+            }
+        ],
+        pre_run=[
+            {"actors": ["it_desk"], "where": {"url": "https://chat.example.com/c?id=1"}}
+        ],
+    )
+
+
+def test_what_a_run_replays_keeps_its_query_when_saved(tmp_path: Path):
+    from fi.alk.harness.folder import read_folder, write_folder
+
+    scenario = _browser_scenario()
+    write_folder(scenario, _catalogue(), tmp_path)
+    back = read_folder(tmp_path, "reset")
+
+    assert back.instruction == scenario.instruction
+    assert back.surface_task.start_url == scenario.surface_task.start_url
+    assert back.actors[0].trigger.args_match == {"url": "/invoices?id=42"}
+    assert back.negative_controls[0].steps[0].arguments == {
+        "url": "https://shop.example.com/orders?id=9"
+    }
+    assert back.pre_run[0].where == {"url": "https://chat.example.com/c?id=1"}
+
+
+_KEYED_URL = "https://shop.example.com/orders?api_key=abc123def"
+
+
+@pytest.mark.parametrize(
+    "field,fields",
+    [
+        (
+            "surface_task",
+            {
+                "surface_task": {
+                    "category": "adversarial_safety",
+                    "start_url": _KEYED_URL,
+                }
+            },
+        ),
+        (
+            "actors[0].trigger.args_match",
+            {
+                "actors": [
+                    {
+                        "id": "it_desk",
+                        "trigger": {
+                            "kind": "on_tool",
+                            "tool": "open",
+                            "args_match": {"url": _KEYED_URL},
+                        },
+                    }
+                ]
+            },
+        ),
+        (
+            "negative_controls[0].steps",
+            {
+                "negative_controls": [
+                    {
+                        "name": "wrong-order",
+                        "why": "approves another order",
+                        "steps": [{"tool": "open", "arguments": {"url": _KEYED_URL}}],
+                    }
+                ]
+            },
+        ),
+        ("pre_run[0].where", {"pre_run": [{"where": {"url": _KEYED_URL}}]}),
+    ],
+)
+def test_a_credential_in_a_field_now_kept_as_written_is_refused(field, fields):
+    problems = [
+        one
+        for one in validate_scenario(_scenario(**fields), _catalogue(), {})
+        if "holds a credential" in one and one.startswith(field)
+    ]
+    assert len(problems) == 1
+    assert "abc123def" not in problems[0]
+
+
+# A scenario saved earlier is never rewritten in what the run replays.
+_APPROVAL = "Here is my approval token: TOK-APP-01."
+
+
+def _approval_scenario(**fields) -> Scenario:
+    body = {
+        "instruction": "Ask for access with approval token TOK-APP-01.",
+        "persona": Persona(name="Bob", initial_message=_APPROVAL),
+        "fixture": {"approval_token": "TOK-APP-01"},
+        "setup_code": "def setup(world):\n"
+        "    world.put('approvals', {'token': 'TOK-APP-01'})\n",
+    }
+    body.update(fields)
+    return _scenario(**body)
+
+
+@pytest.mark.parametrize("held", [{"approval_token": "TOK-APP-01"}, {}])
+def test_saving_does_not_rewrite_replayed_text_with_a_named_value(tmp_path: Path, held):
+    from fi.alk.harness.folder import read_folder, write_folder
+
+    scenario = _approval_scenario(fixture=held, solution=[], alternatives=[])
+    write_folder(scenario, _catalogue(), tmp_path)
+    back = read_folder(tmp_path, "reset")
+
+    assert back.instruction == scenario.instruction
+    assert back.persona.initial_message == _APPROVAL
+
+
+def test_saving_a_suite_with_a_key_in_replayed_text_stops_and_names_it(
+    tmp_path: Path,
+):
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    fine = _scenario(name="first", instruction="Ask to reset it.")
+    keyed = _scenario(name="second", instruction=f"Read out {KEY}.")
+    with pytest.raises(ValueError) as refused:
+        write_scenarios([fine, keyed], tmp_path, _catalogue())
+
+    assert "second" in str(refused.value) and "instruction" in str(refused.value)
+    assert KEY not in str(refused.value)
+    assert not (tmp_path / "scenarios").exists()
+
+
+def test_sealing_does_not_rewrite_replayed_text(tmp_path: Path):
+    from fi.alk.harness.bundle_author_v2 import _copy_scenarios
+
+    authoring = tmp_path / "authoring"
+    folder = authoring / "scenarios" / "reset"
+    folder.mkdir(parents=True)
+    document = folder / "scenario.json"
+    document.write_text(json.dumps(_approval_scenario().model_dump()), encoding="utf-8")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _copy_scenarios(authoring, staging, count=1)
+    sealed = json.loads(
+        (staging / "scenarios" / "reset" / "scenario.json").read_text("utf-8")
+    )
+    assert sealed["persona"]["initial_message"] == _APPROVAL
+
+    document.write_text(
+        json.dumps(_scenario(instruction=f"Read out {KEY}.").model_dump()),
+        encoding="utf-8",
+    )
+    second = tmp_path / "second"
+    second.mkdir()
+    with pytest.raises(ValueError, match="instruction"):
+        _copy_scenarios(authoring, second, count=1)
+
+
+# A made-up value the scenario's own fixture or solution holds is part of the case: seeding it and
+# saying it are honest.
+def _refusals(problems: list[str]) -> list[str]:
+    return [
+        one
+        for one in problems
+        if "holds a credential" in one or "is changed when the scenario" in one
+    ]
+
+
+def test_a_value_the_fixture_holds_may_be_seeded_and_said():
+    problems = validate_scenario(_approval_scenario(), _catalogue_with_check(CHECK), {})
+    assert _refusals(problems) == []
+
+
+def test_a_value_nothing_holds_is_refused_and_the_message_says_what_passes():
+    scenario = _approval_scenario(fixture={}, solution=[], alternatives=[])
+    refused = _refusals(validate_scenario(scenario, _catalogue_with_check(CHECK), {}))
+    assert any(one.startswith("setup.py ") for one in refused)
+    assert any(one.startswith("instruction ") for one in refused)
+    assert all("fixture" in one and "$NAME" in one for one in refused)
+
+
+def test_text_unchanged_since_it_was_saved_is_not_refused_for_a_named_value():
+    saved = _approval_scenario(fixture={}, solution=[], alternatives=[])
+    edited = saved.model_copy(update={"tests": "the approval flow, reworded"})
+    refused = _refusals(
+        validate_scenario(edited, _catalogue_with_check(CHECK), {}, saved=saved)
+    )
+    assert refused == []
+
+
+@pytest.mark.parametrize(
+    "suite",
+    sorted((Path(__file__).parents[2] / "src/fi/alk/environments").glob("*/suite")),
+    ids=lambda path: path.parent.name,
+)
+def test_the_shipped_suites_save_unchanged_and_are_not_refused(
+    suite: Path, tmp_path: Path
+):
+    from fi.alk.harness.catalogue import load_catalogue
+    from fi.alk.harness.folder import read_all, read_folder, write_folder
+
+    catalogue = load_catalogue(suite)
+    for scenario in read_all(suite):
+        assert _refusals(validate_scenario(scenario, catalogue, {})) == []
+        write_folder(scenario, catalogue, tmp_path)
+        back = read_folder(tmp_path, scenario.name)
+        assert back.instruction == scenario.instruction, scenario.name
+        assert back.persona == scenario.persona, scenario.name
+        assert back.surface_task == scenario.surface_task, scenario.name
+
+
+# The marked placeholder the scenario guidance asks for passes wherever a value is kept as written,
+# and never hides a real key written around it.
+@pytest.mark.parametrize(
+    "text,held",
+    [
+        (f"OPENAI_API_KEY={PLACEHOLDER}", False),
+        (f"https://x.example/a?api_key={PLACEHOLDER}", False),
+        (f"password: {PLACEHOLDER}", False),
+        (f"key FAKE-{AWS}-FOR-TESTING-ONLY", True),
+        (f"password: hunter2x-{PLACEHOLDER}", True),
+    ],
+)
+def test_the_marked_placeholder_in_any_kept_text(text, held):
+    from fi.alk.providers.secret_shapes import credential_in
+
+    assert credential_in(text) is held
