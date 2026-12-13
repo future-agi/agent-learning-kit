@@ -2967,8 +2967,7 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     tmp_path: Path, servers: dict[str, Any] | None, contract: dict[str, Any]
 ) -> None:
     """The same agent with servers the sandbox can start (python, uvx), a web server, or no `.mcp.json`, whatever
-    shape its contract has: no plan, no world-mcp, the run starts from its fresh private copy of the build tree
-    (TH-12092) with the customer's file as written, and the tools stay the agent's own."""
+    shape its contract has: no plan, no world-mcp, the run starts from its fresh private copy of the build tree with the customer's file as written, and the tools stay the agent's own."""
     bundle, launched, world_side = _launch_run(tmp_path, servers, contract)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment

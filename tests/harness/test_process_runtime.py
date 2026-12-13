@@ -811,7 +811,7 @@ def _spawned_environment(
         return FakeHandle()
 
     # A real spawn always follows the build, and the agent starts from a private copy of the
-    # build tree (TH-12092), so the tree must exist.
+    # build tree, so the tree must exist.
     (tmp_path / "build").mkdir(parents=True, exist_ok=True)
     pr.spawn_source_process(
         process,
@@ -2899,7 +2899,7 @@ def test_spawn_world_keeps_the_cause_of_a_source_process_that_crashes_at_import(
         )
     )
     plan = pr.plan_ports(manifest, instances=1)
-    # The agent starts from a private copy of its build tree, so the tree must exist (TH-12092).
+    # The agent starts from a private copy of its build tree, so the tree must exist.
     for name in ("tools-api", "agent"):
         pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
@@ -2951,7 +2951,7 @@ def test_spawn_world_waits_for_terminal_source_started_check(tmp_path: Path) -> 
         }
     )
     plan = pr.plan_ports(manifest, instances=1)
-    # The agent starts from a private copy of its build tree, so the tree must exist (TH-12092).
+    # The agent starts from a private copy of its build tree, so the tree must exist.
     for name in ("tools-api", "agent"):
         pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
@@ -2997,7 +2997,7 @@ def test_spawn_world_waits_for_terminal_source_process_started_check(
 
     manifest = _manifest(terminal_check)
     plan = pr.plan_ports(manifest, instances=1)
-    # The agent starts from a private copy of its build tree, so the tree must exist (TH-12092).
+    # The agent starts from a private copy of its build tree, so the tree must exist.
     for name in ("tools-api", "agent"):
         pr.build_tree_dir(tmp_path, name).mkdir(parents=True)
     credentials = pr.generate_engine_credentials(manifest, token=lambda: "PW")
@@ -8104,7 +8104,7 @@ def test_reset_transitions_ready_or_unhealthy_per_sentinel(tmp_path: Path) -> No
 
 
 def test_single_world_reset_restores_plain_agent_cwd(tmp_path: Path) -> None:
-    """TH-12092: with one world and an agent that declares no workspaces, config files,
+    """with one world and an agent that declares no workspaces, config files,
     directories or stdio tool servers, a reset (before the next trial, or before a same-world
     retry) starts the agent from the sealed build output again. Edits, deletions and new files
     from the previous attempt are gone, and the shared build tree is never touched."""
@@ -9283,7 +9283,7 @@ def test_close_terminates_in_reverse_topological_order(tmp_path: Path) -> None:
 
     def runner(argv, *, cwd, env, log_path, user=None, group=None):
         handle = FakeHandle()
-        # The agent runs from its private copy, `worlds/w0/agent/runtime` (TH-12092).
+        # The agent runs from its private copy, `worlds/w0/agent/runtime`.
         name = Path(cwd).parent.name if Path(cwd).name == "runtime" else Path(cwd).name
 
         def recording_terminate(

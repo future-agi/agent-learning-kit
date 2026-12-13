@@ -4011,7 +4011,7 @@ def spawn_source_process(
     (more than one world, or declared workspaces, config files or directories). The agent
     (`svc-agent`) always starts in a private copy at `world_dir/runtime`, rebuilt from the build
     tree on every spawn, so each reset hands the next trial or retry the sealed build output
-    again (TH-12092). `world_dir` (`{{WORLD_DIR}}`) is this process's own
+    again. `world_dir` (`{{WORLD_DIR}}`) is this process's own
     per-world writable scratch, created here since nothing upstream of spawn needs it to exist.
     Chowned to the process's declared `user` before spawn (F1, p5-round1-review) — otherwise a
     process running as anyone but the harness's own uid could not write into its own `{{WORLD_
@@ -4240,7 +4240,7 @@ def spawn_source_process(
             validation = True
     # The agent (`svc-agent`) always runs from a fresh private copy, even with one world: reset
     # respawns it, so the copy is rebuilt from the sealed build output before every trial and
-    # every same-world retry, and nothing one attempt wrote reaches the next (TH-12092).
+    # every same-world retry, and nothing one attempt wrote reaches the next.
     private_tree = bool(
         process.user is ProcessUser.SVC_AGENT
         or port_plan.effective_instances > 1
