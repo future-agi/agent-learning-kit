@@ -1284,9 +1284,11 @@ _USERINFO_PASSWORD = re.compile(
     r"(?<![A-Za-z0-9+.\-])[0-9+.\-]*[A-Za-z][A-Za-z0-9+.\-]*://[^/?#\s@:]*:(?P<password>[^/?#\s]+)@"
 )
 # user:password@host with no scheme, at the start of a value or after //. A password stops at
-# a slash here, so a start scans only to the next slash. mailto: is an address, not userinfo.
+# a slash here, so a start scans only to the next slash. mailto: is an address, not userinfo,
+# and neither is a mail or ticket search by address (from:name@host).
 _SCHEMELESS_USERINFO = re.compile(
-    r"(?:\A|(?<=//))(?!mailto:)[^\s/:@]+:(?P<password>[^\s/@]+)@[A-Za-z0-9.\-]+(?::\d+)?(?:/|\Z)"
+    r"(?:\A|(?<=//))(?!(?i:mailto|from|to|cc|bcc|requester|assignee|submitter):)"
+    r"[^\s/:@]+:(?P<password>[^\s/@]+)@[A-Za-z0-9.\-]+(?::\d+)?(?:/|\Z)"
 )
 # One URL broken by a tab or a line break is joined before it is cleaned, as the cleaner does
 # (its own copies of these are in agent.py, which imports this module and so can't be imported
@@ -1411,7 +1413,7 @@ def query_param_holds_credential(name: str, text: str) -> bool:
 # FAKE-API-KEY-FOR-TESTING-ONLY. It is no credential. Nothing may be joined to it, and key shapes
 # are still looked for in the text as written, so a real key dressed as one is still found.
 _MARKED_PLACEHOLDER = re.compile(
-    r"(?<![\w-])FAKE-[A-Z0-9][A-Z0-9-]*-FOR-TESTING-ONLY(?![\w-])"
+    r"(?<![\w-])FAKE-(?P<words>[A-Z0-9][A-Z0-9-]*)-FOR-TESTING-ONLY(?![\w-])"
 )
 _VALUE_EDGES = " \t\r\n\"'`.,;:!?()[]{}*"
 
@@ -1457,6 +1459,13 @@ def credential_in(
         return any(credential_in(item, made_up=made_up, named=named) for item in value)
     if not isinstance(value, str):
         return False
+    # A key written where the placeholder's own words go is still a key.
+    if any(
+        kind != "named"
+        for match in _MARKED_PLACEHOLDER.finditer(value)
+        for _, _, kind in find(match.group("words"))
+    ):
+        return True
     original, value = value, _MARKED_PLACEHOLDER.sub("$PLACEHOLDER", value)
     # A value that is one URL broken by a tab or a line break is read as the cleaner joins it.
     if _LEADING_SCHEME.match(value):
