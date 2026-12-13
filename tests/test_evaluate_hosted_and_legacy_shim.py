@@ -1,4 +1,4 @@
-"""Regression tests for OME-2362:
+"""Regression tests for hosted evaluate() error reporting and legacy parameter shim:
 1. Hosted evaluate() never returns status='completed' with score=None when the
    platform is unreachable or returns no score.
 2. Legacy ai-evaluation call form evaluate(eval_templates=..., inputs=...)
