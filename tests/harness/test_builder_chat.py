@@ -4438,18 +4438,60 @@ def test_a_key_straddling_the_soft_bound_in_a_run_with_no_space_never_streams(
     assert not any(_GH[:12] in event or _GH[-20:] in event for event in events)
 
 
-def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose() -> None:
-    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB, best of
-    3, under 1.5 s. Searched from the block's header on every delta, it took 3.5 s."""
+def _end_search_work(text: str, size: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    """Feeds `text` in `size`-character deltas and returns (characters the open block's END
+    search looked over, deltas). Counted, not timed, so the answer is the same on a loaded
+    machine as on an idle one."""
+    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+    from fi.alk.providers import secret_shapes
+    from fi.alk.providers.agent import _redact
+
+    pem_end = secret_shapes._PEM_END
+    looked = [0]
+
+    class _CountedEnd:
+        # The search `_block_end` runs on every delta while a block is open. The later-header
+        # find beside it looks over the same span or less (it starts there and stops at END).
+        def search(self, string: str, pos: int = 0, *args: int) -> re.Match[str] | None:
+            looked[0] += len(string) - max(pos, 0)
+            return pem_end.search(string, pos, *args)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(pem_end, name)
+
+    deltas = [text[i : i + size] for i in range(0, len(text), size)]
+    cleaner = _DeltaCleaner()
+    with monkeypatch.context() as patched:
+        patched.setattr(secret_shapes, "_PEM_END", _CountedEnd())
+        streamed = "".join(cleaner.feed(delta) for delta in deltas)
+    assert streamed + cleaner.flush() == _redact(text)
+    return looked[0], len(deltas)
+
+
+def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB in 4-char
+    deltas. Searched from the block's header on every delta, it looked over the whole held
+    text each time: about n^2 / 8 characters, 8.6e9 here, where a search bounded by the delta
+    looks over at most the delta and END's longest form, 4.9e6. Counted rather than timed: a
+    wall-clock budget failed on a loaded machine with the bounded search in place."""
+    from fi.alk.providers.secret_shapes import _LONGEST_END
+
     words = "The quick brown fox jumps over the lazy dog while the build runs. "
-    refuse = (
-        "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
-        + (words * 4100)[: 256 * 1024]
-    )
+    opening = "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
 
-    seconds = _seconds([refuse[i : i + 4] for i in range(0, len(refuse), 4)])
+    work = {}
+    for kib in (64, 256):
+        refuse = opening + (words * 4100)[: kib * 1024]
+        looked, deltas = _end_search_work(refuse, 4, monkeypatch)
+        # Each delta's search starts at most END's longest form before the delta's own text.
+        assert looked <= len(refuse) + deltas * _LONGEST_END, (kib, looked)
+        work[kib] = looked
 
-    assert seconds < 1.5, f"{seconds:.3f} s"
+    # Four times the text is about four times the work: a search that grows with what is held
+    # would be about sixteen times.
+    assert work[256] <= 4.2 * work[64], work
 
 
 def test_text_after_an_end_split_across_two_deltas_streams_before_the_flush() -> None:
