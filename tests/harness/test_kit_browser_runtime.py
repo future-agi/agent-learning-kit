@@ -581,7 +581,9 @@ def test_provisioned_simulated_site_bundle_starts_browser_without_live_sites_and
             launched_browsers.append({"argv": list(argv), "env": dict(env)})
             (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/1\n")
         else:
-            spawned_processes.append((Path(cwd).name, dict(env)))
+            # The agent runs from its private copy, `worlds/w<N>/agent/runtime` (TH-12092).
+            name = Path(cwd).parent.name if Path(cwd).name == "runtime" else Path(cwd).name
+            spawned_processes.append((name, dict(env)))
         return FakeHandle()
 
     manifest = _manifest(
@@ -737,7 +739,9 @@ def test_a_path_b_run_on_a_simulated_site_bundle_reaches_its_relay_beside_the_br
         if argv[0] == "/opt/alk-chromium":
             (Path(cwd) / "DevToolsActivePort").write_text("9333\n/devtools/browser/1\n")
         else:
-            spawned.append((Path(cwd).name, dict(env)))
+            # The agent runs from its private copy, `worlds/w<N>/agent/runtime` (TH-12092).
+            name = Path(cwd).parent.name if Path(cwd).name == "runtime" else Path(cwd).name
+            spawned.append((name, dict(env)))
         return FakeHandle()
 
     manifest = _manifest(
