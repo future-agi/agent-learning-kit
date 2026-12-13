@@ -5483,6 +5483,23 @@ def test_a_settings_subclass_is_read_only_when_its_base_may_be_base_settings() -
     assert from_local == {}
 
 
+def test_a_local_base_model_settings_class_keeps_the_files_plain_env_reads() -> None:
+    code = (
+        "import os\n"
+        "from pydantic import BaseModel\n"
+        "class BaseWidgetSettings(BaseModel):\n"
+        "    theme: str\n"
+        "class UserWidgetSettings(BaseWidgetSettings):\n"
+        "    locale: str\n"
+        "REAL_ENV = os.getenv('REAL_ENV', 'x')\n"
+    )
+
+    facts = scan_walk._python_facts(code.encode(), frozenset())
+
+    assert {name for name, *_ in facts.env_reads} == {"REAL_ENV"}
+    assert facts.env_reads == (("REAL_ENV", "optional", 7),)
+
+
 @pytest.mark.parametrize(
     ("config", "key"),
     [
