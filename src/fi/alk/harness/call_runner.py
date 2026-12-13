@@ -4881,17 +4881,13 @@ def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
     """The spans without a framework's own wrapper around a tool's span of the same call. A framework may run a tool
     inside a wrapper of its own and trace both (a graph's tool node around an MCP tool): two spans of one tracer, for
     one tool, with the same arguments, the tool's starting and ending inside the wrapper's, and the wrapper's output
-    only the framework's message object around the answer the tool's span kept (`_framework_message`), or both failed.
-    That is one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each
+    only LangChain's message object around the answer or the failure the tool's span kept (`_framework_message`). That
+    is one call, and the tool's own span is the record of it. Each wrapper takes at most one tool span and each
     tool span answers at most one wrapper, the shortest wrapper first, so two calls at once with one tool span missing
-    stay two. Two spans that are not such a pair stay two calls: one after the other, of two tracers, or a wrapper
-    whose output is the tool's own answer (`_fold_spans`)."""
+    stay two. Two spans that are not such a pair stay two calls: one after the other, of two tracers, a wrapper whose
+    output is the tool's own answer (`_fold_spans`), or two failed spans with no message around either."""
     wrappers = sorted(
-        (
-            span
-            for span in from_spans
-            if span.trace_mark and span.at and span.ended_at and (_framework_message(span.result) or span.ok is False)
-        ),
+        (span for span in from_spans if span.trace_mark and span.at and span.ended_at and _framework_message(span.result)),
         key=lambda span: span.ended_at - span.at,
     )
     folded: set[int] = set()
@@ -4927,11 +4923,9 @@ def _without_wrapping_spans(from_spans: list[Call]) -> list[Call]:
 
 
 def _answers_wrapper(outer: Call, inner: Call) -> bool:
-    """Whether a tool's span is what a framework's wrapper around it reports: the tool failed (the wrapper carries the
-    failure as its message, or failed with it), or the tool kept its own answer and the wrapper only the message."""
-    if inner.ok is False:
-        return True
-    return _framework_message(outer.result) and inner.result not in (None, "") and not _framework_message(inner.result)
+    """Whether a tool's span is what the message a wrapper around it kept reports: the tool failed (the message carries
+    the failure), or the tool kept its own answer and the wrapper only the message around it."""
+    return inner.ok is False or (inner.result not in (None, "") and not _framework_message(inner.result))
 
 
 def _without_started_jobs(from_spans: list[Call]) -> list[Call]:

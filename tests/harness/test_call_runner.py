@@ -7957,11 +7957,20 @@ def test_a_wrapper_around_a_tool_call_that_failed_is_one_call() -> None:
     assert [(one.runtime_ids.get("event_id"), one.ok) for one in merged] == [("ef74c53f63657386", False)]
     wrapper, own = _wrapped_tool_spans()
     wrapper.result, wrapper.ok, wrapper.error = None, False, "upstream refused"
-    own.result, own.ok, own.error = None, False, "upstream refused"
-    assert len(cr._merge_span_calls([], [wrapper, own])) == 1
-    wrapper, own = _wrapped_tool_spans()
-    wrapper.result, wrapper.ok, wrapper.error = None, False, "upstream refused"
     assert len(cr._merge_span_calls([], [wrapper, own])) == 2  # the tool answered: the failed wrapper is no copy of it
+
+
+def test_two_failed_calls_at_once_stay_two() -> None:
+    """Two real calls of one tool at once that both failed, one's window inside the other's, neither wrapped in a
+    message: two calls, with arguments and for a tool that takes none, and when both sit under the caller."""
+    for arguments, parent in ((dict(_NOTE), ""), ({}, ""), (dict(_NOTE), "caller")):
+        longer, shorter = _wrapped_tool_spans()[1], _wrapped_tool_spans(at=929.7)[1]
+        longer.at, longer.ended_at = 929.5, 931.0
+        shorter.runtime_ids = {"event_id": "a1b2c3d4e5f60718"}
+        for span in (longer, shorter):
+            span.result, span.ok, span.error = None, False, "upstream refused"
+            span.arguments, span.parent_span_id = dict(arguments), parent
+        assert len(cr._merge_span_calls([], [longer, shorter])) == 2
 
 
 def test_transcript_document_carries_media_connected_offset_and_ttfw(
