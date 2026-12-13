@@ -608,42 +608,82 @@ def _install_declared_python_tools() -> None:
     active = threading.local()
     import dis
     import inspect
+    import types
 
     suspendable = (
         inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
     )
 
-    def matches_module(frame: Any, module: str) -> bool:
+    def matches_module(loaded_as: Any, filename: str, module: str) -> bool:
         # The world's door applies the same file rule at start under route mode
         # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
-        loaded_as = frame.f_globals.get("__name__")
         if loaded_as == module:
             return True
         if loaded_as != "__main__":
             return False
         try:
             declared_path = Path(*module.split(".")).with_suffix(".py").resolve()
-            return Path(frame.f_code.co_filename).resolve() == declared_path
+            return Path(filename).resolve() == declared_path
         except Exception:  # noqa: BLE001 - an odd module name is no match, never an error
             return False
 
+    def is_bound_call(
+        code: Any,
+        loaded_as: Any,
+        module: str,
+        function: str,
+        full_name: str | None = None,
+        receiver_qualname: str | None = None,
+    ) -> bool:
+        """Whether code run with globals named ``loaded_as`` is the bound tool's function: the one rule both a call
+        (`match_key`) and a module's load (`loaded`) decide by, so a tool is never noted on load that no call of it
+        could match."""
+        if code.co_name != function or not matches_module(loaded_as, code.co_filename, module):
+            return False
+        if full_name is None:
+            return True
+        # co_qualname exists from Python 3.11; before it, the last name alone decides.
+        code_qualname = getattr(code, "co_qualname", None)
+        return (
+            code_qualname is None
+            # A tool defined inside a function is written by its own name.
+            or code_qualname.rsplit("<locals>.", 1)[-1] == full_name
+            # A method inherited from a base class carries the base's qualname; the receiver's own class names it
+            # as the reading wrote it.
+            or receiver_qualname == full_name
+        )
+
+    # The tools whose function this process has found under the module the binding declares: only these are noted
+    # as traced. A tool whose module the agent loads under another name is never matched, so it is never noted.
+    found: set[str] = set()
+
+    def note_found(names: Any) -> None:
+        new = set(names) - found
+        if new:
+            found.update(new)
+            _note_armed(sorted(new))
+
     def resolve_key(frame: Any) -> str | None:
-        """The bound tool's name this frame is a call of, or None."""
+        """The bound tool's name this frame is a call of, or None; a tool is noted as traced at its first call when
+        its module's load did not show it (run as a script, or defined inside a function)."""
+        key = match_key(frame)
+        if key is not None and key not in found:
+            note_found([key])
+        return key
+
+    def match_key(frame: Any) -> str | None:
         code = frame.f_code
+        loaded_as = frame.f_globals.get("__name__")
         key = next(
             (
                 name
                 for (module, function), name in declared.items()
-                if code.co_name == function and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function)
             ),
             None,
         )
         if key is not None:
             return key
-        # co_qualname exists from Python 3.11; before it, the last name alone decides.
-        frame_qualname = getattr(code, "co_qualname", None)
-        # A method inherited from a base class carries the base's qualname; the receiver's
-        # own class names it as the reading wrote it.
         receiver_qualname = None
         try:
             receiver = frame.f_locals.get(code.co_varnames[0]) if (
@@ -658,14 +698,7 @@ def _install_declared_python_tools() -> None:
             (
                 name
                 for (module, function, full_name), name in qualified.items()
-                if code.co_name == function
-                and (
-                    frame_qualname is None
-                    # A tool defined inside a function is written by its own name.
-                    or frame_qualname.rsplit("<locals>.", 1)[-1] == full_name
-                    or receiver_qualname == full_name
-                )
-                and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function, full_name, receiver_qualname)
             ),
             None,
         )
@@ -1114,6 +1147,108 @@ def _install_declared_python_tools() -> None:
     else:
         install_profile()
         _TOOL_TRACE_MECHANISM = "profile"
+
+    def loaded(module: Any) -> None:
+        """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
+        noted only when what the binding names there is a plain function (after ``__wrapped__`` / ``__func__``) that
+        passes ``is_bound_call``, the rule a call is matched by. Anything else is left unnoted and waits for its
+        first matched call: a function re-exported from another module, a method inherited from any base, a class
+        alias, a decorator that returns its own wrapper or an object (a LangChain ``@tool``, an openai-agents
+        ``@function_tool``). An unnoted tool leaves a no-call trial unscored rather than graded. The lookup reads
+        attributes statically, so no agent code runs here."""
+
+        def plain_function(found: Any) -> Any | None:
+            # Types are compared, never isinstance'd: an agent's lazy proxy can run code on isinstance.
+            for _ in range(8):
+                kind = type(found)
+                if kind in (staticmethod, classmethod, types.MethodType):
+                    found = object.__getattribute__(found, "__func__")
+                elif issubclass(kind, types.FunctionType):
+                    wrapped = object.__getattribute__(found, "__dict__").get("__wrapped__")
+                    if wrapped is None:
+                        return found
+                    found = wrapped
+                else:
+                    return None
+            return None
+
+        def has(path: str, leaf: str, full_name: str | None = None) -> bool:
+            try:
+                target = module
+                for part in path.split("."):
+                    target = inspect.getattr_static(target, part, None)
+                    if target is None:
+                        return False
+                function = plain_function(target)
+                if function is None:
+                    return False
+                # No receiver here: a method that a call matches only through the class of its receiver (one
+                # inherited from a base) is left for its first call, since the receiver may be a subclass that the
+                # call never matches. Its own qualname must name the binding.
+                qualname = str(object.__getattribute__(function, "__qualname__"))
+                return (full_name is None or qualname.rsplit("<locals>.", 1)[-1] == full_name) and is_bound_call(
+                    function.__code__, function.__globals__.get("__name__"), module.__name__, leaf, full_name
+                )
+            except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
+                return False
+
+        note_found(
+            [
+                name
+                for (declared_in, leaf), name in declared.items()
+                if declared_in == module.__name__ and has(leaf, leaf)
+            ]
+            + [
+                name
+                for (declared_in, leaf, full_name), name in qualified.items()
+                if declared_in == module.__name__ and has(full_name, leaf, full_name)
+            ]
+        )
+
+    hooks: dict[str, tuple[Any, Any | None]] = {}
+    for module_name in {key[0] for key in (*declared, *qualified)}:
+        if module_name in sys.modules:
+            loaded(sys.modules[module_name])
+        else:
+            hooks[module_name] = (loaded, None)
+    if hooks:
+        sys.meta_path.insert(0, _LazyImportFinder(hooks))
+
+
+# Beside the tool trace (`call_runner._ARMED`; this module is copied into the agent's interpreter, so it cannot import
+# the name): the tools this process's tracer has found in place, so a trial with no line for them made no call of them.
+_ARMED = ".armed"
+# Set by the first process of a start to its own id, and inherited by the processes it starts.
+_ARMED_START = "ALK_TOOL_TRACE_NOTE_START"
+
+
+def _note_armed(tools: Any) -> None:
+    """Add the declared tools this process traces to the note beside the tool trace, or with None remove the note; a
+    failure is ignored, and leaves the tools read as not traced. The note speaks for the processes that write to this
+    trace: a child the agent starts without ``HARNESS_TOOL_TRACE`` runs untraced while its parent's note stands, and a
+    process the harness starts separately on the same trace (it did not inherit ``_ARMED_START``) removes what an
+    earlier one noted, so those tools read as not traced. Each record names the start that wrote it. A note of an
+    earlier start is still read only where neither the harness nor this hook could remove it: a start whose
+    interpreter never loads this hook, in a folder the harness cannot write."""
+    destination = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    if not destination:
+        return
+    try:
+        if tools is None:
+            Path(destination + _ARMED).unlink(missing_ok=True)
+            return
+        record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
+        with open(destination + _ARMED, "a", encoding="utf-8") as note:
+            note.write(json.dumps(record) + "\n")
+    except Exception:  # noqa: BLE001 - observation must never reach the agent's start
+        pass
+
+
+# A note left by an earlier start never speaks for this one, whichever tracer this start uses; a process this start
+# starts inherits the id and adds to its note.
+if not os.environ.get(_ARMED_START):
+    _note_armed(None)
+    os.environ[_ARMED_START] = str(os.getpid())
 
 
 try:
