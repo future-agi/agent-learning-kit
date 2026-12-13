@@ -833,16 +833,17 @@ def authored_agent_document(
     reads the contract, so what it checked is what is used. With ``source``, the agent's files
     the kit's Python can't parse are named in the document (``unparsed_note``), inside its hash.
     """
-    contract = AgentContract.model_validate(json.loads(contract_text)).model_dump(
-        mode="json"
-    )
+    validated = AgentContract.model_validate(json.loads(contract_text))
+    contract = validated.model_dump(mode="json")
     # The echo proves which folder was built, so it comes from the contract.
     built_from = str((contract.get("runtime") or {}).get("source_subfolder") or "")
     if built_from != (subfolder or ""):
         raise AgentBuildError("agent_invalid", "subfolder_mismatch")
     note: dict[str, Any] = {}
+    binding_part: dict[str, Any] | None = None
     if source is not None:
         from .python_source import unparsed_note
+        from .tool_binding import document_part, tool_bindings
 
         note = unparsed_note(
             source,
@@ -853,6 +854,9 @@ def authored_agent_document(
                 if isinstance(entry, dict) and isinstance(entry.get("module"), str)
             ],
         )
+        bindings = tool_bindings(validated, source)
+        if bindings:
+            binding_part = document_part(bindings)
     return {
         "sdk_version": _sdk_version,
         "agent": build_authored_agent(
@@ -860,6 +864,7 @@ def authored_agent_document(
             subfolder=built_from or None,
             framework=framework,
             source_note=note,
+            tool_binding=binding_part,
         ),
     }
 

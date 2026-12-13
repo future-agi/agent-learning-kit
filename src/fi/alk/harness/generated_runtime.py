@@ -17,6 +17,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import urllib.parse
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import asdict, dataclass
@@ -432,19 +433,42 @@ def _python_markers(root: Path) -> list[Path]:
 
 
 def _nested_components(root: Path) -> list[Path]:
+    """The folders one and two levels below ``root`` that hold a dependency manifest. An ignored
+    folder (``node_modules``, ``.venv``, ``.git`` and the like) is passed over by its name, so
+    nothing in it is listed, and a link to a folder is not followed. A folder that can't be
+    listed or searched holds no component the probe can see."""
     found: set[Path] = set()
-    for marker in ("pyproject.toml", "requirements.txt", "setup.py", "package.json"):
-        for path in root.glob(f"*/*/{marker}"):
-            if not any(
-                part in _IGNORED_DIRECTORIES for part in path.relative_to(root).parts
-            ):
-                found.add(path.parent)
-        for path in root.glob(f"*/{marker}"):
-            if not any(
-                part in _IGNORED_DIRECTORIES for part in path.relative_to(root).parts
-            ):
-                found.add(path.parent)
+    markers = ("pyproject.toml", "requirements.txt", "setup.py", "package.json")
+    for child in _unignored_folders(root):
+        for folder in (child, *_unignored_folders(child)):
+            # os.path.isfile reads a marker it can't reach as absent, where Path.is_file
+            # raises when the folder can't be searched.
+            if any(os.path.isfile(folder / marker) for marker in markers):
+                found.add(folder)
     return sorted(found)
+
+
+def _unignored_folders(folder: Path) -> list[Path]:
+    """The folders directly in ``folder``, less the ignored ones and any link. A link to a folder
+    is not followed, since it can lead out of the tree, so the folder it leads to is neither
+    listed nor taken as a component. A folder that can't be listed has none; an entry whose type
+    can't be read is passed over alone, and the entries after it are still read."""
+    try:
+        with os.scandir(folder) as listing:
+            entries = list(listing)
+    except OSError:
+        return []
+    folders: list[Path] = []
+    for entry in entries:
+        if entry.name in _IGNORED_DIRECTORIES:
+            continue
+        try:
+            # The entry's own type: a link, even one to a folder, is no folder here.
+            if entry.is_dir(follow_symlinks=False):
+                folders.append(folder / entry.name)
+        except OSError:
+            continue
+    return folders
 
 
 def _explicit_command(runtime: Any | None) -> list[str]:
@@ -569,6 +593,9 @@ def _python_language_version(
         return override
 
     declared = configured.strip()
+    # Older kits saved README wording such as "3.10+" as runtime.version; it names a floor.
+    if legacy := re.fullmatch(r"(3\.\d+(?:\.\d+)?)\s*\+", declared):
+        declared = f">={legacy.group(1)}"
     document = _pyproject_document(root / "pyproject.toml")
     project_table = document.get("project")
     requires = (
@@ -621,7 +648,7 @@ def _python_language_version(
         line = find_pyproject_line(pyproject_path, "requires-python") or 1
         evidence = (DiagnosticLocation(source_path="pyproject.toml", line=line),)
     raise GeneratedRuntimeError(
-        f"generated_runtime_python_version_unsupported: {declared or requires}"
+        f"generated_runtime_python_version_unsupported: {configured.strip() or requires}"
         f" (project requires-python: {requires or 'unspecified'}; uv environments: {environments}{source_pin})",
         reason=FailureReason(
             code=ReasonCode.PYTHON_VERSION_UNSUPPORTED,
@@ -737,13 +764,34 @@ def _python_install(
 def _pyproject_document(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    try:
-        import tomllib
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib
 
-        value = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+            value = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+    else:
+        value = _toml_document_py310(path)
     return value if isinstance(value, dict) else {}
+
+
+def _toml_document_py310(path: Path) -> Any:
+    """``path`` parsed on Python 3.10, or None where Python 3.11+ reads nothing.
+
+    Loading the reader stays inside the same exception boundary as reading the file, as it does
+    on 3.11+. Only a missing reader is reported on its own: 3.10 has no stdlib TOML parser.
+    """
+    try:
+        from ._toml import tomllib
+    except (OSError, ValueError):
+        return None
+    if tomllib is None:
+        raise GeneratedRuntimeError("Install tomli on Python 3.10 to read pyproject.toml")
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
 
 
 def _uv_script_project(path: Path) -> bool:
@@ -1768,12 +1816,17 @@ def _python_command(
 def _pyproject_scripts(path: Path) -> list[str]:
     if not path.is_file():
         return []
-    try:
-        import tomllib
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib
 
-        document = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+    else:
+        document = _toml_document_py310(path)
+        if not isinstance(document, dict):
+            return []
     scripts = document.get("project", {}).get("scripts", {})
     return sorted(str(name) for name in scripts) if isinstance(scripts, dict) else []
 

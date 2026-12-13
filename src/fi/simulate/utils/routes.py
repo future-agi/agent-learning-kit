@@ -115,18 +115,23 @@ class APIRoutes:
         call_execution_id: str, 
         messages: List[Dict[str, str]] = None,
         metrics: Dict[str, float | int] = None,
-        initiate_chat: bool = False
+        initiate_chat: bool = False,
+        final_turn: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         POST /simulate/call-executions/{call_execution_id}/chat/send-message/
         Sends a message to a chat execution.
+
+        final_turn=True marks the SDK's last reply (its turn limit), so the
+        platform ends the call. It is left out of the payload otherwise.
         """
         url = f"/simulate/call-executions/{call_execution_id}/chat/send-message/"
         
         payload = {
             "messages": messages,
             "metrics": metrics,
-            "initiate_chat": initiate_chat
+            "initiate_chat": initiate_chat,
+            "final_turn": True if final_turn else None,
         }
         # Filter None values (but keep False for booleans if needed, though backend defaults to False)
         # We explicitly keep initiate_chat if it's True

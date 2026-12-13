@@ -882,7 +882,16 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
                 "; ".join(
                     f"{run['run_id'][:8]} {run['state']} ({run['completed']} done, "
                     f"{run['failed']} failed of {run['calls']} calls)"
-                    + (f", {run['failure'].get('code')}" if run.get("failure") else "")
+                    # The reason code comes from the run's failure, else from the failure the
+                    # platform shows its audience; a value with no code adds nothing.
+                    + next(
+                        (
+                            f", {reason['code']}"
+                            for reason in (run.get("failure"), run.get("public_failure"))
+                            if isinstance(reason, dict) and reason.get("code")
+                        ),
+                        "",
+                    )
                     for run in runs
                 )
                 or "none yet"
@@ -991,7 +1000,7 @@ def open_for_adapting(
             + "\n\n## The work in front of you now\n\n"
             + load_skill(BIND_AGENT, preamble=False)
             + "\n\n## This adaptation\n\n"
-            + workbench.brief()
+            + workbench.brief(full_scenarios=False)
             + hosted_prompt
         ),
         servers={

@@ -355,7 +355,9 @@ def test_a_save_past_its_deadline_kills_the_child_and_a_new_one_starts(
     assert isinstance(result, NotInTime) and _text(result) == SAVE_LATE
     first = _pids(folder)[0]
     assert _eventually(lambda: _gone(first))
-    assert _eventually(lambda: checker._child is not None and checker._child.ready)
+    assert _eventually(
+        lambda: (child := checker._child) is not None and child.pid != first and child.ready
+    )
     assert len(_pids(folder)) == 2
     # The trial passed and the cache is complete: the new child gets neither again.
     assert _kinds(folder, 1) == []
@@ -1042,6 +1044,9 @@ def test_a_closed_checker_answers_in_this_process(
 ) -> None:
     checker, folder = _checker(tmp_path, {})
     assert asyncio.run(_scan(checker)) == FOUND
+    # The child sends the scan before the instrumentation, so the scan's answer can land first: wait for
+    # the instrumentation too, or the close races it and the in-process check is handed none.
+    assert _eventually(lambda: checker._has("instrumentation"))
     checker.close()
 
     async def main() -> tuple[Any, Any]:

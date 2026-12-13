@@ -55,20 +55,44 @@ def _extract_result(eval_name: str, batch: Any, latency_ms: float) -> EvalResult
     if r is None:
         return EvalResult(
             eval_name=eval_name,
+            score=None,
+            passed=None,
             status="failed",
             error="Evaluator returned no results",
             latency_ms=latency_ms,
+        )
+    meta = {
+        k: getattr(r, k, None)
+        for k in ("eval_id", "output_type", "status_code", "refusal_code")
+        if getattr(r, k, None) is not None
+    }
+    err = getattr(r, "error", None)
+    st = getattr(r, "status", None)
+    status_code = getattr(r, "status_code", None)
+    refusal_code = getattr(r, "refusal_code", None)
+    if (
+        err
+        or st == "failed"
+        or (isinstance(status_code, int) and status_code >= 400)
+        or refusal_code
+    ):
+        error_text = str(err or r.reason or refusal_code or f"Evaluation failed (HTTP {status_code})")
+        return EvalResult(
+            eval_name=eval_name,
+            score=None,
+            passed=None,
+            status="failed",
+            error=error_text,
+            reason=r.reason or error_text,
+            latency_ms=latency_ms,
+            metadata=meta,
         )
     return EvalResult(
         eval_name=eval_name,
         score=_normalise_score(r.output),
         reason=r.reason or "",
         latency_ms=latency_ms,
-        metadata={
-            k: getattr(r, k, None)
-            for k in ("eval_id", "output_type")
-            if getattr(r, k, None) is not None
-        },
+        metadata=meta,
     )
 
 
@@ -342,6 +366,13 @@ class LLMEngine(Engine):
                 error="LLMEngine requires a 'prompt' parameter",
             )
 
+        effective_model = model or (config or {}).get("model")
+        if not effective_model:
+            raise ValueError(
+                "engine='llm' requires an explicit 'model' parameter "
+                "(for example model='gpt-4o-mini' or model='openrouter/openai/gpt-4o-mini')."
+            )
+
         from ..llm.providers.litellm import LiteLLMProvider
         from ..metrics.llm_as_judges.custom_judge.metric import CustomLLMJudge
 
@@ -349,8 +380,8 @@ class LLMEngine(Engine):
             provider=LiteLLMProvider(),
             config={
                 "grading_criteria": prompt,
-                "model": model or "gpt-4o",
                 **(config or {}),
+                "model": effective_model,
             },
         )
 

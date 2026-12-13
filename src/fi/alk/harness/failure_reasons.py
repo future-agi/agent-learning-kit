@@ -34,12 +34,42 @@ else:  # pragma: no cover - Python 3.10 fallback
 
 Bucket = Literal["outside_scope", "user_actionable", "platform_internal"]
 
+# Stays v2 with additive optional top-level ``tools`` entries (D1); older parsers ignore unknown keys.
 FAILURE_CAUSE_SCHEMA_VERSION = 2
 MAX_FAILURE_CAUSE_BYTES = 8192
 MAX_CANDIDATES = 12
 MAX_CANDIDATE_CHARS = 200
 MAX_EVIDENCE = 8
 MAX_EVIDENCE_LINE = 1_000_000
+MAX_TOOLS = 12
+MAX_TOOL_NAME_CHARS = 128
+MAX_TOOL_PATH_CHARS = 128
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SAFE_TOOL_PATH_RE = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+NO_ERROR_GIVEN = "no error given"
+
+
+class Binding(_StrEnum):
+    """Closed vocabulary describing whether and why the world can bind a declared tool."""
+
+    BOUND = "bound"
+    FACTORY_CREATED = "factory_created"
+    NOT_MODULE_LEVEL = "not_module_level"
+    NO_ENTRYPOINT = "no_entrypoint"
+    STARTED_AS_SCRIPT = "started_as_script"
+    # Shared Platform/docs vocabulary; ALK does not emit import_failed statically yet.
+    IMPORT_FAILED = "import_failed"
+    CALL_FAILED = "call_failed"
+
+
+@dataclass(frozen=True)
+class ToolBinding:
+    """Binding verdict for one tool, with optional portable source location of its declaration."""
+
+    tool: str
+    code: Binding
+    path: str | None = None
+    line: int | None = None
 
 
 class ReasonCode(_StrEnum):
@@ -60,6 +90,7 @@ class ReasonCode(_StrEnum):
     DEPENDS_ON_TIMEOUT = "depends_on_timeout"
     BUILD_CACHE_UNAVAILABLE = "build_cache_unavailable"
     REPAIR_EXHAUSTED = "repair_exhausted"
+    TOOL_NOT_BOUND = "tool_not_bound"
 
 
 REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
@@ -79,6 +110,7 @@ REASON_BUCKETS: Mapping[ReasonCode, Bucket] = MappingProxyType(
         ReasonCode.DEPENDS_ON_TIMEOUT: "platform_internal",
         ReasonCode.BUILD_CACHE_UNAVAILABLE: "platform_internal",
         ReasonCode.REPAIR_EXHAUSTED: "platform_internal",
+        ReasonCode.TOOL_NOT_BOUND: "user_actionable",
     }
 )
 
@@ -99,6 +131,7 @@ REASON_OWNERS: Mapping[ReasonCode, RepairOwner] = MappingProxyType(
         ReasonCode.DEPENDS_ON_TIMEOUT: RepairOwner.INFRASTRUCTURE,
         ReasonCode.BUILD_CACHE_UNAVAILABLE: RepairOwner.INFRASTRUCTURE,
         ReasonCode.REPAIR_EXHAUSTED: RepairOwner.AUTHORING,
+        ReasonCode.TOOL_NOT_BOUND: RepairOwner.SOURCE,
     }
 )
 
@@ -358,6 +391,72 @@ def find_env_read_locations(
     return resolved
 
 
+def _valid_tool_name(name: Any) -> bool:
+    return (
+        isinstance(name, str)
+        and bool(name)
+        and len(name) <= MAX_TOOL_NAME_CHARS
+        and _TOOL_NAME_RE.fullmatch(name) is not None
+        and not _contains_secret_noise(name)
+    )
+
+
+def _valid_tool_line(line: Any) -> bool:
+    return (
+        isinstance(line, int)
+        and not isinstance(line, bool)
+        and 1 <= line <= MAX_EVIDENCE_LINE
+    )
+
+
+def is_safe_tool_path(value: Any) -> bool:
+    """Return True when ``value`` is a portable relative path accepted by Platform's ``_SAFE_PATH_RE``."""
+    return (
+        isinstance(value, str)
+        and is_portable_relative_path(value, max_chars=MAX_TOOL_PATH_CHARS)
+        and _SAFE_TOOL_PATH_RE.fullmatch(value) is not None
+    )
+
+
+def sanitize_tool_binding(item: Any) -> ToolBinding | None:
+    """Normalize a ``ToolBinding`` to safe C1 bounds, dropping bad path/line without losing the tool."""
+    if (
+        not isinstance(item, ToolBinding)
+        or not isinstance(item.code, Binding)
+        or not _valid_tool_name(item.tool)
+    ):
+        return None
+    safe_path = item.path if is_safe_tool_path(item.path) else None
+    safe_line = (
+        item.line
+        if safe_path is not None and _valid_tool_line(item.line)
+        else None
+    )
+    return ToolBinding(
+        tool=item.tool,
+        code=item.code,
+        path=safe_path,
+        line=safe_line,
+    )
+
+
+def sanitize_tool_bindings(
+    items: Iterable[Any], *, limit: int = MAX_TOOLS
+) -> tuple[ToolBinding, ...]:
+    """Return deduplicated, sanitized ``ToolBinding`` entries bounded to ``limit``."""
+    cleaned: list[ToolBinding] = []
+    seen: set[str] = set()
+    for raw in items:
+        item = sanitize_tool_binding(raw)
+        if item is None or item.tool in seen:
+            continue
+        seen.add(item.tool)
+        cleaned.append(item)
+        if len(cleaned) >= limit:
+            break
+    return tuple(cleaned)
+
+
 @dataclass(frozen=True)
 class FailureReason:
     """Typed, secret-safe reason carried by harness exceptions into failure-cause.json."""
@@ -366,6 +465,7 @@ class FailureReason:
     owner: RepairOwner
     candidates: tuple[str, ...] = ()
     evidence: tuple[DiagnosticLocation, ...] = ()
+    tools: tuple[ToolBinding, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.code, ReasonCode):
@@ -386,6 +486,19 @@ class FailureReason:
         for location in self.evidence:
             if not isinstance(location, DiagnosticLocation):
                 raise ValueError("failure_reason_evidence_must_be_diagnostic_location")
+        for item in self.tools:
+            if not isinstance(item, ToolBinding):
+                raise ValueError("failure_reason_tool_must_be_tool_binding")
+            if not isinstance(item.code, Binding):
+                raise ValueError(f"failure_reason_tool_code_invalid: {item.code!r}")
+            if not _valid_tool_name(item.tool):
+                raise ValueError("failure_reason_tool_name_invalid")
+            if item.path is not None and not is_portable_relative_path(
+                item.path, max_chars=MAX_CANDIDATE_CHARS
+            ):
+                raise ValueError("failure_reason_tool_path_must_be_relative")
+            if item.line is not None and not _valid_tool_line(item.line):
+                raise ValueError("failure_reason_tool_line_invalid")
 
 
 def export_buckets() -> dict[str, str]:
@@ -765,10 +878,13 @@ def build_failure_cause_payload(
         payload["kit_sha"] = kit_sha
 
     if reason is not None:
+        strict_tool_paths = reason.code is ReasonCode.TOOL_NOT_BOUND
         candidates: list[str] = []
         seen_candidates: set[str] = set()
         for item in reason.candidates:
             if not is_portable_relative_path(item, max_chars=MAX_CANDIDATE_CHARS):
+                continue
+            if strict_tool_paths and not is_safe_tool_path(item):
                 continue
             if item in seen_candidates:
                 continue
@@ -785,6 +901,7 @@ def build_failure_cause_payload(
             if (
                 path is None
                 or not is_portable_relative_path(path, max_chars=MAX_CANDIDATE_CHARS)
+                or (strict_tool_paths and not is_safe_tool_path(path))
                 or not isinstance(line, int)
                 or isinstance(line, bool)
                 or not (1 <= line <= MAX_EVIDENCE_LINE)
@@ -798,18 +915,36 @@ def build_failure_cause_payload(
             if len(evidence) >= MAX_EVIDENCE:
                 break
 
+        tools_payload: list[dict[str, Any]] = []
+        for item in sanitize_tool_bindings(getattr(reason, "tools", ()), limit=MAX_TOOLS):
+            entry: dict[str, Any] = {
+                "name": item.tool,
+                "binding": item.code.value,
+            }
+            if item.path is not None:
+                entry["path"] = item.path
+            if item.line is not None:
+                entry["line"] = item.line
+            tools_payload.append(entry)
+
         payload["reason"] = {
             "code": reason.code.value,
             "owner": reason.owner.value,
             "candidates": candidates,
         }
         payload["evidence"] = evidence
+        if tools_payload:
+            payload["tools"] = tools_payload
 
     def _encoded_size(body: Mapping[str, Any]) -> int:
         return len(json.dumps(body, separators=(",", ":")).encode("utf-8"))
 
     while _encoded_size(payload) > MAX_FAILURE_CAUSE_BYTES:
-        if payload.get("evidence"):
+        if payload.get("tools"):
+            payload["tools"] = payload["tools"][:-1]
+            if not payload["tools"]:
+                payload.pop("tools", None)
+        elif payload.get("evidence"):
             payload["evidence"] = payload["evidence"][:-1]
         elif isinstance(payload.get("reason"), dict) and payload["reason"].get(
             "candidates"
@@ -818,6 +953,7 @@ def build_failure_cause_payload(
         elif "reason" in payload:
             payload.pop("reason", None)
             payload.pop("evidence", None)
+            payload.pop("tools", None)
         else:
             payload["cause"] = None
             break
@@ -826,6 +962,7 @@ def build_failure_cause_payload(
 
 
 __all__ = [
+    "Binding",
     "Bucket",
     "FAILURE_CAUSE_SCHEMA_VERSION",
     "FailureReason",
@@ -834,9 +971,14 @@ __all__ = [
     "MAX_EVIDENCE",
     "MAX_EVIDENCE_LINE",
     "MAX_FAILURE_CAUSE_BYTES",
+    "MAX_TOOLS",
+    "MAX_TOOL_NAME_CHARS",
+    "MAX_TOOL_PATH_CHARS",
+    "NO_ERROR_GIVEN",
     "REASON_BUCKETS",
     "REASON_OWNERS",
     "ReasonCode",
+    "ToolBinding",
     "build_failure_cause_payload",
     "classify_env_missing",
     "classify_npm_lockfile",
@@ -847,7 +989,10 @@ __all__ = [
     "find_pyproject_optional_dependency_line",
     "has_env_missing_signal",
     "is_portable_relative_path",
+    "is_safe_tool_path",
     "normalize_unsupported_language",
     "portable_candidates",
     "reason_of",
+    "sanitize_tool_binding",
+    "sanitize_tool_bindings",
 ]

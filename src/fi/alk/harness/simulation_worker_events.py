@@ -210,6 +210,20 @@ def _bounded(record, key, value, flag) -> None:
         record[flag] = True
 
 
+def _span_error_detail(span) -> str:
+    """Return a bounded status description or exception event message for an errored span."""
+    status = getattr(span, "status", None)
+    description = getattr(status, "description", None)
+    if isinstance(description, str) and description.strip():
+        return description.strip()
+    for event in getattr(span, "events", None) or ():
+        attrs = getattr(event, "attributes", None) or {}
+        message = attrs.get("exception.message") or attrs.get("exception.type")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return ""
+
+
 def _scope(span) -> dict:
     """The name of the tracer that made the span, for a line to carry."""
     name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
@@ -542,6 +556,10 @@ class _ToolSpans:
             (_first(attributes, _TOOL_RESULT_KEYS) or "") if ended else "",
             "output_omitted",
         )
+        if record["is_error"] and not record.get("output"):
+            detail = _span_error_detail(span)
+            if detail:
+                record["error"] = detail[:512]
         holder = self._above(span_id, ("AGENT",))
         if holder is not None:
             record["parent_event_id"] = _hex(holder.get_span_context().span_id)
@@ -972,6 +990,10 @@ class _ToolSpans:
         self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
+        if record["is_error"] and not record.get("output"):
+            detail = _span_error_detail(span)
+            if detail:
+                record["error"] = detail[:512]
         worker = (
             _graph_worker(attributes)
             or _first(attributes, ("gen_ai.agent.name",))

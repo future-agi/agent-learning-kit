@@ -25,6 +25,7 @@ from fi.alk.harness.bundle_author_v2 import (
     _contract_column_declarations,
     _contract_sql_type,
     _docker_python,
+    _dockerfile_run,
     _observed_by_frameworks,
     _source_schema_artifacts,
     _sqlite_sql,
@@ -260,6 +261,30 @@ def test_framework_instrumentors_go_where_a_uv_run_project_s_frameworks_are(
         assert "uv sync" not in step[2] and "p=.venv/bin/python" in step[2]
 
 
+@pytest.mark.parametrize("interface", ["http", "command"])
+def test_sdk_factory_tools_are_observed_in_their_real_package(tmp_path: Path, interface: str) -> None:
+    package = tmp_path / "desk"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "chat.py").write_text(
+        "from agents import function_tool\n"
+        "def make_tools():\n"
+        "    @function_tool\n"
+        "    async def read_balance(employee: str): return employee\n"
+        "    return read_balance\n"
+    )
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="auto"),
+        contract_runtime={"language": "python", "execution": "native", "command": ["python", "-m", "desk.chat"]},
+        tool_entrypoints=[{"tool": "read_balance", "mode": "unreachable", "module": "chat", "callable": "read_balance"}],
+        contract_interface_kind=interface, contract_modality="chat",
+    )
+    process = next(p for p in plan.processes if p.name == plan.control_service)
+    assert json.loads(process.environment["ALK_TOOL_TRACE_BINDINGS"]) == [
+        {"name": "read_balance", "module": "desk.chat", "callable": "read_balance"}
+    ]
+
+
 def test_bundle_author_carries_command_tool_trace_bindings(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -388,8 +413,9 @@ def test_reseal_binds_a_tool_added_to_a_command_agent_built_with_none(
     ]
 
 
+@pytest.mark.parametrize("trace_version", [1, _SOURCE_TOOL_TRACE_VERSION])
 def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observation(
-    tmp_path: Path,
+    tmp_path: Path, trace_version: int,
 ) -> None:
     from fi.alk.harness.bundle_author_v2 import _files
     from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
@@ -423,7 +449,7 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
     author_bundle_v2(
         source=source, job=_job(connector="auto"), authoring=authoring, output=bundle
     )
-    # As the previous release sealed it: tool bindings at trace version 1, no framework observation.
+    # A bundle without framework observation can be resealed only while its tool tracer is current.
     manifest = load_bundle_v2(bundle)
     observation = framework_instrumentation_command()
     processes = [
@@ -447,7 +473,7 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
         update={
             "processes": processes,
             "files": _files(bundle),
-            "metadata": {**manifest.metadata, "source_tool_trace_version": 1},
+            "metadata": {**manifest.metadata, "source_tool_trace_version": trace_version},
         }
     )
     manifest = manifest.model_copy(update={"digest": seal_bundle_v2(manifest)})
@@ -468,8 +494,13 @@ def test_reseal_compiles_tools_added_to_a_bundle_sealed_before_framework_observa
     reseal_scenarios(authoring)
 
     resealed = load_bundle_v2(bundle)
-    assert "handlers/update.py" in {file.path for file in resealed.files}
-    assert "contract_copied" not in resealed.metadata
+    if trace_version == _SOURCE_TOOL_TRACE_VERSION:
+        assert "handlers/update.py" in {file.path for file in resealed.files}
+        assert "contract_copied" not in resealed.metadata
+    else:
+        # An old tracer needs a rebuild before its edited tools can be certified.
+        assert "handlers/update.py" not in {file.path for file in resealed.files}
+        assert resealed.metadata["contract_copied"] is True
 
 
 def test_reseal_preserves_construct_only_crewai_command_trace(tmp_path: Path) -> None:
@@ -3209,6 +3240,35 @@ def test_docker_python_respects_project_requires_python(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    assert _docker_python(tmp_path) == "python3.12"
+
+
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def test_on_the_python310_branch_docker_python_reads_the_bound_only_with_a_toml_reader(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """On 3.10 the project's requires-python is read through tomli when it is installed; without a TOML reader the
+    pyproject is left unread and the default stands, rather than the bundle failing."""
+    from fi.alk.harness import _toml, bundle_author_v2
+
+    monkeypatch.setattr(bundle_author_v2, "sys", _Python310Sys())
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.10,<3.12'\n",
+        encoding="utf-8",
+    )
+    if _toml.tomllib is not None:
+        monkeypatch.setattr(bundle_author_v2, "tomllib", _toml.tomllib)
+        assert _docker_python(tmp_path) == "python3.11"
+    # What the module binds on 3.10 without tomli.
+    monkeypatch.setattr(bundle_author_v2, "tomllib", None)
     assert _docker_python(tmp_path) == "python3.12"
 
 
@@ -8306,6 +8366,21 @@ def test_native_runtime_honors_declared_python_version(tmp_path: Path, version: 
     )
     assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == before
 
+@pytest.mark.parametrize("version", ["3.10+", "3.12+"])
+def test_native_runtime_reads_a_saved_plus_version_as_a_floor(tmp_path: Path, version: str) -> None:
+    """Contracts written by an earlier kit can carry README wording such as ``3.10+``."""
+    (tmp_path / "agent.py").write_text("print('agent')\n")
+    (tmp_path / "pyproject.toml").write_text(
+        "[project]\nname='agent'\nversion='1'\nrequires-python='>=3.12'\n"
+    )
+    plan = resolve_environment_plan(
+        tmp_path, _job(connector="http"),
+        contract_runtime={"language": "python", "version": version, "command": ["python", "agent.py"]},
+    )
+    process = next(p for p in plan.processes if p.name == "agent")
+    command = process.build_commands[0]
+    assert command[command.index("--python") + 1] == "python3.12"
+
 @pytest.mark.parametrize("version", ["3.11.9", "nonsense", "3.12garbage"])
 def test_native_runtime_rejects_invalid_declared_python(tmp_path: Path, version: str) -> None:
     (tmp_path / "agent.py").write_text("print('agent')\n")
@@ -11401,6 +11476,122 @@ def test_node_reads_the_dockerfile_in_its_workdir(tmp_path):
     assert agent.run_command == ["node", "server.js"]
 
 
+def _with_entry(job: HarnessJob, entry: str | None) -> HarnessJob:
+    return job.model_copy(
+        update={"source": job.source.model_copy(update={"entry": entry})}
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "started"),
+    [
+        ("agent/main.js", "main.js"),
+        ("agent/server.js", "server.js"),
+        ("agent/main.ts", "server.js"),
+        ("other/main.js", "server.js"),
+        (None, "server.js"),
+    ],
+    ids=[
+        "another-file",
+        "the-same-file",
+        "another-language",
+        "outside-the-workdir",
+        "none",
+    ],
+)
+def test_the_jobs_entry_is_started_in_place_of_the_dockerfile_cmds_file(
+    tmp_path, entry, started
+):
+    source = _repo(
+        tmp_path,
+        {
+            "agent/server.js": _NODE_CHAT_SERVER,
+            "agent/main.js": _NODE_CHAT_SERVER,
+            "agent/main.ts": "export {};\n",
+            "other/main.js": _NODE_CHAT_SERVER,
+            "agent/Dockerfile": 'FROM node:22\nCMD ["node", "server.js"]\n',
+        },
+    )
+    _node_package(source / "agent")
+
+    plan = resolve_environment_plan(
+        source,
+        _with_entry(_job(connector="auto"), entry),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime={"workdir": "agent", "interface": _NODE_JSON_INTERFACE},
+    )
+
+    assert _agent_of(plan).run_command == ["node", started]
+
+
+@pytest.mark.parametrize(
+    ("entry", "started"),
+    [("main.py", "main.py"), ("app.py", "app.py"), ("notes.md", "app.py")],
+)
+def test_a_python_dockerfile_cmd_starts_the_jobs_entry_with_its_launcher(
+    tmp_path, entry, started
+):
+    source = _repo(
+        tmp_path,
+        {
+            "app.py": "print('app')\n",
+            "main.py": "print('main')\n",
+            "notes.md": "notes\n",
+            "requirements.txt": "fastapi\n",
+            "Dockerfile": 'FROM python:3.12\nCMD ["python", "app.py", "--port", "8080"]\n',
+        },
+    )
+
+    assert _dockerfile_run(source, entry=source / entry) == [
+        ".venv/bin/python",
+        started,
+        "--port",
+        "8080",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("files", "started"),
+    [({}, "worker.py"), ({"agent.py": "print('agent')\n"}, "agent.py")],
+    ids=["no-agent-py", "agent-py-kept"],
+)
+def test_a_python_plan_with_no_command_starts_the_jobs_entry(tmp_path, files, started):
+    source = _repo(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "worker.py": "print('worker')\n",
+            "helper.py": "print('helper')\n",
+            **files,
+        },
+    )
+
+    plan = resolve_environment_plan(
+        source,
+        _with_entry(_job(connector="livekit"), "worker.py"),
+        contract_modality="voice",
+    )
+
+    assert _agent_of(plan).run_command[-1] == started
+
+
+def test_a_python_plan_with_no_agent_py_and_no_entry_still_refuses(tmp_path):
+    source = _repo(
+        tmp_path,
+        {
+            "requirements.txt": "livekit-agents\n",
+            "worker.py": "print('worker')\n",
+            "helper.py": "print('helper')\n",
+        },
+    )
+
+    with pytest.raises(BundleAuthorError, match="component_ambiguous"):
+        resolve_environment_plan(
+            source, _job(connector="livekit"), contract_modality="voice"
+        )
+
+
 def _plan_with_workdir(source: Path, runtime: dict):
     return resolve_environment_plan(
         source,
@@ -12752,6 +12943,45 @@ def test_alembic_satisfies_generic_postgres_seed_and_declared_json_columns(tmp_p
     assert 'CREATE TABLE "user"' in ddl
     assert 'ALTER TABLE "user" ADD COLUMN "prefs" JSONB;' in ddl
     assert declared_json_columns(repo, contract=contract) == {("user", "prefs")}
+
+
+def test_declared_array_columns_keep_each_arrays_element_type(tmp_path: Path) -> None:
+    from fi.alk.harness.bundle_author_v2 import (
+        _schema_column_types,
+        declared_array_columns,
+    )
+    from fi.alk.harness.source_model import LogicalType
+
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "schema.sql").write_text(
+        "CREATE TABLE tickets (\n"
+        "  id UUID PRIMARY KEY,\n"
+        "  scores INT[] NOT NULL DEFAULT '{}',\n"
+        "  watchers uuid[],\n"
+        "  tags VARCHAR(40)[],\n"
+        "  weights DOUBLE PRECISION ARRAY,\n"
+        "  flags BOOLEAN[],\n"
+        "  notes JSONB\n"
+        ");\n",
+        encoding="utf-8",
+    )
+    sql = (tmp_path / "db" / "schema.sql").read_text(encoding="utf-8")
+
+    assert _schema_column_types([sql]) == {
+        ("tickets", "scores"): "int[]",
+        ("tickets", "watchers"): "uuid[]",
+        ("tickets", "tags"): "varchar(40)[]",
+        ("tickets", "weights"): "double precision[]",
+        ("tickets", "flags"): "boolean[]",
+        ("tickets", "notes"): "jsonb",
+    }
+    assert declared_array_columns(tmp_path) == {
+        ("tickets", "scores"): LogicalType.INTEGER,
+        ("tickets", "watchers"): LogicalType.UUID,
+        ("tickets", "tags"): LogicalType.STRING,
+        ("tickets", "weights"): LogicalType.NUMBER,
+        ("tickets", "flags"): LogicalType.BOOLEAN,
+    }
 
 
 @pytest.mark.parametrize(

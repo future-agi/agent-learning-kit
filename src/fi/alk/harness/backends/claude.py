@@ -12,6 +12,7 @@ name rather than implemented here.
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
 import os
 import sys
@@ -109,6 +110,13 @@ def _gateway_compatible_schema(value: Any) -> Any:
     return normalize(tool_input_schema(value))
 
 
+# The SDK refuses any one line of the CLI's stream-json output over its buffer (1 MiB by default)
+# with CLIJSONDecodeError, which fails the whole turn. Eager session storage also mirrors the
+# system prompt in one transcript_mirror frame, before any model/tool output (TH-14896).
+# Adaptation uses a compact prompt; keep headroom for other prompts and large tool replies.
+_CLI_MESSAGE_BUFFER_BYTES = 32 * 1024 * 1024
+
+
 def _sdk_server(server: ToolServer, *, gateway_compatible: bool = False) -> Any:
     """A ToolServer as the in-process MCP server the SDK routes calls to."""
     return create_sdk_mcp_server(
@@ -171,6 +179,7 @@ def _child_of(parent: SessionSpec, worker: WorkerSpec) -> SessionSpec:
         thinking=parent.thinking,
         permission_override=parent.permission_override,
         idle_timeout_seconds=parent.idle_timeout_seconds,
+        read_root=worker.read_root or parent.read_root,
     )
 
 
@@ -448,10 +457,21 @@ class ClaudeSession:
         self._so_far: dict[str, int] | None = None
         # A resumed connection's totals may carry the old process's turns on (SDK 0.2.176 on).
         self._resumed = bool(getattr(options, "resume", None))
+        # Set when a result's own counts could not be read: its turn is then unpriced, not free.
+        self._unread = False
+        self._so_far = self._carried()
+
+    def _carried(self) -> dict[str, int] | None:
+        """The last totals the resumed provider session reported, the baseline its first result's
+        totals carry on from; None for a fresh session or one whose totals were never kept."""
+        resume = getattr(self._options, "resume", None)
+        if not resume:
+            return None
+        return _kept_totals(self._options).get(str(resume))
 
     async def start(self) -> None:
-        # A new process starts its own totals, which the old baseline must not be taken from.
-        self._so_far = None
+        # A new process starts its own totals; a resumed one carries on from the kept ones.
+        self._so_far = self._carried()
         self._client = ClaudeSDKClient(options=self._options)
         # `can_use_tool` stays wired alongside `allowed_tools` so `AskUserQuestion` (omitted from
         # `allowed_tools`) reaches our ask gate while PreToolUse enforces the deny-by-default gate.
@@ -651,6 +671,7 @@ class ClaudeSession:
             # subtype alone is not the outcome. A call that failed upstream still arrives with
             # subtype "success", so the error facts ride along and Stage decides what failed.
             model_usage = getattr(received, "model_usage", None)
+            self._unread = False
             own = self._own(received)
             errors = [
                 *list(getattr(received, "errors", None) or []),
@@ -674,7 +695,9 @@ class ClaudeSession:
                     turns=received.num_turns,
                     # A turn that reported no usage cost nothing; None would read as unpriced.
                     cost_usd=(
-                        0.0
+                        None
+                        if self._unread
+                        else 0.0
                         if own is None
                         else _cost(
                             [self._reported_model]
@@ -723,13 +746,19 @@ class ClaudeSession:
             # Nothing to take a difference from, so the baseline stands for the next result.
             return None
         if self._so_far is None and self._resumed:
-            # A resumed connection's first totals may hold the earlier process's turns, and
+            # No kept baseline: the first totals may hold the earlier process's turns, and
             # `usage` reports this query alone on every SDK. It leaves out workers' tokens.
             usage = getattr(received, "usage", None)
             if not usage:
                 logger.warning(
-                    "a resumed Claude session's first result reported no usage; "
-                    "its own tokens are recorded as 0"
+                    "a resumed Claude session's first result reported no usage and no earlier "
+                    "totals were kept; its turn is recorded as unpriced"
+                )
+                self._unread = True
+            else:
+                logger.warning(
+                    "a resumed Claude session kept no earlier totals; its first turn is billed "
+                    "from usage, which leaves out workers' tokens"
                 )
             own = _tokens({"usage": usage or {}})
         elif self._so_far is None:
@@ -749,7 +778,59 @@ class ClaudeSession:
             if any(own[count] < per_query[count] for count in own):
                 own = totals
         self._so_far = totals
+        _keep_totals(self._options, getattr(received, "session_id", None), totals)
         return own
+
+
+# The last totals each provider session reported, so a resumed connection takes its first
+# result's own counts from them; kept in this process and, where the CLI has a config folder,
+# beside its sessions there so a fresh process can resume from them too.
+_TOTALS_FILE = "alk-session-totals.json"
+_kept: dict[str, dict[str, int]] = {}
+
+
+def _totals_path(options: Any) -> str | None:
+    env = getattr(options, "env", None)
+    folder = env.get("CLAUDE_CONFIG_DIR") if isinstance(env, dict) else None
+    return os.path.join(folder, _TOTALS_FILE) if folder else None
+
+
+def _kept_totals(options: Any) -> dict[str, dict[str, int]]:
+    kept = dict(_kept)
+    path = _totals_path(options)
+    if path:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                stored = json.load(handle)
+        except (OSError, ValueError):
+            stored = {}
+        if isinstance(stored, dict):
+            for session_id, totals in stored.items():
+                if isinstance(totals, dict) and session_id not in kept:
+                    kept[session_id] = {
+                        count: int(totals.get(count) or 0)
+                        for count in ("tokens_in", "tokens_out", "tokens_cached")
+                    }
+    return kept
+
+
+def _keep_totals(options: Any, session_id: Any, totals: dict[str, int]) -> None:
+    if not session_id:
+        return
+    _kept[str(session_id)] = dict(totals)
+    path = _totals_path(options)
+    if not path:
+        return
+    try:
+        stored = _kept_totals(options)
+        stored[str(session_id)] = dict(totals)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temporary = f"{path}.tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(stored, handle, sort_keys=True)
+        os.replace(temporary, path)
+    except OSError:
+        logger.warning("could not keep a Claude session's totals for its resume", exc_info=True)
 
 
 def _cost(names: list[str], own: dict[str, int]) -> float | None:
@@ -862,6 +943,8 @@ class ClaudeBackend:
             name: [tool for tool in worker.granted(spec) if tool != DELEGATE_TOOL]
             for name, worker in spec.workers.items()
         }
+        # The folder each worker's file calls are held to, where it has one of its own.
+        roots = {name: worker.read_root for name, worker in spec.workers.items()}
         # The CLI's own tools are only the ones the session or a worker was granted; left unset,
         # the CLI offers every one it has.
         asked_for = [
@@ -946,6 +1029,7 @@ class ClaudeBackend:
             resume=context.resume_session_id if context is not None else None,
             session_store=context.transcript_store if context is not None else None,
             session_store_flush="eager",
+            max_buffer_size=_CLI_MESSAGE_BUFFER_BYTES,
         )
         if spec.cwd is not None:
             options.cwd = spec.cwd
@@ -958,7 +1042,7 @@ class ClaudeBackend:
             # is consulted, so a stage could rewrite an artifact by hand and skip the tool whose
             # whole job is to validate that change.
             options.permission_mode = "default"
-            options.hooks = gate_hooks(own, per_worker)
+            options.hooks = gate_hooks(own, per_worker, spec.read_root, roots)
             options.can_use_tool = spec.permission_override or permission_gate(
                 spec.ask, allowed, own
             )
