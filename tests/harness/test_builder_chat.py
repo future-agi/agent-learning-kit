@@ -5593,9 +5593,7 @@ def test_a_resubmitted_scenario_is_not_a_change_because_the_saved_copy_was_clean
     saved = tmp_path / "scenarios" / "one" / "scenario.json"
     saved.parent.mkdir(parents=True)
     saved.write_text(
-        json.dumps(
-            clean_scenario_document(Scenario.model_validate(raw).model_dump())
-        )
+        json.dumps(clean_scenario_document(Scenario.model_validate(raw).model_dump()))
     )
     assert key not in saved.read_text()
 
