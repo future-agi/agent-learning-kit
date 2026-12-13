@@ -15,6 +15,7 @@ import collections
 import functools
 import json
 import os
+import sys
 import threading
 import time
 
@@ -987,6 +988,11 @@ class _ToolSpans:
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
+        call_execution_id = _first(
+            attributes, ("fi.simulator.call_execution_id",)
+        ) or _current_call_execution_id(self._path)
+        if call_execution_id:
+            record["call_execution_id"] = call_execution_id
         self._nested(record, span, span_id)
         _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
         _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
@@ -1086,16 +1092,59 @@ class _ToolSpans:
             self._join_waiting(job_id)
 
 
-def _append(path, record) -> None:
-    line = json.dumps(record, sort_keys=True, default=str)
-    if len(line) > _TRACE_LINE_MAX:
-        record.update(
-            arguments="<truncated>",
-            output="<truncated>",
-            input_omitted=True,
-            output_omitted=True,
+def _current_call_execution_id(trace_path=""):
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(str(trace_path)))),
+                "simulation_call_execution_id",
+            )
         )
-        line = json.dumps(record, sort_keys=True, default=str)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
+def _sign_hook_record(record: dict) -> dict:
+    hook = sys.modules.get("simulation_mark_bootstrap")
+    signer = getattr(hook, "sign_hook_record", None) if hook is not None else None
+    if signer is None:
+        return record
+    try:
+        normalized = json.loads(json.dumps(record, sort_keys=True, default=str))
+        return signer(normalized)
+    except Exception:
+        return record
+
+
+def _append(path, record) -> None:
+    if not record.get("call_execution_id"):
+        call_execution_id = _current_call_execution_id(path)
+        if call_execution_id:
+            record = {**record, "call_execution_id": call_execution_id}
+    signed = _sign_hook_record(record)
+    line = json.dumps(signed, sort_keys=True, default=str)
+    if len(line) > _TRACE_LINE_MAX:
+        record = {
+            **record,
+            "arguments": "<truncated>",
+            "output": "<truncated>",
+            "input_omitted": True,
+            "output_omitted": True,
+        }
+        line = json.dumps(_sign_hook_record(record), sort_keys=True, default=str)
     with open(path, "a", encoding="utf-8") as trace:
         trace.write(line + "\n")
 

@@ -3371,7 +3371,9 @@ def isolation_state() -> str:
     return isolation_mode().value
 
 
-app = create_app()
+# No module-level app: creating one wipes and recreates the secret-file root (a restart's
+# fail-closed sweep), which must happen when the server starts, never when a test, a tool or a
+# second interpreter merely imports this module. `main` has uvicorn call `create_app` once.
 
 
 def main() -> None:
@@ -3401,7 +3403,8 @@ def main() -> None:
     import uvicorn
 
     uvicorn.run(
-        "fi.alk.harness.sandbox_server:app",
+        "fi.alk.harness.sandbox_server:create_app",
+        factory=True,
         host=host,
         port=int(os.getenv("ALK_SANDBOX_PORT", "8788")),
     )

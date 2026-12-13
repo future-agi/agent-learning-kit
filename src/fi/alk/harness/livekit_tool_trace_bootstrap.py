@@ -62,6 +62,16 @@ _MAX_RECORD_CHARS = 10000
 _MAX_VALUE_CHARS = 2000
 
 
+def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        import simulation_mark_bootstrap
+
+        normalized = json.loads(json.dumps(record, default=_text, sort_keys=True))
+        return simulation_mark_bootstrap.sign_hook_record(normalized)
+    except Exception:
+        return record
+
+
 def _text(value: Any) -> str:
     """A value's text for a trace line; one that cannot be printed gets a placeholder.
 
@@ -128,31 +138,55 @@ def _bounded(value: Any) -> Any:
     return _cut_text(value)
 
 
+def _current_call_execution_id(trace_path: str = "") -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            str(Path(trace_path).parent.parent / "simulation_call_execution_id")
+        )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
 def _record(event: Any) -> None:
     destination = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
     if not destination:
         return
+    call_execution_id = _current_call_execution_id(destination)
     records: list[dict[str, Any]] = []
     try:
         pairs = event.zipped()
     except Exception:  # noqa: BLE001 - observability must never affect the target
         return
     for call, output in pairs:
-        records.append(
-            {
-                "name": str(getattr(call, "name", "")),
-                "arguments": getattr(call, "arguments", {}) or {},
-                "output": getattr(output, "output", "") if output is not None else "",
-                "is_error": bool(
-                    output is not None and getattr(output, "is_error", False)
-                ),
-                # Epoch seconds when the model issued the call; places it in the transcript.
-                "at": getattr(call, "created_at", None),
-                # An agent may also write its own line to this file for the same call; the
-                # collector merges the two by this marker (call_runner.collect_file_tool_calls).
-                "source": "livekit",
-            }
-        )
+        record: dict[str, Any] = {
+            "name": str(getattr(call, "name", "")),
+            "arguments": getattr(call, "arguments", {}) or {},
+            "output": getattr(output, "output", "") if output is not None else "",
+            "is_error": bool(
+                output is not None and getattr(output, "is_error", False)
+            ),
+            # Epoch seconds when the model issued the call; places it in the transcript.
+            "at": getattr(call, "created_at", None),
+            # An agent may also write its own line to this file for the same call; the
+            # collector merges the two by this marker (call_runner.collect_file_tool_calls).
+            "source": "livekit",
+        }
+        if call_execution_id:
+            record["call_execution_id"] = call_execution_id
+        records.append(record)
     if not records:
         return
     try:
@@ -160,7 +194,10 @@ def _record(event: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as trace:
             for record in records:
-                trace.write(json.dumps(record, default=_text, sort_keys=True) + "\n")
+                trace.write(
+                    json.dumps(_sign_hook_record(record), default=_text, sort_keys=True)
+                    + "\n"
+                )
     except OSError:
         return
 
@@ -717,17 +754,21 @@ def _install_declared_python_tools() -> None:
     ) -> None:
         """Append one call's line. ``get_arguments`` is called inside the guard, so a failure
         to read the arguments still leaves the call on record."""
+        trace_env = os.environ.get("HARNESS_TOOL_TRACE", "")
+        call_execution_id = _current_call_execution_id(trace_env)
         try:
             arguments = get_arguments()
             path = Path(os.environ["HARNESS_TOOL_TRACE"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            record = {
+            record: dict[str, Any] = {
                 "name": key,
                 "arguments": arguments,
                 "output": value,
                 "is_error": raised,
                 "at": started,
             }
+            if call_execution_id:
+                record["call_execution_id"] = call_execution_id
             line = json.dumps(record, default=_text, sort_keys=True)
             # A value already cut when the call started means the whole line would have been too
             # long: it is bounded the same way, and marked.
@@ -748,14 +789,16 @@ def _install_declared_python_tools() -> None:
                     name: _cut_text(item) for name, item in arguments.items()
                 }
                 record["output"] = _cut_text(value)
-                line = json.dumps(record, default=_text, sort_keys=True)
+            signed_line = json.dumps(
+                _sign_hook_record(record), default=_text, sort_keys=True
+            )
             with path.open("a", encoding="utf-8") as trace:
-                trace.write(line + "\n")
+                trace.write(signed_line + "\n")
         except Exception:  # noqa: BLE001 - observation must never reach the agent's call
             # A value json cannot encode (a very deep one, tuple keys, mixed key types) still
             # leaves the call on record, with its values replaced by text.
             try:
-                minimal = {
+                minimal: dict[str, Any] = {
                     "name": key,
                     "arguments": "the tracer could not encode this value",
                     "output": "the tracer could not encode this value",
@@ -763,8 +806,12 @@ def _install_declared_python_tools() -> None:
                     "at": started,
                     "truncated": True,
                 }
+                if call_execution_id:
+                    minimal["call_execution_id"] = call_execution_id
                 with Path(os.environ["HARNESS_TOOL_TRACE"]).open("a", encoding="utf-8") as trace:
-                    trace.write(json.dumps(minimal, sort_keys=True) + "\n")
+                    trace.write(
+                        json.dumps(_sign_hook_record(minimal), sort_keys=True) + "\n"
+                    )
             except Exception:  # noqa: BLE001 - observation must never reach the agent's call
                 pass
 
@@ -1239,7 +1286,7 @@ def _note_armed(tools: Any) -> None:
             return
         record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
         with open(destination + _ARMED, "a", encoding="utf-8") as note:
-            note.write(json.dumps(record) + "\n")
+            note.write(json.dumps(_sign_hook_record(record), sort_keys=True) + "\n")
     except Exception:  # noqa: BLE001 - observation must never reach the agent's start
         pass
 

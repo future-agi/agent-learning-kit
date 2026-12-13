@@ -834,6 +834,101 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
 
 
+def _hook_auth_token_path(world_dir: Path) -> Path:
+    """Harness-owned per-world secret file storing the start's hook auth token outside world_dir."""
+    return world_dir.parent / f".{world_dir.name}.hook-auth"
+
+
+def _write_hook_auth_token(world_dir: Path, token: str) -> None:
+    path = _hook_auth_token_path(world_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, token.encode("utf-8"))
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _read_hook_auth_token(world_dir: Path) -> str | None:
+    path = _hook_auth_token_path(world_dir)
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def _process_writable_roots(
+    *,
+    world_dir: Path,
+    runtime_dir: Path,
+    build_dir: Path | None = None,
+    env: Mapping[str, str],
+) -> tuple[Path, ...]:
+    candidates: list[Path] = [world_dir, runtime_dir]
+    if build_dir is not None:
+        candidates.append(build_dir)
+    for key in ("TMPDIR", "HOME", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"):
+        value = env.get(key, "").strip()
+        if value:
+            candidates.append(Path(value))
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if real not in seen:
+            seen.add(real)
+            resolved.append(real)
+    return tuple(resolved)
+
+
+def _validate_hook_pythonpath(
+    raw_pythonpath: str,
+    *,
+    writable_roots: Sequence[Path],
+    process_name: str,
+) -> str:
+    """Refuse repository PYTHONPATH entries that could shadow stdlib from a writable tree."""
+    if not raw_pythonpath.strip():
+        return ""
+    kept: list[str] = []
+    for entry in raw_pythonpath.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned or not os.path.isabs(cleaned):
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"{process_name}: refusing relative or empty PYTHONPATH entry {entry!r} when startup hooks are enabled",
+                process=process_name,
+                domain=FailureDomain.AGENT,
+            )
+        try:
+            resolved = Path(cleaned).resolve()
+        except OSError as exc:
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"{process_name}: refusing unreadable PYTHONPATH entry {entry!r}: {exc}",
+                process=process_name,
+                domain=FailureDomain.AGENT,
+            ) from exc
+        for root in writable_roots:
+            if resolved == root or root in resolved.parents:
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"{process_name}: refusing writable PYTHONPATH entry {entry!r} under {root}",
+                    process=process_name,
+                    domain=FailureDomain.AGENT,
+                )
+        kept.append(cleaned)
+    return os.pathsep.join(kept)
+
+
 def _node_require_option(path: Path) -> str:
     """The NODE_OPTIONS entry that preloads ``path``. Node splits the variable on spaces outside
     double quotes and reads a backslash inside them as an escape."""
@@ -4006,8 +4101,12 @@ def spawn_source_process(
     runtime_validation: bool = False,
     build_inputs: Mapping[str, str] | None = None,
 ) -> SpawnedWorldProcess:
-    """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
-    is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
+    """§2b: `run_command` is exec'd once per world. A tool process (`svc-tools`) starts in
+    `/work/build/<name>/`, read-only by convention at run time, unless it needs a private copy
+    (more than one world, or declared workspaces, config files or directories). The agent
+    (`svc-agent`) always starts in a private copy at `world_dir/runtime`, rebuilt from the build
+    tree on every spawn, so each reset hands the next trial or retry the sealed build output
+    again. `world_dir` (`{{WORLD_DIR}}`) is this process's own
     per-world writable scratch, created here since nothing upstream of spawn needs it to exist.
     Chowned to the process's declared `user` before spawn (F1, p5-round1-review) — otherwise a
     process running as anyone but the harness's own uid could not write into its own `{{WORLD_
@@ -4056,6 +4155,11 @@ def spawn_source_process(
             # change between attempts, so a copy of the other kind is not expected here. The
             # agent's user can leave a link at any of these names, so none is written through
             # one: place_file refuses it, failing the spawn below.
+            # Under PER_USER isolation the agent user owns world_dir, while under
+            # FIXED_USER isolation the child shares the harness UID; verifying content
+            # on every spawn/reset prevents a modified hook from loading into later
+            # children, while OS-enforced non-replacement during a live run holds
+            # strictly under IsolationMode.PER_USER.
             user_files.place_file(
                 sitecustomize_hook,
                 # The LiveKit file carries the mark hook's guarded import itself, so
@@ -4064,6 +4168,7 @@ def spawn_source_process(
                 if livekit_hook_due
                 else _SIMULATION_MARK_SITECUSTOMIZE.encode("utf-8"),
                 0o444,
+                verify_content=True,
             )
         if (
             sitecustomize_hook is not None
@@ -4081,6 +4186,7 @@ def spawn_source_process(
                     world_dir / module_name,
                     Path(__file__).with_name(module_name).read_bytes(),
                     0o444,
+                    verify_content=True,
                 )
         if mark_hook_due:
             # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
@@ -4088,6 +4194,7 @@ def spawn_source_process(
                 world_dir / _NODE_MARK_HOOK,
                 Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
                 0o444,
+                verify_content=True,
             )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
@@ -4095,18 +4202,21 @@ def spawn_source_process(
                 world_dir / "in_process_door_bootstrap.py",
                 Path(__file__).with_name("in_process_door_bootstrap.py").read_bytes(),
                 0o444,
+                verify_content=True,
             )
         if process.environment.get("ALK_CREWAI_TOOL_TRACE") == "1":
             user_files.place_file(
                 world_dir / "crewai_runtime_observer_bootstrap.py",
                 Path(__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes(),
                 0o444,
+                verify_content=True,
             )
         if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
             user_files.place_file(
                 world_dir / "langgraph_postgres_bootstrap.py",
                 Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
                 0o444,
+                verify_content=True,
             )
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
             # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
@@ -4234,8 +4344,12 @@ def spawn_source_process(
         elif result.plan is not None and not result.plan.unreadable:
             stdio_plan = result.plan.as_environment()
             validation = True
+    # The agent (`svc-agent`) always runs from a fresh private copy, even with one world: reset
+    # respawns it, so the copy is rebuilt from the sealed build output before every trial and
+    # every same-world retry, and nothing one attempt wrote reaches the next.
     private_tree = bool(
-        port_plan.effective_instances > 1
+        process.user is ProcessUser.SVC_AGENT
+        or port_plan.effective_instances > 1
         or process.workspaces
         or process.config_files
         or process.directories
@@ -4394,6 +4508,12 @@ def spawn_source_process(
             env[name] = value
     if mark_hook_due:
         env["FI_SIMULATION_CALL_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
+    if (
+        process.user is ProcessUser.SVC_DOOR
+        or process.source_origin == "bundle"
+        or livekit_hook_due
+    ):
+        env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
     if process.local_auth:
         process.local_auth.reject_collisions(set(env) | set(secret_values))
         token = (local_auth_values or {}).get(process.local_auth.server_environment)
@@ -4488,11 +4608,27 @@ def spawn_source_process(
     if sitecustomize_hook is not None:
         # Python imports ``sitecustomize`` at interpreter startup. Put the ALK-owned hook first
         # on PYTHONPATH so it is installed in the parent worker and every LiveKit job child.
-        # Preserve any repository-supplied path after it.
-        existing_pythonpath = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(world_dir), existing_pythonpath) if part
+        # Refuse any repository-supplied PYTHONPATH entry that is relative/empty or resolves
+        # inside a process-writable tree before preserving it after the harness hook folder.
+        raw_pythonpath = env.get("PYTHONPATH", "")
+        writable_roots = _process_writable_roots(
+            world_dir=world_dir,
+            runtime_dir=runtime_dir,
+            build_dir=build_dir,
+            env=env,
         )
+        safe_pythonpath = _validate_hook_pythonpath(
+            raw_pythonpath,
+            writable_roots=writable_roots,
+            process_name=process.name,
+        )
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (str(world_dir), safe_pythonpath) if part
+        )
+    if sitecustomize_hook is not None or env.get("HARNESS_TOOL_TRACE"):
+        hook_auth_token = secrets.token_hex(32)
+        env["ALK_HOOK_AUTH_TOKEN"] = hook_auth_token
+        _write_hook_auth_token(world_dir, hook_auth_token)
     if env.get("HARNESS_TOOL_TRACE"):
         # The mark hook notes beside the trace which framework span sources this start turned on, and the tool
         # tracer which declared tools it is in place for; a note left by an earlier start never speaks for this one.
@@ -12799,6 +12935,10 @@ class ProcessRuntimeProvider:
                         self._context.work_directory, world_index, tracer.name
                     ),
                 )
+        if metadata.get("tool_trace_path"):
+            token = _read_hook_auth_token(Path(metadata["tool_trace_path"]).parent)
+            if token:
+                metadata["hook_auth_token"] = token
         return metadata
 
     def _drop_world_shared_databases(self, world_index: int) -> None:

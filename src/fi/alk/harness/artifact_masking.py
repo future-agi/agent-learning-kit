@@ -71,7 +71,9 @@ _MESSAGE_CALL_KEYS = frozenset(
 
 MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.TOOL_TRACE: "masked: one line per tool call, every string",
-    ArtifactKind.WORLD_STATE: "masked: the action log; the tables are sent as they are",
+    ArtifactKind.WORLD_STATE: (
+        "masked: the action log, and declared secret values in tables"
+    ),
     ArtifactKind.TRANSCRIPT: (
         "masked: tool calls, tool answers, actor and world records and notices; "
         "the conversation's own text is sent as it is"
@@ -484,12 +486,129 @@ def _document(
     return handle
 
 
+def _declared_only_text(
+    text: str, secrets: tuple[str, ...], hits: _Hits
+) -> str:
+    """Mask only eligible declared secret values in `text`, longest-first."""
+    eligible = tuple(
+        sorted((s for s in secrets if len(s) >= _SHORTEST), key=len, reverse=True)
+    )
+    if not eligible:
+        return text
+    redacted = text
+    if len(redacted) in _CUTS:
+        for secret in eligible:
+            for size in range(len(secret) - 1, _SHORTEST - 1, -1):
+                if redacted.endswith(secret[:size]):
+                    redacted = redacted[:-size] + "***"
+                    hits.append("declared value")
+                    break
+    before_replace = redacted
+    for secret in eligible:
+        redacted = redacted.replace(secret, "***")
+    if redacted != before_replace:
+        hits.append("declared value")
+    return text if redacted == text else redacted
+
+
+def _declared_only_number(
+    number: float, secrets: tuple[str, ...], hits: _Hits
+) -> float | str:
+    if _declared_whole_number(number, secrets):
+        hits.append("declared value")
+        return "***"
+    text = _number_text(number)
+    masked = _declared_only_text(text, secrets, hits)
+    if masked != text:
+        return masked
+    return number
+
+
+def _declared_steps(
+    node: Any, secrets: tuple[str, ...], hits: _Hits
+) -> Generator[Any, Any, Any]:
+    if isinstance(node, str):
+        start = node.lstrip()[:1]
+        if start in ("{", "["):
+            try:
+                inner = _loads(node, secrets)
+            except (ValueError, RecursionError):
+                inner = None
+            if isinstance(inner, (dict, list)):
+                walked = yield inner
+                if walked is inner:
+                    return _declared_only_text(node, secrets, hits)
+                try:
+                    return _dumped_like(walked, node)
+                except RecursionError:
+                    return _declared_only_text(node, secrets, hits)
+        return _declared_only_text(node, secrets, hits)
+    if isinstance(node, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for item_key, item in node.items():
+            new_key = (
+                _declared_only_text(item_key, secrets, hits)
+                if isinstance(item_key, str)
+                else item_key
+            )
+            new_item = yield item
+            unique, count = new_key, 1
+            while unique in out:
+                count += 1
+                unique = f"{new_key} ({count})"
+            changed = changed or unique != item_key or new_item is not item
+            out[unique] = new_item
+        return out if changed else node
+    if isinstance(node, (list, tuple)):
+        items: list[Any] = []
+        for item in node:
+            items.append((yield item))
+        if all(new is old for new, old in zip(items, node)):
+            return node
+        return tuple(items) if isinstance(node, tuple) else items
+    if node is None or isinstance(node, bool):
+        return node
+    if isinstance(node, (int, float)):
+        return _declared_only_number(node, secrets, hits)
+    text = str(node)
+    masked = _declared_only_text(text, secrets, hits)
+    return node if masked == text else masked
+
+
+def _walk_declared(node: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:
+    """Iterative walk masking only declared secret values (`len >= _SHORTEST`) in `node`."""
+    if not any(len(s) >= _SHORTEST for s in secrets):
+        return node
+    stack: list[Generator[Any, Any, Any]] = [_declared_steps(node, secrets, hits)]
+    walked: Any = None
+    while stack:
+        try:
+            inside = stack[-1].send(walked)
+        except StopIteration as done:
+            stack.pop()
+            walked = done.value
+            continue
+        stack.append(_declared_steps(inside, secrets, hits))
+        walked = None
+    return walked
+
+
 def _end_state(
     body: dict[str, Any], secrets: tuple[str, ...], hits: _Hits
 ) -> dict[str, Any]:
     log = body.get("action_log")
-    walked = _walk(log, secrets, False, "action_log", hits, numbers=False)
-    return body if walked is log else {**body, "action_log": walked}
+    walked_log = _walk(log, secrets, False, "action_log", hits, numbers=False)
+    tables = body.get("tables")
+    walked_tables = _walk_declared(tables, secrets, hits)
+    if walked_log is log and walked_tables is tables:
+        return body
+    out = dict(body)
+    if walked_log is not log:
+        out["action_log"] = walked_log
+    if walked_tables is not tables:
+        out["tables"] = walked_tables
+    return out
 
 
 def _message(message: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:

@@ -340,12 +340,15 @@ class SaveChecker:
         # The preload import blocks for up to a second or two, so never on the caller's loop.
         self._spawn(self._launch)
 
-    async def scan(self, *, deadline: float) -> ScanAnswer | NotInTime:
+    async def scan(
+        self, *, deadline: float, seen: dict[str, int] | None = None
+    ) -> ScanAnswer | NotInTime:
+        """``seen``: ``failures_seen()`` when the caller's call began (default: now)."""
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
             return await self._thread_scan()
         self.start()
-        seen = self._seen()
+        seen = self.failures_seen() if seen is None else seen
         answer = await self._until(lambda: self._scan_ready(seen), deadline, session=True)
         if isinstance(answer, _Thread):
             self._note_closed()
@@ -364,14 +367,17 @@ class SaveChecker:
         asked: set[str],
         held: dict[str, str],
         deadline: float,
+        seen: dict[str, int] | None = None,
     ) -> Saved | Refused | NotInTime:
+        """``seen``: ``failures_seen()`` when the caller's call began (default: now). A part that
+        failed after it, while this call scanned, is this call's to report, not to retry."""
         loop = asyncio.get_running_loop()
         if self._in_thread(loop):
             return await self._thread_check(
                 payload, require_setup_contract, provider_owned_tools, asked, held
             )
         self.start()
-        seen = self._seen()
+        seen = self.failures_seen() if seen is None else seen
         parts = await self._until(lambda: self._parts_ready(seen), deadline, session=True)
         if isinstance(parts, _Thread):
             self._note_closed()
@@ -550,7 +556,9 @@ class SaveChecker:
 
     # -- waiting on the loop ---------------------------------------------------------------
 
-    def _seen(self) -> dict[str, int]:
+    def failures_seen(self) -> dict[str, int]:
+        """How many times each session part has failed so far. A call takes it once, as it
+        begins, and hands it to its ``scan`` and ``check``: a failure after it is the call's."""
         with self._cache_lock:
             return dict(self._failures)
 
@@ -611,8 +619,6 @@ class SaveChecker:
         """``condition()``'s first answer that isn't None, or None once ``deadline`` passes."""
         loop = asyncio.get_running_loop()
         while True:
-            if session:
-                self._ask_session()
             future: asyncio.Future[None] = loop.create_future()
             entry = (loop, future)
             with self._cache_lock:
@@ -622,6 +628,11 @@ class SaveChecker:
                     self._watchers.append(entry)
             if answer is not None:
                 return answer
+            if session:
+                # Asked only after the read: a session asked first could answer before it and
+                # cover what this call is waiting to see (a part's first failure, cut by its
+                # second). The watcher is already registered, so its answer still wakes this call.
+                self._ask_session()
             try:
                 await _by(future, deadline)
             except asyncio.TimeoutError:

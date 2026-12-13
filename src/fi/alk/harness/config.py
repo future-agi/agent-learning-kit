@@ -25,6 +25,7 @@ from .backends.files import (
     internal_path,
     outside_refusal,
     outside_root,
+    read_roots,
     secret_path,
 )
 
@@ -415,15 +416,22 @@ def _glob_alternatives(pattern: str) -> list[str] | None:
 _MOST_SEARCHED_ENTRIES = 100_000
 
 
-def _link_out_of(folder: Path, root: str) -> bool | None:
-    """Whether any entry under ``folder`` is a link that resolves outside ``root``,
-    or None when the folders searched hold more entries than
+def _roots_label(root: str | tuple[str, ...]) -> str:
+    roots = read_roots(root)
+    if len(roots) == 1:
+        return f"{roots[0]}, the agent's source"
+    return " and ".join(roots) if len(roots) == 2 else ", ".join(roots)
+
+
+def _link_out_of(folder: Path, root: str | tuple[str, ...]) -> bool | None:
+    """Whether any entry under ``folder`` is a link that resolves outside every
+    folder in ``root``, or None when the folders searched hold more entries than
     ``_MOST_SEARCHED_ENTRIES``, too many to check. A link that resolves to a folder
     inside ``root`` is searched too, at its resolved path and once each, since a
     tool that follows links goes on through it. A folder that cannot be listed
     holds nothing a search could read either."""
-    base = os.path.realpath(root)
-    inside = base.rstrip(os.sep) + os.sep
+    bases = [os.path.realpath(one) for one in read_roots(root)]
+    insides = [base.rstrip(os.sep) + os.sep for base in bases]
     pending = [os.path.realpath(folder)]
     listed: set[str] = set()
     seen = 0
@@ -443,7 +451,10 @@ def _link_out_of(folder: Path, root: str) -> bool | None:
                 return None
             if entry.is_symlink():
                 target = os.path.realpath(entry.path)
-                if not (target == base or target.startswith(inside)):
+                if not any(
+                    target == base or target.startswith(inside)
+                    for base, inside in zip(bases, insides)
+                ):
                     return True
                 if os.path.isdir(target):
                     pending.append(target)
@@ -453,7 +464,10 @@ def _link_out_of(folder: Path, root: str) -> bool | None:
 
 
 def source_refusal(
-    tool: str, arguments: dict[str, Any], root: str, cwd: str | None = None
+    tool: str,
+    arguments: dict[str, Any],
+    root: str | tuple[str, ...],
+    cwd: str | None = None,
 ) -> str:
     """Why a file call would read outside ``root``, the one folder its session reads,
     or empty when it would not. A relative path resolves in ``cwd``, the session's own
@@ -469,7 +483,7 @@ def source_refusal(
     folder holds too many entries to check."""
     if tool not in _READ_ONLY_TOOLS:
         return ""
-    base = Path(cwd or root)
+    base = Path(cwd or read_roots(root)[0])
     paths = [
         str(arguments.get(key) or "")
         for key in ("file_path", "path", "notebook_path")
@@ -492,7 +506,7 @@ def source_refusal(
         return (
             "That pattern holds a backslash or a brace range, or its braces stand for "
             f"more than {_MOST_GLOB_ALTERNATIVES} patterns, which cannot be checked "
-            f"against {root}, the agent's source. Search with fewer alternatives at a "
+            f"against {_roots_label(root)}. Search with fewer alternatives at a "
             "time, each one named in full, without escapes."
         )
     if any(
@@ -503,7 +517,7 @@ def source_refusal(
 
 
 def _search_tree_refusal(
-    tool: str, arguments: dict[str, Any], base: Path, root: str
+    tool: str, arguments: dict[str, Any], base: Path, root: str | tuple[str, ...]
 ) -> str:
     """Why a Grep or Glob would reach outside ``root`` through a link in the folder
     it searches, or empty when it would not, or is no search."""
@@ -513,13 +527,13 @@ def _search_tree_refusal(
     if found is None:
         return (
             f"That search covers more than {_MOST_SEARCHED_ENTRIES} entries, too many "
-            f"to check for links leading outside {root}, the agent's source. Search a "
+            f"to check for links leading outside {_roots_label(root)}. Search a "
             "narrower folder under it, naming that folder as the path."
         )
     if found:
         return (
-            f"That search would reach a link that leads outside {root}, the agent's "
-            "source, and this session reads only what is in that folder. Search a "
+            f"That search would reach a link that leads outside {_roots_label(root)}, "
+            "and this session reads only what is in that folder. Search a "
             "folder under the source that holds no such link, naming that folder as "
             "the path."
         )
@@ -542,8 +556,8 @@ def scrubbed_command(command: str) -> str:
 def gate_hooks(
     granted: Iterable[str],
     workers: Mapping[str, Iterable[str]] | None = None,
-    read_root: str | None = None,
-    worker_roots: Mapping[str, str | None] | None = None,
+    read_root: str | tuple[str, ...] | None = None,
+    worker_roots: Mapping[str, str | tuple[str, ...] | None] | None = None,
 ) -> dict[str, Any]:
     """Deny anything a stage was not given, at the point the SDK actually asks.
 
@@ -574,7 +588,7 @@ def gate_hooks(
         if workers is None
         else {name: {*names, "AskUserQuestion"} for name, names in workers.items()}
     )
-    roots: dict[str, str | None] = dict(worker_roots or {})
+    roots: dict[str, str | tuple[str, ...] | None] = dict(worker_roots or {})
 
     def tools_of(payload: dict[str, Any]) -> set[str]:
         # The CLI puts agent_id on a call only when a sub-agent makes it.
@@ -582,7 +596,7 @@ def gate_hooks(
             return permitted
         return per_worker.get(str(payload.get("agent_type") or ""), set())
 
-    def root_of(payload: dict[str, Any]) -> str | None:
+    def root_of(payload: dict[str, Any]) -> str | tuple[str, ...] | None:
         if not payload.get("agent_id"):
             return read_root
         return roots.get(str(payload.get("agent_type") or "")) or read_root

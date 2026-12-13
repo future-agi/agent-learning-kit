@@ -6712,6 +6712,23 @@ def trinity_status() -> dict[str, Any]:
         missing_public_modules=missing_public_modules,
         missing_engine_modules=missing_engine_modules,
     )
+    try:
+        import importlib.metadata as _ilmd
+        try:
+            _legacy_ver = _ilmd.version("ai-evaluation")
+            findings.append(
+                f"legacy package ai-evaluation=={_legacy_ver} is installed alongside agent-learning-kit and may overwrite fi/ modules; uninstall ai-evaluation and run pip install --force-reinstall --no-deps agent-learning-kit"
+            )
+        except _ilmd.PackageNotFoundError:
+            pass
+    except Exception:
+        pass
+    try:
+        importlib.import_module("fi.evals.evaluator")
+    except Exception as _eval_exc:
+        findings.append(
+            f"fi.evals.evaluator failed to import ({_eval_exc}); reinstall agent-learning-kit in a clean virtual environment"
+        )
     return {
         "kind": "agent-learning.doctor.v1",
         "status": "passed" if not findings else "failed",

@@ -728,7 +728,10 @@ def test_each_swallowed_error_is_logged_with_its_trace(tmp_path, monkeypatch, ca
     with caplog.at_level("WARNING"):
         assert write_reading_failure(_refusal(), blocked) is None
         assert write_reading_cost(blocked, complete=False) is False
-        monkeypatch.setitem(sys.modules, "fi.alk.harness.hosted_entrypoint", None)
+        def unreadable(path):
+            raise RuntimeError("secrets could not be read")
+
+        monkeypatch.setattr(reading_entry, "peek_secret_values", unreadable)
         assert reading_entry._read_secret_values((tmp_path / "unread.json",)) == ()
 
     traced = [

@@ -5202,3 +5202,42 @@ def test_sandbox_allows_uploading_customer_fi_secret_file_and_rejects_observabil
     with pytest.raises(HTTPException) as refused:
         asyncio.run(_upload_credential(sandbox, "harness_observability_api_key"))
     assert refused.value.status_code == 400
+
+
+def test_importing_the_sandbox_server_touches_no_files(tmp_path: Path, worker_guard) -> None:
+    # Creating the app wipes and recreates the secret-file root. Done at import, parallel test
+    # workers collecting any module that imports this one raced on secret-files/pending
+    # (FileExistsError, FileNotFoundError), and a mere import cleared a running server's uploads.
+    # A fresh interpreter, started past the guard: this test's own process imported it long ago.
+    root = tmp_path / "sandbox"
+    child = worker_guard.real_popen(
+        [sys.executable, "-c", "import fi.alk.harness.sandbox_server"],
+        cwd=tmp_path,
+        env={**os.environ, "ALK_SANDBOX_ROOT": str(root)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, stderr = child.communicate(timeout=120)
+    assert child.returncode == 0, stderr
+    assert not root.exists()
+    assert not (tmp_path / "artifacts").exists()
+    assert not hasattr(sandbox_server, "app")
+
+
+def test_the_server_is_built_once_when_it_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from uvicorn.importer import import_from_string
+
+    served: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: served.append((args, kwargs)))
+    monkeypatch.setattr(sandbox_server, "_startup_refusal", lambda *args: None)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+    monkeypatch.setattr("fi.alk.harness.privilege.establish_isolation", lambda: None)
+
+    sandbox_server.main()
+
+    [(args, kwargs)] = served
+    assert kwargs["factory"] is True
+    assert import_from_string(args[0]) is sandbox_server.create_app

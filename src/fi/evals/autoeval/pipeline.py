@@ -95,6 +95,21 @@ def _get_scanner_class(name: str) -> Optional[Type]:
     return _scanner_classes().get(name)
 
 
+def _validate_delegate_categories(scanner: ScannerConfig) -> None:
+    """Check category names without instantiating the scanner or evaluator."""
+    if not {"categories", "thresholds"}.intersection(scanner.params or {}):
+        return
+    from fi.evals.guardrails.scanners.eval_delegate import EvalDelegateScanner
+
+    cls = _get_scanner_class(scanner.name)
+    # Subclasses inheriting this constructor accept the same category settings.
+    # Factories and custom constructors may interpret their parameters differently.
+    if isinstance(cls, type) and cls.__init__ is EvalDelegateScanner.__init__:
+        cls.normalize_category_config(
+            scanner.params.get("categories"), scanner.params.get("thresholds")
+        )
+
+
 class AutoEvalPipeline:
     """
     Automatic evaluation pipeline builder.
@@ -138,6 +153,10 @@ class AutoEvalPipeline:
             config: AutoEvalConfig with evaluations and scanners
             analysis: Optional AppAnalysis for explanation context
         """
+        for scanner in config.scanners:
+            if scanner.enabled:
+                _validate_delegate_categories(scanner)
+
         self.config = config
         self.analysis = analysis
         self._evaluator = None
@@ -502,6 +521,8 @@ class AutoEvalPipeline:
             self.config.evaluations.append(item)
             self._evaluator = None  # Reset to rebuild
         elif isinstance(item, ScannerConfig):
+            if item.enabled:
+                _validate_delegate_categories(item)
             self.config.scanners.append(item)
             self._scanner_pipeline = None  # Reset to rebuild
         else:
@@ -569,6 +590,11 @@ class AutoEvalPipeline:
 
     def enable(self, name: str) -> "AutoEvalPipeline":
         """Enable an evaluation or scanner."""
+        # Validate all matches first so a bad entry cannot leave others enabled.
+        for scanner in self.config.scanners:
+            if scanner.name == name:
+                _validate_delegate_categories(scanner)
+
         for e in self.config.evaluations:
             if e.name == name:
                 e.enabled = True

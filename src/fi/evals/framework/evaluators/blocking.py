@@ -10,7 +10,7 @@ from typing import List, Any, Dict, Optional
 from ..types import FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult
 from ..protocols import BaseEvaluation
 from ..context import EvalContext
-from ..enrichment import enrich_current_span
+from ..enrichment import _enrich_span, get_current_span
 
 
 class BlockingEvaluator:
@@ -294,19 +294,18 @@ class BlockingEvaluator:
             "version": result.eval_version,
         }
 
+        eval_attrs = {}
         if result.error:
-            attributes["error"] = result.error
+            eval_attrs["error"] = result.error
 
-        # Add evaluation-specific attributes
         if result.value is not None and hasattr(evaluation, 'get_span_attributes'):
             try:
-                eval_attrs = evaluation.get_span_attributes(result.value)
-                attributes.update(eval_attrs)
+                eval_attrs.update(evaluation.get_span_attributes(result.value))
             except Exception:
                 # Don't fail enrichment if get_span_attributes fails
                 pass
 
-        enrich_current_span(eval_name, attributes)
+        _enrich_span(get_current_span(), eval_name, eval_attrs, metadata=attributes)
 
     def __len__(self) -> int:
         """Return number of configured evaluations."""

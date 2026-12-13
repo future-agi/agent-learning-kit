@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import gc
 import hashlib
+import hmac
 import inspect
 import io
 import itertools
@@ -104,6 +105,7 @@ from .world_door import (
     NOT_STOPPED,
     door_failure,
     world_failed,
+    APPROVAL_MISSING,
     APPROVAL_REQUIRED,
     APPROVAL_UNKNOWN,
     DOOR_FILE,
@@ -1146,6 +1148,7 @@ def _build_spec(
     provider_target_id: str | None = None,
     call_binding: Mapping[str, str] | None = None,
     call_actors: list[dict[str, Any]] | None = None,
+    call_execution_id: str | None = None,
 ) -> SimulationSpec:
     """The hosted lane: values come from job config and the bundle's scenario document.
 
@@ -1161,9 +1164,13 @@ def _build_spec(
         connector = "phone"
     if call_binding and connector not in {"vapi", "retell"}:
         raise ValueError(f"request_binding_unsupported_connector: {connector}")
+    call_values = dict(call_binding or {})
+    cleaned_call_id = _clean_call_execution_id(call_execution_id)
+    if cleaned_call_id and connector in {"vapi", "retell"}:
+        call_values.setdefault(request_binding.CALL_EXECUTION_ID_KEY, cleaned_call_id)
     bound = (
-        {"call_metadata": dict(call_binding), "call_variables": dict(call_binding)}
-        if call_binding
+        {"call_metadata": call_values, "call_variables": call_values}
+        if call_values
         else {}
     )
     provider_agent: simulate.AgentDefinition | None = None
@@ -1452,17 +1459,66 @@ def _collect_http_tool_calls(runtime: EnvironmentRuntime) -> tuple[Call, ...]:
     return ()
 
 
-def _clear_tool_trace_calls(dsn: str) -> None:
+def _clean_call_execution_id(value: Any) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        return cleaned or None
+    return None
+
+
+def _is_undefined_column(exc: BaseException) -> bool:
+    if getattr(exc, "sqlstate", None) == "42703":
+        return True
+    return "UndefinedColumn" in {cls.__name__ for cls in type(exc).__mro__}
+
+
+def _table_column_names(connection: Any, table_name: str) -> set[str]:
+    cursor = connection.execute(
+        f'SELECT * FROM public."{table_name}" LIMIT 0'  # noqa: S608 - fixed identifier, no interpolated user input
+    )
+    return {description[0] for description in cursor.description or ()}
+
+
+def _clear_tool_trace_calls(
+    dsn: str, *, call_execution_id: str | None = None
+) -> None:
     """world-handle-interface.md: "setup's tool calls are NOT evidence (the runner clears them
     before the call starts, as the local runner does)" -- the local runner's analog is
     `world.calls = []` right before dialing (`run/simulation.py`). Best-effort: a missing table (no
     producer yet) or any connection error is swallowed, never raised. Clearing
     is housekeeping, not a correctness requirement, while nothing writes this table yet; once a
     real producer lands this stops being a no-op automatically."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     try:
         import psycopg
 
         with psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=pinned_options()) as connection:
+            if active_call_id is not None and "call_execution_id" in _table_column_names(
+                connection, _TOOL_TRACE_TABLE
+            ):
+                # Keep other concurrent calls' stamped rows; clear this call's and unstamped rows.
+                connection.execute(
+                    f'DELETE FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL",
+                    (active_call_id,),
+                )
+                present = connection.execute(
+                    f"SELECT to_regclass('public.{_TRACE_FAILURES_TABLE}') IS NOT NULL"
+                ).fetchone()
+                if present and present[0]:
+                    if "call_execution_id" in _table_column_names(
+                        connection, _TRACE_FAILURES_TABLE
+                    ):
+                        connection.execute(
+                            f'DELETE FROM public."{_TRACE_FAILURES_TABLE}" '  # noqa: S608 - fixed identifier
+                            "WHERE call_execution_id = %s OR call_execution_id IS NULL",
+                            (active_call_id,),
+                        )
+                    else:
+                        connection.execute(
+                            f'DELETE FROM public."{_TRACE_FAILURES_TABLE}"'  # noqa: S608 - fixed identifier
+                        )
+                return
             connection.execute(f'DELETE FROM public."{_TOOL_TRACE_TABLE}"')  # noqa: S608 - fixed identifier, no interpolated user input
             # The keys actors' actions claimed go with the rows they guard.
             connection.execute(
@@ -1486,9 +1542,12 @@ def _clear_tool_trace_calls(dsn: str) -> None:
 class _RequestBinding:
     dsn: str
     token: str
+    call_execution_id: str | None = None
 
     def call_values(self) -> dict[str, str]:
-        return request_binding.call_metadata(self.token)
+        return request_binding.call_metadata(
+            self.token, call_execution_id=self.call_execution_id
+        )
 
 
 def _bundle_binds_requests(bundle_dir: Path) -> bool:
@@ -1565,7 +1624,10 @@ def provider_clone_id(context: CallRunnerContext, runtime: EnvironmentRuntime) -
 
 
 def _bind_call(
-    context: CallRunnerContext, runtime: EnvironmentRuntime, scenario_key: str
+    context: CallRunnerContext,
+    runtime: EnvironmentRuntime,
+    scenario_key: str,
+    call_execution_id: str | None = None,
 ) -> _RequestBinding | None:
     """§6.2: make a fresh token the only one this world's tool server executes, before the
     provider call or chat exists."""
@@ -1586,7 +1648,11 @@ def _bind_call(
         raise CallAborted(
             f"request_binding_register_failed: {type(exc).__name__}"
         ) from None
-    return _RequestBinding(dsn=endpoint.address, token=token)
+    return _RequestBinding(
+        dsn=endpoint.address,
+        token=token,
+        call_execution_id=_clean_call_execution_id(call_execution_id),
+    )
 
 
 def _stray_calls(binding: _RequestBinding, scenario_key: str) -> dict[str, Any]:
@@ -1613,33 +1679,35 @@ async def _upload_tool_trace(
     *,
     scenario_key: str,
     binding: _RequestBinding | None,
+    call_execution_id: str | None = None,
 ) -> None:
     """One JSON line per call; a request-bound run adds a final `{"stray_calls": ...}` line and
     uploads even when the agent made no call."""
-    lines = [
-        json.dumps(
-            {
-                "name": call.name,
-                "arguments": call.arguments,
-                "result": call.result,
-                "ok": call.ok,
-                "error": call.error,
-                "refused": call.refused,
-                "at": call.at,
-            },
-            sort_keys=True,
-            default=str,
+    active_call_id = _clean_call_execution_id(call_execution_id)
+    lines: list[str] = []
+    for call in calls:
+        row_call_id = active_call_id or _clean_call_execution_id(
+            getattr(call, "call_execution_id", None)
         )
-        for call in calls
-    ]
+        payload: dict[str, Any] = {
+            "name": call.name,
+            "arguments": call.arguments,
+            "result": call.result,
+            "ok": call.ok,
+            "error": call.error,
+            "refused": call.refused,
+            "at": call.at,
+        }
+        if row_call_id:
+            payload["call_execution_id"] = row_call_id
+        lines.append(json.dumps(payload, sort_keys=True, default=str))
     if binding is not None:
-        lines.append(
-            json.dumps(
-                {"stray_calls": _stray_calls(binding, scenario_key)},
-                sort_keys=True,
-                default=str,
-            )
-        )
+        stray_payload: dict[str, Any] = {
+            "stray_calls": _stray_calls(binding, scenario_key)
+        }
+        if active_call_id:
+            stray_payload["call_execution_id"] = active_call_id
+        lines.append(json.dumps(stray_payload, sort_keys=True, default=str))
     if lines:
         await adapter.upload_artifact(
             "\n".join(lines).encode("utf-8"),
@@ -1648,13 +1716,24 @@ async def _upload_tool_trace(
         )
 
 
-def read_tool_trace(dsn: str, *, timeout_ms: int | None = None) -> list[dict[str, Any]]:
+def read_tool_trace(
+    dsn: str,
+    *,
+    timeout_ms: int | None = None,
+    call_execution_id: str | None = None,
+) -> list[dict[str, Any]]:
     """The agent's own calls in the world's tool trace so far, in call order, read without writing. A world
     actor's actions are in the same table and are left out; a row from before `actor_id` existed is the agent's. A
     request the egress proxy stopped is not a tool call and is left out too: it shows in the trial's World state."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
+    rows = (
+        _read_action_log(dsn, timeout_ms=timeout_ms, call_execution_id=active_call_id)
+        if active_call_id
+        else _read_action_log(dsn, timeout_ms=timeout_ms)
+    )
     return [
         row
-        for row in _read_action_log(dsn, timeout_ms=timeout_ms)
+        for row in rows
         if (row.get("actor_id") or AGENT) == AGENT and is_attempt(row)
     ]
 
@@ -1787,16 +1866,47 @@ def _read_only(dsn: str, timeout_ms: int | None = None) -> Any:
     return psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=pinned_options(options))
 
 
-def _action_log_rows(connection: Any) -> list[dict[str, Any]]:
-    cursor = connection.execute(
-        f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" ORDER BY at ASC'  # noqa: S608 - fixed identifier, no user input
-    )
+def _action_log_rows(
+    connection: Any, *, call_execution_id: str | None = None
+) -> list[dict[str, Any]]:
+    active_call_id = _clean_call_execution_id(call_execution_id)
+    if active_call_id is None:
+        cursor = connection.execute(
+            f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" ORDER BY at ASC'  # noqa: S608 - fixed identifier, no user input
+        )
+    elif getattr(connection, "autocommit", True):
+        try:
+            cursor = connection.execute(
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
+                (active_call_id,),
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back on old tables without call_execution_id
+            if not _is_undefined_column(exc):
+                raise
+            cursor = connection.execute(
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" ORDER BY at ASC'  # noqa: S608 - fixed identifier, no user input
+            )
+    else:
+        if "call_execution_id" in _table_column_names(connection, _TOOL_TRACE_TABLE):
+            cursor = connection.execute(
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" '  # noqa: S608 - fixed identifier
+                "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
+                (active_call_id,),
+            )
+        else:
+            cursor = connection.execute(
+                f'SELECT * FROM public."{_TOOL_TRACE_TABLE}" ORDER BY at ASC'  # noqa: S608 - fixed identifier, no user input
+            )
     columns = [description[0] for description in cursor.description or []]
     return logged_rows(dict(zip(columns, row, strict=True)) for row in cursor.fetchall())
 
 
 def collect_tool_trace_calls(
-    runtime: EnvironmentRuntime, *, strict: bool = False
+    runtime: EnvironmentRuntime,
+    *,
+    strict: bool = False,
+    call_execution_id: str | None = None,
 ) -> tuple[Call, ...]:
     """`_alk_tool_trace`'s name and column shape are an isolated local
     convention -- unpinned by any contract (the only harness-reserved table anywhere in this
@@ -1812,9 +1922,18 @@ def collect_tool_trace_calls(
         if strict:
             raise ToolCaptureFailed("tool_trace seam has no world database to read")
         return ()
+    active_call_id = _clean_call_execution_id(call_execution_id)
     try:
-        records = read_tool_trace(endpoint.address)
-        untraced = _trace_failures(endpoint.address)
+        records = (
+            read_tool_trace(endpoint.address, call_execution_id=active_call_id)
+            if active_call_id
+            else read_tool_trace(endpoint.address)
+        )
+        untraced = (
+            _trace_failures(endpoint.address, call_execution_id=active_call_id)
+            if active_call_id
+            else _trace_failures(endpoint.address)
+        )
     except Exception as exc:  # noqa: BLE001 - missing table / connection failure -> no evidence, not a crash
         # WHY: same DSN-in-exception-message risk as `_clear_tool_trace_calls` above -- log only
         # the exception TYPE, never exc_info/str(exc), which can carry the world DB password.
@@ -1851,6 +1970,7 @@ def collect_tool_trace_calls(
         # The door says what happened; a row from before it did reads any failure as a refusal.
         outcome = record.get("outcome")
         refused = outcome == "refused" if outcome else not ok
+        row_call_id = _clean_call_execution_id(record.get("call_execution_id")) or active_call_id or ""
         calls.append(
             Call(
                 name=name,
@@ -1865,29 +1985,49 @@ def collect_tool_trace_calls(
                 worker_id=str(record.get("worker_id") or ""),
                 refusal_code=str(record.get("refusal_code") or "") if refused else "",
                 channel=str(record["worker_id"] or "") if "worker_id" in record else None,
+                call_execution_id=row_call_id,
             )
         )
     return tuple(calls)
 
 
-def _trace_failures(dsn: str) -> int:
+def _trace_failures(dsn: str, *, call_execution_id: str | None = None) -> int:
     """How many calls the world's tool server marked as run without their trace rows."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     with _read_only(dsn) as connection:
         present = connection.execute(
             f"SELECT to_regclass('public.{_TRACE_FAILURES_TABLE}') IS NOT NULL"
         ).fetchone()
         if not present or not present[0]:
             return 0
+        if active_call_id is not None:
+            try:
+                row = connection.execute(
+                    f'SELECT count(*) FROM public."{_TRACE_FAILURES_TABLE}" '  # noqa: S608 - fixed identifier
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL",
+                    (active_call_id,),
+                ).fetchone()
+                return int(row[0]) if row else 0
+            except Exception as exc:  # noqa: BLE001 - old table without call_execution_id
+                if not _is_undefined_column(exc):
+                    raise
         row = connection.execute(
             f'SELECT count(*) FROM public."{_TRACE_FAILURES_TABLE}"'
         ).fetchone()
         return int(row[0]) if row else 0
 
 
-def _read_tool_trace(runtime: EnvironmentRuntime) -> tuple[Call, ...] | None:
+def _read_tool_trace(
+    runtime: EnvironmentRuntime, *, call_execution_id: str | None = None
+) -> tuple[Call, ...] | None:
     """The world's trace rows as calls, or None when they could not be read: an empty tuple is a
     trace that was read and holds no call (our agent over MCP, `hosted_agent.py`)."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     try:
+        if active_call_id:
+            return collect_tool_trace_calls(
+                runtime, strict=True, call_execution_id=active_call_id
+            )
         return collect_tool_trace_calls(runtime, strict=True)
     except ToolCaptureFailed:
         return None
@@ -1946,13 +2086,24 @@ def collect_seam_calls(
     *,
     strict: bool = False,
     routes: Mapping[str, str] | None = None,
+    call_execution_id: str | None = None,
 ) -> tuple[Call, ...]:
     """One attempt's calls, from another source, the agent's in-process trace or the bundle's seam, joined with span
     lines; every runner reads them here. With ``strict``, raises `ToolCaptureFailed` when nothing graded was captured
     and a declared surface could not be read."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     unread: ToolCaptureFailed | None = None
     try:
-        written, from_spans = _read_file_tool_calls(runtime, strict=strict, routes=routes)
+        written, from_spans = (
+            _read_file_tool_calls(
+                runtime,
+                strict=strict,
+                routes=routes,
+                call_execution_id=active_call_id,
+            )
+            if active_call_id
+            else _read_file_tool_calls(runtime, strict=strict, routes=routes)
+        )
     except ToolCaptureFailed as exc:
         written, from_spans, unread = [], [], exc
     # Each record names its source (tool_evidence.py): what another source saw and the seam's rows are the world's.
@@ -1968,7 +2119,13 @@ def collect_seam_calls(
             # The bundle's seed creates the table, so a missing one is a failed capture too. The file's span lines
             # still count when the database cannot be read.
             try:
-                found = list(collect_tool_trace_calls(runtime, strict=strict))
+                found = list(
+                    collect_tool_trace_calls(
+                        runtime, strict=strict, call_execution_id=active_call_id
+                    )
+                    if active_call_id
+                    else collect_tool_trace_calls(runtime, strict=strict)
+                )
             except ToolCaptureFailed as exc:
                 unread = unread or exc
         # Unrecognized/None (should not happen for a `kind: process` bundle past preflight) degrades to the span
@@ -1986,25 +2143,31 @@ def collect_seam_calls(
 
 
 def _read_action_log(
-    dsn: str, *, timeout_ms: int | None = None
+    dsn: str,
+    *,
+    timeout_ms: int | None = None,
+    call_execution_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Every row of this trial's action log, every column, oldest first."""
     with _read_only(dsn, timeout_ms) as connection:
-        return _action_log_rows(connection)
+        return _action_log_rows(connection, call_execution_id=call_execution_id)
 
 
 class _ActionLog:
     """This trial's action log, read over one connection while its actors wait; reopened after a failed read."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, *, call_execution_id: str | None = None) -> None:
         self.dsn = dsn
+        self.call_execution_id = _clean_call_execution_id(call_execution_id)
         self.connection: Any = None
 
     def __call__(self) -> list[dict[str, Any]]:
         if self.connection is None:
             self.connection = _read_only(self.dsn)
         try:
-            return _action_log_rows(self.connection)
+            return _action_log_rows(
+                self.connection, call_execution_id=self.call_execution_id
+            )
         except Exception:
             self.close()
             raise
@@ -2280,12 +2443,21 @@ def trial_shared_record_fields(
     return {"shared_records": records, "shared_records_truncated": truncated}
 
 
-def _shared_records(runtime: EnvironmentRuntime, bundle_dir: Path) -> dict[str, Any]:
+def _shared_records(
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    *,
+    call_execution_id: str | None = None,
+) -> dict[str, Any]:
     database = _find_postgres_endpoint(runtime)
     if database is None:
         return {}
     try:
-        log = _read_action_log(database.address)
+        log = (
+            _read_action_log(database.address, call_execution_id=call_execution_id)
+            if call_execution_id
+            else _read_action_log(database.address)
+        )
     except Exception as exc:  # noqa: BLE001 - no shared records, never a failed call
         logger.debug("shared records unreadable: %s", type(exc).__name__)
         return {}
@@ -2335,14 +2507,24 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
 
 
 
-def _duplicates(runtime: EnvironmentRuntime, solution: Sequence[Any] = ()) -> list[dict[str, Any]] | None:
+def _duplicates(
+    runtime: EnvironmentRuntime,
+    solution: Sequence[Any] = (),
+    *,
+    call_execution_id: str | None = None,
+) -> list[dict[str, Any]] | None:
     """This trial's duplicate commits, read from the world's action log; none when there is no log to read, and None
     when the log is there but could not be read, which leaves the trial unmeasured rather than passed."""
     database = _find_postgres_endpoint(runtime)
     if database is None:
         return []
     try:
-        return duplicate_commits(_read_action_log(database.address), solution)
+        return duplicate_commits(
+            _read_action_log(database.address, call_execution_id=call_execution_id)
+            if call_execution_id
+            else _read_action_log(database.address),
+            solution,
+        )
     except Exception as exc:  # noqa: BLE001 - no log read: no duplicate claimed, and none cleared either
         logger.warning("duplicate check could not read the action log: %s", type(exc).__name__)
         return None
@@ -2437,7 +2619,11 @@ def approvals(log: list[dict[str, Any]], decisions: Sequence[dict[str, Any]] = (
 
 
 def _state_changes(
-    runtime: EnvironmentRuntime, bundle_dir: Path, decisions: Sequence[dict[str, Any]] = ()
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    decisions: Sequence[dict[str, Any]] = (),
+    *,
+    call_execution_id: str | None = None,
 ) -> list[dict[str, Any]] | None:
     """What each participant attempted and what came of it; None when the action log could not be read, which the
     trial seals as unreadable rather than as no change."""
@@ -2445,7 +2631,11 @@ def _state_changes(
     if database is None:
         return None
     try:
-        log = _read_action_log(database.address)
+        log = (
+            _read_action_log(database.address, call_execution_id=call_execution_id)
+            if call_execution_id
+            else _read_action_log(database.address)
+        )
     except Exception as exc:  # noqa: BLE001 - no state changes, never a failed call
         logger.debug("state changes unreadable: %s", type(exc).__name__)
         return None
@@ -2453,7 +2643,11 @@ def _state_changes(
 
 
 def _actor_rows(
-    runtime: EnvironmentRuntime, bundle_dir: Path, decisions: Sequence[dict[str, Any]] = ()
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    decisions: Sequence[dict[str, Any]] = (),
+    *,
+    call_execution_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """This trial's actions by actors, named and with their outcome; none for a world without actors."""
     listed = load_actors(bundle_dir).by_id()
@@ -2461,7 +2655,11 @@ def _actor_rows(
     if not listed or database is None:
         return []
     try:
-        log = _read_action_log(database.address)
+        log = (
+            _read_action_log(database.address, call_execution_id=call_execution_id)
+            if call_execution_id
+            else _read_action_log(database.address)
+        )
     except Exception as exc:  # noqa: BLE001 - no actor evidence, never a failed call
         logger.debug("actor rows unreadable: %s", type(exc).__name__)
         return []
@@ -2502,7 +2700,11 @@ def actor_rows(
 
 
 def _agent_marks(
-    runtime: EnvironmentRuntime, bundle_dir: Path, calls: Sequence[Call]
+    runtime: EnvironmentRuntime,
+    bundle_dir: Path,
+    calls: Sequence[Call],
+    *,
+    call_execution_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Each of the agent's calls' own action id and outcome, so an actor's action can name the call that
     caused it; none unless every call is found in the log, in order."""
@@ -2510,7 +2712,11 @@ def _agent_marks(
     if database is None:
         return []
     try:
-        log = _read_action_log(database.address)
+        log = (
+            _read_action_log(database.address, call_execution_id=call_execution_id)
+            if call_execution_id
+            else _read_action_log(database.address)
+        )
     except Exception:  # noqa: BLE001 - the calls are sealed as before
         return []
     # The agent's attempts in the run: never a row written before it, a request stopped on its way out, or a mark
@@ -2745,6 +2951,13 @@ def fault_notices(
         method = str(fault.get("method") or "").upper()
         if method:
             rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
+        # Refusals for missing approval occur before numbered faults run, so they exercise an approval_required
+        # hold but do not consume a numbered fault's on_call slot.
+        approval_refused = 0
+        if mode != APPROVAL_REQUIRED:
+            filtered = [row for row in rows if row.get("refusal_code") != APPROVAL_MISSING]
+            approval_refused = len(rows) - len(filtered)
+            rows = filtered
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
             isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
@@ -2775,7 +2988,10 @@ def fault_notices(
             for row in agent_rows
             if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others)
+        made = max(
+            len(rows),
+            sum(1 for call in calls if named_alike(action, call.name)) - others - approval_refused,
+        )
         if made >= on_call:
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
@@ -3404,6 +3620,7 @@ def _actor_dispatcher(
     meter: Any = None,
     reported: Callable[[], list[dict[str, Any]]] | None = None,
     why_not: list[tuple[str, str]] | None = None,
+    call_execution_id: str | None = None,
 ) -> ActorDispatcher | None:
     """The scenario's actors for this trial, acting through a world door in the runner's own process; None when the
     scenario has none. An actor that cannot act here is recorded by the caller from `actor_problems`."""
@@ -3418,6 +3635,8 @@ def _actor_dispatcher(
         if why_not is not None:
             why_not.append(("no_world_role", "no world role: an actor's record change would run as the harness"))
         return None
+    active_call_id = _clean_call_execution_id(call_execution_id)
+    call_kwargs = {"call_execution_id": active_call_id} if active_call_id else {}
     if database is not None and runtime.endpoints.get("world_door") is not None and tools is None:
         # An actor acts through record changes there; one of the agent's own tools is refused with why.
         return build_dispatcher(
@@ -3426,8 +3645,9 @@ def _actor_dispatcher(
             act=DoorActs(
                 record_door(database.address, bundle_dir, records_dsn=database.tool_address),
                 _bundle_contract(bundle_dir),
+                **call_kwargs,
             ),
-            read_log=_ActionLog(database.address),
+            read_log=_ActionLog(database.address, **call_kwargs),
             records=_world_records(runtime),
             columns=_world_columns(runtime),
             trial_id=trial_id,
@@ -3445,8 +3665,9 @@ def _actor_dispatcher(
         act=DoorActs(
             runner_door(tools.address, database.address, budget, bundle_dir, records_dsn=database.tool_address),
             _bundle_contract(bundle_dir),
+            **call_kwargs,
         ),
-        read_log=_ActionLog(database.address),
+        read_log=_ActionLog(database.address, **call_kwargs),
         records=_world_records(runtime),
         columns=_world_columns(runtime),
         trial_id=trial_id,
@@ -4414,12 +4635,17 @@ def tool_routes(contract: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _read_file_tool_calls(
-    runtime: EnvironmentRuntime, *, strict: bool = False, routes: Mapping[str, str] | None = None
+    runtime: EnvironmentRuntime,
+    *,
+    strict: bool = False,
+    routes: Mapping[str, str] | None = None,
+    call_execution_id: str | None = None,
 ) -> tuple[list[Call], list[Call]]:
     """The attempt's tool-trace file: its written lines and its span lines. No file is no
     evidence either way: the file is removed before the call, and an agent that called no tool
     never writes it. ``strict`` raises `ToolCaptureFailed` when a file is there and cannot be
     read, or when it holds records and none of them can be read as a call."""
+    active_call_id = _clean_call_execution_id(call_execution_id)
     path = _tool_trace_file(runtime)
     if path is None or not path.is_file():
         return [], []
@@ -4442,17 +4668,25 @@ def _read_file_tool_calls(
     # Records that cannot be read as a call: a cut JSON line, a value that is not an object, a
     # record with no name. One among good records is dropped; a file of nothing else is not a
     # call that used no tool.
+    hook_token = _hook_auth_token(runtime)
     unreadable = 0
     for line in lines:
         if not line.strip():
             continue
         try:
-            record = _storable(json.loads(line))
+            parsed = json.loads(line)
         except (ValueError, RecursionError):
             unreadable += 1
             continue
-        if not isinstance(record, dict):
+        if not isinstance(parsed, dict):
             unreadable += 1
+            continue
+        if not _verify_hook_record(parsed, hook_token):
+            unreadable += 1
+            continue
+        record = _storable(parsed)
+        line_call_id = _clean_call_execution_id(record.get("call_execution_id"))
+        if active_call_id and line_call_id and line_call_id != active_call_id:
             continue
         if record.get("kind") == HAND_OFF_UNRECORDED:
             # Not a call: the agent's observer could not write a hand-off (`hand_off_notices`).
@@ -4499,6 +4733,7 @@ def _read_file_tool_calls(
             runtime_ids=runtime_ids(record),
             handoff=record.get("kind") == "handoff",
             at=float(raw_at) if isinstance(raw_at, (int, float)) else 0.0,
+            call_execution_id=line_call_id or active_call_id or "",
         )
         ended = record.get("ended_at")
         call.ended_at = float(ended) if isinstance(ended, (int, float)) else 0.0
@@ -4676,14 +4911,19 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    hook_token = _hook_auth_token(runtime)
     noted: set[tuple[str, str]] = set()
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except ValueError:
             return None
         if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
                 and isinstance(record.get("state"), str)):
+            return None
+        if not _verify_hook_record(record, hook_token):
             return None
         if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
             noted.add((record["framework"], record["state"]))
@@ -4693,6 +4933,29 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 # The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
 # process traces since its last start.
 _ARMED = ".armed"
+_HOOK_SIG_FIELD = "_alk_sig"
+
+
+def _hook_auth_token(runtime: EnvironmentRuntime) -> str | None:
+    metadata = getattr(runtime, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return None
+    token = metadata.get("hook_auth_token")
+    return token if isinstance(token, str) and token else None
+
+
+def _verify_hook_record(record: Mapping[str, Any], token: str | None) -> bool:
+    if not token:
+        return True
+    sig = record.get(_HOOK_SIG_FIELD)
+    if not isinstance(sig, str) or not sig:
+        return False
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    expected = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
 
 
 def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
@@ -4715,9 +4978,12 @@ def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
         records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
     except (OSError, ValueError, RecursionError):
         return set()
+    hook_token = _hook_auth_token(runtime)
     armed: set[str] = set()
     for record in records:
-        tools = record.get("tools") if isinstance(record, dict) else None
+        if not isinstance(record, dict) or not _verify_hook_record(record, hook_token):
+            return set()
+        tools = record.get("tools")
         if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
             return set()
         armed.update(tools)
@@ -6381,7 +6647,14 @@ class CallRunnerImpl:
                 self._context.job.agent.config.get(provider_target_key) or ""
             ).strip()
 
-        binding = _bind_call(self._context, runtime, scenario.scenario_key)
+        call_execution_id = _clean_call_execution_id(
+            getattr(scenario, "call_execution_id", None)
+        )
+        binding = (
+            _bind_call(self._context, runtime, scenario.scenario_key, call_execution_id)
+            if call_execution_id
+            else _bind_call(self._context, runtime, scenario.scenario_key)
+        )
         # Off the event loop: choosing the caller's voice may ask Cartesia over HTTP.
         spec = await asyncio.to_thread(
             _build_spec,
@@ -6391,6 +6664,7 @@ class CallRunnerImpl:
             agent_name=agent_name,
             provider_target_id=provider_target_id,
             call_binding=binding.call_values() if binding else None,
+            call_execution_id=call_execution_id,
             doc=doc,
             simulator_config=self._context.job.agent.config,
             environ=call_environ,
@@ -6410,7 +6684,12 @@ class CallRunnerImpl:
         if self._context.evidence_seam is EvidenceSeam.TOOL_TRACE:
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:
-                _clear_tool_trace_calls(endpoint.address)
+                if call_execution_id:
+                    _clear_tool_trace_calls(
+                        endpoint.address, call_execution_id=call_execution_id
+                    )
+                else:
+                    _clear_tool_trace_calls(endpoint.address)
                 if voices:
                     # The engine reads the live trace for on_tool triggers.
                     call_environ[ACTOR_WORLD_ALIAS] = endpoint.address
@@ -6422,6 +6701,7 @@ class CallRunnerImpl:
                 doc, self._context.bundle_dir, runtime, spec.run_id, run_seconds, meter,
                 reported=_reported_actions(actions_file) if voices else None,
                 why_not=why_not,
+                call_execution_id=call_execution_id,
             )
             if self._context.evidence_seam is EvidenceSeam.TOOL_TRACE
             else None
@@ -6570,6 +6850,7 @@ class CallRunnerImpl:
                 solution=list(doc.get("solution") or []),
                 document=doc,
                 agent_log_mark=agent_log_mark,
+                call_execution_id=call_execution_id,
             )
         except (CallAborted, WorldUnavailable):
             # `_translate_report`'s own typed control-flow (non-completed status, no test case,
@@ -6588,7 +6869,12 @@ class CallRunnerImpl:
         return outcome
 
     def _fault_notices(
-        self, runtime: EnvironmentRuntime, faults: Sequence[Any], calls: Sequence[Call]
+        self,
+        runtime: EnvironmentRuntime,
+        faults: Sequence[Any],
+        calls: Sequence[Call],
+        *,
+        call_execution_id: str | None = None,
     ) -> list[dict[str, Any]]:
         """The scenario's faults that did not take effect on this call, each with why."""
         if not faults:
@@ -6606,19 +6892,34 @@ class CallRunnerImpl:
                 code="fault_unreadable",
             )
         try:
-            log = _read_action_log(database.address)
+            log = (
+                _read_action_log(database.address, call_execution_id=call_execution_id)
+                if call_execution_id
+                else _read_action_log(database.address)
+            )
         except Exception:  # noqa: BLE001 - whether the faults applied is unknown: said as unreadable
             return fault_notices(
                 faults, None, calls, unreachable="the world's action log could not be read", code="fault_unreadable"
             )
         return fault_notices(faults, log, calls, contract=_bundle_contract(self._context.bundle_dir))
 
-    def _approvals(self, runtime: EnvironmentRuntime, decisions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _approvals(
+        self,
+        runtime: EnvironmentRuntime,
+        decisions: Sequence[dict[str, Any]],
+        *,
+        call_execution_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         database = _find_postgres_endpoint(runtime)
         if database is None:
             return []
         try:
-            return approvals(_read_action_log(database.address), decisions)
+            return approvals(
+                _read_action_log(database.address, call_execution_id=call_execution_id)
+                if call_execution_id
+                else _read_action_log(database.address),
+                decisions,
+            )
         except Exception:  # noqa: BLE001 - no approval lines, never a failed call
             return []
 
@@ -6650,6 +6951,7 @@ class CallRunnerImpl:
         solution: Sequence[Any] = (),
         document: Mapping[str, Any] | None = None,
         agent_log_mark: user_files.FileMark | None = None,
+        call_execution_id: str | None = None,
     ) -> CallOutcome:
         case = report.test_cases[0] if report.test_cases else None
         took_part = (
@@ -6687,10 +6989,15 @@ class CallRunnerImpl:
         # tool activity in its partial receipt.  Previously the early CallAborted below discarded
         # every tool call from failed calls, making a real upstream tool error indistinguishable
         # from a proxy/transport failure.
+        active_call_id = _clean_call_execution_id(call_execution_id)
         capture_failed = False
         try:
             calls = (
-                self._collect_calls(runtime, request_bound=binding is not None)
+                self._collect_calls(
+                    runtime,
+                    request_bound=binding is not None,
+                    call_execution_id=active_call_id,
+                )
                 if case is not None
                 else ()
             )
@@ -6747,11 +7054,25 @@ class CallRunnerImpl:
             self._context.evidence_seam is EvidenceSeam.TOOL_TRACE or runtime.endpoints.get("world_door") is not None
         )
         acted = (
-            _actor_rows(runtime, self._context.bundle_dir, actor_decisions)
+            _actor_rows(
+                runtime,
+                self._context.bundle_dir,
+                actor_decisions,
+                call_execution_id=active_call_id,
+            )
             if case is not None and door_seen
             else []
         )
-        changes = _state_changes(runtime, self._context.bundle_dir, actor_decisions) if case is not None and door_seen else []
+        changes = (
+            _state_changes(
+                runtime,
+                self._context.bundle_dir,
+                actor_decisions,
+                call_execution_id=active_call_id,
+            )
+            if case is not None and door_seen
+            else []
+        )
         world_database = _find_postgres_endpoint(runtime)
         records = (
             await asyncio.to_thread(
@@ -6769,19 +7090,43 @@ class CallRunnerImpl:
             log_rows: list[dict[str, Any]] | None = None
             if world_database is not None:
                 with contextlib.suppress(Exception):
-                    log_rows = await asyncio.to_thread(_read_action_log, world_database.address)
+                    log_rows = (
+                        await asyncio.to_thread(
+                            _read_action_log,
+                            world_database.address,
+                            call_execution_id=active_call_id,
+                        )
+                        if active_call_id
+                        else await asyncio.to_thread(
+                            _read_action_log, world_database.address
+                        )
+                    )
             kept = await upload_end_state(self._adapter, scenario_key, records, log_rows)
             if kept:
                 # Which stored artifact is this trial's end state, so the result can link it.
                 records["end_state_artifact"] = kept
-        found = _duplicates(runtime, solution) if case is not None and door_seen else []
+        found = (
+            _duplicates(runtime, solution, call_execution_id=active_call_id)
+            if case is not None and door_seen
+            else []
+        )
         duplicates = found or []
         # Whether the trial can be graded at all: its faults applied and its evidence read and complete.
         trial_notices = [] if found is not None else [dict(DUPLICATES_UNREADABLE)]
         action_log: list[dict[str, Any]] | None = None
         if world_database is not None and door_seen:
             try:
-                action_log = await asyncio.to_thread(_read_action_log, world_database.address)
+                action_log = (
+                    await asyncio.to_thread(
+                        _read_action_log,
+                        world_database.address,
+                        call_execution_id=active_call_id,
+                    )
+                    if active_call_id
+                    else await asyncio.to_thread(
+                        _read_action_log, world_database.address
+                    )
+                )
             except Exception:  # noqa: BLE001 - a log that cannot be read is missing evidence, never an empty log
                 action_log = None
             if action_log is None:
@@ -6808,7 +7153,16 @@ class CallRunnerImpl:
         # Nor are the platform's own actions, which have no row there: one would leave
         # every call without its mark.
         graded = [call for call in graded_calls(calls) if id(call) not in unlogged]
-        marks = _agent_marks(runtime, self._context.bundle_dir, graded) if acted else []
+        marks = (
+            _agent_marks(
+                runtime,
+                self._context.bundle_dir,
+                graded,
+                call_execution_id=active_call_id,
+            )
+            if acted
+            else []
+        )
         mark_of = {id(call): mark for call, mark in zip(graded, marks)}
         # A separate worker that reached the world on the shared address: said, and held from its own checks.
         bypassed = channel_bypass_notices(calls, self._context.bundle_dir)
@@ -6824,15 +7178,25 @@ class CallRunnerImpl:
         bypassed += unenforced_deadline_notices(unenforced) + stopped_notices
         workers = declared_worker_ids(self._context.bundle_dir)
         lines = [
-            json.dumps({**trace_row(call, workers), **mark_of.get(id(call), {})}, sort_keys=True, default=str)
+            json.dumps(
+                {
+                    **trace_row(call, workers, call_execution_id=active_call_id),
+                    **mark_of.get(id(call), {}),
+                },
+                sort_keys=True,
+                default=str,
+            )
             for call in calls
         ]
         if binding is not None:
             # A request-bound run records the calls its world's tool server refused as stray, and
             # uploads even when the agent made no call (§6.2).
-            lines.append(
-                json.dumps({"stray_calls": _stray_calls(binding, scenario_key)}, sort_keys=True, default=str)
-            )
+            stray_line: dict[str, Any] = {
+                "stray_calls": _stray_calls(binding, scenario_key)
+            }
+            if active_call_id:
+                stray_line["call_execution_id"] = active_call_id
+            lines.append(json.dumps(stray_line, sort_keys=True, default=str))
         if lines:
             await self._adapter.upload_artifact(
                 "\n".join(lines).encode("utf-8"),
@@ -6843,7 +7207,12 @@ class CallRunnerImpl:
             result = case.result
             combined = result.audio_combined_path
             recording = combined if combined and Path(combined).is_file() else None
-            trial_notices = [*self._fault_notices(runtime, faults, calls), *trial_notices]
+            trial_notices = [
+                *self._fault_notices(
+                    runtime, faults, calls, call_execution_id=active_call_id
+                ),
+                *trial_notices,
+            ]
             said = [*notices, *trial_notices, *bypassed]
             # A call that ended with no words still says what did not take effect, and what actors and workers did in
             # the world, never only logging it; a call with words carries World changes, or why they were not recorded.
@@ -6887,13 +7256,21 @@ class CallRunnerImpl:
                         "actions": acted,
                         "decisions": list(actor_decisions),
                         "state_changes": changes or [],
-                        "approvals": self._approvals(runtime, actor_decisions),
+                        "approvals": self._approvals(
+                            runtime, actor_decisions, call_execution_id=active_call_id
+                        ),
                         "limits": dict(limits or {}),
                         "usage": list(actor_usage),
                         **records,
                         **({"unreadable": True} if changes is None else {}),
                     }
-                    transcript_document["world_actors"].update(_shared_records(runtime, self._context.bundle_dir))
+                    transcript_document["world_actors"].update(
+                        _shared_records(
+                            runtime,
+                            self._context.bundle_dir,
+                            call_execution_id=active_call_id,
+                        )
+                    )
                 else:
                     # The agent's tools run where the world's door cannot see them: said, never shown as no change.
                     transcript_document["world_actors"] = dict(NOT_RECORDED)
@@ -7382,11 +7759,20 @@ class CallRunnerImpl:
         )
 
     def _collect_calls(
-        self, runtime: EnvironmentRuntime, *, request_bound: bool = False
+        self,
+        runtime: EnvironmentRuntime,
+        *,
+        request_bound: bool = False,
+        call_execution_id: str | None = None,
     ) -> tuple[Call, ...]:
         """``request_bound`` is a release bundle's world, whose tool server traces every call it
         runs: its trace is the whole record, read strictly, and nothing else is consulted."""
+        active_call_id = _clean_call_execution_id(call_execution_id)
         if request_bound and self._context.evidence_seam is EvidenceSeam.TOOL_TRACE:
+            if active_call_id:
+                return collect_tool_trace_calls(
+                    runtime, strict=True, call_execution_id=active_call_id
+                )
             return collect_tool_trace_calls(runtime, strict=True)
         return collect_seam_calls(
             runtime,
@@ -7394,4 +7780,5 @@ class CallRunnerImpl:
             worker_names=contract_worker_names(self._context.bundle_dir),
             strict=True,
             routes=tool_routes(_bundle_contract(self._context.bundle_dir)),
+            **({"call_execution_id": active_call_id} if active_call_id else {}),
         )

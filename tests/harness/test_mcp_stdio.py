@@ -2967,14 +2967,13 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     tmp_path: Path, servers: dict[str, Any] | None, contract: dict[str, Any]
 ) -> None:
     """The same agent with servers the sandbox can start (python, uvx), a web server, or no `.mcp.json`, whatever
-    shape its contract has: no plan, no world-mcp, the run starts from the build tree with the customer's file as
-    written, and the tools stay the agent's own."""
+    shape its contract has: no plan, no world-mcp, the run starts from its fresh private copy of the build tree with the customer's file as written, and the tools stay the agent's own."""
     bundle, launched, world_side = _launch_run(tmp_path, servers, contract)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment
     assert WORLD_MCP_URL_ENV not in control.environment
     assert not any(p.name == "world-mcp" for p in bundle.processes)
-    assert launched["cwd"] == tmp_path / "build" / "agent"
+    assert launched["cwd"] == tmp_path / "worlds" / "w0" / "agent" / "runtime"
     config = launched["cwd"] / ".mcp.json"
     if servers is None:
         assert not config.exists()
@@ -3735,3 +3734,8 @@ def test_an_adopted_tool_stays_on_its_recorded_server_among_several(tmp_path: Pa
     gone = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "teams"})
     assert gone is not None
     assert gone.servers == {"github": {}, "slack": {}}
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_mcp_stdio.py" in workflows.read_text(encoding="utf-8")

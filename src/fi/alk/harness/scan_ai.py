@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .backends import SessionSpec, StageDone, ToolServer, ToolSpec
-from .backends.files import SECRET_REFUSAL, above_secrets, secret_path
+from .backends.files import SECRET_REFUSAL, above_secrets, secret_path, secret_text
 from .config import chosen_model, load_skill
 from .framework_detection import _ALWAYS_SKIPPED, _TOP_ONLY_SKIPS
 from .reading_entry import MaskSecrets
@@ -580,8 +580,13 @@ def _place(root: str, raw: Any) -> tuple[str, str]:
     return joined, real
 
 
-def _hidden(path: str, name: str) -> bool:
-    return _secret_name(name) or secret_path(path)
+def _hidden(path: str, name: str, *, is_symlink: bool = True) -> bool:
+    if _secret_name(name):
+        return True
+    # Inside _walk, `folder` is already realpath-resolved and non-symlink entries cannot
+    # resolve anywhere else, so checking `secret_text(path)` avoids thousands of redundant
+    # os.path.realpath() / Path.cwd() syscalls per capped search.
+    return secret_path(path) if is_symlink else secret_text(path)
 
 
 @dataclass
@@ -591,41 +596,50 @@ class _Budget:
     stopped: bool = False
 
 
-def _listed(folder: str, budget: _Budget) -> list[str]:
-    names: list[str] = []
+def _listed(folder: str, budget: _Budget) -> list[os.DirEntry[str]]:
+    found: list[os.DirEntry[str]] = []
     with os.scandir(folder) as entries:
         for entry in entries:
             if budget.entries >= MAX_ENTRIES:
                 budget.stopped = True
                 break
             budget.entries += 1
-            names.append(entry.name)
-    return sorted(names)
+            found.append(entry)
+    found.sort(key=lambda entry: entry.name)
+    return found
 
 
 def _walk(root: str, start: str, budget: _Budget) -> Iterator[tuple[str, str]]:
     """Every usable file under ``start``, as (its path, its path relative to ``root``)."""
+    root_prefix = root.rstrip(os.sep) + os.sep
+    root_prefix_len = len(root_prefix)
     stack = [start]
     while stack and not budget.stopped:
         folder = stack.pop()
         try:
-            names = _listed(folder, budget)
+            entries = _listed(folder, budget)
         except OSError:
             continue
         below: list[str] = []
-        for name in names:
-            path = os.path.join(folder, name)
+        for entry in entries:
+            name = entry.name
+            path = entry.path
             try:
-                status = os.lstat(path)
+                status = entry.stat(follow_symlinks=False)
             except OSError:
                 continue
-            if _hidden(path, name):
+            if _hidden(path, name, is_symlink=stat.S_ISLNK(status.st_mode)):
                 continue
             if stat.S_ISDIR(status.st_mode):
                 if not _skipped_folder(name, at_top=folder == root):
                     below.append(path)
             elif _usable(status) and not name.lower().endswith(".min.js"):
-                yield path, os.path.relpath(path, root)
+                relative = (
+                    path[root_prefix_len:]
+                    if path.startswith(root_prefix)
+                    else os.path.relpath(path, root)
+                )
+                yield path, relative
         stack.extend(reversed(below))
 
 
@@ -766,8 +780,15 @@ def _glob_files(root: str, arguments: dict[str, Any]) -> str:
     found: list[str] = []
     size = 0
     capped = False
+    start_prefix = start.rstrip(os.sep) + os.sep
+    start_prefix_len = len(start_prefix)
     for path, relative in _walk(root, start, budget):
-        if not _name_matches(os.path.relpath(path, start), forms):
+        rel_start = (
+            path[start_prefix_len:]
+            if path.startswith(start_prefix)
+            else os.path.relpath(path, start)
+        )
+        if not _name_matches(rel_start, forms):
             continue
         if size + len(relative) + 1 > _ROOM:
             capped = True

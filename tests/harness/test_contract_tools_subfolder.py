@@ -2321,23 +2321,65 @@ def test_null_optional_fields_save_in_the_child_and_pass_the_quick_check(tmp_pat
     assert checker.ran_in_child == 1
 
 
-def test_the_scan_wait_and_the_checks_share_one_deadline(tmp_path, repo):
-    import time
+class _HeldClock(asyncio.SelectorEventLoop):
+    """A loop whose clock the test can hold. The save's deadline runs on the loop's clock, so a
+    test fixes how much of it the scan's wait used, however long the child really takes."""
 
+    def __init__(self):
+        super().__init__()
+        self._held: float | None = None
+        self._behind = 0.0
+
+    def time(self) -> float:
+        return self._held if self._held is not None else super().time() - self._behind
+
+    def hold_at(self, moment: float) -> None:
+        self._held = moment
+
+    def release(self) -> None:
+        if self._held is not None:
+            self._behind = super().time() - self._held
+            self._held = None
+
+
+def test_the_scan_wait_and_the_checks_share_one_deadline(tmp_path, repo):
     from fi.alk.harness.save_checker import SAVE_DEADLINE
 
-    _session(repo, scan={"after": ".go", "sleep": 1.0})
+    _session(repo, scan={"after": ".go"})
     destination, submit, checker = _child_server(tmp_path, repo)
+    loop = _HeldClock()
+    sent = checker._send
+
+    def send(child, message):
+        done = sent(child, message)
+        if message.get("kind") == "save":
+            # The loop's clock runs again only once the save is in the child, so the checks have
+            # exactly what the scan's wait left them, whatever the scheduler did meanwhile.
+            loop.release()
+        return done
+
+    checker._send = send
 
     async def call():
         await _until(repo / ".scan-waiting")
+        # Held from before the call, so its deadline is exactly `started` + SAVE_DEADLINE.
+        started = loop.time()
+        loop.hold_at(started)
+        answering = asyncio.ensure_future(submit(_plain("model:sleep:0.8")))
+        while not checker._watchers:  # the call waits on the scan
+            assert not answering.done(), answering
+            await asyncio.sleep(0)
+        # The scan's wait takes 0.9 s of the deadline: under it alone, the 0.8 s model stage would
+        # fit; in the 0.6 s the wait leaves, it can't.
+        loop.hold_at(started + 0.9)
         (repo / ".go").write_text("")
-        started = time.monotonic()
-        # Under the deadline alone, but not in what the scan's wait leaves of it.
-        answer = await submit(_plain("model:sleep:0.8"))
-        return answer, time.monotonic() - started
+        answer = await answering
+        return answer, loop.time() - started
 
-    answer, took = asyncio.run(call())
+    try:
+        answer, took = loop.run_until_complete(call())
+    finally:
+        loop.close()
 
     assert "not checked in time: submit it once, alone" in _text(answer)
     assert not (destination / "contract.json").exists()
@@ -2383,12 +2425,20 @@ def test_an_instrumentation_part_that_raises_twice_is_read_by_the_save_itself(tm
     from fi.alk.harness.save_checker import SessionChecksFailed
 
     (repo / "agents" / "a" / "agent.py").write_text("import traceai_openai\n")
-    _session(repo, instrumentation={"first": 2, "how": "raise"})
+    # The child asks the session as soon as it is up, before any call: the first failure is held
+    # until the first call waits on the checker, so it is that call's to report. Left to timing,
+    # it can land before the call begins, and the call then asks again and finds it cut.
+    _session(repo, instrumentation={"first": 2, "how": "raise", "after": ".instrumentation-go"})
     destination, submit, checker = _child_server(tmp_path, repo)
 
     async def calls():
+        first = asyncio.ensure_future(submit(_plain("first")))
+        while not checker._watchers:
+            assert not first.done(), first
+            await asyncio.sleep(0.005)
+        (repo / ".instrumentation-go").write_text("")
         with pytest.raises(SessionChecksFailed):
-            await submit(_plain("first"))
+            await first
         return await submit(_plain("second"))
 
     answer = asyncio.run(calls())
