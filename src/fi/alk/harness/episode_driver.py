@@ -150,12 +150,16 @@ _FLAG_WORDS = frozenset({"true", "false", "1", "0", "yes", "no", "on", "off", "t
 
 def _unread_as(value: str, declared: Any) -> str | None:
     """The type a string was sent for and cannot be read as, or None. A number or a flag is published as that type or
-    the string a tool's schema coerces ("5", "2.5", "true"); a string that is no such number or flag ("$75.00") is
-    not one the tool would take, and sent on it fails inside the tool as the world's fault."""
+    the string a tool's schema coerces ("5", "2.5", "true"), with "null" beside them when the argument is optional;
+    a string that is no such number or flag ("$75.00") is not one the tool would take, and sent on it fails inside the
+    tool as the world's fault."""
     types = (declared or {}).get("type") if isinstance(declared, Mapping) else None
-    if not isinstance(types, list) or "string" not in types or len(types) != 2:
+    if not isinstance(types, list) or "string" not in types:
         return None
-    (wanted,) = [one for one in types if one != "string"]
+    rest = [one for one in types if one not in ("string", "null")]
+    if len(rest) != 1:
+        return None
+    (wanted,) = rest
     text = value.strip()
     try:
         if wanted == "integer":

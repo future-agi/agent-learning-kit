@@ -306,6 +306,27 @@ def test_a_string_that_is_not_the_number_or_flag_declared_is_refused_before_disp
 
 
 @pytest.mark.parametrize(
+    ("arg_type", "value", "wanted"),
+    [("float", "$75.00", "a number"), ("int", "5.5", "an integer"), ("bool", "maybe", "a boolean")],
+)
+def test_an_optional_argument_is_checked_the_same_way(arg_type, value, wanted) -> None:
+    """An optional number is published with "null" beside its two types (`["number", "string", "null"]`). It must be
+    read the same as a required one, or `amount="$75.00"` on `issue_refund(order_id, amount=None)` still reaches the
+    tool and leaves the trial ungraded."""
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=[])
+    with pytest.raises(ToolNotPermitted, match=f"argument value must be {wanted}"):
+        episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert episode.door.calls == [] and episode.observe().sequence == 0
+
+
+@pytest.mark.parametrize(("arg_type", "value"), [("float", "75.00"), ("int", "-5"), ("bool", "No"), ("float", None)])
+def test_an_optional_argument_the_declared_type_reads_is_still_taken(arg_type, value) -> None:
+    episode = _published(args=["value"], arg_types={"value": arg_type}, arg_required=[])
+    episode.step(action_id="a1", tool="tool", arguments={"value": value})
+    assert len(episode.door.calls) == 1
+
+
+@pytest.mark.parametrize(
     ("arg_type", "value"),
     [("float", "75.00"), ("float", " 2.5 "), ("float", "1e3"), ("int", "-5"), ("bool", "true"), ("bool", "No"), ("str", "$75.00")],
 )
