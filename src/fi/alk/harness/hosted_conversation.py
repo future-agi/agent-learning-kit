@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..providers.agent import _redact, redact_strings
-from ..providers.secret_shapes import credential_in
+from ..providers.secret_shapes import credential_in_replayed_file
 from .backends.files import PRIVATE_SOURCE_FILES
 from .outbound import RequestsTransport, Transport, TransportError
 
@@ -881,12 +881,7 @@ _REPLAYED_FILES = frozenset({"actors.json", "simulator_prompt.md"})
 
 def _holds_a_credential(path: Path) -> bool:
     text = path.read_text(encoding="utf-8", errors="replace")
-    if credential_in(text):
-        return True
-    try:
-        return credential_in(json.loads(text))
-    except ValueError:
-        return False
+    return credential_in_replayed_file(path.name, text)
 
 
 def _pack(workspace: Path) -> bytes:

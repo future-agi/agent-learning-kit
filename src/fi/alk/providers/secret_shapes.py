@@ -10,6 +10,7 @@ Nothing here does I/O, and nothing is imported but `re` and `bisect`. The kit's 
 package, so only the drift test reads it, to tie the prefix patterns here to it.
 """
 
+import json
 import re
 from urllib.parse import unquote, unquote_plus
 from bisect import bisect_left
@@ -1538,6 +1539,18 @@ def credential_in_check_code(
     )
 
 
+def credential_in_replayed_file(name: str, text: str) -> bool:
+    """The one rule for `actors.json` and `simulator_prompt.md`. The actor list is judged as its
+    writers judge it, value by value on the parsed JSON: read as text, an accepted
+    `"reset_token": "RT4821X"` looks like a named value. Anything else is judged as text."""
+    if name == "actors.json":
+        try:
+            return credential_in(json.loads(text))
+        except ValueError:
+            pass
+    return credential_in(text)
+
+
 # An argument name is judged by the named-value rule's forms, as the whole name or its last word
 # (reset_token, clientSecret, db_password, session_cookie, aws_credentials), and `authorization`
 # only alone: authorization_status, credential_type, secretary_name, cookie_flavor, token_count
@@ -1569,11 +1582,20 @@ def credential_named_arg_values_refusal(arg_name: str, values: object) -> bool:
     listed = values if isinstance(values, (list, tuple)) else [values]
     # A yes/no or an empty value can't hold a secret (`with_credentials: [true, false]`); a
     # number can (a PIN), so it is still refused.
-    return any(
-        not _is_reference(value)
+    literals = [
+        value
         for value in listed
-        if value is not None and not isinstance(value, bool)
-    )
+        if value is not None
+        and not isinstance(value, bool)
+        and not _is_reference(value)
+    ]
+    # Several short words are choices (`token: ["ETH", "BTC"]`), not secrets.
+    if len(literals) > 1 and all(
+        isinstance(value, str) and value.isalpha() and len(value) <= 8
+        for value in literals
+    ):
+        return False
+    return bool(literals)
 
 
 # ---------------------------------------------------------------------------------- chat

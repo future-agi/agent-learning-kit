@@ -392,12 +392,12 @@ def export_session_bundle(
     session.mkdir(parents=True, exist_ok=True)
     # Both are replayed as written and refused at their writers; a session an older kit wrote can
     # still hold a credential in one, which would go out in the bundle.
-    from ..providers.secret_shapes import credential_in
+    from ..providers.secret_shapes import credential_in_replayed_file
 
     for artifact in ("actors.json", "simulator_prompt.md"):
         origin = session / artifact
-        if origin.is_file() and credential_in(
-            origin.read_text(encoding="utf-8", errors="replace")
+        if origin.is_file() and credential_in_replayed_file(
+            artifact, origin.read_text(encoding="utf-8", errors="replace")
         ):
             raise BundleError(
                 f"bundle_credential_in_artifact: {artifact} holds a credential; "
