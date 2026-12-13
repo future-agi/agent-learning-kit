@@ -292,6 +292,32 @@ def test_a_tool_bound_to_anything_but_a_plain_function_is_noted_only_at_its_firs
     assert {json.loads(line)["name"] for line in trace.read_text().splitlines()} == {"lookup_order", "search"}
 
 
+def test_an_inherited_method_waits_for_a_call_its_binding_matches(tmp_path: Path) -> None:
+    """`Search.run` is inherited from a base in the same module. A call through a subclass instance is not matched (its
+    receiver is `Sub`), so the load must not note it either, or a trial that only calls `Sub().run` would read as no
+    call. A call through `Search()` is matched, and notes it then."""
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "__init__.py").write_text("")
+    (tmp_path / "pkg" / "tools.py").write_text(
+        "class Base:\n    def run(self, query):\n        return 'done'\n"
+        "class Search(Base):\n    pass\n"
+        "class Sub(Search):\n    pass\n"
+    )
+    trace, env = _trace_environment(
+        tmp_path,
+        [{"name": "search", "module": "pkg.tools", "callable": "Search.run", "qualname": "Search.run"}],
+    )
+    note = Path(str(trace) + ".armed")
+
+    subprocess.run([_TRACED_PYTHON, "-c", "from pkg.tools import Sub; Sub().run('q')"], check=True, env=env)
+    assert not note.exists()
+    assert not trace.exists()
+
+    subprocess.run([_TRACED_PYTHON, "-c", "from pkg.tools import Search; Search().run('q')"], check=True, env=env)
+    assert {json.loads(line)["name"] for line in trace.read_text().splitlines()} == {"search"}
+    assert "search" in note.read_text()
+
+
 def test_a_class_alias_is_never_noted_as_traced(tmp_path: Path) -> None:
     (tmp_path / "pkg").mkdir()
     (tmp_path / "pkg" / "__init__.py").write_text("")

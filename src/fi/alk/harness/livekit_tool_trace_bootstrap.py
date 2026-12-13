@@ -1152,10 +1152,10 @@ def _install_declared_python_tools() -> None:
         """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
         noted only when what the binding names there is a plain function (after ``__wrapped__`` / ``__func__``) that
         passes ``is_bound_call``, the rule a call is matched by. Anything else is left unnoted and waits for its
-        first matched call: a function re-exported from another module, a method inherited from a base in another
-        module, a class alias, a decorator that returns its own wrapper or an object (a LangChain ``@tool``). An
-        unnoted tool leaves a no-call trial unscored, never graded as a false no call. The lookup reads attributes
-        statically, so no agent code runs here."""
+        first matched call: a function re-exported from another module, a method inherited from any base, a class
+        alias, a decorator that returns its own wrapper or an object (a LangChain ``@tool``, an openai-agents
+        ``@function_tool``). An unnoted tool leaves a no-call trial unscored rather than graded. The lookup reads
+        attributes statically, so no agent code runs here."""
 
         def plain_function(found: Any) -> Any | None:
             # Types are compared, never isinstance'd: an agent's lazy proxy can run code on isinstance.
@@ -1174,26 +1174,20 @@ def _install_declared_python_tools() -> None:
 
         def has(path: str, leaf: str, full_name: str | None = None) -> bool:
             try:
-                owner, target = None, module
+                target = module
                 for part in path.split("."):
-                    owner, target = target, inspect.getattr_static(target, part, None)
+                    target = inspect.getattr_static(target, part, None)
                     if target is None:
                         return False
                 function = plain_function(target)
                 if function is None:
                     return False
-                receiver_qualname = (
-                    f"{object.__getattribute__(owner, '__qualname__')}.{leaf}"
-                    if issubclass(type(owner), type)
-                    else None
-                )
-                return is_bound_call(
-                    function.__code__,
-                    function.__globals__.get("__name__"),
-                    module.__name__,
-                    leaf,
-                    full_name,
-                    receiver_qualname,
+                # No receiver here: a method that a call matches only through the class of its receiver (one
+                # inherited from a base) is left for its first call, since the receiver may be a subclass that the
+                # call never matches. Its own qualname must name the binding.
+                qualname = str(object.__getattribute__(function, "__qualname__"))
+                return (full_name is None or qualname.rsplit("<locals>.", 1)[-1] == full_name) and is_bound_call(
+                    function.__code__, function.__globals__.get("__name__"), module.__name__, leaf, full_name
                 )
             except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
                 return False
