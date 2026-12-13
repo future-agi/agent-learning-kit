@@ -6701,6 +6701,33 @@ def test_scenario_skill_forbids_mutually_exclusive_terminal_outcomes():
     assert "split them" in text and "separate scenario" in text
 
 
+def test_a_day_still_to_come_is_asked_relative_to_today_never_as_a_calendar_date(
+    tmp_path,
+):
+    """A suite runs weeks after it is written. A booking's calendar date in the ask and the answer key has passed
+    by then, so a correct agent that reads today from its own clock refuses or moves it, and the check fails every
+    agent. The scenario skill and the `fixed` field both say to ask for such a day relative to today and leave it
+    out of the answer key; the skill keeps the dates that are past on purpose."""
+    from fi.alk.harness.config import load_skill
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    writing = " ".join(load_skill("write-scenarios", preamble=False).split()).lower()
+    # The rule, not one draft's sentences.
+    assert "**a calendar date.**" in writing
+    assert "relative to today" in writing
+    assert "left out of `fixed`" in writing
+    assert "world's own clock" in writing
+    assert "a date of birth" in writing
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    server, _kept = scenario_tools(contract, root, root, wanted=2)
+    for name in ("submit_scenario", "edit_scenario"):
+        offered = next(one for one in server.tools if one.name == name)
+        described = json.dumps(offered.input_schema)
+        assert "never as a calendar date" in described, name
+        assert "world's own clock" in described, name
+
+
 def test_a_structured_store_contract_without_data_is_nudged_once(tmp_path):
     """A declared record store must surface missing source schema without inventing rows."""
     import asyncio

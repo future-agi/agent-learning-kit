@@ -5502,7 +5502,10 @@ def scenario_tools(
                                 "instructions that names it, quoted. Checks and the judge are shown "
                                 "only these. Leave out any value you picked because the step needed "
                                 'one, and a date the person gives as a relative day ("tomorrow"): the '
-                                "run may happen on another day than the one you wrote. Empty when none is fixed.",
+                                "run may happen weeks after the day you wrote. A day that must still be "
+                                "to come when the run happens (a booking's) is given that way and left out "
+                                "too, never as a calendar date, unless the agent reads today from the "
+                                "world's own clock. Empty when none is fixed.",
                             },
                         },
                         "required": ["tool", "arguments", "fixed"],
