@@ -4,8 +4,8 @@
  */
 
 import axios, { AxiosError } from 'axios';
-import { AbstractLLM, DEFAULT_CONFIG } from './base';
-import { OllamaConfig, ChatMessage, GenerateOptions, ChatOptions } from './types';
+import { AbstractLLM, DEFAULT_CONFIG } from './base.js';
+import { OllamaConfig, ChatMessage, GenerateOptions, ChatOptions } from './types.js';
 
 /**
  * Default Ollama configuration
@@ -48,7 +48,8 @@ export class OllamaLLM extends AbstractLLM {
 
     constructor(config: OllamaConfig = {}) {
         super(config);
-        const fullConfig = { ...OLLAMA_DEFAULTS, ...config };
+        // AbstractLLM already captured caller fields; never read the original config again.
+        const fullConfig = { ...OLLAMA_DEFAULTS, ...(this.config as OllamaConfig) };
         this.model = fullConfig.model;
         this.baseUrl = fullConfig.baseUrl;
     }

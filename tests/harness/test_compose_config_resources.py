@@ -362,24 +362,20 @@ def test_directory_ownership_includes_children_without_following_symlinks(
     (external / "file").write_text("external")
     (root / "link").symlink_to(external, target_is_directory=True)
     changed = []
-    fchanged = []
     original = os.chown
 
     def chown(path, uid, gid, **kwargs):
         assert kwargs["follow_symlinks"] is False
-        changed.append(path)
+        # Every call names an entry inside a folder the walk opened itself.
+        changed.append((os.fstat(kwargs["dir_fd"]).st_ino, path))
         original(path, os.getuid(), os.getgid(), **kwargs)
 
     monkeypatch.setattr(os, "chown", chown)
-    monkeypatch.setattr(
-        os,
-        "fchown",
-        lambda descriptor, uid, gid: fchanged.append(os.fstat(descriptor).st_ino),
-    )
     _own_directory(root, os.getuid(), os.getgid())
-    assert sorted(changed) == ["file", "nested"]
-    assert set(fchanged) == {root.stat().st_ino, nested.stat().st_ino}
-    assert external.stat().st_ino not in fchanged
+    assert sorted(changed) == sorted(
+        [(root.stat().st_ino, "."), (root.stat().st_ino, "nested"), (nested.stat().st_ino, "file")]
+    )
+    assert external.stat().st_ino not in {folder for folder, _ in changed}
 
 
 @pytest.mark.parametrize('mode', [None, 0, 1, 'false', 'true'])
@@ -390,3 +386,126 @@ def test_resource_mount_mode_requires_boolean(tmp_path, mode):
     }
     with pytest.raises(ComposeRuntimeError, match='read_only_invalid'):
         normalize_compose(doc, tmp_path, capabilities={})
+
+
+def test_compose_config_literal_yields_to_user_configuration_without_leaking_to_public_values(
+    tmp_path, monkeypatch
+):
+    import subprocess
+
+    from fi.alk.harness.bundle_v2 import BundleProvenanceV2
+    from fi.alk.harness.provision import source_fingerprint
+
+    source, bundle_dir, work = [tmp_path / name for name in ("src", "bundle", "work")]
+    for path in (source, bundle_dir, work):
+        path.mkdir()
+    doc = {
+        "x-alk-config-files": {
+            ".env": {"values": {"MODEL": "openai/gpt-4o-mini", "MODE": "testing"}}
+        },
+        "services": {"app": {"image": "example/app", "env_file": [".env"]}},
+    }
+    (bundle_dir / "compose.json").write_text(json.dumps(doc))
+    bundle = SimpleNamespace(
+        provenance=BundleProvenanceV2(
+            source_kind="local", source_digest=source_fingerprint(source)
+        ),
+        runtime=SimpleNamespace(kind=RuntimeKindV2.COMPOSE, document="compose.json"),
+        seed=None,
+        digest="sha256:" + "b" * 64,
+        capabilities={},
+        readiness=[],
+    )
+    owner = CertifiedComposeRuntimeProvider(
+        socket_path=tmp_path / "socket",
+        configuration={"MODEL": "openai/gemini-3.7-flash"},
+        artifact_root=tmp_path / "logs",
+    )
+    monkeypatch.setattr(owner, "_check_socket", lambda: None)
+    real_command = owner._command
+
+    def command(directory, project, *args, **kwargs):
+        if args[0] == "config":
+            return json.dumps(
+                {
+                    "services": {
+                        "app": {
+                            "environment": {
+                                "MODEL": "openai/gemini-3.7-flash",
+                                "MODE": "testing",
+                            }
+                        }
+                    }
+                }
+            )
+        return ""
+
+    monkeypatch.setattr(owner, "_command", command)
+
+    async def run():
+        worlds = await owner.provision(
+            bundle, source=source, bundle_dir=bundle_dir, work_directory=work
+        )
+        env_files = list(work.glob("*/config-0.env"))
+        assert len(env_files) == 1
+        written = env_files[0].read_text()
+        assert 'MODEL="openai/gemini-3.7-flash"' in written
+        assert 'MODE="testing"' in written
+        assert "gpt-4o-mini" not in written
+
+        def popen(command, **kwargs):
+            kwargs["stdout"].write(
+                b"mode=testing literal=openai/gpt-4o-mini user=openai/gemini-3.7-flash"
+            )
+            return SimpleNamespace(wait=lambda **kwargs: 0, returncode=0)
+
+        monkeypatch.setattr(subprocess, "Popen", popen)
+        real_command(work, worlds[0].runtime_id, "logs")
+        log = (tmp_path / "logs" / f"{worlds[0].runtime_id}.log").read_text()
+        assert "openai/gpt-4o-mini" in log
+        assert "openai/gemini-3.7-flash" not in log
+
+    asyncio.run(run())
+
+
+def test_compose_config_rejects_invalid_supplied_override(tmp_path, monkeypatch):
+    from fi.alk.harness.bundle_v2 import BundleProvenanceV2
+    from fi.alk.harness.provision import source_fingerprint
+
+    source, bundle_dir, work = [tmp_path / name for name in ("src", "bundle", "work")]
+    for path in (source, bundle_dir, work):
+        path.mkdir()
+    doc = {
+        "x-alk-config-files": {".env": {"values": {"MODEL": "openai/gpt-4o-mini"}}},
+        "services": {"app": {"image": "example/app", "env_file": [".env"]}},
+    }
+    (bundle_dir / "compose.json").write_text(json.dumps(doc))
+    bundle = SimpleNamespace(
+        provenance=BundleProvenanceV2(
+            source_kind="local", source_digest=source_fingerprint(source)
+        ),
+        runtime=SimpleNamespace(kind=RuntimeKindV2.COMPOSE, document="compose.json"),
+        seed=None,
+        digest="sha256:" + "c" * 64,
+        capabilities={},
+        readiness=[],
+    )
+    owner = CertifiedComposeRuntimeProvider(
+        socket_path=tmp_path / "socket",
+        configuration={"MODEL": "bad\nvalue"},
+        artifact_root=tmp_path / "logs",
+    )
+    monkeypatch.setattr(owner, "_check_socket", lambda: None)
+    monkeypatch.setattr(
+        owner, "_command", lambda *a, **k: pytest.fail("reached compose")
+    )
+
+    with pytest.raises(
+        ComposeRuntimeError, match="compose_config_secret_missing_or_invalid"
+    ):
+        asyncio.run(
+            owner.provision(
+                bundle, source=source, bundle_dir=bundle_dir, work_directory=work
+            )
+        )
+    assert not list(work.glob("*/config-0.env"))

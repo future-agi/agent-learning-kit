@@ -115,12 +115,13 @@
 - [PydanticAI: offline framework-adapter simulation](docs/frameworks/pydantic-ai.md): twin=examples/sdk_multi_framework_simulation.py kind=agent-learning.run.v1
 - [SmolAgents: offline framework-adapter simulation](docs/frameworks/smolagents.md): twin=examples/sdk_framework_adapter_cert_smolagents.py kind=agent-learning.run.v1
 - [Strands: offline framework-adapter simulation](docs/frameworks/strands.md): twin=examples/sdk_framework_adapter_cert_strands.py kind=agent-learning.run.v1
+- [Supported frameworks](docs/frameworks/supported.md): twin=none kind=none
 - [Together: offline framework-adapter simulation](docs/frameworks/together.md): twin=examples/sdk_framework_adapter_cert_together.py kind=agent-learning.run.v1
 - [Vector stores: offline retrieval-hook simulation](docs/frameworks/vector-stores.md): twin=examples/sdk_retrieval_hook_optimization.py kind=agent-learning.run.v1
 - [xAI: offline framework-adapter simulation](docs/frameworks/xai.md): twin=examples/sdk_framework_adapter_cert_xai.py kind=agent-learning.run.v1
 
 ## Prove
-- [Account sync: keyed, explicit, metadata by default](docs/prove/account-sync.md): twin=examples/sdk_account_sync.py kind=agent-learning.run.v1
+- [Account sync: opt-in, keyed, metadata by default](docs/prove/account-sync.md): twin=examples/sdk_account_sync.py kind=agent-learning.run.v1
 - [Artifact Actions: every result knows its next step](docs/prove/actions.md): twin=examples/sdk_agent_integration_optimization.py kind=agent-learning.optimization.v1
 - [Benchmark in CI: gate a merge on an honest pass_rate](docs/prove/benchmark-in-ci.md): twin=examples/bench_ci_gate.py kind=none
 - [Capability Catalogs: pin what your pipeline assumes](docs/prove/capabilities.md): twin=examples/sdk_framework_adapter_capability_profiles.py kind=agent-learning.run.v1
@@ -138,3 +139,4 @@
 - [Artifact Reference](docs/reference/artifacts.md): twin=none kind=none
 - [CLI Reference](docs/reference/cli.md): twin=none kind=none
 - [Configuration Reference](docs/reference/configure.md): twin=none kind=none
+- [Migrating from Legacy Packages (`ai-evaluation`, `agent-opt`, `agentcc`)](docs/reference/migration.md): twin=none kind=none

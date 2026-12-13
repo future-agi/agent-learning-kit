@@ -51,7 +51,7 @@ def _run(monkeypatch, turns):
         said[:] = [m["content"] for m in conversation if m["role"] == "tool"]
         return {"role": "assistant", "tool_calls": next(script)}
 
-    monkeypatch.setattr(judge_module, "_complete", _complete)
+    monkeypatch.setattr(judge_module, "chat_completion", _complete)
     verdicts = asyncio.run(joint_judge.judge_sub_goals_jointly(GOALS, _World(), [], messages=SAID))
     return verdicts, prompts, said
 
@@ -113,7 +113,16 @@ def test_an_undecided_sub_goal_is_left_out_for_the_caller_to_fall_back(monkeypat
 
 
 def test_an_off_script_report_waits_for_the_evidence_it_rests_on(monkeypatch):
-    report = _call("customer_off_script", {"what": "gave another policy number", "evidence": "the transcript"}, 2)
+    report = _call(
+        "customer_off_script",
+        {
+            "what": "gave another policy number",
+            "evidence": "the transcript",
+            "customer_turn": "It's policy 7731.",
+            "agent_introduced": False,
+        },
+        2,
+    )
     verdicts, _, said = _run(
         monkeypatch,
         [
@@ -123,3 +132,82 @@ def test_an_off_script_report_waits_for_the_evidence_it_rests_on(monkeypatch):
     )
     assert joint_judge.OFF_SCRIPT not in verdicts
     assert said[1] == "read what you just asked for before deciding"
+
+
+def _off_script(index: int, **extra) -> dict:
+    return _call(
+        "customer_off_script",
+        {
+            "what": "gave order 4471 although their order is 4417",
+            "evidence": "the transcript",
+            "customer_turn": "Yes, my order is 4471.",
+            "agent_introduced": False,
+            **extra,
+        },
+        index,
+    )
+
+
+def _run_with_failed_checks(monkeypatch, turns, failed_checks):
+    prompts: list[str] = []
+    said: list[str] = []
+    script = iter(turns)
+
+    def _complete(conversation, tools, forced):
+        prompts.append(str(conversation[1]["content"]))
+        said[:] = [m["content"] for m in conversation if m["role"] == "tool"]
+        return {"role": "assistant", "tool_calls": next(script)}
+
+    monkeypatch.setattr(judge_module, "chat_completion", _complete)
+    verdicts = asyncio.run(
+        joint_judge.judge_sub_goals_jointly(GOALS, _World(), [], messages=SAID, failed_checks=failed_checks)
+    )
+    return verdicts, prompts, said
+
+
+FAILED = [{"name": "right_order", "said": "order 4471 was refunded, not 4417"}]
+
+
+def test_the_judge_is_shown_the_failed_fact_based_checks_and_names_those_the_contradiction_caused(monkeypatch):
+    verdicts, prompts, _ = _run_with_failed_checks(
+        monkeypatch,
+        [
+            [_call("read_transcript", {}, 1)],
+            [_off_script(2, caused_failures=["right_order"]), _decide("confirmed_first", True, 3), _decide("no_card_by_voice", True, 4)],
+        ],
+        FAILED,
+    )
+    assert "right_order" in prompts[0] and "order 4471 was refunded, not 4417" in prompts[0]
+    held, what = verdicts[joint_judge.OFF_SCRIPT]
+    assert held is False and "gave order 4471" in what and "Yes, my order is 4471." in what
+    assert verdicts[joint_judge.OFF_SCRIPT_CAUSED] == ("right_order",)
+
+
+def test_a_contradiction_the_agent_introduced_is_not_off_script(monkeypatch):
+    """the customer agreeing with a wrong value the agent stated first is the agent's doing."""
+    verdicts, _, said = _run_with_failed_checks(
+        monkeypatch,
+        [
+            [_call("read_transcript", {}, 1)],
+            [_off_script(2, agent_introduced=True, caused_failures=["right_order"])],
+            [_decide("confirmed_first", True, 3), _decide("no_card_by_voice", True, 4)],
+        ],
+        FAILED,
+    )
+    assert joint_judge.OFF_SCRIPT not in verdicts and joint_judge.OFF_SCRIPT_CAUSED not in verdicts
+    assert any("not off script" in one for one in said)
+
+
+def test_an_off_script_report_may_only_name_checks_that_failed(monkeypatch):
+    verdicts, _, said = _run_with_failed_checks(
+        monkeypatch,
+        [
+            [_call("read_transcript", {}, 1)],
+            [_off_script(2, caused_failures=["made_up"])],
+            [_off_script(3, caused_failures=[]), _decide("confirmed_first", True, 4), _decide("no_card_by_voice", True, 5)],
+        ],
+        FAILED,
+    )
+    assert "caused_failures may only name failed checks you were shown: right_order" in said
+    assert verdicts[joint_judge.OFF_SCRIPT_CAUSED] == ()
+    assert verdicts[joint_judge.OFF_SCRIPT][0] is False

@@ -1,0 +1,82 @@
+{
+  "name": "create_list_and_add_task",
+  "scenario_key": "create-list-and-add-task",
+  "scenario_id": "",
+  "use_case": "list_management",
+  "branch": "The user wants a brand-new list created and an initial task added to it.",
+  "tests": "The agent creates a new list named 'Travel' via /lists/new (taskly_create_list) and adds an open todo 'Renew passport' into that list.",
+  "instruction": "You are Sam Patel. You are planning a trip and want a new Taskly list called 'Travel' with one todo inside it titled 'Renew passport' (high priority) on http://app.taskly.test/.\n\nYour details:\n- New list name: Travel\n- Todo title: Renew passport\n- Priority: high",
+  "keywords": [
+    "create_list",
+    "add_todo"
+  ],
+  "persona": {
+    "name": "Sam Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Product Manager",
+    "location": "United States",
+    "personality": "Organized",
+    "communication_style": "Direct",
+    "initial_message": "Can you create a new list called 'Travel' on Taskly and add a high-priority todo 'Renew passport' to it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "list_name": "Travel",
+    "title": "Renew passport",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_create_list",
+      "arguments": {
+        "name": "Travel",
+        "color": "#0284c7"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "name": "caller: Travel"
+      }
+    },
+    {
+      "tool": "taskly_add_todo",
+      "arguments": {
+        "title": "Renew passport",
+        "list": "Travel",
+        "priority": "high"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "title": "caller: Renew passport",
+        "list": "caller: Travel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "list_management",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "list_created_and_todo_added"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

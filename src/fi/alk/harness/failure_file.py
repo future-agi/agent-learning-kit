@@ -7,7 +7,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from .job import HarnessFailure
+from .job import FailureDomain, HarnessFailure, HarnessStage
 
 FAILURE_FILE = "failure.json"
 
@@ -60,3 +60,23 @@ def write_failure_file(failure: HarnessFailure, output: Path) -> Path:
     finally:
         os.unlink(temporary.name)
     return path
+
+
+def write_retryable_timeout_failure(
+    output: Path,
+    *,
+    code: str,
+    message: str,
+    stage: HarnessStage = HarnessStage.GENERATING_ENVIRONMENT,
+) -> Path:
+    """Write a retryable artifact failure file for a timed-out or abandoned step."""
+    return write_failure_file(
+        HarnessFailure(
+            domain=FailureDomain.ARTIFACT,
+            stage=stage,
+            code=code,
+            message=message,
+            retryable=True,
+        ),
+        output,
+    )

@@ -269,3 +269,16 @@ def test_run_benchmark_result_carries_telemetry(monkeypatch, tmp_path) -> None:
     assert out["telemetry"]["kind"] == "benchmark"
     assert out["telemetry"]["status"] == "local"
     assert out["telemetry"]["dashboard_url"] is None
+
+
+def test_sync_destination_names_self_hosted_trace_collector(monkeypatch) -> None:
+    # Self-hosted Docker serves the API (FI_BASE_URL) and the trace collector
+    # (FI_TRACES_URL) on different ports; the exporter sends to FI_TRACES_URL, so
+    # the printed endpoint and the reachability preflight must name it too.
+    monkeypatch.setenv("FI_BASE_URL", "http://localhost:8100")
+    monkeypatch.setenv("FI_TRACES_URL", "http://localhost:24318/")
+    dest = _sync.sync_destination()
+    assert dest["endpoint"] == "http://localhost:24318/tracer/v1/traces"
+    assert dest["base_url"] == "http://localhost:24318"
+    monkeypatch.delenv("FI_TRACES_URL")
+    assert _sync.sync_destination()["endpoint"] == "http://localhost:8100/tracer/v1/traces"

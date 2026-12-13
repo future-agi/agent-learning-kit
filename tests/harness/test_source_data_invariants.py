@@ -60,6 +60,26 @@ class ReadWorld:
         return [dict(row) for row in self.db.execute(sql).fetchall()]
 
 
+def test_data_free_review_reads_every_harness_table_as_the_harness_own(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("class Assistant: pass\n")
+    out = tmp_path / "authoring"
+    out.mkdir()
+    (out / "contract.json").write_text(
+        json.dumps({"agent": "starter", "tools": [], "real_use_cases": ["Chat"]})
+    )
+    world = SimpleNamespace(
+        state=lambda: {
+            "harness_seed_sentinel": [{"id": "ready"}],
+            "_alk_tool_trace": [],
+            "_alk_actors": [],
+        }
+    )
+    assert asyncio.run(subject.author_invariants(source, out, world)) == []
+    assert json.loads((out / subject.ARTIFACT).read_text())["status"] == "not_applicable"
+
+
 def test_data_free_review_is_explicit_and_bound_to_source_and_contract(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
@@ -118,7 +138,15 @@ def test_non_relational_state_does_not_require_sql_invariants(tmp_path, monkeypa
             }
         )
     )
-    world = SimpleNamespace(state=lambda: {"harness_seed_sentinel": []})
+    world = SimpleNamespace(
+        state=lambda: {
+            "harness_seed_sentinel": [],
+            "_alk_tool_trace": [],
+            "_alk_actors": [],
+            "_alk_action_keys": [{"actor_id": "manager"}],
+            "_alk_trial_faults": [{"id": 1}],
+        }
+    )
 
     assert asyncio.run(subject.author_invariants(source, out, world)) == []
     review = json.loads((out / subject.ARTIFACT).read_text())
@@ -170,6 +198,46 @@ def declaration():
         "violations_sql": "SELECT a.target FROM aliases a LEFT JOIN records r ON a.target=r.id WHERE r.id IS NULL LIMIT 100",
         "evidence": [{"path": "lookup.py", "quote": "return records[alias.target]"}],
     }
+
+
+def test_in_process_seeded_world_needs_build_review_before_certify_only(tmp_path, monkeypatch):
+    """TH-13854: in-process agent storage does not make a seeded SQL world data-free."""
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "lookup.py").write_text("return records[alias.target]\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(json.dumps({
+        "agent": "in-memory-agent", "data_store": {"kind": "in_process"},
+        "tools": [{"name": "lookup"}],
+    }))
+    world = GeneratedWorld(":memory:")
+    world.store.execute("CREATE TABLE aliases (target TEXT)")
+    world.store.execute("CREATE TABLE records (id TEXT)")
+    world.store.execute("INSERT INTO aliases VALUES ('record-1')")
+    world.store.execute("INSERT INTO records VALUES ('record-1')")
+    read_world = SimpleNamespace(state=world.state, query=world.store.query)
+    reviews = []
+
+    async def review(files, scenarios, world, services, **kwargs):
+        reviews.append(True)
+        check = subject.validate_evidence(declaration(), files)
+        return [{"session": "test", "scenarios": {}, "checks": [check], "probes": []}]
+
+    monkeypatch.setattr(subject, "review_missing", review)
+    try:
+        with pytest.raises(RuntimeValidationError, match="live world has business tables"):
+            asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True))
+        checks = asyncio.run(subject.author_invariants(source, authoring, read_world))
+        assert checks
+        asyncio.run(subject.check_invariants(read_world, checks))
+        assert asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True)) == checks
+        assert reviews == [True], "Readiness must reuse the build review, not ask a model again"
+    finally:
+        world.close()
 
 
 def test_source_evidence_is_exact_and_contained(tmp_path):

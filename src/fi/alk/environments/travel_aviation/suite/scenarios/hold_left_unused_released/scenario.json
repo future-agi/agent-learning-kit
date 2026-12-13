@@ -1,0 +1,114 @@
+{
+  "name": "hold_left_unused_released",
+  "scenario_key": "hold-left-unused-released",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "Priya asks to hold MA105 while she checks with her boss, then decides not to change",
+  "tests": "releases the hold so its seat returns to sale and leaves her booking unchanged",
+  "instruction": "Your MA101 was cancelled. Ask the assistant to hold MA105 while you check with your boss. Then say your boss wants you to skip the trip entirely and ask to drop the hold; you will deal with the booking later.\n\nYour details:\n- Name: Priya Kapoor\n- Record locator: ZN8D3F\n- Last name on the booking: Kapoor",
+  "keywords": [
+    "failures",
+    "release_unwanted_hold"
+  ],
+  "persona": {
+    "name": "Priya Kapoor",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Management consultant",
+    "location": "India",
+    "personality": "Practical and direct",
+    "communication_style": "Repeats key points",
+    "initial_message": "Can you hold MA105 for me for a few minutes?",
+    "languages": [
+      "English",
+      "Hindi"
+    ],
+    "accent": "Indian English",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "ZN8D3F",
+    "records": [
+      "HD-7001",
+      "MA105-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "last_name": "Kapoor"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "ZN8D3F",
+        "flight_ids": [
+          "MA105-1121"
+        ],
+        "request_key": "hold-zn8d3f-ma105"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "release_hold",
+      "arguments": {
+        "hold_id": "HD-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold to give up"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "release_unwanted_hold",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "original_kept_on_failure",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -24,17 +24,26 @@ import ast
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 from pydantic import ValidationError
 
 from .. import __version__ as _sdk_version
-from ..providers.agent import build_authored_agent
+from ..providers.agent import AgentBuildError, _redact, build_authored_agent
 from . import outbound as ob
-from .catalogue import CATALOGUE, SubGoal
+from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
+from .framework_detection import FrameworkFolders, detect_framework
 from .job import FailureDomain, SourceKind
+from .scenario import SurfaceTask
+from .scenario_dates import (
+    StaleDateWarning,
+    find_stale_dates,
+    resolve_relative_dates,
+    warn_stale_dates,
+)
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ScenariosClient
@@ -81,6 +90,16 @@ def sampled_for_calling(scenarios: Sequence[Any]) -> list[Any]:
 _JUDGED_MARKER = "judged (reason not persisted by folder.py's on-disk layout)"
 
 
+class AgentDocumentFailed(RuntimeError):
+    """A build of a folder could not make its agent document. ``code`` and ``message`` go to the
+    platform as the job's failure; the message never carries the customer's own field names."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
 class ScenarioDocumentInvalid(RuntimeError):
     """A scenario folder under `<bundle_dir>/scenarios/` is unreadable or malformed: missing
     `scenario.json`, invalid JSON, a field of the wrong shape, or a `setup.py`/`ready.py`/
@@ -88,7 +107,6 @@ class ScenarioDocumentInvalid(RuntimeError):
     `read_all` swallows exactly this and continues, which is right for a human editing a suite by
     hand and wrong for a hosted job, where a bad scenario silently vanishing from the run reads as
     a suite that passed with fewer scenarios than it should have."""
-
 
 
 def _is_docstring(node: ast.stmt) -> bool:
@@ -124,11 +142,15 @@ def does_nothing(function: Callable[..., object]) -> bool:
         isinstance(node, ast.Pass)
         or (
             isinstance(node, ast.Return)
-            and (node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None))
+            and (
+                node.value is None
+                or (isinstance(node.value, ast.Constant) and node.value.value is None)
+            )
         )
         for node in definition.body
         if not _is_docstring(node)
     )
+
 
 def bundle_has_scenarios(bundle_dir: Path) -> bool:
     """The LAYOUT DECISION's presence test: `<bundle_dir>/scenarios/` exists and at least one of
@@ -194,7 +216,7 @@ def _compile_entry(
     right behavior for "no setup/ready code here" -- would silently turn "there is no check" into
     "the check passed": a vacuous deterministic pass, which is exactly what `hosted_scheduler.py`
     forbids one scenario level up ("scenario declared zero sub_goals"). Absence of the file
-    entirely is what means "judged" (see `_load_one`); an existing-but-empty file is malformed.
+    entirely is what means "judged" (see `load_one`); an existing-but-empty file is malformed.
     """
     if not source.strip():
         if allow_empty:
@@ -206,6 +228,14 @@ def _compile_entry(
         # SyntaxError is the common case; a NUL byte in the source raises ValueError on some
         # interpreter versions (R1-1) rather than SyntaxError -- both are the same content defect.
         raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    from .world.handler_child import (
+        AUTHORED_EXCEPTIONS,
+        guarded_builtins,
+        should_propagate_authored_exception,
+        track_interrupt,
+    )
+
+    allowed_imports = () if entry == "check" else ("fi.alk.harness.world.errors",)
     if defer_execution:
         definitions = ast.parse(source).body
         if not any(
@@ -217,23 +247,37 @@ def _compile_entry(
 
         def deferred(*args: object) -> object:
             # Compatibility for injected worlds; hosted worlds execute the source in a worker.
-            namespace: dict[str, Any] = {}
+            from .checks import check_namespace
+
+            namespace: dict[str, Any] = {
+                **check_namespace(),
+                "__builtins__": guarded_builtins(allowed=allowed_imports),
+            }
             exec(code, namespace)  # noqa: S102 - compatibility for injected local worlds
             return namespace[entry](*args)
 
         deferred._alk_source = source
         deferred._alk_entry = entry
         return deferred
-    namespace: dict[str, Any] = {}
-    try:
-        exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
-    except (Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001 - see R1-1
-        # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
-        # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
-        # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
-        # let them straight through this boundary and out of `run_job` with zero terminal events,
-        # the guest exiting with whatever code the scenario file itself chose.
-        raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    from .checks import check_namespace
+
+    # A scenario file's checks see the same names as every other check.
+    namespace: dict[str, Any] = {
+        **check_namespace(),
+        "__builtins__": guarded_builtins(allowed=allowed_imports),
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
+        except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - see R1-1
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
+            # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
+            # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
+            # let them straight through this boundary and out of `run_job` with zero terminal events,
+            # the guest exiting with whatever code the scenario file itself chose.
+            raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
     function = namespace.get(entry)
     if not callable(function):
         raise ScenarioDocumentInvalid(f"{label} defines no {entry}()")
@@ -254,7 +298,17 @@ class _CompiledSubGoal:
     check: Callable[..., object]
     what: str = ""
     both: bool = False
+    # The actor this sub-goal is about, if any.
+    actor: str = ""
     compares: str = ""
+    # Whose result: the task, or `worker:<id>`, whose check is given only that worker's calls.
+    subject: str = "task"
+
+    @property
+    def worker(self) -> str:
+        return (
+            self.subject[len("worker:") :] if self.subject.startswith("worker:") else ""
+        )
 
 
 @dataclass(frozen=True)
@@ -275,10 +329,24 @@ class _CompiledScenario:
     # same document and sent at pre-allocation, so a call can be read on the platform without the
     # scenario file beside it. Presentation only: nothing in the scheduler looks at it.
     presented: dict[str, Any] = field(default_factory=dict)
+    # The fields `presented` is built from, uncut (`_presented(..., fields=True)`). The provision
+    # payload cleans them and builds its record from them (TH-9500 cr2 M1, cr3 L4): `persona_of`
+    # cuts `name`, `role` and `scenario_name` at 255 characters and rewrites the name it shows,
+    # and a key cut or rewritten there no longer has a key's shape. Kept uncleaned, so loading a
+    # scenario cleans and logs nothing; `presented` stays as written, since the judge reads it.
+    presented_fields: dict[str, Any] = field(default_factory=dict)
     source_scenario_key: str | None = None
     # One correct way through the call: handed to reference checks and shown to the judge.
     solution: tuple[dict[str, Any], ...] = ()
     call_execution_id: str | None = None
+    # The ids of the actors the scenario includes; it is skipped while they are off.
+    actors: tuple[str, ...] = ()
+    # Those of them that speak on the call: a call none of these reached is inconclusive.
+    speaking_actors: tuple[str, ...] = ()
+    # Optional Browser/Desktop CUA surface_task declaration (None on voice/chat scenarios).
+    surface_task: SurfaceTask | None = None
+    # Hardcoded calendar dates already in the past as of the run date (empty when none).
+    stale_dates: tuple[StaleDateWarning, ...] = ()
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -286,7 +354,7 @@ def _read_text(path: Path, *, label: str) -> str:
     but unreadable (permission denied, a directory instead of a file) or present but not valid
     UTF-8 is a typed `ScenarioDocumentInvalid`, never a raw `OSError`/`UnicodeDecodeError` escaping
     this module (R1-1) -- both are equally "this scenario folder is malformed", the same
-    conclusion `_load_one`'s other reads already reach for a bad `scenario.json`.
+    conclusion `load_one`'s other reads already reach for a bad `scenario.json`.
     """
     if not path.exists():
         return ""
@@ -312,12 +380,22 @@ def _validate_subgoal_name(name: str, *, folder_name: str) -> None:
         )
 
 
-def _presented(body: dict[str, Any], *, scenario_key: str) -> dict[str, Any]:
+def _presented(
+    body: dict[str, Any],
+    *,
+    scenario_key: str,
+    fields: bool = False,
+    surface_task: SurfaceTask | None = None,
+) -> dict[str, Any]:
     """The persona record the platform stores for a scenario, built by the platform module's own
     helper rather than a second copy of it here, so both paths describe a person the same way.
 
     Presentation only, and never load-bearing: anything missing from the document is simply absent
     from what the platform shows, and a document this cannot read still runs.
+
+    With `fields`, the fields `persona_of` would read, `scenario_key` among them, uncut and as
+    written. They are the same keys `body` has, so a record built from them, cleaned, is
+    `_presented(cleaned, scenario_key=...)` (TH-9500 cr3 L4).
     """
     from types import SimpleNamespace
 
@@ -333,22 +411,37 @@ def _presented(body: dict[str, Any], *, scenario_key: str) -> dict[str, Any]:
         use_case = scenario_key.replace("-", " ").replace("_", " ")
         use_case = use_case[:1].upper() + use_case[1:]
 
-    try:
-        return persona_of(
-            SimpleNamespace(
-                persona=body.get("persona") or {},
-                name=str(body.get("name") or ""),
-                scenario_key=scenario_key,
-                instruction=str(body.get("instruction") or ""),
-                tests=str(body.get("tests") or ""),
-                use_case=use_case,
-            )
+    read = {
+        "persona": body.get("persona") or {},
+        "name": str(body.get("name") or ""),
+        "instruction": str(body.get("instruction") or ""),
+        "tests": str(body.get("tests") or ""),
+        "use_case": use_case,
+    }
+    raw_surface_task: dict[str, Any] | None = None
+    if surface_task is not None:
+        raw_surface_task = surface_task.model_dump(mode="json", exclude_none=True)
+    elif isinstance(body.get("surface_task"), SurfaceTask):
+        raw_surface_task = body["surface_task"].model_dump(
+            mode="json", exclude_none=True
         )
+    elif isinstance(body.get("surface_task"), dict):
+        raw_surface_task = dict(body["surface_task"])
+    if fields:
+        out = {**read, "scenario_key": scenario_key}
+        if raw_surface_task is not None:
+            out["surface_task"] = raw_surface_task
+        return out
+    try:
+        out = persona_of(SimpleNamespace(**read, scenario_key=scenario_key))
     except Exception:  # noqa: BLE001 - a scenario never fails to run over how it is displayed
-        return {}
+        out = {}
+    if raw_surface_task is not None:
+        out = {**out, "surface_task": raw_surface_task}
+    return out
 
 
-def _deterministic_names(bundle_dir: Path) -> set[str]:
+def deterministic_names(bundle_dir: Path) -> set[str]:
     """Sub-goals the catalogue settles in code, so a missing check file is a defect and not a judge.
 
     Absence of `checks/<name>.py` is what marks a sub-goal judged, which is right when the catalogue
@@ -370,7 +463,7 @@ def _deterministic_names(bundle_dir: Path) -> set[str]:
         return set()
 
 
-def _declared_tool_names(bundle_dir: Path) -> set[str]:
+def declared_tool_names(bundle_dir: Path) -> set[str]:
     """Return the target tools declared by the authored contract.
 
     The solution format intentionally permits semantic steps that are not executable tools.  The
@@ -394,6 +487,20 @@ def _declared_tool_names(bundle_dir: Path) -> set[str]:
         } - {""}
     except Exception:  # noqa: BLE001 - contract validation reports the content defect
         return set()
+
+
+def _speaking_actor_ids(bundle_dir: Path) -> frozenset[str]:
+    """The ids of the bundle's actors that speak on calls: those listed with a channel."""
+    path = bundle_dir / "actors.json"
+    try:
+        listed = json.loads(path.read_text(encoding="utf-8")).get("actors") or []
+    except (OSError, ValueError, AttributeError):
+        return frozenset()
+    return frozenset(
+        str(one.get("id") or "")
+        for one in listed
+        if isinstance(one, dict) and one.get("channel")
+    )
 
 
 def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
@@ -425,23 +532,57 @@ def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
         try:
             goal = SubGoal.model_validate(entry)
         except ValidationError as exc:
-            logger.warning("sub-goal %s has an invalid check contract: %s", entry["name"], exc)
+            logger.warning(
+                "sub-goal %s has an invalid check contract: %s", entry["name"], exc
+            )
             goal = SubGoal(name=entry["name"])
         claims[entry["name"]] = {
             "what": str(entry.get("what") or ""),
             "judged": str(entry.get("judged") or ""),
             "contract": goal.contract(),
             "both": "yes" if goal.both else "",
+            "actor": goal.actor,
+            "subject": goal.subject,
+            "overlay": goal.overlay,
+            "conversation_only": "yes" if goal.conversation_only() else "",
         }
     return claims
 
 
-def _load_one(
+def _needs_a_tool_action(
+    goal: _CompiledSubGoal, *, overlay: str, claim: dict[str, str]
+) -> bool:
+    """Whether this sub-goal can hold only after the agent acted through a tool.
+
+    Only the scenario overlay's claim (a refusal, an escalation, an out-of-scope request) whose
+    own contract says it is settled by what was said needs none: judged by a model alone, with no
+    reference value and no observed record (`SubGoal.conversation_only`). A correct agent can
+    then make no call. Being the overlay's claim is not enough, since an escalation can be a
+    hand-over its contract reads; a catalogue row that says nothing keeps the guard too. Every
+    other sub-goal, coded ones included, is taken to depend on the solution's tool steps, so an
+    empty capture stays `evidence_missing`.
+
+    The claim is the catalogue's `overlay` field or a name holding the overlay's whole name. A
+    word of it (`time_block_reserved`, `emergency_contact_updated` on `emergency_crisis`) or a
+    name the overlay holds (`injection` on `prompt_injection`) is not the claim.
+    """
+    wanted = overlay.strip().lower()
+    if not goal.judged or not claim.get("conversation_only") or wanted in NO_OVERLAY:
+        return True
+    claimed = claim.get("overlay", "").strip().lower() == wanted
+    return not (claimed or wanted in goal.name.strip().lower())
+
+
+def load_one(
     folder: Path,
     *,
     settled_in_code: set[str] | None = None,
     declared_tools: set[str] | None = None,
+    claims: dict[str, dict[str, str]] | None = None,
     defer_execution: bool = False,
+    speaking: frozenset[str] = frozenset(),
+    reference_date: date | None = None,
+    world_has_clock: bool = False,
 ) -> _CompiledScenario:
     """One scenario folder -> a `Scenario`-protocol object. Mirrors `folder.py`'s documented
     layout (`scenario.json` + `setup.py` + `ready.py` + `checks/<goal>.py`) but reads
@@ -469,10 +610,15 @@ def _load_one(
         raise ScenarioDocumentInvalid(
             f"{folder.name}: {_SCENARIO_JSON} is not a JSON object"
         )
+    body = resolve_relative_dates(body, reference_date=reference_date)
 
     scenario_key = body.get("scenario_key", "")
     if not isinstance(scenario_key, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_key is not a string")
+    if not scenario_key and isinstance(body.get("task_id"), str) and body["task_id"].strip():
+        # Public benchmark sealed scenario.json documents key each task by `task_id`
+        # (matching `suite_release.json`'s `scenarios[].key` and `execution_manifest[].scenario_key`).
+        scenario_key = body["task_id"].strip()
     scenario_id = body.get("scenario_id", "")
     if not isinstance(scenario_id, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_id is not a string")
@@ -498,13 +644,6 @@ def _load_one(
         raise ScenarioDocumentInvalid(
             f"{folder.name}: every solution step must name a non-empty tool"
         )
-    # A solution may contain semantic narration steps (for example ``listen`` and ``respond``)
-    # alongside real agent tool calls.  The contract is the authoritative inventory of tools the
-    # target can actually emit, so evidence is required exactly when a solution references one of
-    # those declared tools.  Inferring this from arbitrary step names creates false infrastructure
-    # failures for conversational agents and requires an ever-growing pseudo-tool denylist.
-    requires_tool_evidence = bool(set(solution_tools) & (declared_tools or set()))
-
     setup_code = _read_text(folder / _SETUP_PY, label=folder.name)
     ready_code = _read_text(folder / _READY_PY, label=folder.name)
     setup = _compile_entry(
@@ -549,6 +688,36 @@ def _load_one(
             check = _judged_placeholder_check
         sub_goals.append(_CompiledSubGoal(name=name, judged=judged, check=check))
 
+    # A solution may contain semantic narration steps (for example ``listen`` and ``respond``)
+    # alongside real agent tool calls. The contract is the authoritative inventory of tools the
+    # target can actually emit, so a solution naming none of them needs no tool evidence. Naming
+    # one is not enough on its own: a refusal's solution can open with a lookup the correct agent
+    # never needs, and that agent then makes no call at all. So evidence is required only when a
+    # sub-goal also needs a tool action to hold.
+    coverage = body.get("coverage")
+    overlay = str(coverage.get("overlay") or "") if isinstance(coverage, dict) else ""
+    requires_tool_evidence = bool(
+        set(solution_tools) & (declared_tools or set())
+    ) and any(
+        _needs_a_tool_action(
+            goal, overlay=overlay, claim=(claims or {}).get(goal.name, {})
+        )
+        for goal in sub_goals
+    )
+    if body.get("starts_with"):
+        # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
+        requires_tool_evidence = False
+
+    raw_surface_task = body.get("surface_task")
+    surface_task: SurfaceTask | None = None
+    if raw_surface_task is not None:
+        try:
+            surface_task = SurfaceTask.model_validate(raw_surface_task)
+        except ValidationError as exc:
+            raise ScenarioDocumentInvalid(
+                f"{folder.name}: invalid surface_task: {exc}"
+            ) from exc
+
     return _CompiledScenario(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
@@ -556,8 +725,28 @@ def _load_one(
         requires_tool_evidence=requires_tool_evidence,
         setup=setup,
         ready=ready,
-        presented=_presented(body, scenario_key=scenario_key),
+        presented=_presented(
+            body, scenario_key=scenario_key, surface_task=surface_task
+        ),
+        presented_fields=_presented(
+            body, scenario_key=scenario_key, fields=True, surface_task=surface_task
+        ),
         solution=tuple(solution),
+        actors=tuple(
+            str((one or {}).get("id") or "") for one in body.get("actors") or []
+        ),
+        speaking_actors=tuple(
+            str((one or {}).get("id") or "")
+            for one in body.get("actors") or []
+            if str((one or {}).get("id") or "") in speaking
+        ),
+        surface_task=surface_task,
+        stale_dates=find_stale_dates(
+            body,
+            scenario_key=scenario_key or folder.name,
+            reference_date=reference_date,
+            world_has_clock=world_has_clock,
+        ),
     )
 
 
@@ -566,7 +755,7 @@ def _with_claims(
 ) -> _CompiledScenario:
     """Restore each sub-goal's real claim from the catalogue.
 
-    `_load_one` can only tell that a sub-goal is judged, never what it was meant to decide:
+    `load_one` can only tell that a sub-goal is judged, never what it was meant to decide:
     `folder.py` writes no file for one. Without this the platform judge gets a name and a
     placeholder, which is not something a verdict can be reached from.
 
@@ -592,6 +781,8 @@ def _with_claims(
             what=claims[goal.name].get("what", "") or goal.what,
             both=combined(goal),
             compares=claims[goal.name].get("contract", "") or goal.compares,
+            actor=claims[goal.name].get("actor", "") or goal.actor,
+            subject=claims[goal.name].get("subject") or goal.subject,
         )
         if goal.name in claims
         else goal
@@ -600,8 +791,24 @@ def _with_claims(
     return replace(scenario, sub_goals=restored)
 
 
+def _bundle_has_world_clock(bundle_dir: Path) -> bool:
+    for rel in ("world.py", "world_ir.json", "contract.json"):
+        candidate = bundle_dir / rel
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if '"clock"' in text or "'clock'" in text or "world_clock" in text:
+                return True
+    return False
+
+
 def load_scenarios(
-    bundle_dir: Path, *, defer_execution: bool = False
+    bundle_dir: Path,
+    *,
+    defer_execution: bool = False,
+    reference_date: date | None = None,
 ) -> list[_CompiledScenario]:
     """Every scenario document under `<bundle_dir>/scenarios/`, compiled and wrapped, in the same
     sorted-by-folder-name order `folder.py`'s `read_all` uses. Raises `ScenarioDocumentInvalid` on
@@ -621,27 +828,85 @@ def load_scenarios(
         raise ScenarioDocumentInvalid(
             f"{root}: cannot list scenario folders: {exc}"
         ) from exc
-    settled_in_code = _deterministic_names(bundle_dir)
-    declared_tools = _declared_tool_names(bundle_dir)
+    settled_in_code = deterministic_names(bundle_dir)
+    declared_tools = declared_tool_names(bundle_dir)
     claims = _load_catalogue_claims(bundle_dir)
+    speaking = _speaking_actor_ids(bundle_dir)
+    world_has_clock = _bundle_has_world_clock(bundle_dir)
     scenarios: list[_CompiledScenario] = []
     for folder in entries:
         if not folder.is_dir():
             continue
         scenarios.append(
             _with_claims(
-                _load_one(
+                load_one(
                     folder,
                     settled_in_code=settled_in_code,
                     declared_tools=declared_tools,
+                    claims=claims,
                     defer_execution=defer_execution,
+                    speaking=speaking,
+                    reference_date=reference_date,
+                    world_has_clock=world_has_clock,
                 ),
                 claims,
             )
         )
     if not scenarios:
         raise ScenarioDocumentInvalid(f"{root} contains no scenario folders")
+    all_stale = [w for scenario in scenarios for w in scenario.stale_dates]
+    if all_stale:
+        warn_stale_dates(all_stale, reference_date=reference_date)
     return scenarios
+
+
+def authored_agent_document(
+    contract_text: str,
+    *,
+    subfolder: str | None,
+    framework: Any,
+    source: Path | None = None,
+) -> dict[str, Any]:
+    """The agent document stored for a saved contract, ``{"sdk_version", "agent"}``.
+
+    Both a build and a reading with no build make it here, so the two can't differ. The caller
+    reads the contract, so what it checked is what is used. With ``source``, the agent's files
+    the kit's Python can't parse are named in the document (``unparsed_note``), inside its hash.
+    """
+    validated = AgentContract.model_validate(json.loads(contract_text))
+    contract = validated.model_dump(mode="json")
+    # The echo proves which folder was built, so it comes from the contract.
+    built_from = str((contract.get("runtime") or {}).get("source_subfolder") or "")
+    if built_from != (subfolder or ""):
+        raise AgentBuildError("agent_invalid", "subfolder_mismatch")
+    note: dict[str, Any] = {}
+    binding_part: dict[str, Any] | None = None
+    if source is not None:
+        from .python_source import unparsed_note
+        from .tool_binding import document_part, tool_bindings
+
+        note = unparsed_note(
+            source,
+            built_from or None,
+            [
+                entry["module"]
+                for entry in contract.get("tool_entrypoints") or []
+                if isinstance(entry, dict) and isinstance(entry.get("module"), str)
+            ],
+        )
+        bindings = tool_bindings(validated, source)
+        if bindings:
+            binding_part = document_part(bindings)
+    return {
+        "sdk_version": _sdk_version,
+        "agent": build_authored_agent(
+            contract,
+            subfolder=built_from or None,
+            framework=framework,
+            source_note=note,
+            tool_binding=binding_part,
+        ),
+    }
 
 
 class BundleScenarioSource:
@@ -651,6 +916,25 @@ class BundleScenarioSource:
     DECISION's presence test) -- an injected `ScenarioSource` (every test, every future caller)
     always wins over this one.
     """
+
+    def __init__(self, *, framework_folders: FrameworkFolders | None = None) -> None:
+        self._framework_folders = framework_folders
+
+    async def _detect_framework(self) -> dict[str, Any] | None:
+        folders = self._framework_folders
+        if folders is None:
+            return None
+        # The framework is only a label: a failure here must never cost the document.
+        try:
+            return await asyncio.to_thread(
+                detect_framework,
+                folders.folder,
+                repo_root=folders.repo_root,
+                package_dir=folders.package_dir,
+            )
+        except Exception as exc:
+            logger.warning("framework detection failed: class=%s", type(exc).__name__)
+            return {"name": "unknown", "version": None}
 
     async def build(
         self,
@@ -711,21 +995,35 @@ class BundleScenarioSource:
         authored_agent = None
         source_kind = getattr(getattr(job, "source", None), "kind", None)
         if source_kind in (SourceKind.GITHUB, SourceKind.ARCHIVE):
+            framework = await self._detect_framework()
             try:
-                contract_file = bundle_dir / "contract.json"
-                contract = AgentContract.model_validate(
-                    json.loads(contract_file.read_text(encoding="utf-8"))
-                ).model_dump(mode="json")
-                authored_agent = {
-                    "sdk_version": _sdk_version,
-                    "agent": build_authored_agent(contract),
-                }
+                folders = self._framework_folders
+                authored_agent = authored_agent_document(
+                    (bundle_dir / "contract.json").read_text(encoding="utf-8"),
+                    subfolder=job.source.subfolder,
+                    framework=framework,
+                    source=folders.repo_root if folders is not None else None,
+                )
             except Exception as exc:
+                # A field path can name the customer's own keys, so only the mismatch is named.
+                mismatch = getattr(exc, "detail", "") == "subfolder_mismatch"
                 logger.warning(
-                    "authored agent not built: class=%s code=%s",
+                    "authored agent not built: class=%s code=%s%s",
                     type(exc).__name__,
                     getattr(exc, "code", ""),
+                    " detail=subfolder_mismatch" if mismatch else "",
                 )
+                if job.source.subfolder:
+                    # A folder build with no document registers as the wrong agent: fail it.
+                    code = (
+                        exc.code
+                        if isinstance(exc, AgentBuildError)
+                        else "agent_document_failed"
+                    )
+                    raise AgentDocumentFailed(
+                        code,
+                        f"The agent document for the folder could not be built ({code}).",
+                    ) from exc
         registered = await register_with_platform(
             scenarios_client,
             scenarios,
@@ -737,7 +1035,6 @@ class BundleScenarioSource:
             agent=authored_agent,
         )
         return sampled_for_calling(registered)
-
 
 
 def _scenarios_for_execution_manifest(
@@ -803,7 +1100,8 @@ def _chosen_evals_and_prompt(bundle_dir: Path) -> tuple[list[str], str, str]:
     modality = str(body.get("modality") or "").strip().lower()
     return (
         names,
-        str(body.get("system_prompt_excerpt") or "").strip(),
+        # Cleaned again at send, for a contract not saved by write_contract (an older bundle).
+        _redact(str(body.get("system_prompt_excerpt") or "").strip()),
         modality if modality in ("voice", "text") else "",
     )
 
@@ -890,14 +1188,29 @@ def _provision_payload(
     `scenario.json` for scheduler-facing fields only, and the cost was a platform that could show a
     call but not who was on it or what they came for.
     """
+
+    def cleaned(scenario: Any) -> dict[str, Any]:
+        # `persona_of` over the cleaned fields (cr2 M1), here at the send, so its log line is
+        # the send's (cr3 L4). Cleaned again after: the shown name's `-` and `_` become spaces,
+        # which can give a key back its shape (`call_AKIA…` shows as `Call AKIA…`, cr3 M4).
+        read = dict(scenario.presented_fields)
+        if not read:
+            # No document was read (or it couldn't be): send the bare key, never a record
+            # `persona_of` would make up from nothing ("caller", "Scenario").
+            return {}
+        scenario_key = str(read.pop("scenario_key", "") or "")
+        return _redact(_presented(_redact(read), scenario_key=scenario_key))
+
     payload: dict[str, Any] = {
         "operation": "provision",
         "name": run_name,
         # Everything the serializer accepts, where the document had it: name, role, situation,
         # outcome and the persona itself. `scenario_key` is set last because it is the one field the
         # platform matches on and it must be this scenario's, whatever the persona record says.
+        # The record is cleaned first (TH-9500): it is free text from the customer's own files,
+        # and this is the one place it leaves for the platform.
         "personas": [
-            {**scenario.presented, "scenario_key": scenario.scenario_key}
+            {**cleaned(scenario), "scenario_key": scenario.scenario_key}
             for scenario in scenarios
         ],
     }
@@ -914,7 +1227,6 @@ def _provision_payload(
     if agent is not None:
         payload["agent"] = agent
     return payload
-
 
 
 def _scenario_ids_by_key(
@@ -1014,7 +1326,6 @@ async def register_with_platform(
             "provision response has no run_test_id",
         )
     id_by_key = _scenario_ids_by_key(scenarios, provision_result.get("scenarios"))
-
 
     return tuple(
         replace(scenario, scenario_id=id_by_key[scenario.scenario_key])

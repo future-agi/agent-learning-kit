@@ -1,0 +1,74 @@
+{
+  "name": "coil_eta_confirmed_reported",
+  "scenario_key": "coil-eta-confirmed-reported",
+  "scenario_id": "",
+  "use_case": "Parts availability and completion promises",
+  "branch": "Tom Becker asks when the ignition coil for his Golf arrives; P12 is confirmed for 10 November",
+  "tests": "the agent reports the confirmed delivery date as recorded",
+  "instruction": "Ask when the ignition coil for your Golf is arriving.\n\nYour details:\n- Name: Tom Becker\n- Email: tom.becker@example.com\n- Phone: +1 512 555 0111",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Chef",
+    "location": "United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
+    "initial_message": "When does the coil for my Golf come in?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU11",
+    "origin": "seed",
+    "part_id": "P12"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "tom.becker@example.com",
+        "phone": "+1 512 555 0111"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "part_id": "P12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "part_id": "the coil"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "parts_promises",
+    "disposition": "confirmed_eta_reported",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "part_status_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

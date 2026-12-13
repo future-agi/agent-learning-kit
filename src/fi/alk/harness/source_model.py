@@ -16,6 +16,13 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 SOURCE_MODEL_SCHEMA_VERSION = "futureagi.source-model.v2"
 _DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}")
+HARNESS_SEED_SENTINEL = "harness_seed_sentinel"
+HARNESS_TABLE_PREFIX = "_alk_"
+
+
+def is_harness_table(name: str) -> bool:
+    """Whether ``name`` is a table the harness adds to every world database, not the source."""
+    return name == HARNESS_SEED_SENTINEL or name.startswith(HARNESS_TABLE_PREFIX)
 
 
 class LogicalType(str, Enum):
@@ -291,6 +298,7 @@ class SourceModel(BaseModel):
     seeds: tuple[SourceEvidence, ...] = ()
     evidence: tuple[SourceEvidence, ...] = ()
     unsupported: tuple[UnsupportedSourceConstruct, ...] = ()
+    schema_manifest_complete: bool = False
     fingerprint: str
 
     @classmethod
@@ -309,6 +317,7 @@ class SourceModel(BaseModel):
         seeds: tuple[SourceEvidence, ...] = (),
         evidence: tuple[SourceEvidence, ...] = (),
         unsupported: tuple[UnsupportedSourceConstruct, ...] = (),
+        schema_manifest_complete: bool = False,
     ) -> "SourceModel":
         raw = {
             "schema_version": SOURCE_MODEL_SCHEMA_VERSION,
@@ -329,9 +338,30 @@ class SourceModel(BaseModel):
                     key=lambda item: (item.code, item.component, item.location or ""),
                 )
             ),
+            "schema_manifest_complete": schema_manifest_complete,
         }
         raw["fingerprint"] = _source_model_fingerprint(raw)
         return cls.model_validate(raw)
+
+    def without_harness_tables(self) -> "SourceModel":
+        """These facts without the tables the harness adds to every world database itself."""
+        return SourceModel.create(
+            source_digest=self.source_digest,
+            engine=self.engine,
+            engine_version=self.engine_version,
+            tables=tuple(
+                table for table in self.tables if not is_harness_table(table.name)
+            ),
+            processes=self.processes,
+            interfaces=self.interfaces,
+            actions=self.actions,
+            configuration_names=self.configuration_names,
+            migrations=self.migrations,
+            seeds=self.seeds,
+            evidence=self.evidence,
+            unsupported=self.unsupported,
+            schema_manifest_complete=self.schema_manifest_complete,
+        )
 
     @model_validator(mode="after")
     def _canonical_and_hashed(self) -> "SourceModel":
@@ -431,6 +461,9 @@ def _source_model_fingerprint(raw: dict[str, object]) -> str:
             for column in table.get("columns", []):
                 if isinstance(column, dict) and column.get("identity") is False:
                     column.pop("identity")
+        # Models saved before schema manifest tracking omitted the false default from their hash.
+        if canonical.get("schema_manifest_complete") is False:
+            canonical.pop("schema_manifest_complete")
 
     encoded = json.dumps(
         canonical,
@@ -444,6 +477,8 @@ def _source_model_fingerprint(raw: dict[str, object]) -> str:
 
 __all__ = [
     "CheckConstraint",
+    "HARNESS_SEED_SENTINEL",
+    "HARNESS_TABLE_PREFIX",
     "SOURCE_MODEL_SCHEMA_VERSION",
     "ForeignKey",
     "LogicalType",
@@ -455,4 +490,5 @@ __all__ = [
     "SourceProcess",
     "SourceTable",
     "UnsupportedSourceConstruct",
+    "is_harness_table",
 ]

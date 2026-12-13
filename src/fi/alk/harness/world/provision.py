@@ -24,17 +24,29 @@ from typing import Any
 
 from ..backends import tool, tool_server
 
-from ..catalogue import CHECK_RULES, CONTRACT_FIELDS, CONTRACT_SCHEMA, CRITERIA_RULES
+from ..catalogue import (
+    CHECK_RULES,
+    CONTRACT_SCHEMA,
+    CRITERIA_RULES,
+    authored_sub_goal,
+    normalize_covers_rules,
+    worker_subjects_note,
+)
+from ..actors import load_actors
 from ..contract import AgentContract
 from ..environment import (
-    SubGoal,
     load_catalogue,
     save_catalogue,
     save_simulator_prompt,
     validate_simulator_prompt,
-    validate_sub_goal,
 )
 from ..tools import schema
+from .handler_child import (
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
+from .snapshot import clear_covered_untestable_rules
 from .stores import Store, StoreError, resolve, supported
 from .stores.prove import prove_checks_bite, prove_store
 
@@ -321,29 +333,57 @@ def provision_tools(
         "`prompt_injection`, `social_engineering`, `privacy_pii`. A scenario carrying an "
         "overlay is refused until it names a sub-goal that fails when that overlay is "
         "mishandled, so this is what makes one available. Leave it empty for an ordinary "
-        "task sub-goal.",
+        "task sub-goal."
+        + (
+            " `actor` names the actor this sub-goal depends on, by id, when it grades how the agent dealt with that "
+            "actor (it always grades the agent, never the actor): it reads not applicable on a call the actor never "
+            "came into. Leave it empty for a sub-goal about the person's task."
+        )
+        + worker_subjects_note(contract),
         schema(
-            {"name": str, "what": str, "check": str, "judged": str, "output": str, "overlay": str, **CONTRACT_SCHEMA},
+            {
+                "name": str,
+                "what": str,
+                "check": str,
+                "judged": str,
+                "output": str,
+                "overlay": str,
+                "subject": str,
+                "actor": str,
+                "covers_rules": list,
+                **CONTRACT_SCHEMA,
+            },
             ["name", "what"],
         ),
     )
     async def add_sub_goal(args: dict[str, Any]) -> dict[str, Any]:
-        one = SubGoal(
-            name=str(args["name"]),
-            what=str(args.get("what") or ""),
-            check=str(args.get("check") or ""),
-            judged=str(args.get("judged") or ""),
-            output=str(args.get("output") or "pass_fail"),
-            overlay=str(args.get("overlay") or ""),
-            **{field: str(args.get(field) or "") for field in CONTRACT_FIELDS},
+        # As at the world stage: a repair keeps whose result the sub-goal checks and its actor unless it says otherwise.
+        previous = next(
+            (g for g in catalogue.sub_goals if g.name == str(args.get("name") or "")),
+            None,
         )
-        problems = validate_sub_goal(one)
+        try:
+            one, problems = authored_sub_goal(
+                args,
+                previous=previous,
+                worker_ids={worker.id for worker in contract.workers},
+                actor_ids=set(load_actors(destination).by_id()),
+            )
+        except ValueError as invalid:
+            return _err(f"Not added: {invalid}")
         if problems:
             return _err(f"{one.name} not added:\n  - " + "\n  - ".join(problems))
+        if one.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, one.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            one.covers_rules = normalized_rules
         catalogue.sub_goals = [
             existing for existing in catalogue.sub_goals if existing.name != one.name
         ]
         catalogue.sub_goals.append(one)
+        if one.covers_rules:
+            clear_covered_untestable_rules(destination, one.covers_rules)
         settled = [g.name for g in catalogue.sub_goals if g.deterministic()]
         standing["proven"] = False
         return _ok(
@@ -495,9 +535,15 @@ def _checks(catalogue: Any) -> dict[str, Any]:
 
 def _compiled(one: Any) -> Any:
     def run(store: Store) -> str | None:
-        namespace: dict[str, Any] = {}
-        exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
-        return namespace["check"](store, [])
+        namespace: dict[str, Any] = {"__builtins__": guarded_builtins()}
+        with track_interrupt() as interrupted:
+            try:
+                exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
+                return namespace["check"](store, [])
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
 

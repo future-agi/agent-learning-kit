@@ -11,24 +11,129 @@ rather than a bad contract reaching disk.
 
 from __future__ import annotations
 
+import collections.abc
+import hashlib
+import ipaddress
 import json
+import logging
+import os
 import re
 import shlex
+import threading
+import typing
+from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
+
+from fi.simulate.agent.wrappers.http import (
+    HTTP_TEMPLATE_BUILTIN_NAMES as _RUNTIME_TEMPLATE_INPUTS,
+    is_valid_request_variable_value,
+)
+from pydantic.json_schema import SkipJsonSchema
 
 from fi.simulate.agent.wrappers.http_events import (
     CompletedToolEvents,
     CompletedToolRows,
 )
+from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
+from ..providers.agent import _redact
 from .observations import HttpObservation
 
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
 # call, everything else runs locally — so it is defined once and referenced, never retyped.
 MODALITIES = ("voice", "chat", "browser")
+# What an agent needs from the environment it runs in, beside how it is reached:
+# a browser agent needs a browser, and a computer-use agent needs a full Linux desktop (which
+# also provides a browser). Both are reached as chat agents.
+ENVIRONMENT_NEEDS = ("browser", "desktop")
+
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$", re.ASCII)
+_NUMERIC_LABEL_RE = re.compile(r"^(?:[0-9]+|0x[0-9a-f]*)$", re.IGNORECASE | re.ASCII)
+_NON_PUBLIC_SUFFIXES = (".localhost", ".local", ".internal")
+
+
+def _is_exact_public_host(host: str) -> bool:
+    """Whether ``host`` is an exact public DNS hostname (no IP literal, wildcard, or single label)."""
+    raw = str(host or "").strip()
+    if not raw or raw != host or len(raw) > 253 or any(ch.isspace() for ch in raw):
+        return False
+    if "://" in raw or "/" in raw or ":" in raw or raw.startswith("*."):
+        return False
+    lowered = raw.lower().rstrip(".")
+    if not lowered or "." not in lowered:
+        return False
+    if lowered == "localhost" or any(
+        lowered.endswith(sfx) for sfx in _NON_PUBLIC_SUFFIXES
+    ):
+        return False
+    try:
+        ipaddress.ip_address(lowered)
+        return False
+    except ValueError:
+        pass
+    labels = lowered.split(".")
+    if len(labels) < 2:
+        return False
+    if _NUMERIC_LABEL_RE.fullmatch(labels[-1]):
+        return False
+    return all(_DNS_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
+def _is_valid_live_host(host: str) -> bool:
+    """Whether ``host`` is a public DNS hostname or valid ``*.domain`` wildcard for ``mode="live"``."""
+    raw = str(host or "")
+    if raw.startswith("*."):
+        return _is_exact_public_host(raw[2:])
+    return _is_exact_public_host(raw)
+
+
+class SurfaceSite(BaseModel):
+    """One website targeted by a browser/desktop agent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    purpose: str
+    host: str
+    mode: Literal["simulated", "live"] = "simulated"
+    key_flows: list[str] = Field(default_factory=list)
+
+
+class SurfaceNeeds(BaseModel):
+    """Structured browser/desktop surface needs declared during Understand."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sites: list[SurfaceSite] = Field(default_factory=list)
+    desktop_apps: list[str] = Field(default_factory=list)
+    collateral_kinds: list[Literal["download", "upload", "workspace_file", "auth"]] = (
+        Field(default_factory=list)
+    )
+
+
+class HowItRuns(NamedTuple):
+    """How a person reaches the agent, and what it needs from its environment."""
+
+    reached_by: str
+    needs: frozenset[str]
+
+
+def how_it_runs(contract: "AgentContract") -> HowItRuns:
+    """The one answer to both questions a run asks of a contract. A contract stored before needs
+    existed has none, and is reached by its modality as it always was."""
+    return HowItRuns(contract.modality, frozenset(contract.environment_needs))
 
 
 def known_modalities() -> tuple[str, ...]:
@@ -38,24 +143,6 @@ def known_modalities() -> tuple[str, ...]:
     known = list(MODALITIES)
     known.extend(one for one in declared_modalities() if one not in known)
     return tuple(known)
-
-
-_RUNTIME_TEMPLATE_INPUTS = frozenset(
-    {
-        "thread_id",
-        "execution_id",
-        "turn_index",
-        "scenario_name",
-        "persona",
-        "situation",
-        "expected_outcome",
-        "messages",
-        "new_message",
-        "new_message_content",
-        "tools",
-        "metadata",
-    }
-)
 
 
 def _runtime_template_names(value: Any) -> set[str]:
@@ -72,8 +159,60 @@ def _runtime_template_names(value: Any) -> set[str]:
             else set()
         )
     if isinstance(value, str):
-        return set(re.findall(r"\{\{([A-Za-z_][A-Za-z0-9_]*)\}\}", value))
+        return set(re.findall(_RUNTIME_PLACEHOLDER, value))
     return set()
+
+
+# The renderer substitutes ``{{identifier}}`` only. Parsing keeps that rule, so a sealed contract
+# loads as it always did; authoring and save also refuse every other ``{{...}}`` (see
+# ``_unfillable_placeholders``).
+_IDENTIFIER = r"[A-Za-z_][A-Za-z0-9_]*"
+_RUNTIME_PLACEHOLDER = r"\{\{(" + _IDENTIFIER + r")\}\}"
+_ANY_PLACEHOLDER = r"\{\{([^{}]+)\}\}"
+
+
+def _unfillable_placeholders(interface: RuntimeInterface) -> set[str]:
+    """``{{...}}`` tokens the renderer can never fill, such as ``{{alk.user_message}}`` or
+    ``{{ thread_id }}``: parsing ignores them, so they would reach the agent literally."""
+    templates = [interface.path, interface.headers_template, interface.request_template]
+    for setup in interface.setup_requests:
+        templates += [setup.path, setup.headers_template, setup.body_template]
+    found = set(re.findall(_ANY_PLACEHOLDER, json.dumps(templates, default=str)))
+    return {token for token in found if not re.fullmatch(_IDENTIFIER, token)}
+
+
+def unfillable_placeholder_problem(runtime: Runtime | None) -> str | None:
+    """The problem to send back when a runtime's HTTP interface has a ``{{...}}`` the renderer
+    can never fill or places a placeholder outside URL path segments and query values; authoring,
+    save and repair refuse it."""
+    interface = runtime.interface if runtime else None
+    if interface is None or interface.kind != "http":
+        return None
+    unfillable = _unfillable_placeholders(interface)
+    if unfillable:
+        return (
+            "runtime_http_request_unknown_placeholders: "
+            + ", ".join(sorted(unfillable))
+            + ": the renderer fills only {{identifier}} inputs; use one it provides, such as "
+            "{{new_message_content}} or {{thread_id}}."
+        )
+    from urllib.parse import urljoin
+
+    from fi.simulate.agent.wrappers.http import _render_endpoint_path
+
+    paths = [interface.path, *(setup.path for setup in interface.setup_requests)]
+    for path in paths:
+        names = _runtime_template_names(path)
+        if not names:
+            continue
+        try:
+            _render_endpoint_path(
+                urljoin("http://alk-runtime.invalid/", path.lstrip("/")),
+                {name: "x" for name in names},
+            )
+        except ValueError:
+            return f"runtime_http_path_placeholder_position_invalid: {path}"
+    return None
 
 
 # Voice only, and only two: either the agent placed the call or it answered one.
@@ -111,6 +250,22 @@ _ALIASES = {
 }
 
 
+class RecordRefusal(BaseModel):
+    """One refusal a tool makes because of what a record holds, read from the tool's code or the service behind it:
+    the tool answers HTTP `status` when the record of `table` whose `column` equals the call's `argument` has `field`
+    set to one of `values` (at least one). The world a scenario is proved on gives
+    the same answer, so a reference that expects such a record to go through is refused there as it is live."""
+
+    status: int
+    table: str
+    column: str
+    argument: str
+    field: str
+    values: list[Any] = Field(default_factory=list)
+    # What the tool says when it refuses, as its code words it.
+    message: str = ""
+
+
 class ToolSpec(BaseModel):
     """One tool the agent really has.
 
@@ -127,6 +282,12 @@ class ToolSpec(BaseModel):
     def _normalize_args(cls, payload: Any) -> Any:
         if not isinstance(payload, dict):
             return payload
+        if isinstance(payload.get("returns"), list):
+            payload["returns"] = {str(one): "" for one in payload["returns"]}
+        if isinstance(payload.get("returns"), dict):
+            payload["returns"] = {str(k): str(v) for k, v in payload["returns"].items()}
+        elif "returns" in payload:
+            payload.pop("returns")
         if not payload.get("args"):
             for alias in ("parameters", "arguments", "params", "arg_names"):
                 value = payload.get(alias)
@@ -158,6 +319,20 @@ class ToolSpec(BaseModel):
     args: list[str] = Field(default_factory=list)
     arg_types: dict[str, str] = Field(default_factory=dict)
     arg_values: dict[str, Any] = Field(default_factory=dict)
+    # The unit or format a field is written in, where the name alone does not say: `timeout` -> "milliseconds".
+    arg_units: dict[str, str] = Field(default_factory=dict)
+    arg_required: list[str] = Field(default_factory=list)
+    arg_bounds: dict[str, dict[str, int | float]] = Field(default_factory=dict)
+    # What the tool hands back, by output field: its type and, where the name does not say it, its unit or format.
+    returns: dict[str, str] = Field(default_factory=dict)
+    # The world's tables the tool reads, and the ones it adds to, changes or deletes from, declared from its code.
+    # Empty means not recorded.
+    tables_read: list[str] = Field(default_factory=list)
+    tables_changed: list[str] = Field(default_factory=list)
+    # True when the tool touches no table of the world and no service: it keeps the agent's own session memory or
+    # computes from its arguments. Declared from its code, false when unsure; a proof records such a tool's step it
+    # cannot run rather than assuming it.
+    world_free: bool = False
     description: str = ""
     # Tools that must have run before this one stops refusing, and only for state the agent builds
     # during the conversation. Empty means callable first thing. Marking a tool gated when it is not
@@ -166,8 +341,39 @@ class ToolSpec(BaseModel):
     # What a scenario writer cannot see from the signature: refusals by value or by something outside
     # the agent's control, what a call changes or clears, and arguments taken from an earlier output.
     refuses: str = ""
+    # The refusals in `refuses` that turn on a record's own field, each as structure the world answers by.
+    refusals: list[RecordRefusal] = Field(default_factory=list)
     effects: str = ""
     inputs_from: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("arg_bounds", mode="before")
+    @classmethod
+    def _numeric_bounds(cls, value: Any) -> dict[str, dict[str, int | float]]:
+        if not isinstance(value, dict):
+            return {}
+        bounds: dict[str, dict[str, int | float]] = {}
+        for argument, bound in value.items():
+            if not isinstance(bound, dict):
+                continue
+            kept = {
+                side: bound[side]
+                for side in ("min", "max")
+                if isinstance(bound.get(side), (int, float))
+                and not isinstance(bound.get(side), bool)
+            }
+            if kept:
+                bounds[str(argument)] = kept
+        return bounds
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # A tool with none of these fields set writes the same bytes as before those fields existed, so no
+        # contract's fingerprint changes for it.
+        data = handler(self)
+        for field in ("arg_required", "arg_bounds", "world_free", "refusals"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
 
 
 class ToolEntry(BaseModel):
@@ -196,7 +402,138 @@ class ToolEntry(BaseModel):
     service: str = ""
     endpoint: str = ""
     method: str = "POST"
+    # `read` when the tool only reads (a lookup, a search, a list), `write` when it changes anything. Empty reads the
+    # HTTP method: GET, HEAD and OPTIONS read, everything else counts as a write.
+    effect: str = ""
+    # Set at seal time when the world's door is bound to this tool but cannot stand in front of it (why, in words);
+    # empty when it can. The platform reads it so a fault or acting actor on the tool is held back, not run.
+    door_unreached: str = ""
+    # Set by the world builder when it adopts an `import` tool for a stdio MCP server the sandbox can't start: that
+    # server's name. The stdio plan keeps the tool on it, served by this function in the agent's process.
+    stdio_server: str = ""
     notes: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # An entry without `stdio_server` writes the same bytes as before the field existed, so no contract's
+        # fingerprint changes for it.
+        data = handler(self)
+        if not data.get("stdio_server"):
+            data.pop("stdio_server", None)
+        return data
+
+
+# What a separate worker's id may hold: it names the worker's channel placeholder (`WORKER_CHANNEL_<id>`).
+_CHANNEL_WORKER_ID = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def rule_id(rule: str) -> str:
+    """A rule's stable id: `rule-` and the first 12 hex digits of the SHA-256 of its saved text (UTF-8). The same words
+    keep the same id across saves and versions; a reworded rule is another rule, linked by `replaced_by`."""
+    return "rule-" + hashlib.sha256(str(rule).encode("utf-8")).hexdigest()[:12]
+
+
+_RULE_AMENDMENT_PREFIX = re.compile(
+    r"^-?\s*rule\s+(?:added|reworded|edited|changed|updated)\s*(?:—|–|-|:)?\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_RULE_REWORDED_TO = re.compile(
+    r"^-?\s*rule\s+reworded\s+from:.*\n\s*to:\s*(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def resolve_contract_rule(contract: "AgentContract", ref: str) -> str | None:
+    """Resolve a `rule_id` or rule text against `contract.hard_constraints`."""
+    wanted = str(ref or "").strip()
+    if not wanted:
+        return None
+    rules = list(getattr(contract, "hard_constraints", None) or [])
+    for rule in rules:
+        if rule_id(rule) == wanted or rule.strip() == wanted:
+            return rule
+    lowered = wanted.casefold()
+    for rule in rules:
+        if rule.strip().casefold() == lowered:
+            return rule
+    return None
+
+
+def amended_rules(contract: "AgentContract") -> list[str]:
+    """Active hard-constraint rules that were added or edited/reworded via contract amendments."""
+    active = list(getattr(contract, "hard_constraints", None) or [])
+    if not active:
+        return []
+    by_id = {rule_id(rule): rule for rule in active}
+    by_text = {rule.strip(): rule for rule in active}
+    by_lower = {rule.strip().casefold(): rule for rule in active}
+    matched_ids: set[str] = set()
+
+    for rec in getattr(contract, "amendment_records", None) or []:
+        if getattr(rec, "kind", "") == "rule" and getattr(rec, "action", "") in ("added", "changed"):
+            found = (
+                by_id.get(getattr(rec, "key", ""))
+                or by_text.get(str(getattr(rec, "text", "") or "").strip())
+                or by_lower.get(str(getattr(rec, "text", "") or "").strip().casefold())
+            )
+            if found is not None:
+                matched_ids.add(rule_id(found))
+
+    for entry in getattr(contract, "amendments", None) or []:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        reworded = _RULE_REWORDED_TO.match(text)
+        if reworded:
+            target = reworded.group(1).strip()
+            found = by_text.get(target) or by_lower.get(target.casefold())
+            if found is not None:
+                matched_ids.add(rule_id(found))
+            continue
+        prefixed = _RULE_AMENDMENT_PREFIX.match(text)
+        if not prefixed:
+            continue
+        body = prefixed.group(1).strip()
+        found = by_text.get(body) or by_lower.get(body.casefold())
+        if found is None:
+            to_match = re.search(r"\bto:\s*(.+)$", body, re.IGNORECASE | re.DOTALL)
+            if to_match:
+                candidate = to_match.group(1).strip()
+                found = by_text.get(candidate) or by_lower.get(candidate.casefold())
+        if found is None:
+            body_cf = body.casefold()
+            candidates = [
+                rule
+                for rule in active
+                if rule.strip()
+                and (
+                    body_cf == rule.strip().casefold()
+                    or body_cf.startswith(rule.strip().casefold())
+                    or rule.strip().casefold() in body_cf
+                )
+            ]
+            if candidates:
+                found = max(candidates, key=lambda r: len(r.strip()))
+        if found is not None:
+            matched_ids.add(rule_id(found))
+
+    return [rule for rule in active if rule_id(rule) in matched_ids]
+
+
+class AmendmentRecord(BaseModel):
+    """One change an amendment made to the contract, beside its line in `amendments`, for a reader that must not
+    parse that line: what changed (`kind`: rule, tool, modality, worker), which one (`key`: a rule's `rule_id`, a
+    tool's or worker's name, a modality), and how (`action`: added, removed, changed). A removed rule rewritten as
+    another names the new rule's id in `replaced_by`; the rule that replaced it names the old id in `previous` (a
+    modality names the one it changed from there). A rule's words are in `text`, since a removed rule is no longer
+    among the rules."""
+
+    kind: str
+    key: str
+    action: str
+    previous: str = ""
+    replaced_by: str = ""
+    text: str = ""
 
 
 class PromptSource(BaseModel):
@@ -205,6 +542,96 @@ class PromptSource(BaseModel):
     path: str
     start_line: int
     end_line: int
+    # Optional role/step label (e.g. "coordinator", "billing", "greeting") for prompt chains.
+    label: str = ""
+    # Optional worker id this prompt slice belongs to in a multi-agent contract.
+    worker_id: str = ""
+    # Populated by the save when a prompt is split across multiple named parts.
+    text: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("label", "worker_id", "text"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
+
+
+class DeclaredWorker(BaseModel):
+    """An agent the app hands work to, as its source declares it.
+
+    Declared is not observed: a run shows whether the worker actually took part, from the spans the app exports.
+    ``name`` is the name the app gives the agent, because that is the name its spans carry.
+    """
+
+    id: str
+    name: str = ""
+    # The contract tools this worker holds, by name.
+    tools: list[str] = Field(default_factory=list)
+    # The ones it may use, when that is narrower than what its code holds; empty means all of `tools`.
+    allowed_tools: list[str] = Field(default_factory=list)
+    # separate: its calls reach the world on its own channel (attributed, not isolated); shared: told apart from none.
+    binding: Literal["separate", "shared"] = "shared"
+    # For a separate worker, the environment variable its tool client reads as the base address of its tools.
+    address_env: str = ""
+    # The process that serves this worker alone, which the harness ends past its deadline; empty inside the app's one.
+    process: str = ""
+    # Optional prompt/instructions for this child agent (copied from `prompt_from` when named).
+    instructions: str = ""
+    prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Optional parent worker id (empty or "main" for a direct child of the coordinator).
+    parent: str = ""
+    # Optional downstream worker ids this worker delegates or transfers control to.
+    transitions: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field in ("instructions", "prompt_from", "parent", "transitions"):
+            if not data.get(field):
+                data.pop(field, None)
+        return data
+
+
+class RuleSource(BaseModel):
+    """Where one of the agent's rules is written in its material: the rule as `hard_constraints` holds it, the file
+    (relative to the source root, or an attached file's path) and the line quoted exactly. A case citing that line
+    rests on the rule as much as one citing the rule."""
+
+    rule: str
+    file: str
+    quote: str = Field(max_length=500)
+
+
+class ModelSource(BaseModel):
+    """The model the agent talks to the person with, and the line its name is written on.
+
+    When the code reads the model from an environment variable, ``setting`` is that variable's
+    name in capitals and the statement the cited line starts reads it; ``name`` is then only the
+    default written for it there (empty when there is none), not the model the customer's run
+    uses."""
+
+    provider: str = ""
+    name: str = ""
+    setting: str = ""
+    path: str = ""
+    line: int = 0
+
+    @model_validator(mode="before")
+    @classmethod
+    def _bare_name(cls, value: Any) -> Any:
+        # A bare string is the name alone; the save then asks for path and line.
+        return {"name": value} if isinstance(value, str) else value
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_setting(self, handler: Any) -> dict[str, Any]:
+        # A model read with no setting writes the same bytes as before the field existed, so its
+        # setup fingerprint is unchanged.
+        data = handler(self)
+        if not data.get("setting"):
+            data.pop("setting", None)
+        return data
 
 
 class DataStore(BaseModel):
@@ -249,8 +676,19 @@ class DataStore(BaseModel):
     # rather than reading its files and rebuilding the structure itself, which would be a second
     # implementation of the one thing this path exists to stop reimplementing.
     schema_from: str = ""
+
+    @field_validator("schema_from", mode="before")
+    @classmethod
+    def _normalize_schema_from(cls, value: Any) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple)):
+            return "\n".join(str(item).strip() for item in value if str(item or "").strip())
+        return str(value)
     loaded_by: str = ""
     loader_module: str = ""
+    # When the loader runs: "start" (once, as the agent starts) or "each_call"; empty when unknown.
+    loads: str = ""
 
     def has_seam(self) -> bool:
         """Whether there is any way to point this agent at our store.
@@ -343,7 +781,8 @@ class RuntimeHttpSetupRequest(BaseModel):
         default_factory=dict,
         description="Headers for this setup request only. Chat headers_template is not applied "
         "during setup. If this route requires local_auth, bind its template_variable here too. "
-        "Earlier setup captures are available; later captures are not.",
+        "A source origin guard may require a static Origin (or Referer) header set to a trusted "
+        "origin cited from source. Earlier setup captures are available; later captures are not.",
     )
     capture_headers: dict[str, str] = Field(default_factory=dict)
     accepted_statuses: list[int] = Field(default_factory=lambda: [200, 201, 204, 409])
@@ -428,6 +867,51 @@ class LocalHttpAuth(BaseModel):
             raise ValueError("runtime_local_auth_name_collision")
 
 
+COMMAND_INPUT_FILE_PLACEHOLDER = "{{input_file}}"
+COMMAND_MESSAGE_PLACEHOLDER = "{{new_message_content}}"
+COMMAND_INPUT_FILENAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
+_COMMAND_INPUT_FILENAME = re.compile(COMMAND_INPUT_FILENAME_PATTERN)
+_COMMAND_TEMPLATE_PATTERN = re.compile(
+    r"\{\{\s*(?:messages|new_message(?:_content)?|input_file)\s*\}\}"
+)
+
+
+class CommandInputMode(str, Enum):
+    STDIN_JSON = "stdin_json"
+    STDIN_TEXT = "stdin_text"
+    ARGV = "argv"
+    TEMP_FILE = "temp_file"
+
+
+class CommandInput(BaseModel):
+    """How ``subprocess_http_adapter`` delivers one turn's message to a ``kind='command'`` CLI."""
+
+    model_config = {"extra": "forbid"}
+    mode: CommandInputMode = Field(
+        default=CommandInputMode.STDIN_JSON,
+        description="How each turn is passed to the command: stdin_json (default ALK JSON on stdin), "
+        "stdin_text (raw user message on stdin), argv (replaces exact {{new_message_content}} argv token), "
+        "or temp_file (writes message to a private temp file and replaces exact {{input_file}} argv token).",
+    )
+    filename: str | None = Field(
+        default=None,
+        description="For temp_file mode only: basename for the per-turn input file (default 'input.txt').",
+    )
+
+    @property
+    def resolved_filename(self) -> str:
+        return self.filename or "input.txt"
+
+    @model_validator(mode="after")
+    def _validate_filename(self) -> "CommandInput":
+        if self.filename is not None:
+            if self.mode is not CommandInputMode.TEMP_FILE:
+                raise ValueError("runtime_command_input_filename_requires_temp_file")
+            if not _COMMAND_INPUT_FILENAME.fullmatch(self.filename):
+                raise ValueError("runtime_command_input_filename_invalid")
+        return self
+
+
 class RuntimeInterface(BaseModel):
     """The submitted runtime's existing conversational ingress.
 
@@ -438,17 +922,36 @@ class RuntimeInterface(BaseModel):
 
     kind: str = Field(
         default="",
-        description="Generated chat supports http, callable, or command. Use callable only "
-        "for a source-exported agent_callback. Use command only for a noninteractive "
-        "entrypoint consuming JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON and "
-        "returning the chat response on stdout. Interactive CLIs, startup commands, ACP, "
-        "and WebSocket are not supported generated chat ingress.",
+        description="Generated chat supports http, callable, command, or mcp. Use callable "
+        "for a source-exported agent_callback or an explicit module:callable entrypoint "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command only for a noninteractive "
+        "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
+        "({{new_message_content}}), a file path argument ({{input_file}}), or "
+        "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
+        "Use mcp for an MCP stdio server command invoked via JSON-RPC tools/call. Interactive "
+        "CLIs, startup commands, ACP, and WebSocket are not supported generated chat ingress.",
     )
     protocol: str = Field(
         default="fi.alk",
-        description="HTTP supports fi.alk, openai_chat, or json_template. Callable and "
-        "command bridges require fi.alk; they do not translate arbitrary stdin protocols. "
-        "Use json_template only for a source-owned HTTP JSON API, not ACP or WebSocket.",
+        description="HTTP supports fi.alk, openai_chat, or json_template. Callable, "
+        "command, and mcp bridges require fi.alk. Use command_input to declare stdin_json, "
+        "stdin_text, argv, or temp_file delivery for command bridges. Use json_template only "
+        "for a source-owned HTTP JSON API, not ACP or WebSocket.",
+    )
+    entrypoint: str = Field(
+        default="",
+        description="For callable only: optional 'module:function' or 'pkg.mod:Class.method' "
+        "Python import target. Omit to auto-discover a module-level agent_callback.",
+    )
+    mcp_tool: str = Field(
+        default="",
+        description="For mcp stdio only: optional MCP tool name to invoke per turn. "
+        "When omitted, the adapter discovers the tool via tools/list.",
+    )
+    mcp_arg_name: str = Field(
+        default="",
+        description="For mcp stdio only: optional tool argument key for the turn message. "
+        "When omitted, inferred from the tool's inputSchema.",
     )
     model: str | None = Field(
         default=None,
@@ -470,11 +973,24 @@ class RuntimeInterface(BaseModel):
         "list-index segments selecting assistant text. Negative indexes are supported, "
         "e.g. output.-1.content.0.text. Bracket indexing and JSONPath expressions are not supported.",
     )
+    sse: HTTPStreamSpec | None = Field(
+        default=None,
+        description="Live JSON server-sent events for this source endpoint. Declare explicit "
+        "completion and optional failure predicates; EOF alone never completes a turn. Paths "
+        "select from {event, data, id}, and text rules assemble delta, cumulative, or final text.",
+    )
     headers_template: dict[str, str] = Field(
         default_factory=dict,
         description="Chat headers rendered after setup completes, using setup captures or local "
         "auth. These are not inherited by setup_requests; declare required auth headers on each "
-        "protected setup request. Session cookies are preserved in an isolated cookie jar.",
+        "protected setup request. A source origin guard may require a static Origin (or Referer) "
+        "header set to a trusted origin cited from source. Session cookies are preserved in an "
+        "isolated cookie jar.",
+    )
+    content_type: Literal["application/json", "application/x-www-form-urlencoded"] | None = Field(
+        default=None,
+        description="Optional HTTP request body content type for chat turns. Omitted defaults to "
+        "application/json; application/x-www-form-urlencoded encodes flat request fields as form data.",
     )
     completed_tool_events: CompletedToolEvents | None = None
     completed_tools: CompletedToolRows | None = None
@@ -486,9 +1002,23 @@ class RuntimeInterface(BaseModel):
         "provide credential values.",
     )
     setup_secrets: dict[str, str] = Field(default_factory=dict)
+    request_variables: dict[str, str] = Field(
+        default_factory=dict,
+        description="HTTP only: per-scenario non-secret request variables passed outside the chat "
+        "text (such as an authenticated requester_id, employee_id, customer_id, or account_id "
+        "validated against the agent's directory/store). Each key is an identifier placeholder "
+        "{{key}} used in request_template, headers_template, path, or setup_requests, mapped to "
+        "a valid source-evidenced default from fixtures for pre-scenario probes. Scenarios "
+        "supply per-caller overrides in scenario.variables.",
+    )
     failure_rule: RuntimeHttpFailureRule | None = None
     setup_requests: list[RuntimeHttpSetupRequest] = Field(
         default_factory=list, max_length=8
+    )
+    command_input: CommandInput | None = Field(
+        default=None,
+        description="For kind='command' only: how each turn's input is passed to the command "
+        "(stdin_json default, stdin_text, argv with {{new_message_content}}, or temp_file with {{input_file}}).",
     )
 
     @field_validator("headers_template")
@@ -511,11 +1041,31 @@ class RuntimeInterface(BaseModel):
             raise ValueError("runtime_http_setup_secret_shadows_input")
         return values
 
+    @field_validator("request_variables")
+    @classmethod
+    def _request_variable_defaults(cls, values):
+        if len(values) > 16:
+            raise ValueError("runtime_http_request_variable_invalid")
+        for key, value in values.items():
+            if (
+                not isinstance(key, str)
+                or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                or not is_valid_request_variable_value(value)
+            ):
+                raise ValueError("runtime_http_request_variable_invalid")
+        if set(values) & _RUNTIME_TEMPLATE_INPUTS:
+            raise ValueError("runtime_http_request_variable_shadows_input")
+        return values
+
     @field_validator("kind")
     @classmethod
     def _known_kind(cls, value: str) -> str:
         normalized = str(value or "").strip().lower().replace("-", "_")
-        aliases = {"openai": "http", "openai_compatible": "http"}
+        aliases = {
+            "openai": "http",
+            "openai_compatible": "http",
+            "mcp_stdio": "mcp",
+        }
         return aliases.get(normalized, normalized)
 
     @field_validator("protocol")
@@ -540,6 +1090,8 @@ class RuntimeInterface(BaseModel):
 
     @model_validator(mode="after")
     def _complete(self) -> "RuntimeInterface":
+        if self.command_input is not None and self.kind != "command":
+            raise ValueError("runtime_command_input_requires_command_interface")
         if self.local_auth:
             if len(self.setup_secrets) >= 16:
                 raise ValueError("runtime_local_auth_setup_secret_limit")
@@ -549,6 +1101,7 @@ class RuntimeInterface(BaseModel):
                 _RUNTIME_TEMPLATE_INPUTS
                 | set(self.setup_secrets)
                 | set(self.setup_secrets.values())
+                | set(self.request_variables)
             )
             forbidden_templates = [self.path, self.request_template]
             forbidden_templates.extend(setup.path for setup in self.setup_requests)
@@ -593,6 +1146,13 @@ class RuntimeInterface(BaseModel):
             raise ValueError("response tool events require a JSON template interface")
         if self.setup_secrets and self.kind != "http":
             raise ValueError("runtime_http_setup_secrets_require_http")
+        if self.request_variables and self.kind != "http":
+            raise ValueError("runtime_http_request_variables_require_http")
+        if self.request_variables and (
+            set(self.request_variables)
+            & (set(self.setup_secrets) | set(self.setup_secrets.values()))
+        ):
+            raise ValueError("runtime_http_request_variable_collision")
         if self.completed_tool_events is not None and self.kind != "http":
             raise ValueError("completed tool events require an HTTP interface")
         if self.kind == "http":
@@ -603,7 +1163,9 @@ class RuntimeInterface(BaseModel):
                 )
             if self.protocol == "json_template" and self.request_template is None:
                 raise ValueError("runtime_json_template_requires_request_template")
-            available = set(_RUNTIME_TEMPLATE_INPUTS)
+            if self.sse is not None and self.protocol != "json_template":
+                raise ValueError("runtime_sse_requires_json_template")
+            available = set(_RUNTIME_TEMPLATE_INPUTS) | set(self.request_variables)
             if self.local_auth:
                 available.add(self.local_auth.template_variable)
             for setup in self.setup_requests:
@@ -636,16 +1198,71 @@ class RuntimeInterface(BaseModel):
                     )
             unknown = _runtime_template_names(self.path) - available
             unknown |= _runtime_template_names(self.headers_template) - (
-                available | set(self.setup_secrets)
+                available | set(self.setup_secrets) | {"base_url"}
             )
             if unknown:
                 raise ValueError(
                     "runtime_http_request_unknown_placeholders: "
                     + ", ".join(sorted(unknown))
                 )
+            if self.request_variables:
+                referenced = _runtime_template_names(self.path) | _runtime_template_names(
+                    self.headers_template
+                )
+                if self.protocol == "json_template":
+                    referenced |= _runtime_template_names(self.request_template)
+                for setup in self.setup_requests:
+                    referenced |= (
+                        _runtime_template_names(setup.path)
+                        | _runtime_template_names(setup.headers_template)
+                        | _runtime_template_names(setup.body_template)
+                    )
+                unused = set(self.request_variables) - referenced
+                if unused:
+                    raise ValueError(
+                        "runtime_http_request_variable_unused: "
+                        + ", ".join(sorted(unused))
+                    )
         if self.kind == "websocket" and self.protocol != "fi.alk":
             raise ValueError("runtime_websocket_protocol_unsupported: expected fi.alk")
+        if self.sse is not None and self.kind != "http":
+            raise ValueError("runtime_sse_requires_http")
+        if self.entrypoint:
+            if self.kind != "callable":
+                raise ValueError("runtime_callable_entrypoint_requires_callable")
+            module_part, sep, attr_part = self.entrypoint.strip().partition(":")
+            ident_chain = r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$"
+            if (
+                not sep
+                or not re.fullmatch(ident_chain, module_part)
+                or not re.fullmatch(ident_chain, attr_part)
+            ):
+                raise ValueError(
+                    "runtime_callable_entrypoint_invalid: expected module:callable "
+                    "or pkg.mod:Class.method"
+                )
+            self.entrypoint = f"{module_part}:{attr_part}"
+        if self.mcp_tool or self.mcp_arg_name:
+            if self.kind != "mcp":
+                raise ValueError("runtime_mcp_options_require_mcp")
+        if self.kind == "mcp":
+            if self.protocol != "fi.alk":
+                raise ValueError("runtime_mcp_protocol_unsupported: expected fi.alk")
+            if not self.path:
+                self.path = "/invoke"
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_optional_fields(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        for field_name in ("entrypoint", "mcp_tool", "mcp_arg_name", "request_variables"):
+            if not data.get(field_name):
+                data.pop(field_name, None)
+        if data.get("command_input") is None:
+            data.pop("command_input", None)
+        if data.get("content_type") is None:
+            data.pop("content_type", None)
+        return data
 
 
 class RuntimeSecretFile(BaseModel):
@@ -705,12 +1322,23 @@ class RuntimeConfigFile(BaseModel):
 
     @model_validator(mode="after")
     def _bounded_values(self):
-        if (set(self.values) & set(self.secret_aliases)
+        if (
+            set(self.values) & set(self.secret_aliases)
             or len(self.values) + len(self.secret_aliases) > 256
-            or any(not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
-                   for key in [*self.values, *self.secret_aliases, *self.secret_aliases.values()])
+            or any(
+                not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key)
+                for key in [
+                    *self.values,
+                    *self.secret_aliases,
+                    *self.secret_aliases.values(),
+                ]
+            )
             or sum(len(value.encode()) for value in self.values.values()) > 65536
-            or any("\x00" in value or "\n" in value or "\r" in value for value in self.values.values())):
+            or any(
+                "\x00" in value or "\n" in value or "\r" in value
+                for value in self.values.values()
+            )
+        ):
             raise ValueError("runtime_config_file_invalid")
         return self
 
@@ -733,25 +1361,86 @@ def runtime_public_environment(runtime: dict) -> dict[str, str]:
 def validate_runtime_resource_paths(config_files, directories):
     from pathlib import PurePosixPath
 
-    if (not isinstance(config_files, dict) or not isinstance(directories, list)
+    if (
+        not isinstance(config_files, dict)
+        or not isinstance(directories, list)
         or any(not isinstance(value, str) for value in [*config_files, *directories])
-        or len(config_files) > 32 or len(directories) > 64 or len(set(directories)) != len(directories)):
+        or len(config_files) > 32
+        or len(directories) > 64
+        or len(set(directories)) != len(directories)
+    ):
         raise ValueError("runtime_resources_limit")
     paths = [*config_files, *directories]
     for value in paths:
         path = PurePosixPath(value)
-        if (not value or path.is_absolute() or str(path) != value or value == "."
-            or ".." in path.parts or any(char in value for char in "$\\\x00")
-            or any(part in {".git", ".aws", ".ssh"} for part in path.parts)):
+        if (
+            not value
+            or path.is_absolute()
+            or str(path) != value
+            or value == "."
+            or ".." in path.parts
+            or any(char in value for char in "$\\\x00")
+            or any(part in {".git", ".aws", ".ssh"} for part in path.parts)
+        ):
             raise ValueError("runtime_resource_path_invalid")
     for value in config_files:
         path = PurePosixPath(value)
         if not (path.name == ".env" or path.suffix in {".env", ".dotenv"}):
             raise ValueError("runtime_config_file_extension_invalid")
     for index, value in enumerate(paths):
-        if any(PurePosixPath(value).is_relative_to(old) or PurePosixPath(old).is_relative_to(value)
-               for old in paths[:index]):
+        if any(
+            PurePosixPath(value).is_relative_to(old)
+            or PurePosixPath(old).is_relative_to(value)
+            for old in paths[:index]
+        ):
             raise ValueError("runtime_resources_overlap")
+
+
+class RuntimeToolService(BaseModel):
+    """A separate HTTP server the source ships to answer the agent's tools, started beside a native runtime."""
+
+    command: list[str] = Field(
+        min_length=1,
+        max_length=64,
+        description="Source-declared argv that starts the tools server, run from workdir. Never invent a command.",
+    )
+    workdir: str = Field(
+        default="", description="Repository-relative directory the command runs from."
+    )
+    port: int = Field(
+        ge=1,
+        le=65535,
+        description="The port the command listens on, as the source declares it.",
+    )
+    url_environment: str = Field(
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        description="The environment variable the agent reads the tools server's URL from; ALK sets it to the tool proxy's address plus url_path.",
+    )
+    url_path: str = Field(
+        default="",
+        max_length=256,
+        pattern=r"^((/[A-Za-z0-9._~-]+)+/?)?$",
+        description="The path the source's own default value of url_environment carries after its origin, "
+        'copied from that default (e.g. MCP_SERVER_URL=http://localhost:8001/mcp -> "/mcp"). Empty when the '
+        "default is a bare origin or the client appends its own path.",
+    )
+
+    @field_validator("url_path")
+    @classmethod
+    def _validate_url_path(cls, value: str) -> str:
+        if not value:
+            return value
+        segments = [seg for seg in value.split("/") if seg]
+        if any(seg in {".", ".."} for seg in segments) or segments[0] == "w":
+            raise ValueError("runtime_tool_service_url_path_invalid")
+        return value
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_url_path(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not data.get("url_path"):
+            data.pop("url_path", None)
+        return data
 
 
 class Runtime(BaseModel):
@@ -761,11 +1450,25 @@ class Runtime(BaseModel):
     # an otherwise unambiguous Node repository fail the generated-runtime admission path.
     language: str = Field(
         default="",
-        description="Source language. Native process supports Python or Bun with a "
-        "source-declared exact packageManager version and one root bun.lock or bun.lockb. "
-        "Bun requires a matching image toolchain and HTTP command.",
+        description="Source language. Native process supports Python, Bun or Node. Bun needs "
+        "a source-declared exact packageManager bun@x.y.z with one root bun.lock or bun.lockb, "
+        "that exact Bun version in the image, and a command starting with bun. Node "
+        "supports a single package or a listed npm/pnpm/yarn workspace member: runtime.workdir "
+        "holds the package's package.json, and either that folder or its workspace root holds "
+        "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); npm projects "
+        "without a lockfile install natively with npm install --ignore-scripts --no-package-lock "
+        "(pnpm, yarn, and pinned non-npm require their lockfile, and multiple or unsupported "
+        "lockfiles are refused); packageManager "
+        "is optional except for Yarn 2+ (unpinned installs use the image's bundled package "
+        "manager version). Node installs without lifecycle scripts, runs on the image's Node 22 "
+        "whatever version the source asks for, and supports node (including node --import tsx), "
+        "a package.json script via npm/pnpm/yarn, or a local package binary (including npx tsx "
+        "and pnpm exec tsx).",
     )
-    version: str = ""
+    version: str = Field(
+        default="",
+        description="Python: leave empty unless the source pins an interpreter (.python-version, Dockerfile FROM, runtime.txt); never copy the requires-python floor.",
+    )
     install: str = Field(
         default="",
         description="Source install command recorded as evidence only; never executed. Required source-declared optional groups must also appear in extras.",
@@ -801,10 +1504,29 @@ class Runtime(BaseModel):
     )
     service: str = ""
     additional_services: list[str] = Field(default_factory=list, max_length=32)
-    required_environment: dict[str, list[str]] = Field(default_factory=dict)
+    required_environment: dict[str, list[str]] = Field(
+        default_factory=dict,
+        description=(
+            "Required environment names keyed by process name, never by environment name: "
+            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
+            "under Compose a process is its service name. No values."
+        ),
+    )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
-    config_files: dict[str, RuntimeConfigFile] = Field(default_factory=dict)
-    directories: list[str] = Field(default_factory=list)
+    config_files: dict[str, RuntimeConfigFile] = Field(
+        default_factory=dict,
+        description=(
+            "Repository-relative dotenv paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/.env" when runtime.workdir is "backend".'
+        ),
+    )
+    directories: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Repository-relative directory paths under runtime.workdir (inside the process's "
+            'installable project root), e.g. "backend/data" when runtime.workdir is "backend".'
+        ),
+    )
     dockerfile: str = ""
     # For repositories without container metadata, this is an argv vector for the submitted
     # process. It is optional when one conventional entrypoint can be proven from source.
@@ -822,6 +1544,39 @@ class Runtime(BaseModel):
     # prompt. Empty is valid for voice/browser agents and for contracts that are not backed by a
     # repository.
     interface: RuntimeInterface | None = None
+    tool_service: RuntimeToolService | None = Field(
+        default=None,
+        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
+        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+    )
+
+    # The folder of the repository this agent lives in. The harness records it when the
+    # contract is saved, so it is kept out of the schema the model writes against and out of
+    # the dump when empty.
+    source_subfolder: SkipJsonSchema[str] = ""
+
+    @field_validator("source_subfolder")
+    @classmethod
+    def _folder_inside_the_source(cls, folder: str) -> str:
+        # Checked at the save, and again by its spelling when a bundle's contract is loaded: the
+        # run puts this folder on the import path, so it is never absolute or climbs with `..`.
+        # A folder that is a link out of the source is caught at the save (`agent_folder`).
+        if folder and (
+            folder.startswith("/")
+            or any(part in ("", ".", "..") for part in folder.split("/"))
+        ):
+            raise ValueError("runtime_source_subfolder_invalid")
+        return folder
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_subfolder(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if not data.get("source_subfolder"):
+            data.pop("source_subfolder", None)
+        # A runtime with no tools server of its own writes the same bytes as before the field existed.
+        if data.get("tool_service") is None:
+            data.pop("tool_service", None)
+        return data
 
     @model_validator(mode="after")
     def _validate_selection(self) -> "Runtime":
@@ -863,12 +1618,11 @@ class Runtime(BaseModel):
         if self.compose_image_services:
             if self.execution == "native" or not (self.compose_file and self.service):
                 raise ValueError("runtime_compose_images_require_compose_selection")
-            if (
-                len(set(self.compose_image_services)) != len(self.compose_image_services)
-                or any(
-                    not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
-                    for name in self.compose_image_services
-                )
+            if len(set(self.compose_image_services)) != len(
+                self.compose_image_services
+            ) or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", name)
+                for name in self.compose_image_services
             ):
                 raise ValueError("runtime_compose_image_services_invalid")
         if self.additional_services:
@@ -886,17 +1640,47 @@ class Runtime(BaseModel):
                 )
             ):
                 raise ValueError("runtime_additional_services_invalid")
-        if self.interface and self.interface.kind == "command" and any(
-            re.search(r"\{\{\s*(?:messages|new_message(?:_content)?)\s*\}\}", argument)
-            for argument in self.command
-        ):
-            raise ValueError(
-                "runtime_command_message_template_unsupported: command argv is literal. "
-                "Use a source-owned HTTP interface or a noninteractive command that reads "
-                "JSON stdin, ALK_USER_MESSAGE, or ALK_MESSAGES_JSON."
+        if self.interface and self.interface.kind == "command":
+            input_mode = (
+                self.interface.command_input.mode
+                if self.interface.command_input is not None
+                else CommandInputMode.STDIN_JSON
             )
+            expected_placeholder = (
+                COMMAND_INPUT_FILE_PLACEHOLDER
+                if input_mode is CommandInputMode.TEMP_FILE
+                else COMMAND_MESSAGE_PLACEHOLDER
+                if input_mode is CommandInputMode.ARGV
+                else None
+            )
+            matched_indices: list[int] = []
+            for index, argument in enumerate(self.command):
+                if expected_placeholder is not None and argument == expected_placeholder:
+                    if index == 0:
+                        raise ValueError(
+                            "runtime_command_template_launcher_forbidden: "
+                            "input placeholder cannot be command[0]"
+                        )
+                    matched_indices.append(index)
+                elif _COMMAND_TEMPLATE_PATTERN.search(argument):
+                    raise ValueError(
+                        "runtime_command_message_template_unsupported: command argv only "
+                        "supports an exact whole-token {{new_message_content}} (mode='argv') "
+                        "or {{input_file}} (mode='temp_file') argument, never substring "
+                        "interpolation or unconfigured templates."
+                    )
+            if expected_placeholder is not None and len(matched_indices) != 1:
+                raise ValueError(
+                    f"runtime_command_input_placeholder_required: command_input.mode="
+                    f"{input_mode.value} requires {expected_placeholder} as exactly one argv element"
+                )
         if self.execution == "native" and (self.compose_file or self.service):
             raise ValueError("runtime_selection_conflict: native cannot select Compose")
+        if self.execution == "native" and self.dockerfile:
+            raise ValueError(
+                "runtime_selection_conflict: native cannot select a Dockerfile; "
+                "leave dockerfile empty, the process runs command"
+            )
         if self.execution == "native" and not self.command:
             raise ValueError(
                 "runtime_native_command_missing: explicit native selection needs command"
@@ -907,7 +1691,21 @@ class Runtime(BaseModel):
             )
         if self.service and not self.compose_file:
             raise ValueError("runtime_selection_incomplete: service needs compose_file")
-        for path in (self.compose_file, self.dockerfile, *self.compose_overrides):
+        if self.tool_service is not None and (
+            self.execution == "compose" or self.compose_file or self.service
+        ):
+            raise ValueError(
+                "runtime_tool_service_requires_native: a Compose selection starts its own services"
+            )
+        tool_workdir = (
+            (self.tool_service.workdir,) if self.tool_service is not None else ()
+        )
+        for path in (
+            self.compose_file,
+            self.dockerfile,
+            *self.compose_overrides,
+            *tool_workdir,
+        ):
             if path and (path.startswith("/") or ".." in path.split("/")):
                 raise ValueError(
                     "runtime_selection_path_invalid: use a repository-relative path"
@@ -954,11 +1752,17 @@ class Runtime(BaseModel):
 
 
 def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
+    if runtime and runtime.command:
+        from .framework_servers import adk_cli_chat_problem
+
+        if problem := adk_cli_chat_problem(list(runtime.command)):
+            return problem
     interface = runtime.interface if runtime else None
     if interface and (
         interface.kind == "http"
         and interface.protocol in {"fi.alk", "openai_chat", "json_template"}
-        or interface.kind in {"callable", "command"} and interface.protocol == "fi.alk"
+        or interface.kind in {"callable", "command", "mcp"}
+        and interface.protocol == "fi.alk"
     ):
         return None
     code = (
@@ -968,13 +1772,46 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
     )
     return (
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
-        "supports http with fi.alk, openai_chat, or json_template, and callable or command "
-        "with fi.alk. Callable requires a source-exported agent_callback. Declare command "
-        "only for a proven noninteractive entrypoint consuming JSON stdin, ALK_USER_MESSAGE, "
-        "or ALK_MESSAGES_JSON and returning the chat response on stdout. An interactive CLI, "
-        "startup command, ACP, or WebSocket is not supported generated chat ingress. "
-        "The declared interface must still pass a real chat readiness check."
+        "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
+        "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
+        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
+        "({{new_message_content}} with command_input.mode='argv'), a file path argument "
+        "({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
+        "ALK_MESSAGES_JSON and returning the chat response on stdout. Declare mcp for a stdio "
+        "MCP server command. An interactive CLI, startup command, ACP, or WebSocket is not "
+        "supported generated chat ingress. The declared interface must still pass a real chat "
+        "readiness check."
     )
+
+
+# Runtime connections reached with supplied credentials; no seam inside the sandbox to configure.
+RUNTIME_CONNECTION_KINDS = frozenset({"transport", "inference"})
+# Fields on Reached that satisfy the runtime-dependency compiler connection seam check.
+RUNTIME_DEPENDENCY_SEAM_FIELDS = ("dsn_env", "host", "config_key", "loader_module")
+
+
+def is_runtime_connection_kind(kind: Any) -> bool:
+    return str(kind or "").strip().lower() in RUNTIME_CONNECTION_KINDS
+
+
+def dependency_needs_connection_seam(
+    dependency: Dependency | collections.abc.Mapping[str, Any],
+) -> bool:
+    """Whether a runtime dependency declares an engine requiring a local connection seam."""
+    if isinstance(dependency, Dependency):
+        engine = dependency.engine
+        kind = dependency.kind
+        reached = dependency.reached
+        has_seam = any(
+            getattr(reached, field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS
+        )
+    else:
+        engine = dependency.get("engine")
+        kind = dependency.get("kind")
+        reached = dependency.get("reached") or {}
+        has_seam = any(reached.get(field) for field in RUNTIME_DEPENDENCY_SEAM_FIELDS)
+    return bool(engine) and not is_runtime_connection_kind(kind) and not has_seam
 
 
 class Dependency(BaseModel):
@@ -999,6 +1836,12 @@ class Dependency(BaseModel):
 
     def provisionable(self) -> bool:
         return bool(self.engine) and self.reached.has_seam()
+
+    def is_runtime_connection(self) -> bool:
+        return is_runtime_connection_kind(self.kind)
+
+    def needs_connection_seam(self) -> bool:
+        return dependency_needs_connection_seam(self)
 
 
 def _sampled(environment: Any, keep: int) -> tuple[Any, str]:
@@ -1025,7 +1868,8 @@ def _reached(one: Dependency) -> str:
     if not one.engine and not one.reached.has_seam():
         return ""
     said: list[str] = []
-    if one.engine:
+    runtime_connection = one.is_runtime_connection()
+    if one.engine and not runtime_connection:
         said.append(f"stand up {one.engine}{' ' + one.version if one.version else ''}")
     where = one.reached
     if where.loader_module or where.loader_function:
@@ -1051,9 +1895,58 @@ def _reached(one: Dependency) -> str:
     ]
     if expected:
         said.append("build it to match " + ", ".join(expected))
-    if one.engine and not where.has_seam():
+    if one.engine and not runtime_connection and not where.has_seam():
         said.append("NO CONFIGURATION SEAM RECORDED")
     return "; ".join(said)
+
+
+def field_value(payload: Any, field: str) -> Any:
+    """A field's value in a payload under its own name or the first alias that has one, as
+    AgentContract reads it, or None."""
+    if not isinstance(payload, dict):
+        return None
+    for key in (field, *_ALIASES.get(field, ())):
+        value = payload.get(key)
+        if value:
+            return value
+    return None
+
+
+def prompt_quote(payload: Any) -> str:
+    """The quote of the prompt as AgentContract reads it from a payload: under its own name or
+    the first alias that has one, a list joined by lines. The save holds it before validating."""
+    value = field_value(payload, "system_prompt_excerpt")
+    if not value:
+        return ""
+    if isinstance(value, list):
+        return "\n".join(str(item) for item in value)
+    return value if isinstance(value, str) else str(value)
+
+
+def has_text(value: Any) -> bool:
+    """Whether a value holds any text that is not blank: a blank string, or a list of them,
+    holds none."""
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, (list, tuple)):
+        return any(has_text(item) for item in value)
+    return bool(value)
+
+
+_FLAG = TypeAdapter(bool)
+
+
+def conversational_flag(payload: Any) -> bool:
+    """Whether a payload's agent is conversational, as AgentContract reads the flag: absent or
+    null is its default, true, and "false", "no", "0" or "off" read as false. A value it can't
+    read as either is taken as true here; the save refuses it."""
+    value = payload.get("conversational") if isinstance(payload, dict) else None
+    if value is None:
+        return True
+    try:
+        return _FLAG.validate_python(value)
+    except ValidationError:
+        return True
 
 
 class AgentContract(BaseModel):
@@ -1104,6 +1997,13 @@ class AgentContract(BaseModel):
     agent: str = ""
     one_liner: str = ""
     modality: str = "chat"
+    # Set by the save, never by the reading's own words: what the agent needs from its environment
+    # (`ENVIRONMENT_NEEDS`). The save sets `browser`, with modality chat, for an agent read as
+    # driving a web browser.
+    environment_needs: list[str] = Field(default_factory=list)
+    # Sites, desktop apps, and collateral kinds declared when `environment_needs` is non-empty.
+    # Older sealed contracts have no `surface`; `None` loads cleanly.
+    surface: SurfaceNeeds | None = None
     # Voice only: whether this agent places calls or answers them. Chat is always started by the
     # person, so it stays inbound. It changes how the simulated person is briefed, not who speaks
     # first: an outbound agent still greets, it just has to say who it is and why it called.
@@ -1114,8 +2014,25 @@ class AgentContract(BaseModel):
     system_prompt_excerpt: str = ""
     # When given, the excerpt is replaced by these lines copied from the source as written.
     system_prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Set by the save, never by the reading: lines named for the prompt that twice didn't hold
+    # the quote given for it. The quote went out instead, or, when the quote was too short to
+    # stand for the prompt, the lines did, unconfirmed. Empty for nearly every contract.
+    unconfirmed_prompt_from: list[PromptSource] = Field(default_factory=list)
+    # Set by the save, never by the reading: true only when the save replaced the excerpt by
+    # code, either with the lines in system_prompt_from, copied from the source as written, or,
+    # with system_prompt_from empty, with a provider's whole prompt from its own definition.
+    # Without it the excerpt is a quote that may leave text out, and the built-in suite evals do
+    # not grade on it. Copied lines are as written, not complete: they are the ones the reading
+    # named.
+    system_prompt_copied: bool = False
+    # None is unknown. Kept only when its name was found on the line cited in the source.
+    model: ModelSource | None = None
     hard_constraints: list[str] = Field(default_factory=list)
+    # For a rule read from a file of the agent's material, where it is written. Kept for a rule's earlier wordings too.
+    rule_sources: list[RuleSource] = Field(default_factory=list)
     tools: list[ToolSpec] = Field(default_factory=list)
+    # Empty for an agent that hands no work to other agents.
+    workers: list[DeclaredWorker] = Field(default_factory=list)
     data_schema: dict[str, Any] = Field(default_factory=dict)
     base_environment: dict[str, Any] = Field(default_factory=dict)
     # What the environment stage has to build before any tool can be answered.
@@ -1146,7 +2063,54 @@ class AgentContract(BaseModel):
     # the agent verifiably is, so when the harness widens it the difference is recorded rather
     # than blended in, and whoever reads it later can tell the two apart.
     amendments: list[str] = Field(default_factory=list)
+    # The same changes as records (`AmendmentRecord`), in order: what changed, which one, and how.
+    amendment_records: list[AmendmentRecord] = Field(default_factory=list)
     instrumentation: str = "none"
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_model(self, handler: Any) -> dict[str, Any]:
+        # A contract with no model writes the same bytes as before the field existed, so its
+        # setup fingerprint is unchanged.
+        data = handler(self)
+        if data.get("model") is None:
+            data.pop("model", None)
+        # The same for the record of unconfirmed prompt lines, kept only when there are some.
+        if not data.get("unconfirmed_prompt_from"):
+            data.pop("unconfirmed_prompt_from", None)
+        # And for whether the prompt was copied, kept only when it was.
+        if not data.get("system_prompt_copied"):
+            data.pop("system_prompt_copied", None)
+        if not data.get("amendment_records"):
+            data.pop("amendment_records", None)
+        if not data.get("rule_sources"):
+            data.pop("rule_sources", None)
+        # And for what the agent needs from its environment: only a browser agent has any.
+        if not data.get("environment_needs"):
+            data.pop("environment_needs", None)
+        if data.get("surface") is None:
+            data.pop("surface", None)
+        return data
+
+    def rule_source(self, rule: str) -> RuleSource | None:
+        """Where `rule` is written in the agent's material, when that was recorded."""
+        return next(
+            (one for one in reversed(self.rule_sources) if one.rule == rule), None
+        )
+
+    @model_validator(mode="after")
+    def _resolvable_workers(self) -> AgentContract:
+        # A worker holds only tools the contract has; its id is checked by `validate_contract`.
+        self.workers = [
+            worker.model_copy(
+                update={
+                    "tools": [
+                        tool for tool in worker.tools if tool in self.tool_names()
+                    ]
+                }
+            )
+            for worker in self.workers
+        ]
+        return self
 
     def tool_names(self) -> set[str]:
         return {tool.name for tool in self.tools}
@@ -1180,8 +2144,51 @@ class AgentContract(BaseModel):
                     f"\n      {label}: {text}"
                     for label, text in (
                         ("refuses", tool.refuses),
+                        (
+                            "refused by its record",
+                            "; ".join(
+                                f"{one.status} when the {one.table} record whose {one.column} is {one.argument} has "
+                                f"{one.field} in {json.dumps(one.values)}"
+                                for one in tool.refusals
+                            ),
+                        ),
                         ("effects", tool.effects),
-                        ("arguments from", ", ".join(f"{arg} <- {source}" for arg, source in tool.inputs_from.items())),
+                        (
+                            "arguments from",
+                            ", ".join(
+                                f"{arg} <- {source}"
+                                for arg, source in tool.inputs_from.items()
+                            ),
+                        ),
+                        (
+                            "units",
+                            ", ".join(
+                                f"{arg} in {unit}"
+                                for arg, unit in sorted(tool.arg_units.items())
+                            ),
+                        ),
+                        ("required", ", ".join(tool.arg_required)),
+                        (
+                            "limits",
+                            ", ".join(
+                                f"{arg} "
+                                + " ".join(
+                                    f"{side} {bound[side]}"
+                                    for side in ("min", "max")
+                                    if side in bound
+                                )
+                                for arg, bound in sorted(tool.arg_bounds.items())
+                            ),
+                        ),
+                        (
+                            "returns",
+                            ", ".join(
+                                f"{field}: {kind}"
+                                for field, kind in tool.returns.items()
+                            ),
+                        ),
+                        ("reads tables (declared)", ", ".join(tool.tables_read)),
+                        ("changes tables (declared)", ", ".join(tool.tables_changed)),
                     )
                     if text
                 )
@@ -1209,6 +2216,21 @@ class AgentContract(BaseModel):
             parts.append(
                 "WHO THE AGENT IS TALKING TO (how it identifies them, and what it loads from that "
                 "before any tool runs):\n" + self.caller_identity.strip()
+            )
+        request_vars = (
+            self.runtime.interface.request_variables
+            if self.runtime and self.runtime.interface
+            else {}
+        )
+        if request_vars:
+            parts.append(
+                "PER-SCENARIO REQUEST VARIABLES (the agent's HTTP interface sends these outside "
+                "the chat text; every scenario MUST supply each key in `variables` matching that "
+                "scenario's caller/record):\n  - "
+                + "\n  - ".join(
+                    f"{name} (format example only: {default!r}; set this scenario's own caller/record, do not blindly copy)"
+                    for name, default in sorted(request_vars.items())
+                )
             )
         if self.system_prompt_excerpt.strip():
             parts.append(
@@ -1248,12 +2270,41 @@ class AgentContract(BaseModel):
                 )
                 + "\nThe agent's code is never edited; the environment must match its existing seam."
             )
+        if self.workers:
+            parts.append(
+                "WORKERS (agents this one hands work to, and the tools each holds). Each one whose work the world can "
+                "show gets its own checks: a sub-goal with `subject: worker:<id>` (see 'When the agent hands work to "
+                "workers'):\n  - "
+                + "\n  - ".join(
+                    f"{one.id} ({one.name or one.id}): {', '.join(one.tools) or 'no tools'}"
+                    + (
+                        f"; may use only {', '.join(one.allowed_tools)}"
+                        if one.allowed_tools
+                        and set(one.allowed_tools) != set(one.tools)
+                        else ""
+                    )
+                    + (
+                        "; its own channel to the world"
+                        if one.binding == "separate"
+                        else ""
+                    )
+                    + f"; its checks take subject worker:{one.id}"
+                    for one in self.workers
+                )
+            )
         if self.real_use_cases:
             # Every one of them. A scenario writer covers what it is shown, so a truncated
             # list silently caps coverage at the cut rather than at the agent's surface.
             parts.append(
                 "REAL USE CASES (what this agent is actually for):\n  - "
                 + "\n  - ".join(self.real_use_cases)
+            )
+        if self.amendments:
+            parts.append(
+                "CHANGED SINCE THE AGENT WAS READ (these win over THE AGENT'S OWN PROMPT: a use "
+                "case or rule removed here is not tested, and a rule reworded here is tested as "
+                "reworded, even where the prompt still says otherwise):\n  - "
+                + "\n  - ".join(self.amendments)
             )
         if self.tool_entrypoints:
             parts.append(
@@ -1270,7 +2321,8 @@ class AgentContract(BaseModel):
             parts.append(
                 "RUNTIME CONNECTIONS (not business-world state; do not rebuild):\n"
                 + "\n".join(
-                    f"  {one.name}: {one.what} {_reached(one)}"
+                    f"  {one.name}: {one.what}"
+                    + (f" {_reached(one)}" if _reached(one) else "")
                     for one in self.runtime_dependencies
                 )
             )
@@ -1281,11 +2333,16 @@ class AgentContract(BaseModel):
             )
         if self.data_store:
             store = self.data_store
+            schema_from_display = (
+                ", ".join(line.strip() for line in store.schema_from.splitlines() if line.strip())
+                if "\n" in store.schema_from
+                else store.schema_from
+            )
             parts.append(
                 "ITS DATA STORE:\n"
                 f"  kind: {store.kind or 'unspecified'}\n"
                 f"  connection comes from: {store.configured_by or 'unknown'}\n"
-                f"  schema from: {store.schema_from or 'unknown'}\n"
+                f"  schema from: {schema_from_display or 'unknown'}\n"
                 f"  its own loader: {store.loaded_by or 'none'}"
             )
         if self.runtime:
@@ -1332,13 +2389,394 @@ class AgentContract(BaseModel):
         return bool(found and found.mode in ("import", "construct", "service"))
 
 
+# Which parts of the contract are prose, written by the reader in its own words, and which are
+# read as written by the build, the world or the runtime. Prose is cleaned of URL credentials
+# (userinfo, query and fragment) whenever the contract is saved; the rest is never changed.
+# A test walks every model the contract reaches and fails on a field in neither tuple.
+FREE_TEXT = (
+    "AgentContract.one_liner",
+    "AgentContract.system_prompt_excerpt",
+    "AgentContract.hard_constraints",
+    "AgentContract.implementation",
+    "AgentContract.real_use_cases",
+    "AgentContract.caller_identity",
+    "AgentContract.notes",
+    "AgentContract.open_questions",
+    "AgentContract.amendments",
+    "AmendmentRecord.text",
+    "ToolSpec.description",
+    "ToolSpec.refuses",
+    "ToolSpec.effects",
+    # What a tool hands back, by output field: each value is a description a person or model
+    # writes, and the contract only ever shows it (the build, the world and the checks never match
+    # it), so the values are cleaned. The field names are kept.
+    "ToolSpec.returns",
+    "ToolEntry.notes",
+    "Dependency.what",
+    "PromptSource.text",
+    "DeclaredWorker.instructions",
+)
+# A field that holds models is kept for itself, and its models' fields are classified in their
+# own right. A name without a dot is a whole technical model, every field of it kept.
+KEPT_AS_WRITTEN = (
+    "AgentContract.agent",
+    "AgentContract.amendment_records",
+    "AmendmentRecord.kind",
+    "AmendmentRecord.key",
+    "AmendmentRecord.action",
+    "AmendmentRecord.previous",
+    "AmendmentRecord.replaced_by",
+    "AgentContract.modality",
+    "AgentContract.environment_needs",
+    "AgentContract.surface",
+    "SurfaceNeeds",
+    "SurfaceSite",
+    "AgentContract.call_direction",
+    "AgentContract.agent_languages",
+    "AgentContract.conversational",
+    "AgentContract.system_prompt_from",
+    "AgentContract.unconfirmed_prompt_from",
+    "AgentContract.system_prompt_copied",
+    # Where a rule is written: the rule, the file and its line as quoted, matched against the cases' citations.
+    "AgentContract.rule_sources",
+    "RuleSource.rule",
+    "RuleSource.file",
+    "RuleSource.quote",
+    # The model name the code cites, with its file and line: read as written, like the prompt lines.
+    "AgentContract.model",
+    "AgentContract.tools",
+    "AgentContract.data_schema",
+    "AgentContract.base_environment",
+    "AgentContract.dependencies",
+    "AgentContract.runtime_dependencies",
+    "AgentContract.tool_entrypoints",
+    # world/runtime.py matches its quoted markers against tool results, so cleaning it would
+    # change what counts as a refusal.
+    "AgentContract.refusal_signature",
+    "AgentContract.data_store",
+    "AgentContract.runtime",
+    "AgentContract.chosen_evals",
+    "AgentContract.instrumentation",
+    # Names: a worker's id and name are matched against the spans the app exports, and its tools
+    # against the contract's tool names, so they are read as written.
+    "AgentContract.workers",
+    "DeclaredWorker.id",
+    "DeclaredWorker.name",
+    "DeclaredWorker.tools",
+    # Tool names, a binding kind, an environment variable's name and a process name: read as written.
+    "DeclaredWorker.allowed_tools",
+    "DeclaredWorker.binding",
+    "DeclaredWorker.address_env",
+    "DeclaredWorker.process",
+    "DeclaredWorker.prompt_from",
+    "DeclaredWorker.parent",
+    "DeclaredWorker.transitions",
+    "ToolSpec.name",
+    "ToolSpec.args",
+    "ToolSpec.arg_types",
+    # A unit or format each field is written in ("milliseconds"): the actor and the world read it
+    # as written, and its keys are checked against `args`.
+    "ToolSpec.arg_units",
+    # The world answers with these as written.
+    "ToolSpec.arg_values",
+    "ToolSpec.arg_required",
+    "ToolSpec.arg_bounds",
+    "ToolSpec.requires",
+    "ToolSpec.inputs_from",
+    # Names of the world's tables, matched against the tables a proof run changed
+    # (tool_certification) and against the world's schema.
+    "ToolSpec.tables_read",
+    "ToolSpec.tables_changed",
+    # A flag a proof reads to record, not assume, a step it cannot run (`prove.recordable_tools`).
+    "ToolSpec.world_free",
+    # The world answers a call by these as written: a status, a record's table, columns and values, and the message
+    # the tool's code gives.
+    "ToolSpec.refusals",
+    "RecordRefusal.status",
+    "RecordRefusal.table",
+    "RecordRefusal.column",
+    "RecordRefusal.argument",
+    "RecordRefusal.field",
+    "RecordRefusal.values",
+    "RecordRefusal.message",
+    "ToolEntry.tool",
+    "ToolEntry.mode",
+    "ToolEntry.module",
+    "ToolEntry.callable",
+    "ToolEntry.factory",
+    "ToolEntry.first_arg",
+    "ToolEntry.service",
+    # The tool proxy calls it as written.
+    "ToolEntry.endpoint",
+    "ToolEntry.method",
+    # A flag, `read` or `write`, compared as written (the tool proxy, the world's door and the
+    # read-only check), so it is never prose even though it sits beside `notes`.
+    "ToolEntry.effect",
+    # Set by the seal from the kit's own constant text, not written by a reader; the platform
+    # tests it for emptiness and quotes it as set.
+    "ToolEntry.door_unreached",
+    # Set by the world builder from a server name in the agent's `.mcp.json`, compared as written.
+    "ToolEntry.stdio_server",
+    "Dependency.name",
+    "Dependency.kind",
+    "Dependency.used_by",
+    "Dependency.engine",
+    "Dependency.version",
+    "Dependency.reached",
+    "PromptSource.path",
+    "PromptSource.start_line",
+    "PromptSource.end_line",
+    "PromptSource.label",
+    "PromptSource.worker_id",
+    "ModelSource",
+    "Reached",
+    "DataStore",
+    "Runtime",
+    "HttpObservation",
+    "ObservationParameter",
+    "RuntimeSecretFile",
+    "RuntimeConfigFile",
+    "RuntimeInterface",
+    "CompletedToolEvents",
+    "CompletedToolFailureEvent",
+    "CompletedToolRows",
+    "LocalHttpAuth",
+    "CommandInput",
+    "RuntimeHttpFailureRule",
+    "RuntimeHttpSetupRequest",
+    # The source's own tools server: an argv, a directory, a port and an environment variable's name, all
+    # started and read as written.
+    "RuntimeToolService",
+    # The live SSE endpoint's rules (fi.simulate): a JSON path, a mode and the values a frame is
+    # matched against, all compared with the frames as written.
+    "HTTPStreamSpec",
+    "HTTPStreamText",
+    "HTTPStreamMatch",
+)
+CONTRACT_FILE = "contract.json"
+# What a reading was made from, saved beside its contract and outside the model: a build handed
+# that reading is told apart from one that read the agent itself by this key alone, so every
+# later save of the contract keeps it.
+READING_RECORD = "reading_inputs"
+_SEQUENCES = (
+    list,
+    tuple,
+    set,
+    frozenset,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+)
+_MAPPINGS = (dict, collections.abc.Mapping, collections.abc.MutableMapping)
+
+
+def _walks_as_sequence(origin: Any) -> bool:
+    """Whether _holders walks a field of this origin as a sequence: any subclass of those above
+    (an abc registration counts), but never text."""
+    return (
+        isinstance(origin, type)
+        and issubclass(origin, _SEQUENCES)
+        and not issubclass(origin, (str, bytes, bytearray))
+    )
+
+
+def _walks_as_mapping(origin: Any) -> bool:
+    """Whether _holders walks a field of this origin as a mapping: any subclass of those above,
+    such as an OrderedDict."""
+    return isinstance(origin, type) and issubclass(origin, _MAPPINGS)
+
+
+def _holders(
+    contract: AgentContract, body: dict[str, Any], model: str
+) -> list[tuple[Any, Any]]:
+    """Each (saved form, held object) of one free-text model, wherever the contract holds it.
+
+    The walk follows each field's type, so a model is found in a field of any shape: a list, a
+    tuple or a Sequence, a dict's or a Mapping's values (a subclass of each, such as an
+    OrderedDict, too), an Optional or a Union, or inside another model, and an empty one is
+    passed over. A model kept whole is not looked inside. The contract itself is
+    ``AgentContract``.
+    """
+    if model == "AgentContract":
+        return [(body, contract)]
+    pairs: list[tuple[Any, Any]] = []
+    seen: set[int] = set()
+
+    def walk(annotation: Any, saved: Any, held: Any) -> None:
+        if saved is None or held is None:
+            return
+        if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if isinstance(held, BaseModel):
+                if not isinstance(held, annotation):
+                    return
+                annotation = type(held)
+            if annotation.__name__ in KEPT_AS_WRITTEN or not isinstance(saved, dict):
+                return
+            if annotation.__name__ == model and id(saved) not in seen:
+                seen.add(id(saved))
+                pairs.append((saved, held))
+            for key, field in annotation.model_fields.items():
+                inner = (
+                    held.get(key)
+                    if isinstance(held, dict)
+                    else getattr(held, key, None)
+                )
+                walk(field.annotation, saved.get(key), inner)
+            return
+        origin, arguments = typing.get_origin(annotation), typing.get_args(annotation)
+        if _walks_as_sequence(origin):
+            # model_dump keeps a tuple a tuple. A tuple[A, B] has a type for each place.
+            if (
+                arguments
+                and isinstance(saved, (list, tuple))
+                and isinstance(held, (list, tuple))
+            ):
+                fixed = origin is tuple and not (
+                    len(arguments) == 2 and arguments[1] is Ellipsis
+                )
+                for index, (saved_item, held_item) in enumerate(zip(saved, held)):
+                    if not fixed or index < len(arguments):
+                        walk(arguments[index if fixed else 0], saved_item, held_item)
+        elif _walks_as_mapping(origin):
+            if (
+                len(arguments) == 2
+                and isinstance(saved, dict)
+                and isinstance(held, dict)
+            ):
+                for key, held_item in held.items():
+                    walk(arguments[1], saved.get(key), held_item)
+        else:
+            # Optional, Union and Annotated: each type it may be.
+            for argument in arguments:
+                walk(argument, saved, held)
+
+    walk(type(contract), body, contract)
+    return pairs
+
+
+def _saved_record(path: Path) -> dict[str, Any]:
+    """The reading's record in the contract saved at ``path``, as ``{key: value}``; empty when
+    there is no file, no record in it, or it can't be read as a JSON object."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        # The save goes on without it, so a seeded build saves as an unseeded one: log the error
+        # in full. The file is the kit's own contract, not the customer's source.
+        logging.getLogger(__name__).warning(
+            "reading record not carried; class: %s", type(exc).__name__, exc_info=True
+        )
+        return {}
+    # A contract that never held a record is not parsed again.
+    if READING_RECORD.encode() not in raw:
+        return {}
+    try:
+        saved = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    if not isinstance(saved, dict) or READING_RECORD not in saved:
+        return {}
+    return {READING_RECORD: saved[READING_RECORD]}
+
+
+def write_contract(
+    contract: AgentContract,
+    destination: Path,
+    *,
+    shape: collections.abc.Callable[[Any, Any], Any] | None = None,
+) -> AgentContract:
+    """Save the contract to ``destination/contract.json``, its free text cleaned of URL credentials.
+
+    Every writer of the contract goes through here, so no saved contract holds a URL's password,
+    query or fragment in its prose. The file is written beside its place, synced and moved in,
+    so a write that fails partway leaves the earlier contract as it was. Only then are the
+    cleaned values copied back onto ``contract`` itself, in place: the stage and its tools hold
+    that object, and a fresh one would leave them working from the raw text. It is returned too.
+
+    The record of what a reading was made from is not part of the model. When the contract
+    already saved at ``destination`` holds one, the new save keeps its value, first, as the
+    reading put it; a save where none is held writes none.
+
+    ``shape``, when given, is applied to what is written and the contract saved before it (an
+    edit's save keeps the saved file's shape, with no new empty fields).
+    """
+    body = contract.model_dump()
+    places: list[tuple[Any, Any, Any, str]] = []
+    for name in FREE_TEXT:
+        model, field = name.split(".")
+        for saved, held in _holders(contract, body, model):
+            if isinstance(saved, dict) and isinstance(saved.get(field), (str, list)):
+                places.append((saved, held, saved[field], field))
+            elif isinstance(saved, dict) and isinstance(saved.get(field), dict):
+                # A mapping of prose (a tool's `returns`): each value is cleaned as a text of its
+                # own, never by its key, so an output field named `token` keeps its description.
+                kept = (
+                    held.get(field)
+                    if isinstance(held, dict)
+                    else getattr(held, field, None)
+                )
+                if isinstance(kept, dict):
+                    for key, value in saved[field].items():
+                        if isinstance(value, str):
+                            places.append((saved[field], kept, value, key))
+    # One call for the whole save, over a list with no keys: only the URL rule applies, and a
+    # refused URL is logged once per save rather than once per string.
+    values = [value for _, _, value, _ in places]
+    cleaned = _redact(values)
+    for (saved, _, _, field), value in zip(places, cleaned):
+        saved[field] = value
+
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    path = destination / CONTRACT_FILE
+    partial = destination / f".{CONTRACT_FILE}.{os.getpid()}.{threading.get_ident()}"
+    written = {**_saved_record(path), **body}
+    if shape is not None:
+        try:
+            before = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            before = None
+        if isinstance(before, dict):
+            written = shape(written, before)
+    try:
+        partial.write_text(
+            json.dumps(written, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        # Synced before the move, so the move never publishes a file the disk does not hold.
+        descriptor = os.open(partial, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.replace(partial, path)
+    finally:
+        partial.unlink(missing_ok=True)
+
+    for saved, held, _, field in places:
+        value = saved[field]
+        current = (
+            held.get(field) if isinstance(held, dict) else getattr(held, field, None)
+        )
+        if isinstance(current, list) and isinstance(value, list):
+            current[:] = value
+        elif isinstance(held, dict):
+            held[field] = value
+        else:
+            setattr(held, field, value)
+    return contract
+
+
 def runtime_owns_tools(contract: AgentContract) -> bool:
-    """Whether a submitted voice worker is itself the runnable seam for every tool.
+    """Whether a submitted worker is itself the runnable seam for every tool.
 
     Frameworks commonly create function tools as closures that capture session state; forcing
     those closures to also be importable outside the worker rejects valid agents or encourages
-    the harness to rewrite their behavior.
+    the harness to rewrite their behavior. Browser and desktop agents operate through the
+    surface itself, so their closure tools (e.g. browser-use actions, CrewAI MCPServerAdapter
+    tools) are likewise owned by the runtime.
     """
+    if contract.environment_needs:
+        return True
     return bool(
         contract.modality == "voice"
         and contract.runtime
@@ -1355,6 +2793,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
 
     Callers must also inspect the actual world; this claim alone is not a runtime exemption.
     """
+    return bool(contract.conversational and holds_no_business_state(contract))
+
+
+def holds_no_business_state(contract: AgentContract) -> bool:
+    """Whether the contract names no tool, dependency, schema, base data or data store: nothing a world could
+    hold for the agent, whether or not it converses (a crew that turns one request into a file is not
+    conversational, and has no more state than a chat agent)."""
     store = (
         contract.data_store.model_dump(exclude_defaults=True)
         if contract.data_store
@@ -1362,16 +2807,13 @@ def is_data_free_conversation(contract: AgentContract) -> bool:
     )
     if store.get("kind") in {"", "none", "in_process"}:
         store.pop("kind", None)
-    return bool(
-        contract.conversational
-        and not (
-            contract.tools
-            or contract.tool_entrypoints
-            or contract.dependencies
-            or contract.data_schema
-            or contract.base_environment
-            or store
-        )
+    return not (
+        contract.tools
+        or contract.tool_entrypoints
+        or contract.dependencies
+        or contract.data_schema
+        or contract.base_environment
+        or store
     )
 
 
@@ -1405,6 +2847,11 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+MOST_WORKERS = 100
+MOST_PROMPT_PARTS = 100
+LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
+
+
 def validate_contract(contract: AgentContract) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
@@ -1415,6 +2862,31 @@ def validate_contract(contract: AgentContract) -> list[str]:
     problems: list[str] = []
     if not contract.agent.strip():
         problems.append("empty:agent")
+    for need in contract.environment_needs:
+        if need not in ENVIRONMENT_NEEDS:
+            problems.append(f"environment_needs:unknown:{need}")
+    if "browser" in contract.environment_needs and contract.modality != "chat":
+        # A browser agent is reached as a chat agent is.
+        problems.append(f"environment_needs:browser-needs-chat:{contract.modality}")
+    if "desktop" in contract.environment_needs and contract.modality != "chat":
+        # A computer-use (desktop) agent is reached as a chat agent is.
+        problems.append(f"environment_needs:desktop-needs-chat:{contract.modality}")
+    has_needs = bool(contract.environment_needs)
+    has_surface = contract.surface is not None
+    if has_surface and not has_needs:
+        problems.append(
+            "contract_surface_mismatch: surface may only be set when environment_needs is non-empty"
+        )
+    elif has_surface and contract.surface is not None:
+        if "browser" in contract.environment_needs and not contract.surface.sites:
+            problems.append(
+                "contract_surface_mismatch: browser environment_needs requires at least one site in surface.sites"
+            )
+        for site in contract.surface.sites:
+            if site.mode == "live" and not _is_valid_live_host(site.host):
+                problems.append(
+                    f"contract_live_host_invalid: live site host {site.host!r} must be a valid public host or *.domain wildcard"
+                )
     for dependency in contract.dependencies:
         if dependency.reached.dsn_env in {"LIVEKIT_URL", "LIVEKIT_INFERENCE_URL"}:
             problems.append(
@@ -1440,6 +2912,56 @@ def validate_contract(contract: AgentContract) -> list[str]:
             problems.append(
                 f"tool[{tool.name}]:types-for-unknown-args:{','.join(unknown)}"
             )
+        if tool.world_free and (tool.tables_read or tool.tables_changed):
+            problems.append(
+                f"tool[{tool.name}]:world-free-but-touches-tables:{','.join([*tool.tables_read, *tool.tables_changed])}"
+                " - a tool that reads or changes a table of the world is not world_free"
+            )
+        unknown_units = sorted(set(tool.arg_units) - set(tool.args))
+        if unknown_units:
+            problems.append(
+                f"tool[{tool.name}]:units-for-unknown-args:{','.join(unknown_units)}"
+            )
+        unknown_required = sorted(set(tool.arg_required) - set(tool.args))
+        if unknown_required:
+            problems.append(
+                f"tool[{tool.name}]:required-unknown-args:{','.join(unknown_required)}"
+            )
+        unknown_bounds = sorted(set(tool.arg_bounds) - set(tool.args))
+        if unknown_bounds:
+            problems.append(
+                f"tool[{tool.name}]:bounds-for-unknown-args:{','.join(unknown_bounds)}"
+            )
+        inverted = sorted(
+            arg
+            for arg, bound in tool.arg_bounds.items()
+            if "min" in bound and "max" in bound and bound["min"] > bound["max"]
+        )
+        if inverted:
+            problems.append(
+                f"tool[{tool.name}]:bounds-min-above-max:{','.join(inverted)}"
+            )
+        for refusal in tool.refusals:
+            if refusal.argument not in tool.args:
+                problems.append(
+                    f"tool[{tool.name}]:refusal-on-unknown-arg:{refusal.argument}"
+                )
+            if not (
+                refusal.table.strip()
+                and refusal.column.strip()
+                and refusal.field.strip()
+            ):
+                problems.append(
+                    f"tool[{tool.name}]:refusal-needs-table-column-and-field"
+                )
+            if not refusal.values:
+                problems.append(
+                    f"tool[{tool.name}]:refusal-needs-the-values-that-refuse"
+                )
+            if not 400 <= refusal.status < 600:
+                problems.append(
+                    f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}"
+                )
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
     # cardinality alone is not evidence that authoring omitted something.
     if not contract.real_use_cases:
@@ -1464,4 +2986,77 @@ def validate_contract(contract: AgentContract) -> list[str]:
     duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         problems.append(f"duplicate-tool-names:{','.join(duplicates)}")
+    for index, worker in enumerate(contract.workers):
+        if not worker.id.strip():
+            problems.append(
+                f"worker[{index}]:no-id: give this worker the id the agent's source uses for it, "
+                "one that no other worker has."
+            )
+        beyond = sorted(set(worker.allowed_tools) - set(worker.tools))
+        if beyond:
+            problems.append(
+                f"worker[{index}]:allowed-tools-it-does-not-hold:{','.join(beyond)}: a worker may be allowed "
+                "only tools it holds."
+            )
+        if worker.binding == "separate" and worker.id.strip():
+            # A separate worker reaches the world through its own channel, named from its id and its address variable.
+            if not _CHANNEL_WORKER_ID.fullmatch(worker.id):
+                problems.append(
+                    f"worker[{index}]:id-not-usable-for-a-channel:{worker.id}: a separate worker's id may hold only "
+                    "letters, digits, '_', '.' and '-'."
+                )
+            if not worker.address_env.strip():
+                problems.append(
+                    f"worker[{index}]:separate-without-address-env: name the environment variable its tool client "
+                    "reads as the base address of its tools, or record it as shared."
+                )
+    addresses = [
+        worker.address_env.strip()
+        for worker in contract.workers
+        if worker.binding == "separate" and worker.address_env.strip()
+    ]
+    shared_address = sorted({one for one in addresses if addresses.count(one) > 1})
+    if shared_address:
+        problems.append(
+            f"duplicate-worker-address-env:{','.join(shared_address)}: two separate workers cannot read one address "
+            "variable, or the world cannot tell them apart; record them as shared or give each its own variable."
+        )
+    if placeholder_problem := unfillable_placeholder_problem(contract.runtime):
+        problems.append(placeholder_problem)
+    worker_ids = [worker.id for worker in contract.workers if worker.id.strip()]
+    repeated = sorted({one for one in worker_ids if worker_ids.count(one) > 1})
+    if repeated:
+        problems.append(
+            f"duplicate-worker-ids:{','.join(repeated)}: each worker is one agent of the app: "
+            "merge the entries that are the same agent, or give each its own id."
+        )
+    if len(contract.workers) > MOST_WORKERS:
+        problems.append(
+            f"too-many-workers:{len(contract.workers)}: name at most {MOST_WORKERS} workers, "
+            "the agents the app really hands work to."
+        )
+    if len(contract.system_prompt_from) > MOST_PROMPT_PARTS:
+        problems.append(
+            f"too-many-prompt-parts:{len(contract.system_prompt_from)}: name at most "
+            f"{MOST_PROMPT_PARTS} parts of the prompt."
+        )
+    referable = {"main"} | {
+        name.strip()
+        for worker in contract.workers
+        for name in (worker.id, worker.name)
+        if name.strip()
+    }
+    for index, worker in enumerate(contract.workers):
+        named = [one.strip() for one in (worker.parent, *worker.transitions) if one.strip()]
+        unknown = sorted({one for one in named if one not in referable})
+        if unknown:
+            problems.append(
+                f"worker[{index}]:unknown-workers:{','.join(unknown)}: parent and transitions name "
+                "another worker's id, or main for the agent that hands work out."
+            )
+        if len(worker.instructions.encode("utf-8")) > LARGEST_WORKER_INSTRUCTIONS:
+            problems.append(
+                f"worker[{index}]:instructions-too-long: name the lines its prompt is written in "
+                "with prompt_from instead."
+            )
     return problems

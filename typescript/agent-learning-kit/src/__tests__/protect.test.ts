@@ -44,11 +44,11 @@ describe('Protect', () => {
 
     describe('Input and Rule Validation', () => {
         it('should throw an error for invalid inputs', async () => {
-            await expect(protect.protect(null as any)).rejects.toThrow('inputs with value null is of type object, but expected from string.');
+            await expect(protect.protect(null as any)).rejects.toThrow('PROTECT_INPUT_INVALID');
         });
 
         it('should throw an error for invalid protectRules', async () => {
-            await expect(protect.protect('test', [{ metric: 'InvalidMetric' }])).rejects.toThrow('metric in Rule at index 0 with value "InvalidMetric" is of type string, but expected from one of');
+            await expect(protect.protect('test', [{ metric: 'InvalidMetric' }])).rejects.toThrow('PROTECT_RULE_UNKNOWN');
         });
     });
 
@@ -58,7 +58,7 @@ describe('Protect', () => {
         describe('Flash Mode', () => {
             it('should return "passed" when flash mode detects no harm', async () => {
                 requestSpy.mockResolvedValue({
-                    eval_results: [{ failure: false, runtime: 50 }]
+                    eval_results: [{ failure: false, output: 'Passed', runtime: 50 }]
                 });
                 const result = await protect.protect(mockInput, null, undefined, undefined, undefined, true);
                 expect(result.status).toBe('passed');
@@ -76,7 +76,7 @@ describe('Protect', () => {
         describe('Standard Mode', () => {
             it('should return "passed" when no rules are triggered', async () => {
                 requestSpy.mockResolvedValue({
-                    eval_results: [{ data: ['Not Toxic'], failure: false, reason: '' }]
+                    eval_results: [{ data: ['Passed'], failure: false, reason: '' }]
                 });
                 const result = await protect.protect(mockInput, [{ metric: 'Toxicity' }]);
                 expect(result.status).toBe('passed');
@@ -89,7 +89,7 @@ describe('Protect', () => {
                 });
                 const result = await protect.protect(mockInput, [{ metric: 'Toxicity' }], 'Blocked', true);
                 expect(result.status).toBe('failed');
-                expect(result.reasons).toBe('High toxicity score');
+                expect(result.reasons).toBe('PROTECTION_RULE_TRIGGERED');
             });
         });
     });

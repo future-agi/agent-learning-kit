@@ -129,7 +129,9 @@ def _assembled(
     return source, authoring, job_path
 
 
-def _certifying_validate(calls: list[str]):
+def _certifying_validate(
+    calls: list[str], world_isolation: CheckStatus = CheckStatus.PASSED
+):
     """Stand-in for the runtime gate: build, record evidence and freeze, as validate_once does."""
 
     async def validate(job, source, authoring):
@@ -158,7 +160,7 @@ def _certifying_validate(calls: list[str]):
                     tool_contract="0/0",
                     action_behavior="0/0",
                     reset_equivalence=CheckStatus.PASSED,
-                    world_isolation=CheckStatus.PASSED,
+                    world_isolation=world_isolation,
                 ),
             )
         )
@@ -219,6 +221,7 @@ def _hosted(tmp_path: Path, monkeypatch, argv: list[str]) -> int:
     monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", tmp_path / "none.json")
     monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
     monkeypatch.setattr(entrypoint, "_TARGET_SECRETS_PATH", tmp_path / "target.json")
+    monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "cause.json")
     return entrypoint.main(argv)
 
 
@@ -1033,6 +1036,106 @@ def test_certify_only_runs_the_real_runtime_gate_without_a_model(
     assert json.loads((authoring / ARTIFACT).read_text())["status"] == "not_applicable"
 
 
+def test_certify_only_accepts_a_plus_python_version_saved_by_an_earlier_kit(
+    tmp_path, monkeypatch
+) -> None:
+    """Stands in for a bundle an earlier kit authored: it copied README wording into runtime.version."""
+    from fi.alk.harness import generated_runtime
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    opened = _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    contract["runtime"]["version"] = "3.10+"
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    seen: list[str] = []
+    real = generated_runtime._python_language_version
+
+    def spy(root, configured, **kwargs):
+        seen.append(configured)
+        return real(root, configured, **kwargs)
+
+    monkeypatch.setattr(bundle_author, "_python_language_version", spy)
+    monkeypatch.setattr(generated_runtime, "_python_language_version", spy)
+    bundle = tmp_path / "bundle"
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    )
+
+    assert opened == []
+    assert "3.10+" in seen
+    certificate = json.loads((authoring / "runtime-validation.json").read_text())
+    assert certificate["status"] == "certified"
+
+
+def test_certify_only_asks_for_the_tools_the_qualifying_chat_did_not_show_once(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness import tool_routing
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    asked = []
+
+    async def request_uncovered_tools(**kwargs):
+        asked.append(kwargs["authoring"])
+
+    monkeypatch.setattr(tool_routing, "request_uncovered_tools", request_uncovered_tools)
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")) == 0
+    assert asked == [authoring]
+
+
+@pytest.mark.parametrize(
+    "failure,cause",
+    [("agent_crashed", "agent_exited_before_ready"), ("chat_timed_out", "chat_target_timeout")],
+)
+def test_certify_only_rejection_records_the_closed_cause_and_no_guest_text(
+    tmp_path, monkeypatch, failure, cause
+) -> None:
+    """Through the real runtime gate and repair loop: the cause survives, the text stays out."""
+    from fi.alk.harness import chat_readiness, process_runtime
+    from fi.alk.harness.job import FailureCause, FailureDomain
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={}, authoring=authoring)
+    guest_text = "RuntimeError: HELD-BACK CASE"
+    if failure == "agent_crashed":
+
+        async def provision(self, *args, **kwargs):
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on",
+                "spawn_failed",
+                f"agent: exited before started_check passed\n{guest_text}",
+                process="agent",
+                domain=FailureDomain.AGENT,
+                cause=FailureCause.AGENT_EXITED_BEFORE_READY,
+            )
+
+        monkeypatch.setattr(process_runtime.ProcessRuntimeProvider, "provision", provision)
+    else:
+
+        async def ingress(**_kwargs):
+            raise RuntimeValidationError(
+                "environment", guest_text, cause=FailureCause.CHAT_TARGET_TIMEOUT
+            )
+
+        monkeypatch.setattr(chat_readiness, "probe_chat_ingress", ingress)
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
+        == 78
+    )
+
+    recorded = (tmp_path / "cause.json").read_text()
+    payload = json.loads(recorded)
+    assert payload["schema_version"] == 2
+    assert payload["cause"] == cause
+    assert set(payload) == {"schema_version", "cause", "kit_version"}
+    assert "HELD-BACK" not in recorded
+
+
 def test_certify_only_refuses_to_author_invariants_for_a_live_world_with_data(
     tmp_path, monkeypatch, capsys
 ) -> None:
@@ -1321,6 +1424,73 @@ def test_real_postgres_seeds_the_saved_world_for_the_agent_version_run(
     ] == [expected]
 
 
+def _recorded_source_model(dsn: str, source: Path, schema: str) -> SourceModel:
+    """The source model a build recorded: the source schema and the sentinel, no other harness table."""
+    import uuid
+
+    from fi.alk.harness.source_schema.postgres import inspect_postgres
+
+    psycopg = pytest.importorskip("psycopg")
+    database = f"recorded_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(dsn, autocommit=True) as admin:
+        admin.execute(f'CREATE DATABASE "{database}"')
+    try:
+        target = psycopg.conninfo.make_conninfo(dsn, dbname=database)
+        with psycopg.connect(target, autocommit=True) as connection:
+            connection.execute(
+                "CREATE TABLE harness_seed_sentinel (id text PRIMARY KEY);\n" + schema
+            )
+            return inspect_postgres(
+                connection, source_digest="sha256:" + source_fingerprint(source)
+            )
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as admin:
+            admin.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
+
+
+@pytest.mark.parametrize("seed", ["world.sqlite", "world-ir.json"])
+def test_real_postgres_recertifies_an_environment_from_its_own_archive(
+    tmp_path, seed: str
+) -> None:
+    """A re-certify seeds the world the first certify sealed, beside the harness's tables."""
+    import sqlite3
+    from contextlib import closing
+
+    from fi.alk.harness.world_import.sqlite import import_sqlite_world
+
+    dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set ALK_TEST_POSTGRES_DSN to run the real seed test")
+    schema = "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL);\n"
+    source, authoring, _ = _assembled(tmp_path, {"one": ["works"]})
+    (source / "db" / "schema.sql").write_text(schema, encoding="utf-8")
+    with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+        connection.execute("CREATE TABLE users (id TEXT, name TEXT)")
+        connection.execute("INSERT INTO users VALUES ('u1', 'Ada')")
+        connection.commit()
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    store.write_source_model(_recorded_source_model(dsn, source, schema))
+    first = tmp_path / "first"
+    bundle_author.author_bundle_v2(
+        source=source, job=_job(1), authoring=authoring, output=first
+    )
+    assert _seed_real_postgres(dsn, "first", first) == {"users": 1}
+
+    if seed == "world-ir.json":
+        with closing(sqlite3.connect(authoring / "world.sqlite")) as connection:
+            imported = import_sqlite_world(
+                connection, store.read_source_model(), validate=False
+            )
+        store.write_world_ir(imported.world)
+    again = tmp_path / "again"
+    bundle_author.author_bundle_v2(
+        source=source, job=_job(1), authoring=authoring, output=again
+    )
+    (sealed,) = load_bundle_v2(again).seed.stores
+    assert any(path.endswith(seed) for path in sealed.seed_files)
+    assert _seed_real_postgres(dsn, "again", again) == {"users": 1}
+
+
 def _rebuilt_voice_environment(tmp_path: Path, agent_code: str):
     """An environment a nudge rebuild renamed geocode_address to search_places in.
 
@@ -1391,10 +1561,15 @@ def test_certify_only_rejects_a_tool_the_runs_source_does_not_define(
         _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
     )
 
-    assert "Tool contract certification rejected: search_places" in (
+    # The tool and its reason, in the message the platform keeps.
+    assert "Tool contract certification rejected: search_places (the submitted source defines no search_places)" in (
         capsys.readouterr().err
     )
     assert not bundle.exists()
+    # The contract it was certified from and each reason, kept with the process logs the platform stores.
+    kept = json.loads((authoring / "generic-harness" / "process-logs" / "tool-certification-rejected.log").read_text())
+    assert kept["rejected"] == {"search_places": "the submitted source defines no search_places"}
+    assert "search_places" in kept["tools"] and "tool_entrypoints" in kept and "workers" in kept
 
 
 def test_refresh_leaves_a_contract_whose_entrypoints_all_have_tools_untouched(
@@ -1412,3 +1587,1294 @@ def test_refresh_leaves_a_contract_whose_entrypoints_all_have_tools_untouched(
 
     assert (authoring / "contract.json").read_bytes() == before
     assert not any("entrypoints" in note for note in notes)
+
+
+def _prove_only_argv(source: Path, authoring: Path, job_path: Path, *extra: str) -> list[str]:
+    return [str(job_path), "--source", str(source), "--output", str(authoring), "--prove-only", *extra]
+
+
+@pytest.mark.parametrize("live_pass_fails", [False, True])
+def test_prove_only_proves_on_the_sealed_runtime_then_offline(tmp_path, monkeypatch, live_pass_fails):
+    from fi.alk.harness import live_proof
+    from fi.alk.harness import prove_suite as prove_suite_module
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    job_path = tmp_path / "job.json"
+    job_path.write_text(_job(1).model_dump_json(), encoding="utf-8")
+    # An earlier job's live results: the requested case may have been edited since.
+    live_proof.write_live(authoring, {"case_a": {"assumed": ["stale"]}, "case_b": {"assumed": []}})
+    seen: dict[str, object] = {}
+
+    async def on_sealed_runtime(job, source, tree, *, keys, until):
+        seen["live_pass"] = (keys, until, live_proof.load_live(tree))
+        if live_pass_fails:
+            raise RuntimeError("the sealed runtime did not start")
+        live_proof.write_live(tree, {"case_a": {"assumed": []}})
+        return {"case_a": {"assumed": []}}
+
+    def offline(tree, output, *, deadline_at=None, keys=None, budget=1200, agent_document=None):
+        seen["offline"] = (keys, deadline_at, output, live_proof.load_live(tree))
+        seen["agent_document"] = agent_document
+        return {}
+
+    monkeypatch.setattr(runtime_validation, "prove_on_sealed_runtime", on_sealed_runtime)
+    monkeypatch.setattr(prove_suite_module, "prove_suite", offline)
+    _forbid_models(monkeypatch)
+
+    status = authoring_entrypoint.main(
+        _prove_only_argv(
+            tmp_path, authoring, job_path, "--keys", "case_a", "--deadline-at", "10000",
+            "--agent-document", str(tmp_path / "agent.json"),
+        )
+    )
+
+    assert status == 0
+    # The agent version's tools reach the offline pass, which bounds each case by them.
+    assert seen["agent_document"] == tmp_path / "agent.json"
+    assert seen["live_pass"] == ({"case_a"}, 10000 - 600, {"case_b": {"assumed": []}})
+    keys, deadline_at, output, live = seen["offline"]
+    assert (keys, deadline_at, output) == ({"case_a"}, 10000, authoring / "scenario-proofs.json")
+    expected = {"case_b": {"assumed": []}} if live_pass_fails else {"case_a": {"assumed": []}, "case_b": {"assumed": []}}
+    assert live == expected
+    # A live pass that never ran leaves the asked case unplayed, with why, for the offline pass to read.
+    unplayed = live_proof.load_unplayed(authoring)
+    assert unplayed == ({"case_a": "RuntimeError: the sealed runtime did not start"} if live_pass_fails else {})
+
+
+def _sealed_tree(tmp_path: Path, monkeypatch, capabilities: dict, kind=None) -> Path:
+    from fi.alk.harness import bundle_v2
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+
+    authoring = tmp_path / "authoring"
+    bundle = authoring / "environment-bundle"
+    bundle.mkdir(parents=True)
+    (bundle / "contract.json").write_text(
+        json.dumps(
+            {
+                "tools": [{"name": "lookup_order"}, {"name": "refund_order"}],
+                "tool_entrypoints": [
+                    {"tool": "lookup_order", "mode": "service", "endpoint": "lookup"},
+                    {"tool": "refund_order", "mode": "service", "endpoint": "refund"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest = SimpleNamespace(
+        runtime=SimpleNamespace(kind=kind or RuntimeKindV2.PROCESS), capabilities=capabilities
+    )
+    monkeypatch.setattr(bundle_v2, "load_bundle_v2", lambda path: manifest)
+    return authoring
+
+
+def test_prove_on_sealed_runtime_plays_the_cases_on_the_started_bundle(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_entrypoint, live_proof
+
+    from test_negative_controls import Stack
+    from proof_world import REFUND_CATALOGUE, catalogue, refund_case
+
+    authoring = _sealed_tree(tmp_path, monkeypatch, {"tool_proxy": object(), "target_http": object()})
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}", encoding="utf-8")
+    stack = Stack()
+    started: list[str] = []
+
+    async def provision(manifest, *, source, bundle_dir, work_directory, instances):
+        # The sealed bundle, copied inside the runtime's own work directory, the only one its users may pass through.
+        assert bundle_dir.parent == work_directory and (bundle_dir / "contract.json").is_file()
+        started.append(bundle_dir.name)
+        return [stack]
+
+    async def close(*, work_directory):
+        started.append("closed")
+
+    stack.provision, stack.close = provision, close
+    monkeypatch.setattr(runtime_validation, "_runtime_provider", lambda *args, **kwargs: stack)
+    monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", lambda work, bundle: stack)
+    monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [refund_case()])
+    monkeypatch.setattr(live_proof, "load_catalogue", lambda path: catalogue(**REFUND_CATALOGUE))
+    monkeypatch.setattr(live_proof, "_digest", lambda world: repr(sorted(world.state()["refunds"])))
+
+    results = asyncio.run(
+        runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets)
+    )
+
+    assert started == ["bundle", "closed"]
+    assert results["refund_case"]["assumed"] == []
+    assert live_proof.load_live(authoring)["refund_case"] == results["refund_case"]
+    # Only the requested cases are played, within the budget.
+    for options in ({"keys": {"another_case"}}, {"until": 0.0}):
+        assert asyncio.run(
+            runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets, **options)
+        ) == {}
+    # The case the budget kept it from playing is recorded unplayed, with why; a case played since clears it.
+    assert live_proof.load_unplayed(authoring) == {"refund_case": live_proof.BUDGET_SPENT}
+    asyncio.run(runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring, secrets_path=secrets))
+    assert live_proof.load_unplayed(authoring) == {}
+
+
+@pytest.mark.parametrize("compose", [False, True])
+def test_prove_on_sealed_runtime_starts_nothing_without_a_tool_server(tmp_path, monkeypatch, compose):
+    from fi.alk.harness.bundle_v2 import RuntimeKindV2
+
+    capabilities = {"tool_proxy": object()} if compose else {"target_http": object()}
+    authoring = _sealed_tree(
+        tmp_path, monkeypatch, capabilities, kind=RuntimeKindV2.COMPOSE if compose else None
+    )
+
+    def no_provider(*args, **kwargs):
+        raise AssertionError("no runtime may start when no tool can be played on it")
+
+    monkeypatch.setattr(runtime_validation, "_runtime_provider", no_provider)
+    assert asyncio.run(runtime_validation.prove_on_sealed_runtime(_job(1), tmp_path, authoring)) == {}
+
+
+def _subfolder_certify(tmp_path: Path, subfolder: str, recorded: str | None):
+    """An assembled environment whose repository holds two agents, saved through the real save."""
+    from fi.alk.harness.job import RepositorySource, SourceKind, SourceVisibility
+    from fi.alk.harness.tools import accept_contract
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    for name in ("a", "b"):
+        (source / "agents" / name).mkdir(parents=True)
+        (source / "agents" / name / "agent.py").write_text("print('ok')\n")
+    if recorded is not None:
+        saved = accept_contract(
+            {
+                "agent": "pair",
+                "real_use_cases": ["order"],
+                "tools": [{"name": "add", "args": ["item_id"]}],
+            },
+            authoring,
+            source_root=source,
+            subfolder=recorded,
+        )
+        assert not saved.get("is_error")
+    job = _job(1).model_copy(
+        update={
+            "source": RepositorySource(
+                kind=SourceKind.GITHUB,
+                repository="acme/agents",
+                commit_sha="a" * 40,
+                visibility=SourceVisibility.PUBLIC,
+                subfolder=subfolder,
+            )
+        }
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    return source, authoring, job_path
+
+
+def _written_failure(authoring: Path) -> dict:
+    return json.loads((authoring / "failure.json").read_text())
+
+
+def test_bad_subfolder_writes_failure(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/missing", None)
+    opened = _forbid_models(monkeypatch)
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert (failure["domain"], failure["stage"], failure["code"], failure["retryable"]) == (
+        "agent",
+        "acquiring_source",
+        "subfolder_not_found",
+        False,
+    )
+    assert calls == [] and opened == []
+
+
+def test_contract_from_another_folder_writes_failure(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/b", "agents/a")
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert failure["code"] == "subfolder_not_found"
+    assert failure["details"] == {"subfolder": "agents/b", "built_from": "agents/a"}
+    assert calls == []
+
+
+@pytest.mark.parametrize("runtime", ["absent", "null"])
+def test_contract_without_runtime_writes_failure(tmp_path, monkeypatch, runtime) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/a", None)
+    contract = json.loads((authoring / "contract.json").read_text())
+    contract.pop("runtime", None)
+    if runtime == "null":
+        contract["runtime"] = None
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    calls: list[str] = []
+    _use_validator(monkeypatch, _certifying_validate(calls))
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 78
+    failure = _written_failure(authoring)
+    assert failure["code"] == "subfolder_not_found"
+    assert failure["details"] == {"subfolder": "agents/a", "built_from": ""}
+    assert calls == []
+
+
+def test_matching_folder_passes(tmp_path, monkeypatch) -> None:
+    source, authoring, job_path = _subfolder_certify(tmp_path, "agents/a", "agents/a")
+    reached: list[str] = []
+
+    async def validated(*args, **kwargs):
+        reached.append("validate")
+
+    monkeypatch.setattr(runtime_validation, "validate_and_repair", validated)
+    monkeypatch.setattr(
+        authoring_entrypoint, "_prepare_source_data_invariants", lambda *args, **kwargs: []
+    )
+    monkeypatch.setattr(
+        bundle_author, "_reuse_certified_bundle", lambda **kwargs: object()
+    )
+
+    code = _hosted(
+        tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle")
+    )
+
+    assert code == 0
+    assert reached == ["validate"]
+    assert not (authoring / "failure.json").exists()
+
+
+def test_a_kept_rejected_certification_is_cut_to_the_kept_size_without_splitting_a_character(
+    tmp_path, monkeypatch
+) -> None:
+    from fi.alk.harness import outbound
+    from fi.alk.harness.authoring_runtime_validation import _KEPT_LOG_BYTES, keep_rejected_certification
+    from fi.alk.harness.contract import AgentContract
+
+    # Text whose byte cap falls in the middle of a two-byte character.
+    monkeypatch.setattr(outbound, "redact_outbound_text", lambda text: "a" + "é" * _KEPT_LOG_BYTES)
+    keep_rejected_certification(tmp_path, AgentContract(agent="returns"), {"get_order": "no seam"})
+    kept = (tmp_path / "tool-certification-rejected.log").read_bytes()
+    assert 0 < len(kept) <= _KEPT_LOG_BYTES
+    kept.decode("utf-8")
+
+
+def _in_memory_environment(tmp_path: Path) -> tuple[Path, Path]:
+    """An in-memory agent's built environment: no source schema, its world in world.sqlite."""
+    import sqlite3
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(
+        "ORDERS = {}\n\n\ndef look_up(order_id):\n    return ORDERS.get(order_id)\n",
+        encoding="utf-8",
+    )
+    authoring = tmp_path / "built"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(
+        json.dumps(
+            {
+                "modality": "chat",
+                "tools": [{"name": "look_up", "description": "Look up an order."}],
+                "data_store": {"kind": "in_process"},
+                "tool_entrypoints": [
+                    {"tool": "look_up", "mode": "import", "module": "agent", "callable": "look_up"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # An empty handlers folder: the compile seals each tool's binding into it.
+    (authoring / "handlers").mkdir()
+    (authoring / "sub_goals.json").write_text(
+        Catalogue(sub_goals=[SubGoal(name="works", check=_CHECK)]).model_dump_json(),
+        encoding="utf-8",
+    )
+    (authoring / "actors.json").write_text('{"actors": []}\n', encoding="utf-8")
+    artifact_root = authoring / "generic-harness"
+    artifact_root.mkdir()
+    source_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source), engine="postgres"
+    )
+    world = WorldIR.create(source_model_fingerprint=source_model.fingerprint, tables=())
+    (artifact_root / "source-model.json").write_text(
+        source_model.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    (artifact_root / "world-ir.json").write_text(
+        world.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    sqlite3.connect(authoring / "world.sqlite").close()
+    _scenario(authoring, "one", ["works"])
+    return source, authoring
+
+
+def _uploaded(tmp_path: Path, authoring: Path, sealed: Path, digest: str) -> tuple[Path, Path]:
+    """What the platform stages for an uploaded bundle: the client's authoring inputs plus the
+    sealed bundle, and a certify job flagged as a provided bundle."""
+    uploaded = tmp_path / "uploaded"
+    uploaded.mkdir()
+    shutil.copy2(authoring / "contract.json", uploaded / "contract.json")
+    shutil.copytree(authoring / "scenarios", uploaded / "scenarios")
+    shutil.copytree(sealed, uploaded / "environment-bundle")
+    job = _job(1).model_dump(mode="json")
+    job["metadata"].update({"provided_bundle": True, "bundle_digest": digest})
+    job_path = tmp_path / "provided-job.json"
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+    return uploaded, job_path
+
+
+def _sealed_in_memory_bundle(
+    tmp_path: Path, monkeypatch, calls: list[str]
+) -> tuple[Path, Path, Path, str]:
+    """Seal an in-memory environment as a local build does; ``calls`` then records only later
+    validations (one validator stays installed for the whole test)."""
+    source, authoring = _in_memory_environment(tmp_path)
+    job_path = tmp_path / "built-job.json"
+    # A local build: the platform later re-certifies it from an uploaded archive instead.
+    built = _job(1).model_dump(mode="json")
+    built.update(
+        execution="local", source={"kind": "local_repository", "local_path": str(source)}
+    )
+    job_path.write_text(json.dumps(built), encoding="utf-8")
+    sealed = tmp_path / "sealed"
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, sealed)) == 0
+    calls.clear()
+    return source, authoring, sealed, load_bundle_v2(sealed).digest
+
+
+def test_provided_in_memory_bundle_certifies_from_its_own_seed(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    assert load_bundle_v2(sealed).seed.stores[0].seed_files == ["seed/world-ir.json"]
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / "world.sqlite").exists()
+    assert not (uploaded / "generic-harness").exists()
+    assert not (uploaded / "sub_goals.json").exists()
+    opened = _forbid_models(monkeypatch)
+    recertified = tmp_path / "recertified"
+    # The sandbox holds the same source under another folder name.
+    guest_source = tmp_path / "work" / "source"
+    shutil.copytree(source, guest_source)
+
+    assert (
+        _hosted(tmp_path, monkeypatch, _argv(guest_source, uploaded, job_path, recertified)) == 0
+    )
+
+    assert calls == ["validate"]
+    # Re-certifying reproduces the uploaded bundle byte for byte.
+    assert "handlers/look_up.py" in load_bundle_v2(sealed).provenance.adopted_files
+    assert load_bundle_v2(sealed).provenance.source_kind == "local_repository"
+    assert load_bundle_v2(recertified).digest == digest
+    # Nothing of the seeded world is created beside the bundle.
+    assert not (uploaded / "world.sqlite").exists()
+    assert opened == []
+
+
+def test_provided_bundle_with_an_edited_seed_fails_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    world = uploaded / "environment-bundle" / "seed" / "world-ir.json"
+    world.write_text(world.read_text(encoding="utf-8").replace("[]", '[ ]', 1), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "bundle_file_changed" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+def test_provided_bundle_must_be_the_digest_the_platform_recorded(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, _digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, "sha256:" + "0" * 64)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "uploaded bundle" in capsys.readouterr().err
+
+
+def test_platform_build_never_reads_inputs_from_its_environment_bundle(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    job = json.loads(job_path.read_text(encoding="utf-8"))
+    job["metadata"].pop("provided_bundle")
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "sub_goals.json is missing" in capsys.readouterr().err
+    assert not (uploaded / "generic-harness").exists()
+
+
+def test_a_consistently_resealed_tampered_bundle_is_refused_before_certification(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """An uploader who edits a sealed seed file and re-seals the manifest so it verifies on its
+    own is still refused: the digest the platform recorded is checked before any re-seal."""
+    from fi.alk.harness.bundle_v2 import BUNDLE_V2_MANIFEST, seal_bundle_v2
+
+    calls: list[str] = []
+    source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, monkeypatch, calls)
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    bundle = uploaded / "environment-bundle"
+    edited = "seed/world-ir.json"
+    path = bundle / edited
+    path.write_text(path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    manifest = load_bundle_v2(bundle)
+    files = [
+        record.model_copy(
+            update={"sha256": hashlib.sha256(path.read_bytes()).hexdigest(), "size": path.stat().st_size}
+        )
+        if record.path == edited
+        else record
+        for record in manifest.files
+    ]
+    resealed = manifest.model_copy(update={"files": files})
+    resealed = resealed.model_copy(update={"digest": seal_bundle_v2(resealed)})
+    (bundle / BUNDLE_V2_MANIFEST).write_text(resealed.model_dump_json(indent=2), encoding="utf-8")
+    assert load_bundle_v2(bundle).digest != digest
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    assert code == 78
+    assert calls == []
+    assert "not the digest the platform recorded" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    assert not (uploaded / "generic-harness" / "world-ir.json").exists()
+
+
+_SKIP_LINE = "source-data invariants: skipped for an uploaded bundle (seed is digest-verified)"
+
+
+def _recording_review(monkeypatch) -> list[bool]:
+    """Record each invariant review the real runtime gate asks for, keeping its behaviour."""
+    from fi.alk.harness import source_data_invariants
+
+    reviewed: list[bool] = []
+    real = source_data_invariants.author_invariants
+
+    async def recording(*args, **kwargs):
+        reviewed.append(True)
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(source_data_invariants, "author_invariants", recording)
+    return reviewed
+
+
+def test_provided_bundle_skips_the_source_data_review(tmp_path, monkeypatch, capsys) -> None:
+    with pytest.MonkeyPatch.context() as sealing:
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, sealing, [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    assert not (uploaded / ARTIFACT).exists()
+    opened = _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    # A live world with business tables and no saved review: a build would have to author one.
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": "A1"}]}, authoring=uploaded)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 0, output.err
+    assert reviewed == []
+    assert _SKIP_LINE in output.out + output.err
+    assert not (uploaded / ARTIFACT).exists()
+    assert opened == []
+    # The certificate says the check did not run, never that it passed.
+    evidence = GenericHarnessArtifactStore(uploaded / "generic-harness").read_runtime_evidence()
+    assert evidence.checks.source_invariants is CheckStatus.NOT_APPLICABLE
+    assert any("uploaded bundle" in item for item in evidence.limitations)
+
+
+def test_platform_build_still_requires_the_source_data_review(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    reviewed = _recording_review(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"users": [{"id": "u1"}]}, authoring=authoring)
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "out"))
+
+    output = capsys.readouterr()
+    assert code == 78
+    assert reviewed == [True]
+    assert "invariants must be authored again" in output.err
+    assert _SKIP_LINE not in output.out + output.err
+
+
+def test_a_re_seal_is_stable_across_hosts_with_different_interpreters(
+    tmp_path, monkeypatch
+) -> None:
+    """A bundle sealed on a laptop re-seals to the same digest in the Linux sandbox, whose
+    harness interpreter lives elsewhere: no host interpreter path is sealed."""
+    import sys
+
+    calls: list[str] = []
+    with pytest.MonkeyPatch.context() as laptop:
+        laptop.setattr(sys, "executable", "/Users/someone/project/.venv/bin/python")
+        source, authoring, sealed, digest = _sealed_in_memory_bundle(tmp_path, laptop, calls)
+    manifest = load_bundle_v2(sealed)
+    assert all("/Users/" not in part for process in manifest.processes
+               for part in getattr(process, "run_command", None) or [])
+    uploaded, job_path = _uploaded(tmp_path, authoring, sealed, digest)
+    monkeypatch.setattr(sys, "executable", "/opt/alk-venv/bin/python3.12")
+    _use_validator(monkeypatch, _certifying_validate(calls))
+    recertified = tmp_path / "recertified"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, uploaded, job_path, recertified)) == 0
+
+    assert load_bundle_v2(recertified).digest == digest
+
+
+def test_a_certificate_the_gate_refuses_fails_reuse_with_a_named_error(
+    tmp_path, monkeypatch
+) -> None:
+    # A check left NOT_RUN (here concurrent world isolation with no parallelism recorded) is refused by the
+    # certificate gate; re-entering authoring must name that, not escape as an unexpected error.
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _forbid_models(monkeypatch)
+    _use_validator(
+        monkeypatch, _certifying_validate([], world_isolation=CheckStatus.NOT_RUN)
+    )
+    _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, tmp_path / "bundle"))
+    job = HarnessJob.model_validate_json(job_path.read_text())
+
+    from fi.alk.harness.certification import CertificationGateError
+
+    with pytest.raises(CertificationGateError) as raised:
+        bundle_author._reuse_certified_bundle(
+            source=source, job=job, authoring=authoring, output=tmp_path / "again"
+        )
+
+    # The code is what the hosted entrypoint reports as the build's failure (`_SECTION_2E_CODES`).
+    assert raised.value.code == "certification_incomplete"
+    assert "world_isolation" in str(raised.value)
+
+
+_CREW_CONTRACT = {"agent": "game_builder_crew", "modality": "chat", "conversational": False, "tools": []}
+
+
+def _crew(tmp_path: Path) -> tuple[Path, Path]:
+    """A tool-free crew that does not converse and declares no data store (data_store unset): TH-13978."""
+    source, authoring, _ = _assembled(tmp_path, {"one": ["works"]})
+    (authoring / "contract.json").write_text(json.dumps(_CREW_CONTRACT), encoding="utf-8")
+    return source, authoring
+
+
+class _EmptyWorld:
+    def state(self):
+        return {}
+
+
+def test_a_stateless_crew_gets_a_not_applicable_invariant_review(tmp_path) -> None:
+    source, authoring = _crew(tmp_path)
+
+    assert asyncio.run(author_invariants(source, authoring, _EmptyWorld())) == []
+
+    assert json.loads((authoring / ARTIFACT).read_text())["status"] == "not_applicable"
+
+
+def test_certify_only_does_not_ask_a_stateless_crew_for_a_saved_review(tmp_path) -> None:
+    _, authoring = _crew(tmp_path)
+
+    assert _prepare_source_data_invariants(_job(1), authoring) == []
+
+
+def test_the_review_while_writing_skips_a_stateless_crew(tmp_path, monkeypatch) -> None:
+    import threading
+
+    from fi.alk.harness import authoring_runtime_validation as validation
+    from fi.alk.harness.world import snapshot
+
+    source, authoring = _crew(tmp_path)
+    monkeypatch.setattr(snapshot, "saved", lambda _output: True)
+
+    async def never(*_args, **_kwargs):
+        raise AssertionError("a stateless crew has no source data to review")
+
+    monkeypatch.setattr(validation, "validate_once", never)
+    done = threading.Event()
+    finished = threading.Thread(
+        target=authoring_entrypoint._review_while_writing, args=(_job(1), source, authoring, done)
+    )
+    finished.start()
+    finished.join(10)
+    done.set()
+
+    assert not finished.is_alive()
+
+
+def _saved_review_matching_source(
+    source: Path, authoring: Path, checks: list[tuple[str, str, str]]
+) -> None:
+    """Write a saved source-data-invariants.json with real SHA-256 digests of the cited source files."""
+    (authoring / ARTIFACT).write_text(
+        json.dumps(
+            {
+                "checks": [
+                    {
+                        "name": name,
+                        "violations_sql": "SELECT 1 WHERE false",
+                        "evidence": [
+                            {
+                                "path": rel_path,
+                                "quote": quote,
+                                "sha256": hashlib.sha256(
+                                    (source / rel_path).read_bytes()
+                                ).hexdigest(),
+                            }
+                        ],
+                        "scenarios": [],
+                    }
+                    for name, rel_path, quote in checks
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("violated_at", [None, "one"])
+def test_certify_only_warns_instead_of_failing_on_preexisting_invariant_violations_for_prompt_only_candidate(
+    tmp_path, monkeypatch, capsys, violated_at
+) -> None:
+    """A candidate patch editing only prompts/system.md (never touching schema, migrations, or seeds)
+    must not fail certify-only on pre-existing source-data invariant violations."""
+    from fi.alk.harness import source_data_invariants
+    from fi.alk.harness.certification import verify_runtime_certification
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    # Candidate edits only a prompt file, leaving db/schema.sql byte-for-byte unchanged.
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Divide cents by 100.\n", encoding="utf-8")
+    opened = _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == violated_at:
+            raise ValueError(
+                "Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed (1 violating rows)"
+            )
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle))
+
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert opened == []
+    assert "certify-only: warning:" in err
+    assert "orders_total_cents_matches_order_items" in err
+    certificate = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert certificate["status"] == "certified"
+    assert certificate["checks"]["source_invariants"] == "not_applicable"
+    assert any("source-data invariant violations" in item for item in certificate["limitations"])
+    sealed = load_bundle_v2(bundle)
+    verify_runtime_certification(
+        bundle.parent / "runtime-validation.json",
+        bundle_digest=sealed.digest,
+        source_digest=sealed.provenance.source_digest,
+    )
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+    assert "orders_total_cents_matches_order_items" in report["invariant_warnings"][0]
+    if violated_at == "one":
+        passed_cache = json.loads(
+            (authoring / "generic-harness" / "setup-checks-passed.json").read_text(encoding="utf-8")
+        )
+        assert passed_cache == []
+
+
+def test_certify_only_caches_passing_scenarios_and_excludes_only_warned_scenarios(
+    tmp_path, monkeypatch
+) -> None:
+    """In a 2-scenario suite, a passing scenario is cached in setup-checks-passed.json while a
+    scenario that emitted a source-data invariant warning is excluded."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"], "two": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_only_two(_world, _checks, *, scenario_key=None):
+        if scenario_key == "two":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_only_two)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    passed_cache = json.loads(
+        (authoring / "generic-harness" / "setup-checks-passed.json").read_text(encoding="utf-8")
+    )
+    assert len(passed_cache) == 1
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+    assert report["invariant_warnings"][0].startswith("two: source data:")
+
+
+def test_certify_only_redacts_secrets_in_invariant_warnings(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Secret values in a violating invariant detail must be redacted from stderr and certify-report.json."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+    secret = "sk-live-secret-token-9876543210"
+    (tmp_path / "runtime-secrets.json").write_text(json.dumps({"LLM_API_KEY": secret}), encoding="utf-8")
+
+    async def leaky_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError(f"Source data invariants failed: leaked {secret}")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", leaky_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    captured = capsys.readouterr()
+    assert secret not in captured.out
+    assert secret not in captured.err
+    report_text = (authoring / "certify-report.json").read_text(encoding="utf-8")
+    assert secret not in report_text
+    assert "invariant_warnings" in json.loads(report_text)
+
+
+@pytest.mark.parametrize("failure_mode", ["chat_ingress", "setup", "ready"])
+def test_certify_only_still_enforces_runtime_checks_when_source_invariants_are_warn_only(
+    tmp_path, monkeypatch, failure_mode
+) -> None:
+    """Warn-only source-data invariants must never weaken runtime ingress, setup, or ready enforcement."""
+    from fi.alk.harness import chat_readiness, source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Candidate prompt edit.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+
+    if failure_mode == "chat_ingress":
+        async def broken_ingress(**_kwargs):
+            raise RuntimeValidationError("environment", "chat ingress failed")
+
+        monkeypatch.setattr(chat_readiness, "probe_chat_ingress", broken_ingress)
+    elif failure_mode == "setup":
+        (authoring / "scenarios" / "one" / "setup.py").write_text(
+            "def setup(world):\n    raise RuntimeError('setup broke')\n", encoding="utf-8"
+        )
+    else:
+        (authoring / "scenarios" / "one" / "ready.py").write_text(
+            "def ready(world):\n    return False\n", encoding="utf-8"
+        )
+
+    bundle = tmp_path / "bundle"
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert not bundle.exists()
+
+
+def test_certify_only_still_fails_on_invariant_violation_when_source_did_not_change(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """Same-source certify-only (e.g. after a world/scenario edit) stays strict on source-data invariants."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert "Source data invariants failed" in capsys.readouterr().err
+    assert not bundle.exists()
+
+
+_AGENT_QUOTE = "def check_order_total(order): return order['total_cents']"
+
+
+def _record_manifest_source_model(source: Path, authoring: Path) -> None:
+    """Write a manifest-backed SourceModel via the real build-time after_contract() path."""
+    from fi.alk.harness.cli import after_contract
+
+    after_contract(authoring, source, _job(1))
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    model = store.read_source_model()
+    assert model.schema_manifest_complete is True
+    store.write_world_ir(WorldIR.create(source_model_fingerprint=model.fingerprint, tables=()))
+
+
+def test_certify_only_new_bundle_allows_prompt_only_edit_with_uncited_schema_sql(
+    tmp_path, monkeypatch
+) -> None:
+    """New bundles with schema_manifest_complete=True do not falsely fail strict on prompt-only
+    edits when db/schema.sql was never cited by the LLM in source-data-invariants.json."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "agent.py").write_text(f"{_AGENT_QUOTE}\n", encoding="utf-8")
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Original prompt.\n", encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    # Invariant quotes agent.py only; db/schema.sql is uncited in source-data-invariants.json.
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "agent.py", _AGENT_QUOTE)]
+    )
+    # Candidate edits only prompts/system.md.
+    (source / "prompts" / "system.md").write_text("Updated prompt.\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    assert seen_checks and all(count == 1 for count in seen_checks)
+    assert bundle.exists()
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert "stale_invariants" not in report
+    assert len(report["invariant_warnings"]) == 1
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "edit_uncited_schema_sql",
+        "add_alembic_py_migration",
+        "edit_py_migration",
+        "edit_db_seed_py",
+        "add_seed_json",
+        "remove_compose_init_mount",
+        "edit_loader_with_ddl_only",
+        "edit_python_loader_without_sql",
+    ],
+)
+def test_certify_only_new_bundle_manifest_stays_strict_on_schema_migration_seed_or_mount_change(
+    tmp_path, monkeypatch, capsys, mutation
+) -> None:
+    """New bundles built via after_contract() track all SQL/Python/data schema, migration, seed,
+    Compose initdb mount, and DDL-only loader files deterministically; any change stays strict (exit 78)."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "agent.py").write_text(f"{_AGENT_QUOTE}\n", encoding="utf-8")
+    if mutation == "edit_py_migration":
+        (source / "migrations").mkdir()
+        (source / "migrations" / "001_init.py").write_text("def upgrade(): pass\n", encoding="utf-8")
+    elif mutation == "edit_db_seed_py":
+        (source / "db" / "seed.py").write_text("ROWS = [1]\n", encoding="utf-8")
+    elif mutation == "remove_compose_init_mount":
+        (source / "Dockerfile").write_text("FROM python:3.12-slim\nCMD [\"python\", \"agent.py\"]\n", encoding="utf-8")
+        (source / "init").mkdir()
+        (source / "init" / "01_boot.sql").write_text("CREATE TABLE boot (id INT);\n", encoding="utf-8")
+        (source / "docker-compose.yml").write_text(
+            "services:\n"
+            "  agent:\n"
+            "    build: .\n"
+            "    command: ['python', 'agent.py']\n"
+            "    ports:\n"
+            "      - '8080:8080'\n"
+            "    depends_on:\n"
+            "      - postgres\n"
+            "  postgres:\n"
+            "    image: postgres:16\n"
+            "    volumes:\n"
+            "      - ./init/01_boot.sql:/docker-entrypoint-initdb.d/01_boot.sql:ro\n",
+            encoding="utf-8",
+        )
+    elif mutation == "edit_loader_with_ddl_only":
+        (source / "seed_loader.py").write_text("def init_db(): return [1]\n", encoding="utf-8")
+        contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+        contract["data_store"] = {
+            "kind": "sqlite",
+            "schema_from": "db/schema.sql",
+            "loader_module": "seed_loader",
+        }
+        (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    elif mutation == "edit_python_loader_without_sql":
+        (source / "db" / "schema.sql").unlink()
+        (source / "store.py").write_text(
+            "def init_db():\n    return 'CREATE TABLE orders (id INT)'\n", encoding="utf-8"
+        )
+        _saved_world(authoring, users=True)
+        contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+        contract["data_store"] = {"kind": "sqlite", "loader_module": "store"}
+        (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+
+    _record_manifest_source_model(source, authoring)
+    # Invariant quotes agent.py only so every mutation is verified via the manifest, not LLM quotes.
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "agent.py", _AGENT_QUOTE)]
+    )
+
+    if mutation == "edit_uncited_schema_sql":
+        (source / "db" / "schema.sql").write_text(
+            _SCHEMA_QUOTE + ";\nCREATE TABLE extra (id TEXT PRIMARY KEY);\n", encoding="utf-8"
+        )
+    elif mutation == "add_alembic_py_migration":
+        (source / "alembic" / "versions").mkdir(parents=True)
+        (source / "alembic" / "versions" / "001_add_col.py").write_text(
+            "def upgrade(): pass\n", encoding="utf-8"
+        )
+    elif mutation == "edit_py_migration":
+        (source / "migrations" / "001_init.py").write_text("def upgrade(): return 2\n", encoding="utf-8")
+    elif mutation == "edit_db_seed_py":
+        (source / "db" / "seed.py").write_text("ROWS = [1, 2]\n", encoding="utf-8")
+    elif mutation == "add_seed_json":
+        (source / "seed").mkdir()
+        (source / "seed" / "data.json").write_text('[{"id": 1}]\n', encoding="utf-8")
+    elif mutation == "remove_compose_init_mount":
+        # SQL file stays untouched on disk; only the Compose initdb mount is removed.
+        (source / "docker-compose.yml").write_text(
+            "services:\n"
+            "  agent:\n"
+            "    build: .\n"
+            "    command: ['python', 'agent.py']\n"
+            "    ports:\n"
+            "      - '8080:8080'\n"
+            "    depends_on:\n"
+            "      - postgres\n"
+            "  postgres:\n"
+            "    image: postgres:16\n",
+            encoding="utf-8",
+        )
+    elif mutation == "edit_loader_with_ddl_only":
+        (source / "seed_loader.py").write_text("def init_db(): return [1, 2]\n", encoding="utf-8")
+    else:
+        (source / "store.py").write_text(
+            "def init_db():\n    return 'CREATE TABLE orders (id INT)'\n# mutated\n",
+            encoding="utf-8",
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+    assert seen_checks and all(count == 1 for count in seen_checks)
+    assert "Source data invariants failed" in capsys.readouterr().err
+    assert not bundle.exists()
+
+
+@pytest.mark.parametrize("edit_seed_sql", [False, True])
+def test_certify_only_order_ops_shape_allows_business_logic_edit_but_blocks_seed_sql_edit(
+    tmp_path, monkeypatch, edit_seed_sql
+) -> None:
+    """Order Operations shape (data_store.schema_from=data/seed.sql, loader_module=store):
+    editing prompts/system.md + store.py business logic with untouched data/seed.sql warns (exit 0);
+    editing data/seed.sql stays strict (exit 78)."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    (source / "db" / "schema.sql").unlink()
+    (source / "data").mkdir()
+    seed_sql = (
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, total_cents INTEGER);\n"
+        "INSERT INTO orders VALUES (1, 1000);\n"
+    )
+    (source / "data" / "seed.sql").write_text(seed_sql, encoding="utf-8")
+    store_quote = '        if amount_cents > order["total_cents"]:\n            return _fail("over")'
+    (source / "store.py").write_text(
+        f"def issue_refund(order, amount_cents):\n{store_quote}\n", encoding="utf-8"
+    )
+    contract = json.loads((authoring / "contract.json").read_text(encoding="utf-8"))
+    contract["data_store"] = {
+        "kind": "sqlite",
+        "schema_from": "data/seed.sql",
+        "loaded_by": "init_db",
+        "loader_module": "store",
+    }
+    (authoring / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    _saved_review_matching_source(
+        source,
+        authoring,
+        [
+            ("products_sku_unique", "data/seed.sql", "CREATE TABLE orders (id INTEGER PRIMARY KEY"),
+            ("orders_total_cents_matches_order_items", "store.py", store_quote),
+        ],
+    )
+    # Candidate edits prompt and store.py business logic; optionally edits data/seed.sql too.
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("Divide *_cents by 100.\n", encoding="utf-8")
+    (source / "store.py").write_text(
+        f"def issue_refund(order, amount_cents):\n{store_quote}\n    return 'ok'\n",
+        encoding="utf-8",
+    )
+    if edit_seed_sql:
+        (source / "data" / "seed.sql").write_text(
+            seed_sql + "INSERT INTO orders VALUES (2, 5000);\n", encoding="utf-8"
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    code = _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle))
+    assert code == (78 if edit_seed_sql else 0)
+    assert bundle.exists() is (not edit_seed_sql)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["prompt_only_with_uncited_sql", "edit_cited_py_migration", "edit_cited_sql"],
+)
+def test_certify_only_legacy_pre_manifest_bundle_fallback(
+    tmp_path, monkeypatch, capsys, case
+) -> None:
+    """Legacy pre-manifest bundles (schema_manifest_complete=False, empty migrations/seeds) allow
+    prompt-only edits even when uncited SQL files exist on disk, while failing strict when ANY
+    cited file (.py migration/seed or .sql) changes."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    # Uncited db/schema.sql stays on disk; cited files are db/seed.py and data/seed.sql.
+    seed_py_quote = "SEED_ORDERS = [{'id': 1, 'total_cents': 1000}]"
+    seed_sql_quote = "CREATE TABLE orders (id INT PRIMARY KEY, total_cents INT);"
+    (source / "db" / "seed.py").write_text(f"{seed_py_quote}\n", encoding="utf-8")
+    (source / "data").mkdir()
+    (source / "data" / "seed.sql").write_text(f"{seed_sql_quote}\n", encoding="utf-8")
+    (source / "prompts").mkdir()
+    (source / "prompts" / "system.md").write_text("v1\n", encoding="utf-8")
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    legacy_model = SourceModel.create(
+        source_digest="sha256:" + source_fingerprint(source),
+        engine="postgres",
+        schema_manifest_complete=False,
+    )
+    store.write_source_model(legacy_model)
+    store.write_world_ir(WorldIR.create(source_model_fingerprint=legacy_model.fingerprint, tables=()))
+    _saved_review_matching_source(
+        source,
+        authoring,
+        [
+            ("seed_py_check", "db/seed.py", seed_py_quote),
+            ("orders_sql_check", "data/seed.sql", seed_sql_quote),
+        ],
+    )
+
+    if case == "prompt_only_with_uncited_sql":
+        (source / "prompts" / "system.md").write_text("v2\n", encoding="utf-8")
+    elif case == "edit_cited_py_migration":
+        (source / "db" / "seed.py").write_text(
+            f"{seed_py_quote}\nEXTRA_SEED = True\n", encoding="utf-8"
+        )
+    else:
+        (source / "data" / "seed.sql").write_text(
+            f"{seed_sql_quote}\nINSERT INTO orders VALUES (1, 1000);\n",
+            encoding="utf-8",
+        )
+
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    seen_checks: list[int] = []
+
+    async def failing_check_invariants(_world, checks, *, scenario_key=None):
+        if not checks:
+            return
+        seen_checks.append(len(checks))
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_sql_check' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    expected_code = 0 if case == "prompt_only_with_uncited_sql" else 78
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == expected_code
+    assert seen_checks and all(count == 2 for count in seen_checks)
+    assert bundle.exists() is (expected_code == 0)
+    if expected_code == 0:
+        report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+        assert "stale_invariants" not in report
+        assert len(report["invariant_warnings"]) == 1
+    else:
+        assert "Source data invariants failed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("model_state", ["missing", "corrupt", "corrupt_contract"])
+def test_certify_only_fails_closed_when_source_model_is_missing_or_corrupt(
+    tmp_path, monkeypatch, model_state
+) -> None:
+    """Missing or corrupt source-model.json or contract.json must fail closed (never enter
+    warn-only mode), even when run_request.for_agent_fix is True."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    job = job.model_copy(
+        update={"metadata": {**job.metadata, "run_request": {"for_agent_fix": True}}}
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    model_path = authoring / "generic-harness" / "source-model.json"
+    if model_state == "missing":
+        model_path.unlink()
+    elif model_state == "corrupt":
+        model_path.write_text("{not valid json", encoding="utf-8")
+    else:
+        (authoring / "contract.json").write_text("{not valid json", encoding="utf-8")
+
+    assert authoring_entrypoint._warn_only_source_invariants(job, source, authoring) is False
+    assert (
+        authoring_entrypoint._source_seed_or_migration_changed(source, authoring, None)
+        is True
+    )
+    # Full certify-only stays strict when source_model.json is corrupt (refreshed during certify-only,
+    # while warn_only_invariants was already decided fail-closed as False).
+    if model_state == "corrupt":
+        _forbid_models(monkeypatch)
+        _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+        async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+            if scenario_key == "one":
+                raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+        monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+        bundle = tmp_path / "bundle"
+        assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 78
+        assert not bundle.exists()
+
+
+def test_certify_only_warns_for_agent_fix_job_even_on_base_source(
+    tmp_path, monkeypatch
+) -> None:
+    """An Epoch job (run_request.for_agent_fix=True) certifying base source on a cache miss warns on
+    pre-existing invariant violations instead of aborting the Epoch run."""
+    from fi.alk.harness import source_data_invariants
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
+    job = job.model_copy(
+        update={"metadata": {**job.metadata, "run_request": {"for_agent_fix": True}}}
+    )
+    job_path.write_text(job.model_dump_json(indent=2), encoding="utf-8")
+    _saved_review_matching_source(
+        source, authoring, [("orders_total_cents_matches_order_items", "db/schema.sql", _SCHEMA_QUOTE)]
+    )
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"orders": [{"id": 2108}]}, authoring=authoring)
+
+    async def failing_check_invariants(_world, _checks, *, scenario_key=None):
+        if scenario_key == "one":
+            raise ValueError("Source data invariants failed:\n- 'orders_total_cents_matches_order_items' failed")
+
+    monkeypatch.setattr(source_data_invariants, "check_invariants", failing_check_invariants)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert len(report["invariant_warnings"]) == 1
+
+
+def test_certify_only_allows_empty_invariants_after_stale_drop_for_candidate_version(
+    tmp_path, monkeypatch
+) -> None:
+    """When a candidate edits the only business-logic line quoted by saved invariants while the
+    recorded schema/seed manifest remains identical, certify-only skips source invariants with a limitation."""
+    from fi.alk.harness.certification import verify_runtime_certification
+
+    source, authoring, job_path = _assembled(tmp_path, {"one": ["works"]})
+    agent_quote = "def handle_refund(): return 'v1'"
+    (source / "agent.py").write_text(f"{agent_quote}\n", encoding="utf-8")
+    _record_manifest_source_model(source, authoring)
+    _saved_review_matching_source(source, authoring, [("moved", "agent.py", agent_quote)])
+    # Candidate refactors agent.py so the quoted line moves, leaving db/schema.sql untouched.
+    (source / "agent.py").write_text("def handle_refund(): return 'v2'\n", encoding="utf-8")
+    _forbid_models(monkeypatch)
+    _real_runtime(tmp_path, monkeypatch, state={"users": [{"id": "u1"}]}, authoring=authoring)
+    bundle = tmp_path / "bundle"
+
+    assert _hosted(tmp_path, monkeypatch, _argv(source, authoring, job_path, bundle)) == 0
+    certificate = json.loads((authoring / "runtime-validation.json").read_text(encoding="utf-8"))
+    assert certificate["checks"]["source_invariants"] == "not_applicable"
+    assert any("No saved source-data invariants applied" in item for item in certificate["limitations"])
+    sealed = load_bundle_v2(bundle)
+    verify_runtime_certification(
+        bundle.parent / "runtime-validation.json",
+        bundle_digest=sealed.digest,
+        source_digest=sealed.provenance.source_digest,
+    )
+    report = json.loads((authoring / "certify-report.json").read_text(encoding="utf-8"))
+    assert report["stale_invariants"] == ["moved"]

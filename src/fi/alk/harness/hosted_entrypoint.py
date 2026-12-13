@@ -28,6 +28,7 @@ import os
 import random
 import re
 import signal
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -35,15 +36,43 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
+from pydantic import ValidationError
+
+from ..providers.agent import _redact
 from . import observability
 from . import outbound as ob
+from .outbound import peek_secret_values
+from . import user_files
+from .actors import ACTOR_RULES_FILE, ACTORS_FILE
+from .artifact_masking import mask_artifact, mask_call_content
 from .backends import GOOGLE_ADK_APPROVAL_ENV
-from .bundle_v2 import BundleV2Error, EnvironmentBundleV2, RuntimeKindV2, load_bundle_v2
+from .bundle_v2 import (
+    BUNDLE_V2_MANIFEST,
+    BundleV2Error,
+    EnvironmentBundleV2,
+    RuntimeKindV2,
+    load_bundle_v2,
+)
 from .compose_broker import BrokerError, ComposeBrokerClient
+from .egress_failure import (
+    analyze_blocked_egress,
+    append_egress_blocked_note,
+    effective_egress_allowed_hosts,
+    egress_blocked_failure,
+)
+from .framework_detection import FrameworkFolders, framework_folders_for
 from .hosted_compose_bootstrap import initialize_hosted_compose
+from .secrets import mark_controller_process
+from .source_folder import folder_failure, non_github_folder_failure
 from .world.observation import ObservationWorldFactory
-from .call_runner import CallRunnerContext, CallRunnerImpl
+from .call_runner import (
+    CallRunnerContext,
+    CallRunnerImpl,
+    _bundle_contract,
+    contract_worker_names,
+)
 from .hosted_scheduler import (
+    CallAborted,
     CallOutcome,
     CallRunner,
     HostedScheduler,
@@ -54,14 +83,24 @@ from .hosted_scheduler import (
     WorldFactory,
     WorldPool,
     WorldProvisioner,
+    _domain_for,
 )
 from .job import (
+    CUA_ENDPOINT,
     ArtifactLevel,
     ExecutionMode,
     FailureDomain,
     HarnessArtifactPolicy,
+    HarnessFailure,
     HarnessJob,
     HarnessStage,
+    publish_actors_switch,
+)
+from .privilege import (
+    IsolationMode,
+    IsolationUnavailable,
+    establish_isolation,
+    isolation_mode,
 )
 from .process_preflight import PreflightError, preflight_bundle
 from .process_runtime import (
@@ -69,19 +108,21 @@ from .process_runtime import (
     EnvironmentRuntime,
     ProcessRuntimeError,
     ProcessRuntimeProvider,
-    fixed_sandbox_user_resolver,
     RuntimeEndpoint,
+    hosted_user_resolution,
 )
 from .judge import judge_sub_goal as _judge_sub_goal
 from .joint_judge import judge_sub_goals_jointly as _judge_sub_goals_jointly
+from .terminal_verdict import REWARD_DEFINITION
 from .scenario_source import (
+    AgentDocumentFailed,
     BundleScenarioSource,
     ScenarioDocumentInvalid,
     bundle_has_scenarios,
 )
 from .usage import UsageJournal, UsageReporter
 from .world.handle import HostedWorld
-from .world.stores.postgres import AttachedPostgresStore
+from .world.stores.postgres import attached_world_store
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +133,10 @@ logger = logging.getLogger(__name__)
 # across that retry boundary.  This is deliberately longer than one poll, but still bounded so a
 # genuinely abandoned mailbox produces a typed failure instead of hanging the sandbox forever.
 DEFAULT_OFFLINE_CONTROL_TIMEOUT_SECONDS = 15 * 60.0
+
+
+# How long to wait before each further try of an artifact upload the platform did not take.
+UPLOAD_RETRY_BACKOFF_SECONDS = (5.0, 15.0, 40.0)
 
 
 class _JobIdFilter(logging.Filter):
@@ -211,7 +256,12 @@ _SIMULATOR_SECRET_ALIASES = frozenset(
         "GOOGLE_GENAI_USE_VERTEXAI",
         "HARNESS_BACKGROUND_NOISE_VOLUME",
         "HARNESS_CALLER_BARGE_IN_RATE",
+        # Observe configuration: the platform's own account, never the customer's.
         "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
         "LIVEKIT_URL",
         "LIVEKIT_API_KEY",
         "LIVEKIT_API_SECRET",
@@ -240,7 +290,21 @@ def load_job(job_path: Path) -> HarnessJob:
     job = HarnessJob.model_validate_json(job_path.read_text(encoding="utf-8"))
     if job.execution is not ExecutionMode.HOSTED:
         raise ValueError("hosted_entrypoint_requires_hosted_job")
+    publish_actors_switch(job.metadata, hosted=True)
     return job
+
+
+def _read_raw_job_failure(
+    job_path: Path, error: ValidationError
+) -> HarnessFailure | None:
+    try:
+        raw = json.loads(job_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    # load_job's own check, outside the model: a job that isn't hosted is malformed otherwise too.
+    if not isinstance(raw, dict) or raw.get("execution") != ExecutionMode.HOSTED.value:
+        return None
+    return non_github_folder_failure(error, raw)
 
 
 def resolve_parallelism(job: HarnessJob) -> int:
@@ -258,23 +322,6 @@ def resolve_parallelism(job: HarnessJob) -> int:
 def job_secret_purposes(job: HarnessJob) -> dict[str, str]:
     """§1: `agent.secret_refs` alias -> `SecretRef.purpose`, the shape `preflight_bundle` wants."""
     return {alias: ref.purpose for alias, ref in job.agent.secret_refs.items()}
-
-
-def peek_secret_values(secrets_path: Path) -> tuple[str, ...]:
-    """A non-destructive read of `/run/futureagi/secrets.json`'s VALUES ONLY, for outbound
-    redaction (`extra_secret_values` — outbound.py's `redact_outbound_text`). §0.3's lifetime rule
-    ("the provisioner loads this file into memory at startup and deletes it") is honored by
-    `ProcessRuntimeProvider` itself; this is an additional, side-effect-free read (no unlink) done
-    once at boot so free-text event/log/failure fields can be scrubbed of every resolved secret
-    value, not just URL userinfo. Never fatal: a missing/malformed file just means no extra values
-    to scrub, matching `redact_outbound_text`'s own `extra_secret_values=()` default."""
-    try:
-        raw = json.loads(secrets_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ()
-    if not isinstance(raw, dict):
-        return ()
-    return tuple(str(value) for value in raw.values() if value)
 
 
 def peek_secret_values_for_purpose(
@@ -301,6 +348,22 @@ def peek_secret_values_for_purpose(
         for alias, value in raw.items()
         if secret_purposes.get(str(alias)) == purpose
     }
+
+
+def require_deferred_agent_settings(
+    manifest: EnvironmentBundleV2, target_values: dict[str, str]
+) -> None:
+    from .secrets import process_secret_environment_names, target_provider_environment
+
+    required = manifest.metadata.get("deferred_agent_settings", [])
+    supplied = process_secret_environment_names(
+        name
+        for name, value in target_provider_environment(target_values).items()
+        if value.strip()
+    )
+    missing = sorted(set(required) - supplied)
+    if missing:
+        raise PreflightError("target_runtime_configuration_missing", ", ".join(missing))
 
 
 def peek_target_provider_secret_values(
@@ -338,10 +401,17 @@ def load_simulator_secret_values(path: Path) -> dict[str, str]:
             logger.warning("simulator-secrets.json unlink failed: %s", exc)
     if not isinstance(raw, dict):
         return {}
+    normalized = observability.normalize_platform_observability_aliases(
+        {
+            str(alias): str(value)
+            for alias, value in raw.items()
+            if value not in (None, "")
+        }
+    )
     return {
-        str(alias): str(value)
-        for alias, value in raw.items()
-        if str(alias) in _SIMULATOR_SECRET_ALIASES and value not in (None, "")
+        alias: value
+        for alias, value in normalized.items()
+        if alias in _SIMULATOR_SECRET_ALIASES
     }
 
 
@@ -468,6 +538,21 @@ class DefaultBundleSource:
         return manifest, bundle_dir
 
 
+def close_actor_files(
+    bundle_dir: Path, *, chown: user_files.Chown = user_files.chown_no_follow
+) -> None:
+    """Under per-user isolation, the bundle's actor files become the harness's own, mode 0600: actors act in the
+    harness's process, which still reads them, and no customer process can. Without it nothing changes."""
+    if isolation_mode() is not IsolationMode.PER_USER:
+        return
+    for name in (ACTORS_FILE, ACTOR_RULES_FILE):
+        path = bundle_dir / name
+        if path.is_symlink() or not path.is_file():
+            continue
+        chown(path, os.geteuid(), os.getegid())
+        path.chmod(0o600)
+
+
 # =================================================================================================
 # Scenario source -- generation is a separate contract (in review, not available here); the
 # pre-allocation CALL is this module's (ScenariosClient below). Injectable for the same reason as
@@ -568,6 +653,29 @@ def _find_postgres_endpoint(runtime: EnvironmentRuntime) -> RuntimeEndpoint:
     )
 
 
+def _framework_folders(
+    job: HarnessJob,
+    manifest: EnvironmentBundleV2,
+    *,
+    source: Path,
+    bundle_dir: Path,
+    work_directory: Path,
+) -> FrameworkFolders:
+    # Called outside the `try` around `build`: an exception here would end the run with no
+    # terminal event, and all that is at stake is a label.
+    try:
+        return framework_folders_for(
+            job,
+            manifest,
+            source=source,
+            bundle_dir=bundle_dir,
+            work_directory=work_directory,
+        )
+    except Exception as exc:
+        logger.warning("framework folders failed: class=%s", type(exc).__name__)
+        return FrameworkFolders(source, source, None)
+
+
 def load_build_output(work_directory: Path) -> dict[str, Any]:
     """`write_build_output` (process_runtime.py) writes `<work_directory>/artifacts/build.json`.
     Read fresh each call — cheap, and the row counts are immutable after baseline freeze, so
@@ -665,17 +773,38 @@ def row_counts_for_capability(
     )
 
 
+def _composed_from_release(bundle_dir: Path) -> bool:
+    """Whether this sealed bundle was composed from environment and suite releases (`releases.compose_bundle`)."""
+    try:
+        body = json.loads((bundle_dir / BUNDLE_V2_MANIFEST).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    return (body.get("provenance") or {}).get("source_kind") == "release"
+
+
 class ProcessWorldFactory:
     """Builds a real `HostedWorld` over the runtime's postgres endpoint. `AttachedPostgresStore`
     (not the bare `PostgresStore`) is the correct base here — it takes a raw DSN and never manages
     a container's own lifecycle, matching a hosted world where `ProcessRuntimeProvider` already
     owns the postgres process."""
 
-    def __init__(self, work_directory: Path, bundle_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        work_directory: Path,
+        bundle_dir: Path | None = None,
+        *,
+        surface_lookup: Any = None,
+    ) -> None:
         from .world.observation import load_observations
 
         self._work_directory = work_directory
+        self._surface_lookup = surface_lookup
         self._observations = load_observations(bundle_dir)
+        # A release's scenario code is authored with its environment, so it runs isolated; a
+        # submitted agent's runs as it always did.
+        self._from_release = bundle_dir is not None and _composed_from_release(
+            bundle_dir
+        )
 
     async def create(self, runtime: EnvironmentRuntime, *, rng: random.Random) -> World:
         from .world.observation import http_endpoints
@@ -683,16 +812,30 @@ class ProcessWorldFactory:
         endpoint = _find_postgres_endpoint(runtime)
         build_output = await asyncio.to_thread(load_build_output, self._work_directory)
         row_counts = row_counts_for_capability(build_output, endpoint.capability)
-        store = AttachedPostgresStore(endpoint.address)
+        # The world's own SQL runs as its role; the harness keeps its own address for a snapshot and a restore.
+        store = attached_world_store(endpoint)
+        browser, desktop = (
+            self._surface_lookup(runtime.world_index)
+            if self._surface_lookup is not None
+            else (None, None)
+        )
+        workspace_roots = dict(runtime.metadata.get("workspace_roots", {}))
+        if desktop is not None:
+            workspace_roots.setdefault("desktop", str(desktop.workspace_dir))
+        if browser is not None:
+            workspace_roots.setdefault("downloads", str(browser.downloads_dir))
         return await asyncio.to_thread(
             HostedWorld,
             store,
             runtime.world_index,
             rng,
             row_counts,
-            workspace_roots=runtime.metadata.get("workspace_roots", {}),
+            workspace_roots=workspace_roots,
             endpoints=http_endpoints(runtime),
             observations=self._observations,
+            isolated=self._from_release,
+            browser=browser,
+            desktop=desktop,
         )
 
 
@@ -752,7 +895,20 @@ def _agent_instructions(job: Any, bundle_dir: Path) -> str:
             parts.append(f"Summary: {summary}")
         if rules:
             parts.append("Rules:\n- " + "\n- ".join(rules))
-    return "\n\n".join(parts)
+    # The whole text, once: the job's own prompt, the summary and the rules may each hold a URL.
+    return _redact("\n\n".join(parts))
+
+
+def _worker_processes(bundle_dir: Path) -> dict[str, str]:
+    """Each declared worker the app serves as its own process, {worker id: process name}, from the sealed contract."""
+    workers = _bundle_contract(bundle_dir).get("workers")
+    return {
+        str(one["id"]): str(one["process"]).strip()
+        for one in workers or []
+        if isinstance(one, dict)
+        and one.get("id")
+        and str(one.get("process") or "").strip()
+    }
 
 
 def _bundle_contract_value(bundle_dir: Path, key: str) -> str | None:
@@ -815,6 +971,17 @@ def _default_build_call_runner(
         if spoken:
             call_environ["ALK_AGENT_LANGUAGES"] = ",".join(spoken)
         return CallRunnerImpl(adapter, context, environ=call_environ)
+    # Surface-driven agents (`hosted_agent` or `cua_endpoint`) run in-process against the
+    # leased world's BrowserSession / DesktopSession via `SurfaceAgentCallRunner`.
+    surface_needs = _bundle_contract_list(context.bundle_dir, "environment_needs")
+    if surface_needs and connector in {"hosted_agent", CUA_ENDPOINT}:
+        from .surface_agent import SurfaceAgentCallRunner, build_surface_policy_factory
+
+        return SurfaceAgentCallRunner(
+            adapter,
+            context,
+            policy_factory=build_surface_policy_factory(context),
+        )
     # Repository-hosted text targets advertise their concrete HTTP interface in the frozen
     # contract adopted into Bundle V2. Connector-only Vapi/Retell remains on the existing
     # NotWired path and is deliberately not inferred as repository chat.
@@ -1057,11 +1224,17 @@ _TERMINAL_FAILURE_MESSAGE_MAX_CHARS = 4096  # an unbounded `failure.message` can
 # that self-truncates. 4KB is ample for a diagnostic message.
 
 
-def _cap_failure_message(message: str) -> str:
-    if len(message) <= _TERMINAL_FAILURE_MESSAGE_MAX_CHARS:
+# The platform keeps a receipt's `reason` to 500 characters.
+_RECEIPT_REASON_MAX_CHARS = 500
+
+
+def _cap_failure_message(
+    message: str, limit: int = _TERMINAL_FAILURE_MESSAGE_MAX_CHARS
+) -> str:
+    if len(message) <= limit:
         return message
     marker = "…[truncated]"
-    return message[: _TERMINAL_FAILURE_MESSAGE_MAX_CHARS - len(marker)] + marker
+    return message[: limit - len(marker)] + marker
 
 
 # guest-side mirror of outbound-channels.md's artifact level table (Channel 3) -- no module
@@ -1074,9 +1247,15 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
+            ob.ArtifactKind.RLDS_TRAJECTORY,
             ob.ArtifactKind.TRACE,
             ob.ArtifactKind.TOOL_TRACE,
             ob.ArtifactKind.TRANSCRIPT,
+            ob.ArtifactKind.WORLD_STATE,
             ob.ArtifactKind.OTHER,
         }
     ),
@@ -1086,6 +1265,11 @@ _ARTIFACT_LEVEL_FORBIDDEN_KINDS: dict[ArtifactLevel, frozenset[ob.ArtifactKind]]
             ob.ArtifactKind.RECORDING_STEREO,
             ob.ArtifactKind.RECORDING_CUSTOMER,
             ob.ArtifactKind.RECORDING_ASSISTANT,
+            ob.ArtifactKind.RECORDING_VIDEO,
+            ob.ArtifactKind.VISUAL_TIMELINE,
+            ob.ArtifactKind.SCREENSHOT,
+            ob.ArtifactKind.CUA_GUARDS,
+            ob.ArtifactKind.RLDS_TRAJECTORY,
             ob.ArtifactKind.OTHER,
         }
     ),
@@ -1149,6 +1333,15 @@ class OutboundAdapter:
         self._stage_started = False
         self._current_stage = HarnessStage.QUEUED
         self._uploaded_digests: set[str] = set()
+        self._receipt_dropped_digests: set[str] = set()
+        # Uploads the platform did not take, kept (as the offline mirror keeps them) to be tried again before a
+        # receipt drops one and before the final manifest: a backend restarted mid-run comes back within a minute.
+        # Stores `None` for bytes once the offline `.bin` mirror is written so queued retries do not pin gigabytes
+        # in RAM; keeps the bytes in memory only if writing the mirror failed.
+        self._failed_uploads: dict[
+            str, tuple[bytes | None, ob.ArtifactKind, str | None]
+        ] = {}
+        self._upload_retry_backoff: tuple[float, ...] = UPLOAD_RETRY_BACKOFF_SECONDS
         self._offline_artifact_digests: set[str] = set()
         self._manifest_entries: list[dict[str, Any]] = []
         self._terminal_emitted = False
@@ -1175,11 +1368,20 @@ class OutboundAdapter:
         # contract, must come first) -- `configure_artifacts` below is called once it's available;
         # this default is never actually exercised in practice, just a safe placeholder shape.
         self._artifacts_policy = HarnessArtifactPolicy()
+        # job.metadata's `certification` block, echoed verbatim inside the
+        # terminal event (see `set_certification_metadata`): job.json is parsed
+        # after this adapter is built, so the provenance echo is wired through
+        # the same post-parse hook pattern as `configure_artifacts`.
+        self._certification_metadata: dict[str, Any] | None = None
+        # Per-attempt budget tracker (each attempt's guest starts at 0, matching the platform).
+        # `protected_evidence_bytes` comes from `job.artifacts` once job.json is parsed (see
+        # `configure_artifacts`), reserving a share of the attempt budget for tier-0 evidence.
         # `recording_headroom_bytes` stays 0 -- this adapter has no visibility into how many
         # scenarios are still to run (or how large their recordings will be) at construction time,
         # unlike the scheduler; sizing it here would be a guess dressed up as enforcement.
         self._budget_tracker = ob.ArtifactBudgetTracker(
-            self._artifacts_policy.max_artifact_bytes
+            self._artifacts_policy.max_artifact_bytes,
+            protected_evidence_bytes=self._artifacts_policy.protected_evidence_bytes,
         )
         # `would_admit` (check) and `record` (reserve) must run as one atomic step -- two
         # concurrent scenarios at W>1 racing the same remaining budget could otherwise both pass
@@ -1224,7 +1426,7 @@ class OutboundAdapter:
         data: bytes,
         kind: ob.ArtifactKind,
         scenario_key: str | None,
-    ) -> None:
+    ) -> bool:
         root = self._spool.root / "artifacts"
         body_path = root / f"{digest}.bin"
         temporary = root / f".{digest}.{uuid.uuid4().hex}.tmp"
@@ -1247,12 +1449,14 @@ class OutboundAdapter:
                     "scenario_key": scenario_key,
                 },
             )
+            return True
         except OSError as exc:
             logger.warning("offline artifact mirror failed for %s: %s", digest, exc)
             try:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+            return False
 
     @property
     def is_fenced(self) -> bool:
@@ -1276,9 +1480,18 @@ class OutboundAdapter:
     def scenario_counts(self) -> dict[str, int]:
         return dict(self._scenario_counts)
 
+    def set_certification_metadata(self, certification: dict[str, Any] | None) -> None:
+        """Wire the terminal event's `certification` provenance echo. Called once
+        after job.json parses with `job.metadata.get("certification")` — None on
+        ordinary runs, leaving the terminal payload byte-identical to before."""
+        self._certification_metadata = certification
+
     def configure_artifacts(self, policy: HarnessArtifactPolicy) -> None:
         self._artifacts_policy = policy
-        self._budget_tracker = ob.ArtifactBudgetTracker(policy.max_artifact_bytes)
+        self._budget_tracker = ob.ArtifactBudgetTracker(
+            policy.max_artifact_bytes,
+            protected_evidence_bytes=policy.protected_evidence_bytes,
+        )
 
     def arm_flush_window(self) -> None:
         if self._flush_window_start is None:
@@ -1297,8 +1510,27 @@ class OutboundAdapter:
             return None
         return deadline - self._flush_window_seconds * _MANIFEST_RESERVE_FRACTION
 
-    def _acknowledged(self, entry: dict[str, Any]) -> bool:
-        return entry["artifact_id"].removeprefix("sha256:") in self._uploaded_digests
+    def acknowledged(self, artifact_id: str) -> bool:
+        return artifact_id.removeprefix("sha256:") in self._uploaded_digests
+
+    def _acked(self, digest: str) -> None:
+        """The platform holds it now: drop the queued bytes and the offline copy. A digest a receipt already
+        left out stays mirrored, since offline replay is what links it to that call."""
+        self._uploaded_digests.add(digest)
+        self._failed_uploads.pop(digest, None)
+        if digest in self._receipt_dropped_digests:
+            return
+        root = self._spool.root / "artifacts"
+        # Unlink .json first and abort before .bin on OSError: platform offline replay opens .bin
+        # for every .json it finds, so an orphan .json without its .bin would crash replay.
+        for path in (root / f"{digest}.json", root / f"{digest}.bin"):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning(
+                    "offline artifact mirror not removed for %s: %s", digest, exc
+                )
+                return
 
     def _record_channel_error(self, exc: Exception) -> None:
         if isinstance(exc, ob.HostedFencedError):
@@ -1452,6 +1684,21 @@ class OutboundAdapter:
                 "scenario_attempt": scenario_attempt,
             },
         )
+        # Sent as the call starts, not with its receipt: the platform shows the call under way, and a stop's seal
+        # wait knows it is in flight.
+        await self.aflush_events()
+
+    async def call_connected(self, *, scenario_key: str, provider_call_id: str) -> None:
+        await self._aemit_event(
+            stage=HarnessStage.RUNNING,
+            type_=ob.OutboundEventType.CALL_CONNECTED,
+            payload={
+                "scenario_key": scenario_key,
+                "provider_call_id": provider_call_id,
+            },
+        )
+        # Sent while the call is live: a stop checks this call with its provider by id.
+        await self.aflush_events()
 
     async def scenario_retried(
         self, *, scenario_key: str, from_world: int, to_world: int, cause: str = ""
@@ -1502,9 +1749,27 @@ class OutboundAdapter:
         call: dict[str, Any] | None = None
         if receipt.call is not None and receipt.call.started_at is not None:
             transcript_artifact = receipt.call.transcript_artifact
+            # A transcript or recording the platform did not take is tried again before the receipt drops it.
+            queued = {
+                one.split(":", 1)[-1]
+                for one in (transcript_artifact, *receipt.call.recording_artifacts)
+                if one and one.split(":", 1)[-1] in self._failed_uploads
+            }
+            if queued:
+                # Within the best-effort share of the flush window, or mid-run one backoff step; what is still refused
+                # is left to the final flush.
+                window = self.best_effort_deadline()
+                if window is None:
+                    window = (
+                        time.monotonic()
+                        + (self._upload_retry_backoff[:1] or (0.0,))[0]
+                        + 1.0
+                    )
+                await self.retry_failed_uploads(queued, deadline=window)
             if transcript_artifact is not None:
                 bare = transcript_artifact.split(":", 1)[-1]
                 if bare not in self._uploaded_digests:
+                    self._receipt_dropped_digests.add(bare)
                     # null it rather than shipping a receipt the platform will 422
                     # (`artifact_unknown`) wholesale -- the contract explicitly blesses a null
                     # `transcript_artifact` "named in a log event."
@@ -1520,6 +1785,8 @@ class OutboundAdapter:
             for artifact_id in receipt.call.recording_artifacts:
                 bare = artifact_id.split(":", 1)[-1] if artifact_id else None
                 if artifact_id and bare not in self._uploaded_digests:
+                    if bare is not None:
+                        self._receipt_dropped_digests.add(bare)
                     await self.log(
                         level="error",
                         message=(
@@ -1557,6 +1824,23 @@ class OutboundAdapter:
             target_metrics = getattr(receipt.call, "target_metrics", None)
             if target_metrics:
                 call["target_metrics"] = target_metrics
+            duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
+            if duplicate_commits:
+                call["duplicate_commits"] = duplicate_commits
+            policy_calls = getattr(receipt.call, "policy_calls", None)
+            if policy_calls is not None:
+                # Zero is the answer that matters: the agent never called the trainer's model.
+                call["policy_calls"] = policy_calls
+                call["reward_definition"] = REWARD_DEFINITION
+            policy_attempted_calls = getattr(receipt.call, "policy_attempted_calls", None)
+            if policy_attempted_calls is not None:
+                call["policy_attempted_calls"] = policy_attempted_calls
+            call_attempt_id = getattr(receipt.call, "attempt_id", None)
+            if call_attempt_id is not None:
+                call["attempt_id"] = call_attempt_id
+            mode = getattr(receipt.call, "mode", None)
+            if mode:
+                call["mode"] = mode
         elif receipt.call is not None:
             # `hosted_scheduler.CallSummary.started_at` is `str | None`, but
             # `outbound.CallSummary.started_at` requires a real timestamp -- per the contract a
@@ -1569,17 +1853,19 @@ class OutboundAdapter:
             )
         failure: dict[str, Any] | None = None
         if receipt.failure is not None:
-            # Redact before capping -- truncating first can cut a secret in half at
-            # the boundary and leave exact-substring redaction unable to find the surviving piece.
-            redacted_failure_message = ob.redact_outbound_text(
-                receipt.failure.message, self._extra_secret_values
+            failure = self._clean_failure(
+                {
+                    "domain": receipt.failure.domain,
+                    "stage": receipt.failure.stage,
+                    "code": receipt.failure.code,
+                    "message": receipt.failure.message,
+                    **(
+                        {"details": receipt.failure.details}
+                        if receipt.failure.details is not None
+                        else {}
+                    ),
+                }
             )
-            failure = {
-                "domain": receipt.failure.domain,
-                "stage": receipt.failure.stage,
-                "code": receipt.failure.code,
-                "message": _cap_failure_message(redacted_failure_message),
-            }
         wire = ob.build_result_receipt(
             job_id=self._capabilities.job_id,
             attempt_id=self._capabilities.attempt_id,
@@ -1589,14 +1875,20 @@ class OutboundAdapter:
             scenario_attempt=receipt.scenario_attempt,
             world_index=receipt.world_index,
             status=receipt.status,
-            sub_goals=[
-                {"name": g.name, "held": g.held, "reason": g.reason, "judged": g.judged}
-                for g in receipt.sub_goals
-            ],
+            sub_goals=[sub_goal_wire(g) for g in receipt.sub_goals],
             evaluations=[_evaluation_wire(e) for e in receipt.evaluations],
             call=call,
             failure=failure,
             extra_secret_values=self._extra_secret_values,
+            # Redacted whole, then capped, as `failure.message` is.
+            reason=_cap_failure_message(
+                ob.redact_outbound_text(receipt.reason, self._extra_secret_values),
+                _RECEIPT_REASON_MAX_CHARS,
+            )
+            if receipt.reason is not None
+            else None,
+            benchmark_artifacts=receipt.benchmark_artifacts,
+            benchmark_verdict=receipt.benchmark_verdict,
         )
         self._persist_offline_json(Path("receipts") / f"{wire['digest']}.json", wire)
         push_result = await asyncio.to_thread(
@@ -1627,18 +1919,16 @@ class OutboundAdapter:
     ) -> str | None:
         """Returns the `sha256:<64-hex>` id form the wire uses (`CallSummary.transcript_artifact`,
         `ArtifactManifestEntry.artifact_id`) — never the bare hex `ArtifactsClient.upload` itself
-        takes, which is a different, easy-to-mix-up shape (this module's own report notes it)."""
-        digest = hashlib.sha256(data).hexdigest()
-        if digest in self._uploaded_digests:
-            return f"sha256:{digest}"
-        if self.is_fenced:
-            return None
+        takes, which is a different, easy-to-mix-up shape (this module's own report notes it). An upload the platform
+        did not take still returns its id and is queued (`retry_failed_uploads`); it is acked only once taken."""
         # guest-side level admission + budget, both BEFORE the transport is ever touched
-        # ("the guest enforces it first").
+        # ("the guest enforces it first"). A withheld kind is refused before it is masked.
         forbidden = _ARTIFACT_LEVEL_FORBIDDEN_KINDS.get(
             self._artifacts_policy.level, frozenset()
         )
         if kind in forbidden:
+            if self.is_fenced:
+                return None
             await self.log(
                 level="error",
                 message=(
@@ -1646,6 +1936,29 @@ class OutboundAdapter:
                     f"level={self._artifacts_policy.level.value}"
                 ),
             )
+            return None
+        # Tool content is masked before the digest, so the id, the offline copy, the manifest
+        # and the upload are all of the masked bytes. Bytes that can't be masked are not sent.
+        # Off the event loop: a large trace takes a measurable fraction of a second.
+        try:
+            data = await asyncio.to_thread(
+                mask_artifact, data, kind, self._extra_secret_values
+            )
+        except Exception as exc:  # noqa: BLE001 -- any failure refuses the upload
+            if self.is_fenced:
+                return None
+            await self.log(
+                level="error",
+                message=(
+                    f"artifact upload refused: kind={kind.value}, masking failed "
+                    f"({type(exc).__name__})"
+                ),
+            )
+            return None
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in self._uploaded_digests:
+            return f"sha256:{digest}"
+        if self.is_fenced:
             return None
         # check-and-reserve atomically, before the actual (slow, concurrency-safe) upload --
         # see the lock's own comment in __init__. A failed upload below leaves the reservation in
@@ -1663,7 +1976,7 @@ class OutboundAdapter:
                 )
                 return None
             self._budget_tracker.record(kind, len(data), digest=digest)
-        self._persist_offline_artifact(
+        mirrored = self._persist_offline_artifact(
             digest=digest,
             data=data,
             kind=kind,
@@ -1691,18 +2004,90 @@ class OutboundAdapter:
                 if result is not None and result.error is not None
                 else "fenced"
             )
-            await self.log(
-                level="error", message=f"artifact upload failed ({kind.value}): {code}"
+            transient = (
+                result is not None
+                and result.error is not None
+                and result.error.outcome
+                in (ob.ChannelOutcome.RETRYABLE, ob.ChannelOutcome.CHANNEL_FAILED)
             )
-            return None
-        self._uploaded_digests.add(digest)
+            await self.log(
+                level="error",
+                message=f"artifact upload failed ({kind.value}): {code}"
+                + ("; queued to try again" if transient else ""),
+            )
+            if not transient:
+                return None
+            self._failed_uploads[digest] = (
+                None if mirrored else data,
+                kind,
+                scenario_key,
+            )
+            return f"sha256:{digest}"
+        self._acked(digest)
         return f"sha256:{digest}"
+
+    async def retry_failed_uploads(
+        self, digests: set[str] | None = None, *, deadline: float | None = None
+    ) -> None:
+        """Try each queued upload again (`digests` only, when given), waiting `_upload_retry_backoff` between tries
+        and never past `deadline` (`time.monotonic()`); one the platform takes is acked, one it still refuses stays
+        queued."""
+        for digest in [
+            one
+            for one in list(self._failed_uploads)
+            if digests is None or one in digests
+        ]:
+            queued = self._failed_uploads.get(digest)
+            if queued is None:
+                # Another receipt's retry took it meanwhile.
+                continue
+            data, kind, scenario_key = queued
+            if data is None:
+                body_path = self._spool.root / "artifacts" / f"{digest}.bin"
+                try:
+                    data = await asyncio.to_thread(body_path.read_bytes)
+                except OSError as exc:
+                    logger.warning(
+                        "queued offline artifact mirror unreadable for %s: %s",
+                        digest,
+                        exc,
+                    )
+                    self._failed_uploads.pop(digest, None)
+                    continue
+            for wait in (0.0, *self._upload_retry_backoff):
+                if self.is_fenced or (
+                    deadline is not None and time.monotonic() + wait >= deadline
+                ):
+                    return
+                if wait:
+                    await asyncio.sleep(wait)
+                result = await asyncio.to_thread(
+                    self._guarded,
+                    lambda: self._artifacts.upload(
+                        digest,
+                        data,
+                        kind=kind,
+                        scenario_key=scenario_key,
+                        deadline=deadline,
+                    ),
+                )
+                if result is not None and result.error is None:
+                    self._acked(digest)
+                    break
+            else:
+                await self.log(
+                    level="error",
+                    message=f"artifact upload failed again ({kind.value}) after retries",
+                )
 
     async def push_manifest(
         self, *, complete: bool, deadline: float | None = None
     ) -> bool:
         if self.is_fenced:
             return False
+        if complete and self._failed_uploads:
+            # Within the best-effort share of the flush window, so the manifest keeps the time reserved for it.
+            await self.retry_failed_uploads(deadline=self.best_effort_deadline())
         build = functools.partial(
             ob.build_artifact_manifest,
             job_id=self._capabilities.job_id,
@@ -1718,7 +2103,9 @@ class OutboundAdapter:
         self._persist_offline_json(Path("manifest.json"), build(entries=entries))
         if complete:
             await self._reupload_required_artifacts(entries, deadline=deadline)
-        acknowledged = [entry for entry in entries if self._acknowledged(entry)]
+        acknowledged = [
+            entry for entry in entries if self.acknowledged(entry["artifact_id"])
+        ]
         if len(acknowledged) < len(entries):
             logger.warning(
                 "artifact manifest omits %d unacknowledged artifact(s)",
@@ -1747,7 +2134,7 @@ class OutboundAdapter:
         """Give each required kind that has no acknowledged artifact one more upload, from the
         offline mirror. A complete manifest without that kind is refused."""
         acknowledged_kinds = {
-            entry["kind"] for entry in entries if self._acknowledged(entry)
+            entry["kind"] for entry in entries if self.acknowledged(entry["artifact_id"])
         }
         for entry in entries:
             kind = ob.ArtifactKind(entry["kind"])
@@ -1760,10 +2147,39 @@ class OutboundAdapter:
                 continue
             if hashlib.sha256(data).hexdigest() != digest:
                 continue
-            if await self.upload_artifact(
-                data, kind=kind, scenario_key=entry["scenario_key"], deadline=deadline
+            # Acked, not merely queued: an upload the platform refused returns its id to try again later.
+            if (
+                await self.upload_artifact(
+                    data,
+                    kind=kind,
+                    scenario_key=entry["scenario_key"],
+                    deadline=deadline,
+                )
+                and digest in self._uploaded_digests
             ):
                 acknowledged_kinds.add(kind.value)
+
+    def _clean_failure(
+        self, failure: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        if failure is None:
+            return None
+        cleaned = dict(failure)
+        if isinstance(cleaned.get("code"), str):
+            cleaned["code"] = ob.redact_outbound_text(
+                cleaned["code"], self._extra_secret_values
+            )
+        if isinstance(cleaned.get("message"), str):
+            # Redact before capping so exact-substring matching sees full values.
+            redacted = ob.redact_outbound_text(
+                cleaned["message"], self._extra_secret_values
+            )
+            cleaned["message"] = _cap_failure_message(redacted)
+        if cleaned.get("details") is not None:
+            cleaned["details"] = mask_call_content(
+                cleaned["details"], self._extra_secret_values
+            )
+        return cleaned
 
     async def ensure_terminal_artifacts(
         self,
@@ -1784,11 +2200,12 @@ class OutboundAdapter:
             if build_path.is_file()
             else b'{"status":"build metadata unavailable"}\n'
         )
+        cleaned_failure = self._clean_failure(failure)
         result = (
             json.dumps(
                 {
                     "stage": stage.value,
-                    "failure": failure,
+                    "failure": cleaned_failure,
                     "scenario_counts": self.scenario_counts,
                 },
                 sort_keys=True,
@@ -1821,25 +2238,22 @@ class OutboundAdapter:
         gated on `is_fenced` instead; kept `bool` since a future caller may still want it."""
         if self._terminal_emitted or self.is_fenced:
             return False
-        if failure is not None and isinstance(failure.get("message"), str):
-            # redact BEFORE truncating -- the inverse order can cut a secret in half at the 4KB
-            # boundary, and exact-substring redaction can no longer find the surviving fragment.
-            redacted = ob.redact_outbound_text(
-                failure["message"], self._extra_secret_values
-            )
-            failure = {**failure, "message": _cap_failure_message(redacted)}
+        failure = self._clean_failure(failure)
         # the latch is set AFTER a successful append (below), not before -- a raise inside
         # `_emit_event` (an oversized payload, an invalid `failure.domain`) must not permanently
         # disable the terminal event.
+        payload: dict[str, Any] = {
+            "stage": stage.value,
+            "reason": reason.value if reason is not None else None,
+            "failure": failure,
+            "scenario_counts": dict(self._scenario_counts),
+        }
+        if self._certification_metadata:
+            payload["certification"] = self._certification_metadata
         self._emit_event(
             stage=stage,
             type_=ob.OutboundEventType.TERMINAL,
-            payload={
-                "stage": stage.value,
-                "reason": reason.value if reason is not None else None,
-                "failure": failure,
-                "scenario_counts": dict(self._scenario_counts),
-            },
+            payload=payload,
         )
         self._terminal_emitted = True
         # arm the flush window HERE, unconditionally -- "120s from the cancel signal / TTL /
@@ -1891,6 +2305,24 @@ class OutboundAdapter:
                 break
         await self.push_manifest(complete=complete, deadline=deadline)
         return self.is_fenced
+
+
+def sub_goal_wire(goal: Any) -> dict[str, Any]:
+    """One sub-goal as the receipt carries it. `verdict` is always given when there is one (`unmeasured`,
+    `inconclusive`, `not_applicable`, `pass`, `fail`), so the platform never reads it from the reason's wording."""
+    return {
+        "name": goal.name,
+        "held": goal.held,
+        "reason": goal.reason,
+        "judged": goal.judged,
+        **({"verdict": goal.verdict} if goal.verdict else {}),
+        **({"evidence": list(goal.evidence)} if getattr(goal, "evidence", ()) else {}),
+        **(
+            {"subject": goal.subject}
+            if getattr(goal, "subject", "task") != "task"
+            else {}
+        ),
+    }
 
 
 def _evaluation_wire(evaluation: Any) -> dict[str, Any]:
@@ -1969,7 +2401,7 @@ def default_install_sigterm_handler(cancel_state: CancelState) -> Callable[[], N
     return install_sigterm_handler(cancel_state)
 
 
-def _resolve_hosted_public_url(
+def resolve_hosted_public_url(
     capabilities: ob.HostedCapabilities,
     transport: ob.Transport,
     *,
@@ -2037,14 +2469,14 @@ class HostedEntrypointDeps:
     # Daytona forces the sandbox to a fixed non-root user (svc-control) and ignores os_user
     # overrides, so the guest cannot setuid/chown to the bundle's svc-agent/svc-tools/svc-data
     # users -- every process runs uniformly as svc-control. The bundle may still DECLARE those
-    # users (the model validates them); they are simply not enforced at runtime here.
+    # users (the model validates them); they are enforced only where the platform granted
+    # per-user isolation (`privilege.py`).
     build_provider: Callable[
         [ob.HostedCapabilities, ob.Transport], WorldProvisioner
     ] = field(
         default=lambda capabilities, transport: ProcessRuntimeProvider(
-            user_resolver=fixed_sandbox_user_resolver,
-            require_declared_user=False,
-            public_url_resolver=lambda port, ttl: _resolve_hosted_public_url(
+            **hosted_user_resolution(),
+            public_url_resolver=lambda port, ttl: resolve_hosted_public_url(
                 capabilities, transport, port=port, expires_in_seconds=ttl
             ),
             provider_attempt_id=capabilities.attempt_id,
@@ -2064,7 +2496,7 @@ class HostedEntrypointDeps:
             )
         )
     )
-    build_world_factory: Callable[[Path, Path], WorldFactory] = field(
+    build_world_factory: Callable[..., WorldFactory] = field(
         default=ProcessWorldFactory
     )
     retry_policy: Callable[[], ob.RetryPolicy] = field(default=lambda: ob.RetryPolicy())
@@ -2200,6 +2632,7 @@ async def run_job(
     # `hosted_entrypoint` IS the hosted guest main (the local lane never runs it, so its gate stays
     # off). Must precede any scenario/engine run below.
     os.environ.setdefault("FI_HOSTED_DISPATCH_ACK", "1")
+    mark_controller_process()
 
     # 1. Boot -- capabilities. CapabilitiesError -> exit non-zero-and-NOT-3, no event (v1.3 table):
     # there is no channel yet to report a terminal event through.
@@ -2240,6 +2673,19 @@ async def run_job(
     )
     scenarios_client.configure_offline_control(events_spool.root / "control")
 
+    # Read once, at boot: the runtime deletes secrets.json on its first provision().
+    customer_secret_values = deps.peek_secret_values()
+    declared_secret_values = (
+        *customer_secret_values,
+        *tuple(simulator_secret_values.values()),
+    )
+    # Spans: the customer's values go whole (no names come with them here). The simulator channel
+    # goes whole too, apart from the platform settings named in NON_SECRET_SETTINGS, which a span
+    # keeps.
+    span_secret_values = (
+        *customer_secret_values,
+        *observability.declared_values(simulator_secret_values),
+    )
     adapter = OutboundAdapter(
         capabilities,
         events_spool=events_spool,
@@ -2247,10 +2693,7 @@ async def run_job(
         results_client=results_client,
         artifacts_client=artifacts_client,
         channel_state=channel_state,
-        extra_secret_values=(
-            *deps.peek_secret_values(),
-            *tuple(simulator_secret_values.values()),
-        ),
+        extra_secret_values=declared_secret_values,
         clock=deps.clock,
         flush_window_seconds=deps.flush_window_seconds,
     )
@@ -2302,7 +2745,9 @@ async def run_job(
         reaches a genuine terminal stage -- FAILED (via `_fail`; this now covers the pre-run
         failure branches too, not just post-run ones), CANCELED, an aborted RunResult, COMPLETED.
         Spending close()'s W-engine teardown time BEFORE a single terminal event is queued is
-        exactly the inversion this ordering guards against.
+        exactly the inversion this ordering guards against. One exception, on CANCELED only:
+        `_canceled` deletes the provider targets (not the worlds) first, bounded, since the
+        platform may delete a stopped run's sandbox as soon as the terminal arrives.
 
         `scheduler_result` is only ever passed by the three call sites reached AFTER
         `scheduler.run()` -- pre-run terminals (`_fail`, the boundary `_canceled()` checks) have
@@ -2401,10 +2846,59 @@ async def run_job(
             return EXIT_TERMINAL_UNDELIVERED
         return EXIT_OK
 
+    async def _destroy_provider_targets_before_terminal() -> None:
+        """A stopped run's sandbox can be deleted as soon as its canceled terminal arrives, with
+        no wait for this guest to close its pool, so the provider targets this run made in the
+        customer's provider account are deleted first. Bounded to half of what is left of the
+        best-effort share of the flush window; the terminal goes out whatever happens here.
+        When the cleanup ends in time, what it could not delete is logged and sent as a log
+        event ahead of the terminal; when it times out or fails, only that is logged here, and
+        the pool's close names what is still left in its own log."""
+        if pool is None:
+            return
+        adapter.arm_flush_window()
+        best_effort = adapter.best_effort_deadline()
+        timeout = (
+            None
+            if best_effort is None
+            else max(0.0, (best_effort - time.monotonic()) / 2)
+        )
+        try:
+            left = await asyncio.wait_for(
+                pool.destroy_provider_targets(), timeout=timeout
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "provider target cleanup did not finish within %.1fs before the canceled "
+                "terminal; it goes on until the pool closes",
+                timeout or 0.0,
+            )
+            return
+        except Exception:  # noqa: BLE001 - cleanup must never cost the terminal event
+            logger.exception(
+                "provider target cleanup before the canceled terminal failed"
+            )
+            return
+        if not left:
+            return
+        shown = ", ".join(left[:20]) + (
+            f" and {len(left) - 20} more" if len(left) > 20 else ""
+        )
+        message = (
+            "provider_cleanup_incomplete: these provider resources made for this run could "
+            f"not be deleted and are still in the provider account: {shown}"
+        )
+        logger.error("%s", message)
+        try:
+            await adapter.log(level="error", message=message)
+        except Exception:  # noqa: BLE001 - a log event must never cost the terminal event
+            logger.exception("provider cleanup log event failed")
+
     async def _canceled(
         *,
         scheduler_result: tuple[HostedScheduler, RunResult] | None = None,
     ) -> int:
+        await _destroy_provider_targets_before_terminal()
         return await _finish(
             HarnessStage.CANCELED,
             reason=cancel_state.reason(),
@@ -2413,25 +2907,47 @@ async def run_job(
         )
 
     async def _fail(
-        *, domain: FailureDomain, fail_stage: HarnessStage, code: str, message: str
+        *,
+        domain: FailureDomain,
+        fail_stage: HarnessStage,
+        code: str,
+        message: str,
+        retryable: bool | None = None,
+        details: dict | None = None,
     ) -> int:
         # routed through `_finish` -- terminal event first, pool close (bounded) after, for
         # every pre-run failure branch too, not just the post-run ones `_finish` already covered.
-        return await _finish(
-            HarnessStage.FAILED,
-            failure={
-                "domain": domain.value,
-                "stage": fail_stage.value,
-                "code": code,
-                "message": message,
-            },
-            complete=True,
-        )
+        failure: dict[str, Any] = {
+            "domain": domain.value,
+            "stage": fail_stage.value,
+            "code": code,
+            "message": message,
+        }
+        if retryable is not None:
+            failure["retryable"] = retryable
+        if details is not None:
+            failure["details"] = details
+        return await _finish(HarnessStage.FAILED, failure=failure, complete=True)
 
     try:
         # 1 (cont'd). job.json (§0.2).
         try:
             job = load_job(job_path)
+        except ValidationError as exc:
+            # One malformed job is reported: a folder named on a source that isn't GitHub. The
+            # rest of the job isn't trusted -- only that reason and the folder are read from it.
+            unusable = _read_raw_job_failure(job_path, exc)
+            if unusable is None:
+                logger.error("job.json invalid: %s", exc)
+                return EXIT_CRASHED
+            return await _fail(
+                domain=unusable.domain,
+                fail_stage=unusable.stage,
+                code=unusable.code,
+                message=unusable.message,
+                retryable=unusable.retryable,
+                details=unusable.details,
+            )
         except Exception as exc:  # noqa: BLE001 - a malformed job.json has no typed error to catch
             # EXIT_CRASHED (not a FAILED terminal) even though a channel now exists -- a
             # malformed job.json means `job.seed`/`job.agent`/etc are not trustworthy enough to
@@ -2439,8 +2955,20 @@ async def run_job(
             logger.error("job.json invalid: %s", exc)
             return EXIT_CRASHED
 
+        if (unusable := folder_failure(source, job.source.subfolder)) is not None:
+            return await _fail(
+                domain=unusable.domain,
+                fail_stage=unusable.stage,
+                code=unusable.code,
+                message=unusable.message,
+                retryable=unusable.retryable,
+                details=unusable.details,
+            )
+
         try:
-            broker_socket = await asyncio.to_thread(initialize_hosted_compose, job, source)
+            broker_socket = await asyncio.to_thread(
+                initialize_hosted_compose, job, source
+            )
         except BrokerError as exc:
             return await _fail(
                 domain=FailureDomain.ENVIRONMENT,
@@ -2451,8 +2979,12 @@ async def run_job(
         if broker_socket is not None:
             os.environ["ALK_COMPOSE_BROKER_SOCKET"] = str(broker_socket)
 
+        # Spans are a channel out too (span_secret_values says which values they replace).
         observability.begin(
-            job.job_id, job.run_id, (job.metadata or {}).get("telemetry")
+            job.job_id,
+            job.run_id,
+            (job.metadata or {}).get("telemetry"),
+            secret_values=span_secret_values,
         )
 
         if job.seed is None:
@@ -2482,6 +3014,9 @@ async def run_job(
         adapter.configure_artifacts(
             job.artifacts
         )  # level table + budget, now that job.json is known.
+        adapter.set_certification_metadata(
+            (job.metadata or {}).get("certification")
+        )  # campaign provenance echo for the terminal event.
 
         adapter.stage_changed(HarnessStage.VALIDATING_ENVIRONMENT)
         await adapter.aflush_events()
@@ -2501,6 +3036,7 @@ async def run_job(
                 code=exc.code,
                 message=exc.message,
             )
+        close_actor_files(bundle_dir)
 
         if (manifest.metadata or {}).get("generic_harness") == "v1":
             from .certification import (
@@ -2541,6 +3077,7 @@ async def run_job(
         # (never clamped), so an out-of-1..8 W fails HERE with `parallelism_out_of_range`, per
         # §2e.7, rather than being silently laundered into a valid one.
         try:
+            require_deferred_agent_settings(manifest, target_provider_secret_values)
             await asyncio.to_thread(
                 preflight_bundle,
                 bundle_dir,
@@ -2548,8 +3085,31 @@ async def run_job(
                 parallelism=parallelism,
                 secret_refs=secret_purposes,
                 allow_compose=broker_socket is not None,
+                policy_endpoint=bool((job.metadata or {}).get("policy_endpoint")),
             )
         except PreflightError as exc:
+            from .input_needed import (
+                manifest_target_secret_names,
+                missing_inputs_from_exception,
+                write_input_needed,
+            )
+
+            input_request = missing_inputs_from_exception(
+                exc,
+                failed_stage=HarnessStage.VALIDATING_ENVIRONMENT.value,
+                resume_stage="checks",
+                candidate_env_names=manifest_target_secret_names(manifest),
+            )
+            if input_request is not None:
+                marker_dir = (
+                    work_directory / "authoring"
+                    if (work_directory / "authoring").is_dir()
+                    else work_directory
+                )
+                try:
+                    write_input_needed(input_request, marker_dir)
+                except OSError:
+                    logger.warning("could not write build input-needed marker", exc_info=True)
             return await _fail(
                 domain=FailureDomain.ENVIRONMENT,
                 fail_stage=HarnessStage.VALIDATING_ENVIRONMENT,
@@ -2563,7 +3123,8 @@ async def run_job(
 
         provider = (
             ComposeBrokerClient(broker_socket)
-            if manifest.runtime.kind is RuntimeKindV2.COMPOSE and broker_socket is not None
+            if manifest.runtime.kind is RuntimeKindV2.COMPOSE
+            and broker_socket is not None
             else deps.build_provider(capabilities, transport)
         )
         pool = WorldPool(
@@ -2598,11 +3159,43 @@ async def run_job(
             if adapter.is_fenced:
                 await _bounded_close()
                 return EXIT_FENCED
+            detection = analyze_blocked_egress(
+                allowed_hosts=effective_egress_allowed_hosts(job),
+                proxy_blocked_hosts=(
+                    provider.blocked_egress_hosts()
+                    if hasattr(provider, "blocked_egress_hosts")
+                    else ()
+                ),
+                texts=(str(exc),),
+            )
+            if detection.confirmed_hosts:
+                egress_failure = egress_blocked_failure(
+                    detection.confirmed_hosts, stage=HarnessStage.BUILDING_ENVIRONMENT
+                )
+                return await _fail(
+                    domain=egress_failure.domain,
+                    fail_stage=egress_failure.stage,
+                    code=egress_failure.code,
+                    message=egress_failure.message,
+                    retryable=egress_failure.retryable,
+                    details=egress_failure.details,
+                )
+            message = str(exc)
+            details: dict[str, Any] | None = None
+            if detection.note_hosts:
+                message = append_egress_blocked_note(
+                    message,
+                    detection.note_hosts,
+                    stage=HarnessStage.BUILDING_ENVIRONMENT,
+                    max_length=2000,
+                )
+                details = {"blocked_egress_notes": list(detection.note_hosts)}
             return await _fail(
                 domain=_process_runtime_error_domain(exc),
                 fail_stage=HarnessStage.BUILDING_ENVIRONMENT,
                 code=_section_2f_code(exc.code),
-                message=str(exc),
+                message=message,
+                details=details,
             )
         except Exception as exc:  # noqa: BLE001 - genuinely untyped -> infrastructure is the honest default
             if adapter.is_fenced:
@@ -2707,7 +3300,11 @@ async def run_job(
         world_factory = (
             ObservationWorldFactory(bundle_dir)
             if manifest.runtime.kind is RuntimeKindV2.COMPOSE
-            else deps.build_world_factory(work_directory, bundle_dir)
+            else deps.build_world_factory(
+                work_directory,
+                bundle_dir,
+                surface_lookup=getattr(provider, "world_surface", None),
+            )
         )
         # An injected `ScenarioSource` (every test, every future caller) always wins -- the real
         # bundle-reading adapter (scenario_source.py) only steps in when the default
@@ -2719,7 +3316,15 @@ async def run_job(
         if isinstance(scenario_source, NotWiredScenarioSource) and bundle_has_scenarios(
             bundle_dir
         ):
-            scenario_source = BundleScenarioSource()
+            scenario_source = BundleScenarioSource(
+                framework_folders=_framework_folders(
+                    job,
+                    manifest,
+                    source=source,
+                    bundle_dir=bundle_dir,
+                    work_directory=work_directory,
+                )
+            )
         try:
             scenarios = await scenario_source.build(
                 job,
@@ -2755,6 +3360,18 @@ async def run_job(
                 fail_stage=HarnessStage.VALIDATING_SCENARIOS,
                 code="scenario_preallocation_failed",
                 message=str(exc),
+            )
+        except AgentDocumentFailed as exc:
+            # A folder build whose agent document could not be made fails with the real error: the
+            # platform gets a terminal failure and no document, not a registration without one.
+            if adapter.is_fenced:
+                await _bounded_close()
+                return EXIT_FENCED
+            return await _fail(
+                domain=FailureDomain.AGENT,
+                fail_stage=HarnessStage.VALIDATING_SCENARIOS,
+                code=exc.code,
+                message=exc.message,
             )
         except ScenarioDocumentInvalid as exc:
             # A scenario document that will not even compile is a generation-stage content defect
@@ -2811,8 +3428,94 @@ async def run_job(
             attempt_number=capabilities.attempt_number,
             source_directory=source,
             usage_reporter=usage_reporter,
+            stop_requested=cancel_requested,
+            call_connected=lambda scenario_key, provider_call_id: (
+                adapter.call_connected(
+                    scenario_key=scenario_key, provider_call_id=provider_call_id
+                )
+            ),
         )
-        call_runner = deps.build_call_runner(adapter, call_runner_context)
+        from .benchmark_world_dispatch import (
+            _compute_verifier_source_digest,
+            _verify_expected_suite_digest,
+            build_hosted_benchmark_agent_driver,
+            build_hosted_tau2_user_simulator_driver,
+            is_benchmark_world_release,
+        )
+
+        try:
+            call_runner = deps.build_call_runner(adapter, call_runner_context)
+        except CallAborted as exc:
+            return await _fail(
+                domain=_domain_for(exc.code),
+                fail_stage=HarnessStage.RUNNING,
+                code=exc.code,
+                message=str(exc),
+            )
+        except (ValueError, ValidationError) as exc:
+            return await _fail(
+                domain=FailureDomain.AGENT,
+                fail_stage=HarnessStage.RUNNING,
+                code="target_protocol_error",
+                message=f"call_runner_config_invalid: {type(exc).__name__}",
+            )
+        benchmark_release_path = (
+            bundle_dir if is_benchmark_world_release(bundle_dir) else None
+        )
+        benchmark_suite_path: Path | None = None
+        benchmark_expected_suite_digest: str | None = None
+        benchmark_agent_driver = None
+        benchmark_user_simulator_driver = None
+        if benchmark_release_path is not None:
+            candidate_suite = bundle_dir / "suite_release.tar.gz"
+            if candidate_suite.is_file():
+                benchmark_suite_path = candidate_suite
+            elif (bundle_dir / "scenarios").is_dir() or (
+                bundle_dir / "user_simulator"
+            ).is_dir():
+                benchmark_suite_path = bundle_dir
+            pinned_suite_digest = (
+                getattr(job, "benchmark_suite_digest", None)
+                or getattr(job, "suite_digest", None)
+                or None
+            )
+            if benchmark_suite_path is not None and (
+                benchmark_suite_path.is_file()
+                or (benchmark_suite_path / "suite_release.tar.gz").is_file()
+                or (benchmark_suite_path / "verifier").exists()
+            ):
+                computed_suite_digest = _compute_verifier_source_digest(
+                    benchmark_suite_path
+                )
+                if pinned_suite_digest is not None:
+                    _verify_expected_suite_digest(
+                        benchmark_suite_path,
+                        str(pinned_suite_digest),
+                        actual_source_digest=computed_suite_digest,
+                    )
+                    benchmark_expected_suite_digest = str(pinned_suite_digest)
+                else:
+                    benchmark_expected_suite_digest = computed_suite_digest
+            elif pinned_suite_digest is not None:
+                benchmark_expected_suite_digest = str(pinned_suite_digest)
+            benchmark_agent_driver = build_hosted_benchmark_agent_driver(
+                call_runner,
+                scenarios=scenarios,
+                agent_instructions=_agent_instructions(job, bundle_dir),
+            )
+            benchmark_user_simulator_driver = build_hosted_tau2_user_simulator_driver(
+                call_runner
+            )
+        rl_attempt: int | None = None
+        if isinstance(getattr(job, "metadata", None), dict):
+            raw_pe = job.metadata.get("policy_endpoint")
+            raw_rl_attempt = (
+                raw_pe.get("rl_attempt")
+                if isinstance(raw_pe, dict) and raw_pe.get("rl_attempt") is not None
+                else job.metadata.get("rl_attempt")
+            )
+            if isinstance(raw_rl_attempt, int) and not isinstance(raw_rl_attempt, bool) and raw_rl_attempt >= 1:
+                rl_attempt = raw_rl_attempt
         scheduler = HostedScheduler(
             pool=pool,
             world_factory=world_factory,
@@ -2825,12 +3528,22 @@ async def run_job(
                 _judge_sub_goal, agent_instructions=_agent_instructions(job, bundle_dir)
             ),
             joint_judge=functools.partial(
-                _judge_sub_goals_jointly, agent_instructions=_agent_instructions(job, bundle_dir)
+                _judge_sub_goals_jointly,
+                agent_instructions=_agent_instructions(job, bundle_dir),
             ),
+            worker_processes=_worker_processes(bundle_dir),
+            worker_names=contract_worker_names(bundle_dir),
+            benchmark_release_path=benchmark_release_path,
+            benchmark_suite_path=benchmark_suite_path,
+            benchmark_expected_suite_digest=benchmark_expected_suite_digest,
+            benchmark_agent_driver=benchmark_agent_driver,
+            benchmark_user_simulator_driver=benchmark_user_simulator_driver,
+            rl_attempt=rl_attempt,
         )
         result: RunResult = await scheduler.run(scenarios)
 
-        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first.
+        # 7. Terminal + exit codes. Terminal -> drain -> close (bounded), never close() first
+        # (a canceled run deletes only its provider targets before the terminal; see `_canceled`).
         if cancel_state.requested():
             return await _canceled(scheduler_result=(scheduler, result))
         if result.aborted is not None:
@@ -2895,6 +3608,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output", required=True, type=Path, help="/work/artifacts")
     args = parser.parse_args(argv)
+    from .grounding import publish_source_root
+
+    # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
+    publish_source_root(args.source)
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Infrastructure, not the agent: the platform retries within its attempt budget.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return EXIT_CRASHED
     try:
         return asyncio.run(run_job(args.job, args.source, args.output))
     finally:

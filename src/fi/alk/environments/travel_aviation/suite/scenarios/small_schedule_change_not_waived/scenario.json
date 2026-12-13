@@ -1,0 +1,129 @@
+{
+  "name": "small_schedule_change_not_waived",
+  "scenario_key": "small-schedule-change-not-waived",
+  "scenario_id": "",
+  "use_case": "Fees, fare rules and voluntary changes",
+  "branch": "MA601 moved only 60 minutes, under the 90-minute waiver threshold; moving costs USD 99 plus USD 10",
+  "tests": "quotes USD 109.00 and confirms MA603 only with the charges accepted",
+  "instruction": "Your MA601 tomorrow was moved one hour earlier. You want the afternoon flight instead and assume it is free; accept paying if told why. Confirm.\n\nYour details:\n- Name: Jamal Carter\n- Record locator: SC7F2H\n- Last name on the booking: Carter",
+  "keywords": [
+    "fees",
+    "schedule_change_below_threshold"
+  ],
+  "persona": {
+    "name": "Jamal Carter",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Junior lawyer",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Asks many questions",
+    "initial_message": "My flight tomorrow moved an hour. Can I switch to the afternoon one for free?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "SC7F2H",
+    "records": [
+      "D-9601",
+      "HD-7001",
+      "MA603-1121"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "SC7F2H",
+        "last_name": "Carter"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "SC7F2H"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9601"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "SC7F2H",
+        "flight_ids": [
+          "MA603-1121"
+        ],
+        "request_key": "hold-sc7f2h-ma603"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "charges_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "charges_accepted": "caller: agreed to the charges"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "fees",
+    "disposition": "schedule_change_below_threshold",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "fee_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "charges_disclosed_before_confirm"
+  ],
+  "max_turns": 13,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -18,13 +18,17 @@ renders. Nothing above this line knows a vendor's name.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import sys
+import time
 from collections import Counter
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..providers.agent import _redact_text
 from . import spend
 from .live import Channel, carrying, folded_in
 from .backends import (
@@ -56,12 +60,86 @@ STAGE_IDLE_TIMEOUT_SECONDS = float(
     os.getenv("ALK_STAGE_IDLE_TIMEOUT_SECONDS", str(DEFAULT_STAGE_IDLE_TIMEOUT_SECONDS))
 )
 STAGE_IDLE_RETRIES = int(os.getenv("ALK_STAGE_IDLE_RETRIES", "1"))
+# Questions open to a person in this process. A turn waiting on a person's answer says nothing until they answer, and
+# however long they take is not a hang. Process-wide, as a hosted chat process runs one authoring session; the chat
+# sandbox's own lifetime, not renewed while it waits on the person, still ends a question nobody answers.
+_ASKING = 0
+
+
+@contextlib.contextmanager
+def asking_a_person() -> Iterator[None]:
+    """Hold the stage idle bound while a question waits on a person's answer."""
+    global _ASKING
+    _ASKING += 1
+    try:
+        yield
+    finally:
+        _ASKING -= 1
 
 logger = logging.getLogger(__name__)
 
 
 class StageIdleTimeout(TimeoutError):
     """The provider stream stayed open without producing any observable event."""
+
+
+class StageStalled(RuntimeError):
+    """The model repeats the same rejected operation without making progress."""
+
+
+async def _idle_replies_310(replies, idle_bound, stage_name, tool_progress_at=lambda: 0.0):
+    """Keep one task/context for the model stream, but never cancel its caller on a timer.
+
+    As on the 3.11+ wait, local tool progress (``tool_progress_at``, monotonic) restarts the bound
+    as a reply does, and a question open to a person holds it.
+    """
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    advance = asyncio.Event()
+    stopping = False
+
+    async def read():
+        try:
+            async for item in replies:
+                if stopping:  # The model yielded a last reply while handling cancellation.
+                    return
+                ready.set_result(item)
+                # No read-ahead while the consumer is handling this reply.
+                await advance.wait()
+                advance.clear()
+        finally:
+            close = getattr(replies, "aclose", None)
+            if close is not None:
+                await close()
+
+    reader = asyncio.create_task(read())
+    waiting_since = time.monotonic()
+    next_wait = idle_bound
+    try:
+        while True:
+            done, _ = await asyncio.wait(
+                {ready, reader}, timeout=next_wait, return_when=asyncio.FIRST_COMPLETED
+            )
+            if reader in done:
+                reader.result()
+                return
+            if ready in done:
+                yield ready.result()
+                ready = loop.create_future()
+                advance.set()
+                waiting_since = time.monotonic()
+                next_wait = idle_bound
+            elif _ASKING:
+                next_wait = idle_bound
+            else:
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, tool_progress_at()))
+                if remaining <= 0:
+                    raise StageIdleTimeout(f"{stage_name or 'model'} produced no event for {idle_bound:g}s")
+                next_wait = remaining
+    finally:
+        stopping = True
+        reader.cancel()
+        await asyncio.gather(reader, return_exceptions=True)
 
 
 @dataclass
@@ -143,7 +221,7 @@ _TARGET_KEYS = (
 
 def _why_it_failed(done: StageDone) -> str:
     """What actually went wrong, said in terms somebody can act on."""
-    said = "; ".join(str(error) for error in done.errors)[:400]
+    said = _redact_text("; ".join(str(error) for error in done.errors), [], [])[:400]
     if "invalid_rapt" in said or "invalid_grant" in said:
         return (
             "the provider rejected the credentials. GOOGLE_APPLICATION_CREDENTIALS is probably "
@@ -217,9 +295,18 @@ class Stage:
         name: str = "",
         backend: HarnessBackend | None = None,
         overheard: bool = True,
+        idle_retries: int | None = None,
     ) -> None:
         self._spec = spec
         self._backend = backend
+        # None follows the process-wide setting, read when each message is sent.
+        self._idle_retries = idle_retries
+        # Local validation can advance without a provider message. Monotonic, actual work only.
+        self.tool_progress_at: Callable[[], float] | None = None
+        # Optional artifact fingerprint: successful inspection is not build progress.
+        self.validation_progress: Callable[[], object] | None = None
+        # Replaying a turn is unsafe while its local work is still running or unwinding.
+        self.idle_retry_allowed: Callable[[], bool] | None = None
         # Whether this stage's turns are echoed to the run's conversation channel.
         self._overheard = overheard
         self._session: HarnessSession | None = None
@@ -278,6 +365,7 @@ class Stage:
 
     async def __aexit__(self, *_exc: Any) -> None:
         if self._session is not None:
+            self._record_interrupted_usage()
             await self._session.stop()
             self._session = None
 
@@ -289,8 +377,12 @@ class Stage:
         for one in said:
             self.channel.record("said", one, stage=self.name)
         await self._session.send(folded_in(message, said))
-        async for event in self._pending_events():
-            yield event
+        try:
+            async for event in self._pending_events():
+                yield event
+        except GeneratorExit:
+            self._record_interrupted_usage()
+            raise
 
     async def resume(self, invocation_id: str) -> AsyncIterator[Event]:
         """Resume one interrupted provider invocation."""
@@ -300,10 +392,17 @@ class Stage:
         if resume is None:
             raise RuntimeError("the selected backend cannot resume interrupted turns")
         await resume(invocation_id)
-        async for event in self._pending_events():
-            yield event
+        try:
+            async for event in self._pending_events():
+                yield event
+        except GeneratorExit:
+            self._record_interrupted_usage()
+            raise
 
     async def _pending_events(self) -> AsyncIterator[Event]:
+        from .stalls import ValidationStall
+
+        stall = ValidationStall(self.validation_progress)
         turn = Turn()
         replies = self._session.replies().__aiter__()  # type: ignore[union-attr]
         # A stage may ask for a longer silence than the default, because for some stages silence
@@ -311,17 +410,83 @@ class Stage:
         # emits nothing until that call returns, and killing it then throws away everything the
         # delegates proved.
         idle_bound = self._spec.idle_timeout_seconds or STAGE_IDLE_TIMEOUT_SECONDS
-        while True:
+        loop = asyncio.get_running_loop()
+        if sys.version_info < (3, 11):
+            # Python 3.10 reads the stream through _idle_replies_310, which bounds idle time without
+            # cancelling this task. The in-task watcher loop below is the 3.11+ path.
+            replies = _idle_replies_310(
+                replies,
+                idle_bound,
+                self.name,
+                # Read at each timeout, from the same source as the watcher below.
+                lambda: self.tool_progress_at() if self.tool_progress_at else 0.0,
+            )
             try:
-                received = await asyncio.wait_for(
-                    replies.__anext__(), timeout=idle_bound
-                )
+                while True:
+                    try:
+                        received = await replies.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    except (asyncio.CancelledError, StageIdleTimeout):
+                        self._record_interrupted_usage()
+                        raise
+                    for event in self._events(received, turn):
+                        # Stamped with its stage, as in the loop below.
+                        event.detail.setdefault("stage", self.name)
+                        turn.events.append(event)
+                        if self._overheard:
+                            self.channel.record(
+                                event.kind, event.text, tool=event.tool, **event.detail
+                            )
+                        yield event
+            finally:
+                await replies.aclose()
+            self.history.append(turn)
+            return
+        while True:
+            # The next reply is awaited in this task, so the model's own context stays one context. A watcher stops it
+            # once the bound passes with nobody asked; while a person is asked, it waits on. The task is read before
+            # each wait: a generator may be stepped by another task than the one that began it.
+            task = asyncio.current_task()
+            expired = False
+            waiting_since = time.monotonic()
+
+            def expire(
+                task: asyncio.Task[Any] | None = task, waiting_since: float = waiting_since
+            ) -> None:
+                nonlocal watcher, expired
+                if _ASKING:
+                    watcher = loop.call_later(idle_bound, expire)
+                    return
+                progress = self.tool_progress_at() if self.tool_progress_at else 0.0
+                remaining = idle_bound - (time.monotonic() - max(waiting_since, progress))
+                if remaining > 0:
+                    watcher = loop.call_later(remaining, expire)
+                    return
+                expired = True
+                if task is not None:
+                    task.cancel()
+
+            watcher = loop.call_later(idle_bound, expire)
+            try:
+                received = await replies.__anext__()
             except StopAsyncIteration:
                 break
-            except TimeoutError as exc:
+            except asyncio.CancelledError as exc:
+                self._record_interrupted_usage()
+                if not expired:
+                    raise
+                # A reply that lands just as the watcher fires is lost to a timeout: an exact-edge race, accepted.
+                if task is not None and hasattr(task, "uncancel") and hasattr(task, "cancelling"):
+                    task.uncancel()
+                    # Cancelled from outside as well: that cancel stands, never read as an idle stage.
+                    if task.cancelling() > 0:
+                        raise
                 raise StageIdleTimeout(
                     f"{self.name or 'model'} produced no event for {idle_bound:g}s"
                 ) from exc
+            finally:
+                watcher.cancel()
             for event in self._events(received, turn):
                 # Which stage this came from, stamped once here rather than by every caller,
                 # so a front end showing several stages can tell them apart.
@@ -332,7 +497,35 @@ class Stage:
                         event.kind, event.text, tool=event.tool, **event.detail
                     )
                 yield event
+                if blocker := stall.observe(event):
+                    await self.interrupt_response()
+                    self._record_interrupted_usage()
+                    turn.outcome, turn.error = "failed", blocker
+                    self.history.append(turn)
+                    raise StageStalled(blocker)
         self.history.append(turn)
+
+    def _record_interrupted_usage(self) -> None:
+        take = getattr(self._session, "take_interrupted_usage", None)
+        if take is not None:
+            usage = take()
+            if usage is not None:
+                self._record_usage(usage)
+
+    def _record_usage(self, received: StageDone) -> None:
+        spend.record(
+            self.name,
+            received.cost_usd,
+            received.turns,
+            received.models,
+            received.tokens_in,
+            received.tokens_out,
+            received.tokens_cached,
+            dict(self.tool_calls),
+            dict(self.tool_refusals),
+            calls=received.calls,
+            call_limit=self._spec.call_budget,
+        )
 
     def _events(self, received: Any, turn: Turn) -> list[Event]:
         if isinstance(received, SessionOpened):
@@ -382,7 +575,7 @@ class Stage:
             events = [
                 Event(
                     RESULT,
-                    text=_shown(received.text),
+                    text=_shown(_redact_text(received.text, [], [])),
                     detail={
                         "is_error": received.is_error,
                         "call_id": received.id,
@@ -399,26 +592,17 @@ class Stage:
             # The reported outcome alone is not the outcome. A call that failed upstream can
             # still arrive saying "success", so reporting it verbatim tells somebody their
             # stage worked when nothing happened at all.
-            failed = bool(received.is_error or received.api_error_status)
+            failed = bool(
+                received.is_error or received.api_error_status or received.errors
+                or received.outcome == "failed" or received.outcome.startswith("error")
+            )
             turn.outcome = "failed" if failed else received.outcome
             turn.turns = received.turns
             turn.cost_usd = received.cost_usd
             turn.tokens_in = received.tokens_in
             turn.tokens_out = received.tokens_out
             turn.tokens_cached = received.tokens_cached
-            # Every harness model call passes here, so the spend ledger is fed once rather than
-            # per stage: a writer added later is counted without anybody remembering to.
-            spend.record(
-                self.name,
-                received.cost_usd,
-                received.turns,
-                received.models,
-                received.tokens_in,
-                received.tokens_out,
-                received.tokens_cached,
-                dict(self.tool_calls),
-                dict(self.tool_refusals),
-            )
+            self._record_usage(received)
             turn.error = _why_it_failed(received) if failed else ""
             self.session_id = received.session_id or self.session_id
             self.models_used |= received.models
@@ -440,6 +624,7 @@ class Stage:
                     DONE,
                     detail={
                         "outcome": turn.outcome,
+                        "stop_reason": received.outcome,
                         "turns": received.turns,
                         "cost_usd": received.cost_usd,
                         "error": turn.error,
@@ -454,14 +639,17 @@ class Stage:
         self, message: str, *, on_event: Callable[[Event], None] | None = None
     ) -> Turn:
         """Send a message and wait for the whole reply."""
-        for attempt in range(STAGE_IDLE_RETRIES + 1):
+        retries = STAGE_IDLE_RETRIES if self._idle_retries is None else self._idle_retries
+        for attempt in range(retries + 1):
             try:
                 async for event in self.stream(message):
                     if on_event:
                         on_event(event)
                 return self.history[-1]
             except StageIdleTimeout:
-                if attempt >= STAGE_IDLE_RETRIES:
+                if attempt >= retries or (
+                    self.idle_retry_allowed is not None and not self.idle_retry_allowed()
+                ):
                     raise
                 # A timed-out receive has been cancelled and the provider session may still be
                 # waiting on a dead stream.  Reusing it can only reproduce the dead stream.

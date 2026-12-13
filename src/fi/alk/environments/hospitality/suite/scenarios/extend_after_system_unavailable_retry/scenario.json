@@ -1,0 +1,104 @@
+{
+  "name": "extend_after_system_unavailable_retry",
+  "scenario_key": "extend-after-system-unavailable-retry",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Marcus Reid (ML-40703, Lakeview King, Chicago, 12 to 15 November) adds Sunday night 15th; the first commit fails because the reservation system is unavailable (nothing written); retrying with the same request key commits the extension once",
+  "tests": "the agent retries a failed commit with the same request key and ends with exactly one extension",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 12 to 15 November. You want to stay Sunday night too and leave Monday 16 November. Accept the quoted price, and be patient if there is a system hiccup.\n\nYour details:\n- Name: Marcus Reid\n- Confirmation number: ML-40703\n- Email on the booking: marcus.reid@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "51-60",
+    "occupation": "Sales director",
+    "personality": "Frustrated but civil",
+    "communication_style": "Polite but firm",
+    "location": "United States",
+    "initial_message": "Hello, I'd like to add Sunday night to my Chicago booking.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "guest_id": "G08",
+    "reservation_id": "R08",
+    "inventory_night": "P2-LK:2026-11-15",
+    "fault_id": "HF401"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Reid",
+        "confirmation_number": "ML-40703"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R08",
+        "new_check_out": "2026-11-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R08",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R08-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R08",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R08-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "service_failure_retry",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

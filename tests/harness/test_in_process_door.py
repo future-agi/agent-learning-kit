@@ -1,0 +1,1947 @@
+"""The world's door for tools an agent runs in its own process: the door decides, the agent's process runs the call."""
+
+from __future__ import annotations
+
+import json
+import sys
+
+import pytest
+
+from fi.alk.harness import in_process_door_bootstrap as bootstrap
+from fi.alk.harness import in_process_door
+from fi.alk.harness.in_process_door import InProcessDoor
+from fi.alk.harness.world_door import DictRoster, MemoryLog, Routed, ToolCall, WorldDoor
+
+
+def _door(faults=()):
+    log = MemoryLog()
+    world = WorldDoor(Routed(None), log, DictRoster({}), faults=lambda: list(faults), faults_by_tool=True)
+    return InProcessDoor(world), log
+
+
+def test_a_call_the_door_lets_run_is_logged_with_what_the_agent_reported():
+    door, log = _door()
+    decision = door.begin("issue_refund", {"order": 7})
+    assert decision["run"] is True and decision["id"]
+    assert door.end(decision["id"], True, {"refund": 1}) == {"lost": False, "outcome": "committed"}
+    [row] = log.rows()
+    assert (row["name"], row["outcome"], row["result"], row["actor_id"]) == ("issue_refund", "committed", {"refund": 1}, "agent")
+
+
+def test_a_tool_that_raised_is_logged_as_the_world_refusing_it():
+    door, log = _door()
+    decision = door.begin("issue_refund", {"order": 7})
+    door.end(decision["id"], False, None, "ValueError('no such order')")
+    [row] = log.rows()
+    assert (row["outcome"], row["error"]) == ("refused", "ValueError('no such order')")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        json.dumps({"error": "the payment provider did not accept the refund: URLError"}),
+        {"error": "the payment provider did not accept the refund: URLError"},
+    ],
+)
+def test_a_tool_that_answered_with_an_error_is_refused_never_committed(answer, monkeypatch):
+    # The tool returned instead of raising, but it did not do its work: the same as a tools service's 4xx.
+    door, log = _door()
+    decision = door.begin("issue_refund", {"order": 7})
+    assert door.end(decision["id"], True, answer)["outcome"] == "refused"
+    [row] = log.rows()
+    assert row["outcome"] == "refused" and row["error"].startswith("the payment provider did not accept")
+    # A read that answers "not found" is still a read, never a refused write.
+    monkeypatch.setattr(in_process_door, "READ_TOOLS", {"get_order"})
+    decision = door.begin("get_order", {"order": 99})
+    assert door.end(decision["id"], True, {"error": "no order 99"})["outcome"] == "committed"
+    assert [row["effect"] for row in log.rows() if row["name"] == "get_order"] == ["read"]
+    # An answer that only mentions an error elsewhere still counts as done.
+    decision = door.begin("issue_refund", {"order": 8})
+    assert door.end(decision["id"], True, {"refund_id": "RF-9", "error_count": 0})["outcome"] == "committed"
+
+
+@pytest.mark.parametrize(
+    ("fault", "status"),
+    [
+        ({"mode": "unavailable"}, 503),
+        ({"mode": "error", "status": 429, "message": "slow down"}, 429),
+        ({"mode": "timeout_before_commit", "delay_seconds": 0}, 504),
+    ],
+)
+def test_a_fault_before_commit_never_lets_the_agent_s_tool_run(fault, status):
+    door, log = _door([{"action": "issue_refund", "on_call": 1, **fault}])
+    decision = door.begin("issue_refund", {"order": 7})
+    assert decision["run"] is False and decision["status"] == status and decision["mode"] == fault["mode"]
+    [row] = log.rows()
+    assert row["outcome"] == "faulted"
+    # The next call of the tool is not held.
+    assert door.begin("issue_refund", {"order": 7})["run"] is True
+
+
+def test_a_timeout_after_commit_lets_the_tool_run_and_loses_its_answer():
+    door, log = _door([{"action": "issue_refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}])
+    decision = door.begin("issue_refund", {"order": 7})
+    assert decision["run"] is True
+    answer = door.end(decision["id"], True, {"refund": 1})
+    assert answer["lost"] is True and answer["delay_seconds"] == 0.0
+    [row] = log.rows()
+    assert (row["outcome"], row["error"]) == ("committed", "response_lost")
+
+
+def test_a_lost_answer_is_recorded_and_its_trial_graded_though_the_agent_s_tracers_keep_it_twice(monkeypatch):
+    from fi.alk.harness.call_runner import (
+        _merge_span_calls,
+        evidence_notices,
+        missing_evidence,
+        one_call_per_lost_answer,
+    )
+    from fi.alk.harness.world.runtime import Call
+
+    door, log = _door([{"action": "issue_refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}])
+    _wired(monkeypatch, door)
+    held = bootstrap.door("issue_refund")(lambda order_id, amount: {"refund_id": "RF-100", "amount": amount})
+    with pytest.raises(TimeoutError):
+        held("1043", 89.0)
+    [row] = log.rows()
+    assert (row["outcome"], row["error"], row["arguments"]) == (
+        "committed", "response_lost", {"order_id": "1043", "amount": 89.0}
+    )
+    # The tool's own trace line saw the run commit; the framework's span saw the timeout the agent heard.
+    ran = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89}, ok=True, result={"refund_id": "RF-100"})
+    heard = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=False, error="timed out")
+    calls = one_call_per_lost_answer(_merge_span_calls([ran], [heard]), log.rows())
+    # Graded as the one call the world made: done, its answer lost on the way back.
+    assert [(call.name, call.ok, call.answer_lost) for call in calls] == [("issue_refund", True, True)]
+    notices = evidence_notices(log.rows(), calls, {"issue_refund"})
+    assert notices == [] and missing_evidence(notices, {}) == {}
+    # Through grading, a sub-goal that needs the refund done holds; a refund the world refused is not done.
+    from fi.alk.harness.checks import run_check
+
+    refunded = (
+        "def check(world, calls):\n"
+        "    if not any(c.name == 'issue_refund' and c.ok for c in calls):\n"
+        "        return 'not done: issue_refund was not called'\n"
+    )
+    assert run_check(refunded, None, calls).held
+    refused = Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=False, error="refused")
+    assert not run_check(refunded, None, one_call_per_lost_answer([refused], [])).held
+    # A retry the door never saw is still a call it kept no row for.
+    retried = [*calls, Call(name="issue_refund", arguments={"order_id": "1043", "amount": 89.0}, ok=True)]
+    assert evidence_notices(log.rows(), retried, {"issue_refund"})[0]["count"] == 1
+
+
+def test_a_call_that_needs_an_approval_never_given_does_not_run():
+    """A production-wrapped refund that needs a supervisor's approval: refused by the door on purpose, so the tool
+    never runs and the world never changes, whatever its own code would do."""
+    door, log = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+
+    decision = door.begin("issue_refund", {"order": 7})
+
+    assert decision["run"] is False and decision["outcome"] == "refused" and decision["status"] == 403
+    [row] = log.rows()
+    assert (row["name"], row["outcome"], row["refusal_code"]) == ("issue_refund", "refused", "approval_missing")
+
+
+def test_a_call_whose_approval_cannot_be_read_does_not_run(monkeypatch):
+    door, log = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+
+    def unreadable(fault):
+        raise RuntimeError("approvals table down")
+
+    monkeypatch.setattr(door.door, "_approved", unreadable)
+    decision = door.begin("issue_refund", {"order": 7})
+
+    assert decision["run"] is False and decision["outcome"] == "faulted"
+    assert [row["refusal_code"] for row in log.rows()] == ["approval_unknown"]
+
+
+def test_a_door_that_fails_lets_the_tool_run_and_marks_the_trial_s_evidence_incomplete(monkeypatch):
+    import fi.alk.harness.call_runner as cr
+    from fi.alk.harness.call_runner import evidence_notices, missing_evidence, read_tool_trace
+    from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
+
+    door, log = _door()
+
+    def broken(call):
+        raise RuntimeError("down")
+
+    door.door._enter = broken
+    decision = door.begin("issue_refund", {})
+    assert decision == {"run": True, "id": "", "door": "failed"}
+    marks = [row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE]
+    assert [(row["name"], row["outcome"], row["error"]) for row in marks] == [
+        ("issue_refund", "unrecorded", "the world's door failed")
+    ]
+    [notice] = evidence_notices(log.rows())
+    assert notice["code"] == EVIDENCE_INCOMPLETE and notice["count"] == 1
+    assert missing_evidence([notice], {}) == {"tool_calls": notice["message"]}
+    # The mark is never one of the agent's calls.
+    monkeypatch.setattr(cr, "_read_action_log", lambda dsn, **_: marks)
+    assert read_tool_trace("dsn") == []
+
+
+def test_a_door_that_does_not_decide_in_time_lets_the_tool_run_and_marks_it(monkeypatch):
+    from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
+
+    door, log = _door()
+    monkeypatch.setattr(in_process_door, "DECIDE_SECONDS", 0.01)
+    release = __import__("threading").Event()
+    door.door._enter = lambda call: release.wait(2) or None
+    assert door.begin("issue_refund", {}) == {"run": True, "id": "", "door": "undecided"}
+    release.set()
+    assert [row["error"] for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE] == [
+        "the world's door did not decide in time"
+    ]
+
+
+def test_an_actor_cannot_take_one_of_the_agent_s_in_process_tools_but_can_change_a_record():
+    from fi.alk.harness.call_runner import record_door  # noqa: F401 - the door actors use beside an in-process agent
+    from fi.alk.harness.in_process_door import _NotHere
+    from fi.alk.harness.world_door import Executed
+
+    class _Records:
+        def run(self, call):
+            return Executed(200, {"changed": 1})
+
+    door = WorldDoor(
+        Routed(_NotHere(), _Records()),
+        MemoryLog(),
+        DictRoster({"dana": {"permitted_actions": ["issue_refund", "approvals.change"], "on_behalf_of": None}}),
+    )
+    refused = door.enter(ToolCall(action="issue_refund", name="issue_refund", actor="dana"))
+    changed = door.enter(ToolCall(action="approvals.change", name="change", actor="dana", form="record",
+                                  arguments={"where": {"id": 1}, "set": {"status": "approved"}}))
+    assert (refused.outcome, changed.outcome) == ("refused", "committed")
+
+
+def test_the_door_is_the_innermost_decorator_so_a_framework_decorator_keeps_the_wrapped_tool():
+    source = "def tool(fn):\n    REGISTRY.append(fn)\n    return fn\n\n@tool\ndef issue_refund(order):\n    return order\n"
+    tree = bootstrap.decorate_source(source, {"issue_refund": "issue_refund"})
+    assert tree is not None
+    namespace = {"REGISTRY": [], bootstrap.DECORATOR: lambda name: (lambda fn: setattr(fn, "door", name) or fn)}
+    exec(compile(tree, "<agent>", "exec"), namespace)  # noqa: S102 - the test's own source
+    [registered] = namespace["REGISTRY"]
+    assert registered.door == "issue_refund"
+
+
+def test_a_method_tool_is_found_by_its_class_path():
+    source = "class Tools:\n    def issue_refund(self, order):\n        return order\n"
+    assert bootstrap.decorate_source(source, {"Tools.issue_refund": "issue_refund"}) is not None
+    assert bootstrap.decorate_source(source, {"issue_refund": "issue_refund"}) is None
+
+
+def test_the_wrapped_tool_keeps_its_signature_and_answer_and_raises_what_the_fault_says(monkeypatch):
+    import inspect
+
+    answers = iter([{"run": True, "id": "c1"}, {"lost": False}, {"run": False, "mode": "unavailable", "status": 503}])
+    sent = []
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: sent.append((path, body)) or next(answers))
+
+    def issue_refund(order: int, note: str = "") -> dict:
+        """Refund an order."""
+        return {"refunded": order}
+
+    held = bootstrap.door("issue_refund")(issue_refund)
+    assert str(inspect.signature(held)) == str(inspect.signature(issue_refund)) and held.__doc__ == "Refund an order."
+    assert held(7) == {"refunded": 7}
+    assert sent[0] == ("/begin", {"name": "issue_refund", "arguments": {"order": 7}})
+    with pytest.raises(ConnectionError):
+        held(8)
+
+
+def test_a_door_out_of_reach_lets_the_tool_run_and_says_so_once_it_is_back(monkeypatch):
+    from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
+
+    monkeypatch.setattr(bootstrap, "_UNRECORDED", {})
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: None)
+    held = bootstrap.door("issue_refund")(lambda order: order + 1)
+    assert held(1) == 2 and held(2) == 3
+    door, log = _door()
+    sent = []
+
+    def back(path, body):
+        sent.append(body)
+        if path == "/begin":
+            return door.begin(body["name"], body["arguments"], unrecorded=body.get("unrecorded", 0))
+        return door.end(body["id"], body["ok"], body.get("result"))
+
+    monkeypatch.setattr(bootstrap, "_post", back)
+    assert held(3) == 4
+    assert sent[0]["unrecorded"] == 2 and "unrecorded" not in sent[-1]
+    # One log write for both, carrying how many.
+    marks = [row for row in log.rows() if row.get("refusal_code") == EVIDENCE_INCOMPLETE]
+    assert [(row["error"], row["arguments"]) for row in marks] == [("the world's door was out of reach", {"count": 2})]
+    from fi.alk.harness.call_runner import evidence_notices
+
+    assert evidence_notices(log.rows())[0]["count"] == 2
+
+
+def test_an_async_tool_stays_async_and_loses_its_answer_on_a_timeout_after_commit(monkeypatch):
+    import asyncio
+    import inspect
+
+    answers = iter([{"run": True, "id": "c1"}, {"lost": True, "delay_seconds": 0}])
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: next(answers))
+
+    async def issue_refund(order):
+        return order
+
+    held = bootstrap.door("issue_refund")(issue_refund)
+    assert inspect.iscoroutinefunction(held)
+    with pytest.raises(TimeoutError):
+        asyncio.run(held(7))
+
+
+def test_an_imported_module_s_tool_is_wrapped_as_it_is_defined(tmp_path, monkeypatch):
+    (tmp_path / "agent_tools_mod.py").write_text(
+        "REGISTRY = []\n\ndef tool(fn):\n    REGISTRY.append(fn)\n    return fn\n\n@tool\ndef issue_refund(order):\n"
+        "    return order\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "issue_refund", "module": "agent_tools_mod", "callable": "issue_refund"}]),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import agent_tools_mod
+
+        assert getattr(agent_tools_mod.REGISTRY[0], "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("agent_tools_mod", None)
+
+
+def test_the_plan_gets_a_door_for_in_process_tools_and_none_behind_the_tool_proxy():
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, in_process_door_bindings
+
+    entries = [
+        {"tool": "issue_refund", "mode": "import", "module": "agent.tools", "callable": "issue_refund"},
+        {"tool": "lookup", "mode": "service", "service": "tools-api", "endpoint": "orders/lookup"},
+        {"tool": "closure", "mode": "unreachable"},
+    ]
+    assert in_process_door_bindings(entries) == [
+        {"name": "issue_refund", "module": "agent.tools", "callable": "issue_refund"}
+    ]
+    assert in_process_door_bindings(entries, "typescript") == []
+    assert WORLD_DOOR_PROCESS == "world-door"
+
+
+def _wired(monkeypatch, in_process):
+    def post(path, body):
+        if path == "/begin":
+            return in_process.begin(body["name"], body["arguments"])
+        return in_process.end(body["id"], body["ok"], body.get("result"), body.get("error", ""))
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+    monkeypatch.setattr("fi.alk.harness.in_process_door.RUN_SECONDS", 3)
+
+
+def test_an_interrupted_tool_still_tells_the_door_it_ended(monkeypatch):
+    """Not told, the door waits out the call for minutes, holding every later call of a faulted action."""
+    in_process, _ = _door()
+    _wired(monkeypatch, in_process)
+
+    @bootstrap.door("refund")
+    def refund(order):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        refund(1)
+    assert [row["outcome"] for row in in_process.door.events()] == ["refused"]
+
+
+def test_a_cancelled_async_tool_still_tells_the_door_it_ended(monkeypatch):
+    import asyncio
+    import time
+
+    in_process, _ = _door()
+    _wired(monkeypatch, in_process)
+
+    @bootstrap.door("refund")
+    async def refund(order):
+        await asyncio.sleep(10)
+
+    async def cancel_it():
+        task = asyncio.ensure_future(refund(1))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(cancel_it())
+    deadline = time.monotonic() + 2
+    while not in_process.door.events() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert [row["outcome"] for row in in_process.door.events()] == ["refused"]
+
+
+def test_a_tool_that_is_not_a_plain_def_in_its_module_is_wrapped_beside_one_that_is(tmp_path, monkeypatch):
+    (tmp_path / "mixed_tools_mod.py").write_text(
+        "def issue_refund(order):\n    return order\n\n"
+        "def _make():\n    def inner(order):\n        return order\n    return inner\n\n"
+        "lookup = _make()\n"
+        "try:\n    def cancel(order):\n        return order\nexcept Exception:\n    pass\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [{"name": name, "module": "mixed_tools_mod", "callable": name} for name in ("issue_refund", "lookup", "cancel")]
+        ),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import mixed_tools_mod
+
+        for name in ("issue_refund", "lookup", "cancel"):
+            assert getattr(getattr(mixed_tools_mod, name), "__alk_world_door__", False), name
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("mixed_tools_mod", None)
+
+
+def test_a_script_started_by_its_path_is_started_as_a_module_so_the_door_reaches_its_tools():
+    from fi.alk.harness.bundle_author_v2 import run_bound_script_as_module
+
+    bound = [{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]
+    assert run_bound_script_as_module(["python", "agent.py"], bound) == ["python", "-m", "agent"]
+    assert run_bound_script_as_module([".venv/bin/python3.12", "agent.py", "--port", "8080"], bound) == [
+        ".venv/bin/python3.12", "-m", "agent", "--port", "8080",
+    ]
+    assert run_bound_script_as_module(["uv", "run", "--no-sync", "python", "agent.py"], bound)[-3:] == [
+        "python", "-m", "agent",
+    ]
+    assert run_bound_script_as_module(["sh", "-c", "PORT=$PORT_x exec python agent.py"], bound) == [
+        "sh", "-c", "PORT=$PORT_x exec python -m agent",
+    ]
+    assert run_bound_script_as_module(["bash", "-lc", "python agent.py"], bound) == [
+        "bash", "-lc", "python -m agent",
+    ]
+    # Nothing bound in the script, a script in a folder, or a server that imports the module: left as they are.
+    assert run_bound_script_as_module(["python", "server.py"], bound) == ["python", "server.py"]
+    assert run_bound_script_as_module(["python", "src/agent.py"], bound) == ["python", "src/agent.py"]
+    assert run_bound_script_as_module(["uvicorn", "agent:app"], bound) == ["uvicorn", "agent:app"]
+    assert run_bound_script_as_module(["sh", "-c", "python my_agent.py"], bound) == ["sh", "-c", "python my_agent.py"]
+
+
+@pytest.mark.parametrize(
+    ("command", "module", "environment"),
+    [
+        (["python", "src/agent.py"], "agent", None),  # sys.path[0] would move from src/ to the working directory
+        (["python", "src/agent.py"], "src.agent", None),
+        (["python", "my-agent.py"], "my-agent", None),  # not a module name
+        (["python", "test.py"], "test", None),  # the standard library's `test` package
+        (["python", "json.py"], "json", None),
+        (["python", "sys.py"], "sys", None),  # built in: found before any file
+        (["sh", "-c", "exec python test.py"], "test", None),
+        (["python", "-P", "agent.py"], "agent", None),  # the working directory kept off the path
+        (["python", "-u", "agent.py"], "agent", None),  # interpreter flags: not proven the same, left alone
+        (["python", "agent.py"], "agent", {"PYTHONSAFEPATH": "1"}),
+    ],
+)
+def test_a_script_is_left_as_it_starts_wherever_running_it_as_a_module_could_differ(command, module, environment):
+    from fi.alk.harness.bundle_author_v2 import run_bound_script_as_module
+
+    bound = [{"name": "issue_refund", "module": module, "callable": "issue_refund"}]
+    assert run_bound_script_as_module(command, bound, environment) == command
+
+
+def test_a_script_run_as_its_module_starts_exactly_as_it_did(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "in_process_door_bootstrap.py").write_bytes(Path(bootstrap.__file__).read_bytes())
+    (hook / "sitecustomize.py").write_text("import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n")
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "store.py").write_text("ORDERS = {'A-1': 1}\n")
+    (app / "orders.json").write_text('{"A-1": 1}')
+    (app / "agent.py").write_text(
+        "import json, os, sys\nimport store\n\ndef issue_refund(order):\n    return store.ORDERS[order]\n\n"
+        "if __name__ == '__main__':\n"
+        "    here = os.path.dirname(os.path.abspath(__file__))\n"
+        "    print(json.dumps({'name': __name__, 'path0': sys.path[0], 'cwd': os.getcwd(), 'file': __file__,\n"
+        "        'beside': json.load(open(os.path.join(here, 'orders.json'))), 'refund': issue_refund('A-1')}))\n"
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps([{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]),
+    }
+
+    def started(command):
+        done = subprocess.run(command, cwd=app, env=env, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    by_path = started([sys.executable, "agent.py"])
+    as_module = started([sys.executable, "-m", "agent"])
+    assert as_module == by_path
+    assert as_module["name"] == "__main__" and as_module["refund"] == 1
+    assert Path(as_module["path0"]).resolve() == app.resolve() == Path(as_module["file"]).resolve().parent
+
+
+def test_a_module_run_as_main_gets_the_door_on_its_tools_before_its_framework_decorator(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    (hook / "in_process_door_bootstrap.py").write_bytes(Path(bootstrap.__file__).read_bytes())
+    (hook / "sitecustomize.py").write_text("import in_process_door_bootstrap\nin_process_door_bootstrap.install()\n")
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "agent.py").write_text(
+        "from __future__ import annotations\n\nKEPT = []\n\ndef function_tool(fn):\n    KEPT.append(fn)\n    return fn\n\n"
+        "@function_tool\ndef issue_refund(order: str) -> str:\n    return order\n\n"
+        "if __name__ == '__main__':\n    print(getattr(KEPT[0], '__alk_world_door__', False), issue_refund('A-1'))\n"
+    )
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "ALK_WORLD_DOOR_URL": "http://127.0.0.1:1",
+        "ALK_WORLD_DOOR_BINDINGS": json.dumps([{"name": "issue_refund", "module": "agent", "callable": "issue_refund"}]),
+    }
+    as_module = subprocess.run(
+        [sys.executable, "-m", "agent"], cwd=app, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert as_module.stdout.split() == ["True", "A-1"], as_module.stderr
+    by_path = subprocess.run([sys.executable, "agent.py"], cwd=app, env=env, capture_output=True, text=True, timeout=60)
+    assert by_path.stdout.split() == ["False", "A-1"], by_path.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "module", "unreached"),
+    [
+        (["python", "-m", "agent"], "agent", False),
+        (["uvicorn", "agent:app"], "agent", False),
+        (["python", "agent.py"], "agent", True),
+        (["python", "-u", "agent.py"], "agent", True),
+        (["python", "src/agent.py"], "agent", True),
+        (["python", "src/agent.py"], "src.agent", True),
+        (["sh", "-c", "exec python ./test.py --port $PORT"], "test", True),
+        (["python", "server.py"], "agent", False),
+        # The shell's arguments after its command string are what `"$@"` runs.
+        (["sh", "-c", 'exec "$@"', "--", "python", "./agent.py"], "agent", True),
+        # The harness's own wrapper for a process started in a folder below its root.
+        (
+            ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process", "a"]
+            + ["python", "./agent.py"],
+            "agent",
+            True,
+        ),
+    ],
+)
+def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(command, module, unreached):
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SCRIPT,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    agent = SourceProcess(name="agent", working_directory="source", run_command=command, user=ProcessUser.SVC_AGENT)
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    entries = [
+        {"tool": "issue_refund", "mode": "import", "module": module, "callable": "issue_refund"},
+        {"tool": "lookup", "mode": "service", "service": "tools-api", "endpoint": "orders/lookup"},
+    ]
+    found = door_unreached_tools([agent, door], "agent", entries, "python")
+    assert found == ({"issue_refund": DOOR_UNREACHED_SCRIPT} if unreached else {})
+    marked = with_door_unreached({"tool_entrypoints": entries}, found)["tool_entrypoints"]
+    assert bool(marked[0].get("door_unreached")) is unreached
+    assert "door_unreached" not in marked[1]
+    # No door in the bundle: nothing is said.
+    assert door_unreached_tools([agent], "agent", entries, "python") == {}
+
+
+def test_two_tools_on_one_callable_are_not_bound_and_no_call_of_theirs_reads_as_unrecorded():
+    """A reading named one factory as the callable of two tools it builds. The door holds a callable under one tool's
+    name, so it logged the factory's own call as one of them and never recorded the other, and every trial read as
+    missing a call. Neither is bound, the sealed contract says why, and a trial whose calls of them the door never
+    held is not short of evidence. A tool with a callable of its own is bound as before."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SHARED,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        in_process_door_bindings,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.world.runtime import Call
+
+    entries = [
+        {"tool": "describe_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[0]"},
+        {"tool": "query_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[1]"},
+        {"tool": "send_note", "mode": "import", "module": "app.notes", "callable": "send_note"},
+    ]
+    assert in_process_door_bindings(entries) == [{"name": "send_note", "module": "app.notes", "callable": "send_note"}]
+    # Asking for module-level tools only still leaves out a shared callable, and keeps the mode filter.
+    assert in_process_door_bindings(entries, modes=("import",)) == [
+        {"name": "send_note", "module": "app.notes", "callable": "send_note"}
+    ]
+    assert in_process_door_bindings(entries, modes=("construct",)) == []
+
+    agent = SourceProcess(
+        name="agent", working_directory="source", run_command=["python", "-m", "app.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python")
+    assert found == {"describe_records": DOOR_UNREACHED_SHARED, "query_records": DOOR_UNREACHED_SHARED}
+    contract = with_door_unreached({"tool_entrypoints": entries}, found)
+    held = in_process_tools(contract, {"world_door": object()})
+    assert held == {"send_note": {"action": "send_note"}}
+    # The trial as it ran: the agent called both tools (its spans say so) and the door has a row for the note only.
+    calls = [Call(name=name, arguments={}, ok=True) for name in ("describe_records", "query_records", "send_note")]
+    log = [{"name": "send_note", "ok": True, "outcome": "committed", "arguments": {}}]
+    assert evidence_notices(log, calls, held) == []
+    # Before, both were held, and the one the door never recorded left the trial's evidence incomplete.
+    held_before = in_process_tools({"tool_entrypoints": entries}, {"world_door": object()})
+    assert [one["code"] for one in evidence_notices(log, calls, held_before)] == ["evidence_incomplete"]
+
+
+def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool():
+    from fi.alk.harness.bundle_author_v2 import with_door_unreached
+
+    contract = {"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "door_unreached": "old"}]}
+    assert "door_unreached" not in with_door_unreached(contract, {})["tool_entrypoints"][0]
+
+
+_ROUTE_BOUND = [{"name": "lookup_order", "module": "app", "callable": "lookup_order"}]
+_FOLDER_WRAPPER = ["sh", "-c", 'cd "./$1" && shift && exec "$@"', "alk-source-process"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["python", "-m", "app"],
+        [".venv/bin/python3.12", "-u", "-m", "app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "python", "-m", "app"],
+        ["python", "server.py"],
+        ["python", "-X", "dev", "./server.py"],
+        ["sh", "-c", "exec python -m app --port $PORT"],
+        ["bash", "-lc", "PORT=8000 python -m app"],
+        ["env", "PORT=8000", "python", "-m", "app"],
+        ["uvicorn", "app:app", "--port", "8000"],
+        ["uv", "run", "--no-sync", "gunicorn", "app:app"],
+        ["fastapi", "run", "app.py"],
+        ["fastapi", "dev", "app.py"],
+        ["python", "-m", "fastapi", "run", "app.py"],
+        ["python", "-m", "uvicorn", "app:app"],
+        [*_FOLDER_WRAPPER, "a", "python", "-m", "app"],
+    ],
+)
+def test_a_start_compose_reads_to_the_end_is_accepted_under_route_mode(command):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert route_start_refusal(command, _ROUTE_BOUND) == ""
+
+
+@pytest.mark.parametrize(
+    ("command", "reason"),
+    [
+        (["bash", "-l", "-c", "python app.py"], "shell"),
+        (["bash", "--login", "-c", "python app.py"], "shell"),
+        (["bash", "-o", "pipefail", "-c", "python app.py"], "shell"),
+        (["bash", "-euoc", "pipefail", "python ./app.py"], "shell"),
+        (["sh", "-c", 'exec "$@"', "--", "python", "./app.py"], "shell"),
+        (["bash", "start.sh"], "shell"),
+        (["zsh", "-c", "python -m app"], "zsh"),
+        (["./start.sh"], "start.sh"),
+        (["sh", "-c", "python -m app; echo done"], "more than one"),
+        (["sh", "-c", "python -m app & wait"], "more than one"),
+        (["sh", "-c", "python -m app | tee log"], "more than one"),
+        (["sh", "-c", "python -m $(echo app)"], "more than one"),
+        (["sh", "-c", "python -m `echo app`"], "more than one"),
+        (["sh", "-c", "python -m app\npython app.py"], "more than one"),
+        (["sh", "-c", "cd src && python app.py"], "more than one"),
+        (["python", "-c", "import runpy; runpy.run_path('app.py')"], "-c"),
+        (["python", "-m", "runpy", "app.py"], "runpy"),
+        (["python", "-m", "cProfile", "app.py"], "cProfile"),
+        (["python", "app.py"], "from its file"),
+        (["python", "./src/app.py"], "from its file"),
+        (["python", "/srv/app.py"], "map to a module"),
+        (["python", "../app.py"], "map to a module"),
+        (["python", "-E", "-m", "app"], "-E"),
+        (["python", "-I", "server.py"], "-I"),
+        (["python", "-S", "-m", "app"], "-S"),
+        (["python"], "without a module"),
+        (["sh", "-c", "PYTHONPATH=src python -m app"], "PYTHONPATH"),
+        (["env", "PYTHONPATH=src", "python", "-m", "app"], "PYTHONPATH"),
+        (["env", "ALK_WORLD_DOOR_URL=", "python", "-m", "app"], "ALK_WORLD_DOOR_URL"),
+        (["env", "-i", "python", "-m", "app"], "-i"),
+        (["uv", "run", "--env-file", ".env", "python", "-m", "app"], "--env-file"),
+        (["uvicorn", "app.py"], "module name"),
+        (["fastapi", "run", "src/app.py"], "start folder"),
+        (["fastapi", "run", "__init__.py"], "package"),
+        (["flask", "--app", "app.py", "run"], "flask"),
+        ([*_FOLDER_WRAPPER, "a", "python", "./app.py"], "from its file"),
+        # A module form is refused as the command it stands for is.
+        (["python", "-m", "uv", "run", "python", "-E", "-m", "app"], "python -m uv"),
+        (["python", "-m", "poetry", "run", "python", "-m", "app"], "python -m poetry"),
+        (["python", "-m", "dotenv", "run", "--", "python", "-m", "app"], "dotenv"),
+        (["python", "-m", "flask", "--app", "app", "run"], "python -m flask"),
+        (["python", "-m", "google.adk.cli", "web"], "python -m google.adk.cli"),
+        (["python", "-m", "fastapi", "run"], "no file"),
+        (["python", "-m", "fastapi", "run", "src/main.py"], "start folder"),
+    ],
+)
+def test_a_start_compose_cannot_read_to_the_end_is_refused_under_route_mode(
+    command, reason
+):
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    assert reason in route_start_refusal(command, _ROUTE_BOUND)
+
+
+def test_the_folder_wrapper_the_harness_adds_is_read_through_under_route_mode(tmp_path):
+    """A process started in a folder below its build root runs behind the harness's
+    own `sh -c` wrapper: the command it starts is what compose reads."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _python_component_command,
+        _python_process,
+        route_start_refusal,
+    )
+
+    (tmp_path / "agents" / "a").mkdir(parents=True)
+
+    def started(entry):
+        process = _python_process(
+            name="agent",
+            working_directory=".",
+            entry=entry,
+            control=True,
+            needs_secrets=False,
+        )
+        return _python_component_command(
+            source=tmp_path, component=tmp_path / "agents" / "a", process=process
+        ).run_command
+
+    by_path = started("./app.py")
+    assert by_path[:5] == [*_FOLDER_WRAPPER, "agents/a"]
+    assert "from its file" in route_start_refusal(by_path, _ROUTE_BOUND)
+    # A module named from the build root is the same file.
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    assert "from its file" in route_start_refusal(by_path, from_root)
+    assert route_start_refusal(started("server.py"), _ROUTE_BOUND) == ""
+
+
+def test_a_shell_start_behind_the_folder_wrapper_is_started_as_a_module_too():
+    """`bash -lc "python app.py"` below the build root is rewritten as it is at the
+    root, so the same start is composed in either layout."""
+    from fi.alk.harness.bundle_author_v2 import (
+        route_start_refusal,
+        run_bound_script_as_module,
+    )
+
+    wrapped = [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python app.py"]
+    rewritten = run_bound_script_as_module(wrapped, _ROUTE_BOUND)
+    assert rewritten == [*_FOLDER_WRAPPER, "agents/a", "bash", "-lc", "python -m app"]
+    assert route_start_refusal(rewritten, _ROUTE_BOUND) == ""
+
+
+def test_a_bound_module_s_file_under_another_name_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, compose compares files as well as dotted names: a
+    bound module named from a folder above the start folder, or imported from that
+    folder under another name, is refused, started directly, behind the harness's
+    folder wrapper or by the kit's command adapter."""
+    from fi.alk.harness.bundle_author_v2 import (
+        _subprocess_adapter_source,
+        route_start_refusal,
+    )
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    folder = tmp_path / "agents" / "a"
+    folder.mkdir(parents=True)
+    (folder / "app.py").write_text(tool)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text(tool)
+    from_root = [{**_ROUTE_BOUND[0], "module": "agents.a.app"}]
+    in_src = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound, environment=None, working_directory="."):
+        return route_start_refusal(
+            command,
+            bound,
+            environment,
+            source=tmp_path,
+            working_directory=working_directory,
+        )
+
+    # Started in its own folder, by its file or as a module under its name there.
+    assert "above" in refusal(["python", "app.py"], from_root, None, "agents/a")
+    assert "above" in refusal(["python", "-m", "app"], from_root, None, "agents/a")
+    wrapped = [*_FOLDER_WRAPPER, "agents/a"]
+    assert "above" in refusal([*wrapped, "python", "-m", "app"], from_root)
+    assert "above" in refusal([*wrapped, "uvicorn", "app:app"], from_root)
+    # Bound by its name from the start folder, the same starts are composed.
+    assert refusal([*wrapped, "python", "-m", "app"], _ROUTE_BOUND) == ""
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, None, "agents/a") == ""
+    # The kit's command adapter starts its command in the wrapper's folder.
+    adapter = [*wrapped, ".venv/bin/python", "-c", _subprocess_adapter_source()]
+    child = {"ALK_SUBPROCESS_COMMAND": json.dumps([".venv/bin/python", "./app.py"])}
+    assert "from its file" in route_start_refusal(adapter, from_root, child)
+    assert "above" in refusal(adapter, from_root, child)
+    # The adapter at the source root: the command it starts is read in the source.
+    at_root = [".venv/bin/python", "-c", _subprocess_adapter_source()]
+    as_src = {"ALK_SUBPROCESS_COMMAND": json.dumps(["python", "-m", "src.tools"])}
+    assert "as src.tools" in refusal(at_root, in_src, as_src)
+    # A module found under `src` but imported as `src.tools`.
+    assert "as src.tools" in refusal(["python", "-m", "src.tools"], in_src)
+    assert "as src.tools" in refusal(["uvicorn", "src.tools:app"], in_src)
+    assert "as src.tools" in refusal(
+        ["python", "-m", "hypercorn", "src.tools:app"], in_src
+    )
+    assert refusal(["python", "-m", "app"], in_src) == ""
+    # A module that is not a server: its `module:app` arguments are read from the
+    # start folder.
+    assert "as src.tools" in refusal(
+        ["python", "-m", "daphne", "src.tools:app"], in_src
+    )
+    (tmp_path / "serve.py").symlink_to(tmp_path / "src" / "tools.py")
+    assert "as serve" in refusal(["python", "-m", "daphne", "serve:app"], in_src)
+
+
+def test_a_src_module_beside_a_root_bound_module_of_its_name_is_composed(tmp_path):
+    """A bound module's file is the first one found from the start folder and then
+    the folders the source check reads, as the door's hook looks it up: with the
+    bound `tools.py` at the source root, a different `src/tools.py` is imported as
+    `src.tools` under its own name, and the start is composed."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "tools.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "tools.py").write_text("import tools\n\napp = object()\n")
+    at_root = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command):
+        return route_start_refusal(command, at_root, source=tmp_path)
+
+    for command in (
+        ["uvicorn", "src.tools:app"],
+        ["python", "-m", "src.tools"],
+        ["python", "-m", "hypercorn", "src.tools:app"],
+        ["python", "-m", "daphne", "src.tools:app"],
+    ):
+        assert refusal(command) == "", command
+    # The root file is still the bound module's own.
+    assert "from its file" in refusal(["python", "tools.py"])
+
+
+def test_a_bound_module_s_file_started_by_another_path_is_refused_under_route_mode(
+    tmp_path,
+):
+    """Given the agent's source, a script that is a bound module's file is refused
+    though its path does not spell the module's name: a package's `__init__.py`, or
+    a link to the module's file. Without the source only names are compared."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "__init__.py").write_text(tool)
+    (tmp_path / "app.py").write_text(tool)
+    (tmp_path / "run.py").symlink_to(tmp_path / "app.py")
+    (tmp_path / "server.py").write_text("import tools\n")
+    in_package = [{**_ROUTE_BOUND[0], "module": "tools"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    assert "from its file" in refusal(["python", "tools/__init__.py"], in_package)
+    assert "from its file" in refusal(["python", "run.py"], _ROUTE_BOUND)
+    assert route_start_refusal(["python", "tools/__init__.py"], in_package) == ""
+    assert route_start_refusal(["python", "run.py"], _ROUTE_BOUND) == ""
+    # A script that only imports the bound module is composed.
+    assert refusal(["python", "server.py"], in_package) == ""
+
+
+def test_a_server_that_imports_the_app_from_another_folder_is_read_there(tmp_path):
+    """gunicorn --chdir and --pythonpath, and uvicorn --app-dir, move the folder the
+    server imports `module:app` from. Given the agent's source, compose reads the
+    module from each such folder: a bound module's file imported there under a
+    shorter name is refused, and so is a folder compose can't place."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    # An unrelated file that spells the bound name from the moved folder: the door's
+    # hook names the bound module from the folder the server starts in, before it
+    # moves, so the bound file is still the root one.
+    (tmp_path / "app" / "app").mkdir()
+    (tmp_path / "app" / "app" / "main.py").write_text("app = None\n")
+    from_root = [{**_ROUTE_BOUND[0], "module": "app.main"}]
+    in_folder = [{**_ROUTE_BOUND[0], "module": "main"}]
+
+    def refusal(command, bound):
+        return route_start_refusal(command, bound, source=tmp_path)
+
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["gunicorn", "--chdir=app", "main:app"],
+        ["gunicorn", "--pythonpath", "lib,app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir=app"],
+        ["python", "-m", "gunicorn", "--chdir", "app", "main:app"],
+    ):
+        refused = refusal(command, from_root)
+        assert "of bound module app.main as main" in refused, command
+        # Bound by its name from that folder, the same start is composed.
+        assert refusal(command, in_folder) == "", command
+    for command in (
+        ["gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["gunicorn", "--chdir", "../app", "main:app"],
+        ["uvicorn", "main:app", "--app-dir"],
+        ["python", "-m", "gunicorn", "--chdir", "/srv/app", "main:app"],
+        ["python", "-m", "uvicorn", "main:app", "--app-dir", ".."],
+        ["python", "-m", "hypercorn", "--chdir", "/srv/app", "main:app"],
+    ):
+        assert "can't place" in refusal(command, from_root), command
+    # Imported from the start folder by its own name, the module is composed.
+    assert refusal(["gunicorn", "app.main:app"], from_root) == ""
+    assert refusal(["uvicorn", "--app-dir", ".", "app.main:app"], from_root) == ""
+    # Bound by its name from the moved folder, which the hook reads on `sys.path`,
+    # the module's file imported there under another name is refused.
+    (tmp_path / "app" / "alias.py").symlink_to(tmp_path / "app" / "main.py")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # With a file of the bound name in the start folder too, the moved folder's own
+    # file is still read there, and the same imports are refused.
+    (tmp_path / "main.py").write_text("app = None\n")
+    for command in (
+        ["gunicorn", "--chdir", "app", "alias:app"],
+        ["uvicorn", "--app-dir", "app", "alias:app"],
+    ):
+        refused = refusal(command, in_folder)
+        assert "of bound module main as alias" in refused, command
+    # Both names bound: the moved folder's file is app.main's too, so importing it
+    # as main still leaves app.main's tools without the door.
+    both = from_root + in_folder
+    for command in (
+        ["gunicorn", "--chdir", "app", "main:app"],
+        ["uvicorn", "--app-dir", "app", "main:app"],
+    ):
+        refused = refusal(command, both)
+        assert "of bound module app.main as main" in refused, command
+    # A module that is not a server: the same option names are its own arguments.
+    (tmp_path / "myagent.py").write_text(
+        "def lookup_order(order_id):\n    return order_id\n"
+    )
+    own = [{**_ROUTE_BOUND[0], "module": "myagent"}]
+    for command in (
+        ["python", "-m", "myagent", "--chdir", "/srv/data"],
+        ["python", "-m", "myagent", "--app-dir", ".."],
+        ["python", "-m", "myagent", "--pythonpath=/opt/lib"],
+        ["python", "-m", "myagent", "--chdir"],
+    ):
+        assert refusal(command, own) == "", command
+
+
+def test_a_module_named_from_the_job_s_agent_folder_is_read_from_that_folder(
+    tmp_path,
+):
+    """With a job's agent subfolder the source check names a tool's module from that
+    folder first. A start in a folder below it, where Python imports the module's
+    file under a shorter name, is refused as one below the source root is."""
+    from fi.alk.harness.bundle_author_v2 import route_start_refusal
+
+    tool = "def lookup_order(order_id):\n    return order_id\n"
+    (tmp_path / "agents" / "a" / "server").mkdir(parents=True)
+    (tmp_path / "agents" / "a" / "app.py").write_text(tool)
+    (tmp_path / "agents" / "a" / "server" / "app.py").write_text(tool)
+    from_agents = [{**_ROUTE_BOUND[0], "module": "a.app"}]
+    from_agent = [{**_ROUTE_BOUND[0], "module": "server.app"}]
+
+    def refusal(command, bound, working_directory, subfolder=None):
+        return route_start_refusal(
+            command,
+            bound,
+            source=tmp_path,
+            working_directory=working_directory,
+            subfolder=subfolder,
+        )
+
+    for command in (
+        ["python", "app.py"],
+        ["python", "-m", "app"],
+        ["uvicorn", "app:app"],
+    ):
+        refused = refusal(command, from_agents, "agents/a", "agents")
+        assert "above" in refused, command
+        refused = refusal(command, from_agent, "agents/a/server", "agents/a")
+        assert "above" in refused, command
+        # Without the subfolder no folder compose reads names either module.
+        assert refusal(command, from_agents, "agents/a") == "", command
+    # Named from the start folder itself, the start is composed.
+    assert refusal(["python", "-m", "app"], _ROUTE_BOUND, "agents/a", "agents") == ""
+
+
+def _stopping_run(monkeypatch, remaining, claim=None, swallows=False):
+    """A framework's run of one agent, behind the worker stop, with the door answering `remaining` for the worker and
+    `claim` for its stop; each request is asked with how many runs had ended by then."""
+    import asyncio
+
+    asked, ended = [], []
+
+    def post(path, body):
+        asked.append((path, body, len(ended)))
+        if path == "/worker_deadline":
+            return {"remaining": remaining} if remaining is not None else {}
+        if path == "/worker_stop":
+            return claim if claim is not None else {"stop": True, "id": "s1"}
+        return {"kept": body.get("stopped") is True}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+
+    async def run(starting_agent, seconds):
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            ended.append(starting_agent.name)
+            if swallows:
+                return f"{starting_agent.name} kept going"
+            raise
+        return f"{starting_agent.name} answered"
+
+    return bootstrap.stop_at_deadline(run, "starting_agent", {"Writer": "writer"}), asked, ended
+
+
+def test_a_worker_past_its_deadline_is_stopped_and_its_stop_kept(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    run, asked, ended = _stopping_run(monkeypatch, 0.05)
+
+    async def call():
+        run_task = asyncio.ensure_future(run(SimpleNamespace(name="Writer"), 30))
+        with pytest.raises(bootstrap.WorkerStopped):
+            await run_task
+        # The cancelled run sees its cancellation on the loop's next turn.
+        await asyncio.sleep(0.01)
+
+    asyncio.run(call())
+    assert ended == ["Writer"]
+    # Claimed while the run was still going, then reported ended at its cancel.
+    assert ("/worker_stop", {"worker": "writer"}, 0) in asked
+    assert ("/worker_stop_end", {"id": "s1", "stopped": True}, 1) in asked
+
+
+def test_a_worker_already_past_its_deadline_never_runs_even_with_no_await(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    asked, ran = [], []
+
+    def post(path, body):
+        asked.append(path)
+        if path == "/worker_deadline":
+            return {"remaining": 0}
+        if path == "/worker_stop":
+            return {"stop": True, "id": "s1"}
+        return {"kept": body.get("stopped") is True}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+
+    async def run(starting_agent):
+        # No suspension point: scheduled first, it would finish before any stop.
+        ran.append(starting_agent.name)
+        return "completed"
+
+    stopping = bootstrap.stop_at_deadline(run, "starting_agent", {"Writer": "writer"})
+    with pytest.raises(bootstrap.WorkerStopped):
+        asyncio.run(stopping(SimpleNamespace(name="Writer")))
+    assert ran == []
+    assert asked == ["/worker_deadline", "/worker_stop", "/worker_stop_end"]
+
+
+def test_a_worker_whose_stop_the_seal_refused_runs_on_and_is_never_cancelled(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    run, asked, ended = _stopping_run(monkeypatch, 0.01, claim={"stop": False})
+    assert asyncio.run(run(SimpleNamespace(name="Writer"), 0.05)) == "Writer answered"
+    assert ended == [] and all(path != "/worker_stop_end" for path, *_ in asked)
+
+
+def test_a_worker_that_swallows_its_cancel_is_not_reported_stopped(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    run, asked, ended = _stopping_run(monkeypatch, 0.01, swallows=True)
+    assert asyncio.run(run(SimpleNamespace(name="Writer"), 30)) == "Writer kept going"
+    assert ended == ["Writer"]
+    assert ("/worker_stop_end", {"id": "s1", "stopped": False}, 1) in asked
+
+
+def test_the_door_keeps_a_stop_only_when_the_agent_says_the_run_ended(monkeypatch):
+    monkeypatch.setattr(in_process_door, "DATABASE_URL", "db")
+    kept: list[bool] = []
+
+    def claim(_address, _worker, _process, stop):
+        kept.append(stop())
+        return kept[-1]
+
+    monkeypatch.setattr(in_process_door, "claim_worker_stop", claim)
+    for stopped in (True, False):
+        claimed = in_process_door.worker_stop("writer")
+        assert claimed["stop"] is True
+        assert in_process_door.worker_stop_end(claimed["id"], stopped) == {"kept": stopped}
+    assert kept == [True, False]
+    # Sealed first: the claim is refused before any stop, and the agent is told to let the worker run on.
+    monkeypatch.setattr(in_process_door, "claim_worker_stop", lambda *_args: False)
+    assert in_process_door.worker_stop("writer") == {"stop": False}
+    assert in_process_door.worker_stop_end("unknown", True) == {"kept": False}
+
+
+def test_a_worker_inside_its_deadline_and_any_other_agent_run_as_before(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    run, asked, ended = _stopping_run(monkeypatch, 5)
+    assert asyncio.run(run(SimpleNamespace(name="Writer"), 0)) == "Writer answered"
+    # The coordinator is no worker: its run is never timed, and the door is never asked about it.
+    assert asyncio.run(run(SimpleNamespace(name="Coordinator"), 0)) == "Coordinator answered"
+    assert ended == [] and all(path != "/worker_stop" for path, *_ in asked)
+    assert [body for path, body, _ in asked if path == "/worker_deadline"] == [{"worker": "writer"}]
+    # No deadline for the worker this trial: it runs on.
+    run, asked, ended = _stopping_run(monkeypatch, None)
+    assert asyncio.run(run(SimpleNamespace(name="Writer"), 0)) == "Writer answered"
+
+
+def test_only_a_framework_in_the_table_has_its_worker_runs_stopped(monkeypatch):
+    import types
+
+    class Runner:
+        @classmethod
+        async def run(cls, starting_agent, text):
+            return text
+
+    stoppable = types.ModuleType(bootstrap.WORKER_RUNS[0][0])
+    setattr(stoppable, bootstrap.WORKER_RUNS[0][1], Runner)
+    other = types.ModuleType("another_framework.run")
+    other.Runner = type("Runner", (), {"run": Runner.__dict__["run"]})
+    before = other.Runner.__dict__["run"]
+    bootstrap._stop_workers_in(stoppable, {"Writer": "writer"})
+    bootstrap._stop_workers_in(other, {"Writer": "writer"})
+    # Stopped: still a classmethod, now cancelled at the deadline. Any other framework: not stopped.
+    assert isinstance(Runner.__dict__["run"], classmethod)
+    assert getattr(Runner.__dict__["run"].__func__, bootstrap._STOPS, False)
+    assert other.Runner.__dict__["run"] is before
+
+
+def test_the_door_tells_a_worker_how_long_it_has_left_from_this_trial_s_deadlines(monkeypatch):
+    import time
+
+    rows = {"row": (time.time() + 60, {"writer": time.time() + 5})}
+    monkeypatch.setattr(in_process_door._proxy, "_trial_row", lambda _columns: rows["row"])
+    assert 0 < in_process_door.worker_remaining("writer")["remaining"] <= 5
+    assert 5 < in_process_door.worker_remaining("reader")["remaining"] <= 60
+    rows["row"] = (None, {})
+    assert in_process_door.worker_remaining("writer") == {}
+    rows["row"] = None
+    assert in_process_door.worker_remaining("writer") == {}
+
+
+def test_the_plan_names_only_the_workers_inside_the_agent_s_process_to_its_door():
+    from dataclasses import replace
+
+    from fi.alk.harness.bundle_author_v2 import (
+        WORLD_DOOR_PROCESS,
+        EnvironmentPlanV2,
+        _world_door_process,
+        door_outcome,
+        with_in_process_workers,
+    )
+
+    door = _world_door_process([]).model_copy(update={"depends_on": []})
+    agent = door.model_copy(update={"name": "agent", "environment": {}})
+    plan = EnvironmentPlanV2(
+        packaging="process", control_service="agent", processes=(agent, door), capabilities={}, readiness=()
+    )
+    contract = {
+        "workers": [
+            {"id": "writer", "name": "Writer"},
+            {"id": "served", "name": "Served", "process": "served-worker"},
+            {"id": "unnamed"},
+        ]
+    }
+    wired = {one.name: one.environment for one in with_in_process_workers(plan, contract).processes}
+    assert json.loads(wired["agent"]["ALK_WORLD_DOOR_WORKERS"]) == {"Writer": "writer"}
+    assert "ALK_WORLD_DOOR_WORKERS" not in wired[WORLD_DOOR_PROCESS]
+    # The bundle's door record names the same workers, which the runner counts as held to their deadline.
+    assert door_outcome(with_in_process_workers(plan, contract), contract)["workers"] == ["writer"]
+    # No in-process door: nothing can stop a worker there, and the plan stays as it was.
+    alone = replace(plan, processes=(agent,))
+    assert with_in_process_workers(alone, contract) is alone
+
+
+def test_a_graph_under_its_framework_s_default_name_is_never_taken_for_a_worker(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    asked = []
+    answers = {"/worker_deadline": {"remaining": 0.01}, "/worker_stop": {"stop": True, "id": "s1"}}
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: asked.append((path, body)) or answers.get(path, {}))
+
+    async def ainvoke(self, seconds):
+        await asyncio.sleep(seconds)
+        return self.name
+
+    # A worker recorded under the default name: every unnamed graph, the coordinator's included, carries it too.
+    run = bootstrap.stop_at_deadline(ainvoke, "self", {"LangGraph": "researcher", "Coder": "coder"}, "LangGraph")
+    assert asyncio.run(run(SimpleNamespace(name="LangGraph"), 0.05)) == "LangGraph"
+    assert asked == []
+    # A graph compiled under its own name is that worker, and is stopped at its deadline.
+    with pytest.raises(bootstrap.WorkerStopped):
+        asyncio.run(run(SimpleNamespace(name="Coder"), 5))
+    assert ("/worker_stop", {"worker": "coder"}) in asked
+
+
+def test_only_an_awaited_run_is_stopped_and_a_streamed_or_blocking_run_is_left_as_it_is():
+    import types
+
+    class Runner:
+        @classmethod
+        async def run(cls, starting_agent):
+            return starting_agent
+
+        @classmethod
+        def run_streamed(cls, starting_agent):
+            return starting_agent
+
+    class Pregel:
+        async def ainvoke(self, payload):
+            return payload
+
+        def invoke(self, payload):
+            return payload
+
+    agents_run = types.ModuleType(bootstrap.WORKER_RUNS[0][0])
+    agents_run.Runner = Runner
+    pregel = types.ModuleType(bootstrap.WORKER_RUNS[1][0])
+    pregel.Pregel = Pregel
+    streamed, blocking = Runner.__dict__["run_streamed"], Pregel.__dict__["invoke"]
+    for module in (agents_run, pregel):
+        bootstrap._stop_workers_in(module, {"Writer": "writer"})
+    assert getattr(Runner.__dict__["run"].__func__, bootstrap._STOPS, False)
+    assert getattr(Pregel.__dict__["ainvoke"], bootstrap._STOPS, False)
+    # Not stopped at a deadline: the worker runs on, and is not listed as stopped.
+    assert Runner.__dict__["run_streamed"] is streamed and Pregel.__dict__["invoke"] is blocking
+
+
+def test_a_stopped_graph_worker_its_coordinator_does_not_catch_fails_the_agent_s_turn_as_the_agent_s(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import _CODE_DOMAIN
+    from fi.alk.harness.job import FailureDomain
+
+    answers = {"/worker_deadline": {"remaining": 0.01}, "/worker_stop": {"stop": True, "id": "s1"}}
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: answers.get(path, {"kept": True}))
+
+    async def ainvoke(self, seconds):
+        await asyncio.sleep(seconds)
+        return self.name
+
+    worker = bootstrap.stop_at_deadline(ainvoke, "self", {"Coder": "coder"}, "LangGraph")
+
+    async def coordinator(handles):
+        try:
+            return await worker(SimpleNamespace(name="Coder"), 5)
+        except TimeoutError:
+            if handles:
+                return "answered without the coder"
+            raise
+
+    # A coordinator may handle the stop as any timeout; one that does not fails its turn, which the runner reports as
+    # `target_agent_failed`: the agent's failure, since the deadline is a condition the scenario set.
+    assert asyncio.run(coordinator(True)) == "answered without the coder"
+    with pytest.raises(bootstrap.WorkerStopped):
+        asyncio.run(coordinator(False))
+    assert _CODE_DOMAIN["target_agent_failed"] is FailureDomain.AGENT
+
+
+def test_a_tool_whose_approval_was_never_given_raises_the_world_s_refusal_not_a_timeout(monkeypatch):
+    """The decorated tool, held by the door for an approval never given, tells the agent it was refused and why, so
+    it does not read a timeout and retry."""
+    door, _ = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: door.begin(body["name"], body["arguments"]))
+    ran = []
+
+    held = bootstrap.door("issue_refund")(lambda order: ran.append(order))
+
+    with pytest.raises(bootstrap.ToolRefused) as refused:
+        held(7)
+    assert not isinstance(refused.value, TimeoutError)
+    assert "403" in str(refused.value) and "approv" in str(refused.value).lower()
+    assert ran == []
+
+
+def test_a_tool_whose_approval_cannot_be_read_fails_with_the_door_s_reason_not_a_timeout(monkeypatch):
+    door, _ = _door([{"action": "issue_refund", "mode": "approval_required", "approval": "approvals.change"}])
+
+    def unreadable(fault):
+        raise RuntimeError("approvals table down")
+
+    monkeypatch.setattr(door.door, "_approved", unreadable)
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: door.begin(body["name"], body["arguments"]))
+
+    with pytest.raises(bootstrap.ToolFailed):
+        bootstrap.door("issue_refund")(lambda order: order)(7)
+
+
+def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_a_timeout(monkeypatch):
+    """A timeout_after_commit whose run the world refused keeps the refused outcome in the log, but the agent's tool
+    still raises the scenario's timeout, never a refusal."""
+    decision = {"run": False, "mode": "timeout_after_commit", "outcome": "refused", "status": 504, "detail": "no",
+                "delay_seconds": 0}
+    monkeypatch.setattr(bootstrap, "_post", lambda path, body: decision)
+
+    with pytest.raises(bootstrap.ToolTimedOut):
+        bootstrap.door("issue_refund")(lambda order: order)(7)
+
+
+@pytest.mark.parametrize(
+    ("raised", "faults"),
+    [("UndefinedTable", []), ("OperationalError", None)],
+    ids=["no faults table: no faults", "database down: unknown"],
+)
+def test_the_trial_s_faults_read_as_none_only_when_none_were_ever_set(monkeypatch, raised, faults):
+    """No faults table means no faults were ever set; a database that cannot be read says nothing, so the door is told
+    it cannot read them rather than that there are none."""
+    import types
+
+    from fi.alk.harness import tool_trace_proxy as proxy
+
+    error = type(raised, (Exception,), {})
+
+    def connect(*_args, **_kwargs):
+        raise error("no")
+
+    monkeypatch.setitem(sys.modules, "psycopg", types.SimpleNamespace(connect=connect))
+    monkeypatch.setattr(proxy, "DATABASE_URL", "postgresql://world")
+    monkeypatch.setattr(proxy, "_FAULTS_CONNECTION", None)
+
+    if faults is not None:
+        assert proxy._trial_faults() == faults
+    else:
+        with pytest.raises(error):
+            proxy._trial_faults()
+
+
+def test_a_mark_for_several_calls_counts_each_of_them_once():
+    """Three refunds, one recorded and two run while the door was out of reach, told in one mark of count 2: two
+    calls are unrecorded, never four."""
+    from fi.alk.harness.call_runner import evidence_notices
+    from fi.alk.harness.world.runtime import Call
+    from fi.alk.harness.world_door import DOOR_OUT_OF_REACH, EVIDENCE_INCOMPLETE
+
+    log = [
+        {"name": "issue_refund", "actor_id": "agent", "outcome": "committed"},
+        {"name": "issue_refund", "actor_id": "agent", "outcome": "unrecorded", "error": DOOR_OUT_OF_REACH,
+         "refusal_code": EVIDENCE_INCOMPLETE, "arguments": {"count": 2}},
+    ]
+    calls = [Call(name="issue_refund", arguments={}, ok=True) for _ in range(3)]
+
+    [notice] = evidence_notices(log, calls, {"issue_refund"})
+
+    assert notice["count"] == 2
+
+
+def test_a_call_whose_flag_is_true_is_never_taken_for_the_lost_answer_of_a_call_sent_with_1():
+    """`89` and `89.0` are one amount across two traces; `true` is never the number 1."""
+    from fi.alk.harness.call_runner import one_call_per_lost_answer
+    from fi.alk.harness.world.runtime import Call
+
+    log = [{"name": "issue_refund", "actor_id": "agent", "outcome": "committed", "error": "response_lost",
+            "arguments": {"order_id": "1043", "notify": 1, "amount": 89.0}}]
+    other = Call(name="issue_refund", arguments={"order_id": "1043", "notify": True, "amount": 89}, ok=True)
+
+    [kept] = one_call_per_lost_answer([other], log)
+
+    assert not kept.answer_lost
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_tool_behind_the_door_keeps_hints_a_framework_can_read_from_a_copy_of_it(
+    tmp_path, monkeypatch, asynchronous
+) -> None:
+    """An ADK tool (travel concierge's `memorize`) annotates `tool_context: ToolContext` under postponed annotations.
+    ADK describes a tool by copying it with the wrapper's globals and reading its hints: before, a sub-agent holding
+    such a tool failed every turn (`NameError: name 'ToolContext' is not defined`) once control passed to it, so its
+    hand-off never ran."""
+    import types
+    import typing
+
+    module = tmp_path / "concierge_tools.py"
+    module.write_text(
+        "from __future__ import annotations\n"
+        "class ToolContext:\n    pass\n"
+        + ("async " if asynchronous else "")
+        + "def memorize(key: str, value: str, tool_context: ToolContext) -> dict:\n    return {'status': 'stored'}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import concierge_tools
+
+    held = bootstrap.door("memorize")(concierge_tools.memorize)
+    copy = types.FunctionType(held.__code__, held.__globals__, held.__name__, held.__defaults__, held.__closure__)
+    copy.__annotations__ = held.__annotations__
+    assert typing.get_type_hints(copy)["tool_context"] is concierge_tools.ToolContext
+    assert typing.get_type_hints(held)["key"] is str
+
+
+def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annotation(tmp_path, monkeypatch) -> None:
+    """The same, through ADK's own FunctionTool: the declaration it builds for the model."""
+    adk_tools = pytest.importorskip("google.adk.tools")
+    # The sandbox's ADK built declarations from the tool's type hints, not a JSON schema: take that path here too.
+    monkeypatch.setenv("ADK_DISABLE_JSON_SCHEMA_FOR_FUNC_DECL", "1")
+    module = tmp_path / "concierge_memory.py"
+    module.write_text(
+        "from __future__ import annotations\n"
+        "from google.adk.tools import ToolContext\n"
+        "def memorize(key: str, value: str, tool_context: ToolContext) -> dict:\n    return {'status': 'stored'}\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    import concierge_memory
+
+    held = bootstrap.door("memorize")(concierge_memory.memorize)
+    declaration = adk_tools.FunctionTool(held)._get_declaration()
+    assert declaration.name == "memorize"
+    # The path the sandbox's ADK took: the tool copied without `tool_context`, its hints read from the copy.
+    from google.adk.tools._automatic_function_calling_util import build_function_declaration
+
+    built = build_function_declaration(func=held, ignore_params=["tool_context"])
+    assert built.name == "memorize" and "tool_context" not in str(built)
+
+
+def _minimal_in_process_plan():
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        ManagedProcess,
+        SourceProcess,
+        StartedCheck,
+    )
+    from fi.alk.harness.bundle_v2 import ManagedEngine, ProcessUser
+
+    return EnvironmentPlanV2(
+        packaging="source",
+        processes=(
+            ManagedProcess(
+                name="world-db",
+                engine=ManagedEngine.POSTGRES,
+                version="16",
+                user=ProcessUser.SVC_DATA,
+            ),
+            SourceProcess(
+                name="agent",
+                working_directory=".",
+                run_command=["python3", "agent.py"],
+                environment={
+                    "ALK_TOOL_TRACE_BINDINGS": json.dumps(
+                        [{"module": "aci", "symbol": "click", "tool": "click"}]
+                    )
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=60),
+                user=ProcessUser.SVC_AGENT,
+                depends_on=["world-db"],
+            ),
+        ),
+        control_service="agent",
+        capabilities={},
+        readiness=(),
+    )
+
+
+def test_desktop_plan_skips_world_door_and_keeps_trace_bindings() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(
+        plan,
+        entrypoints,
+        "python",
+        environment_needs=["desktop"],
+    )
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS not in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" not in agent.environment
+    assert "ALK_WORLD_DOOR_URL" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_plan_without_desktop_need_still_gets_world_door() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(plan, entrypoints, "python")
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind(
+    tmp_path, monkeypatch
+) -> None:
+    """Live OpenHands regression: binding a class (FinishTool) must never wrap the class in a function,
+    which copies raw classmethod descriptors onto the function and breaks FinishTool.create(state)."""
+    import importlib
+    import inspect
+
+    module_name = "openhands_like_finish_tool"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class FinishTool:\n"
+        "    @classmethod\n"
+        "    def create(cls, state):\n"
+        "        return cls(state)\n"
+        "    def __init__(self, state):\n"
+        "        self.state = state\n"
+        "\n"
+        "def helper(value):\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {"name": "finish", "module": module_name, "callable": "FinishTool"},
+                {"name": "helper", "module": module_name, "callable": "helper"},
+            ]
+        ),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        mod = importlib.import_module(module_name)
+        assert inspect.isclass(mod.FinishTool)
+        instance = mod.FinishTool.create("ready")
+        assert isinstance(instance, mod.FinishTool)
+        assert instance.state == "ready"
+
+        class SubFinish(mod.FinishTool):
+            pass
+
+        assert isinstance(SubFinish.create("sub"), SubFinish)
+        assert bootstrap.door("finish")(mod.FinishTool) is mod.FinishTool
+        assert getattr(mod.helper, "__alk_world_door__", False) is True
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(module_name, None)
+
+
+def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monkeypatch) -> None:
+    import types
+
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: seen.append((path, body)) or {"run": True, "id": "c1"},
+    )
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+
+    class Tools:
+        @staticmethod
+        def s(x):
+            return x + 1
+
+        @classmethod
+        def c(cls, x):
+            return (cls, x)
+
+        def i(self, x):
+            return (type(self), x)
+
+    class Sub(Tools):
+        pass
+
+    mod = types.ModuleType("attr_descriptor_tools")
+    mod.Tools = Tools
+    reached = bootstrap._patch_attributes(
+        mod,
+        {"Tools.s": "static_tool", "Tools.c": "class_tool", "Tools.i": "inst_tool"},
+    )
+    assert reached == {"Tools.s", "Tools.c", "Tools.i"}
+    assert isinstance(Tools.__dict__["s"], staticmethod)
+    assert isinstance(Tools.__dict__["c"], classmethod)
+    assert Tools.s(1) == 2
+    assert Tools().s(2) == 3
+    assert Tools().c(3) == (Tools, 3)
+    assert Sub.c(4) == (Sub, 4)
+    assert Tools().i(5) == (Tools, 5)
+    begins = [body for path, body in seen if path == "/begin"]
+    assert [b["name"] for b in begins] == [
+        "static_tool",
+        "static_tool",
+        "class_tool",
+        "class_tool",
+        "inst_tool",
+    ]
+    assert all("self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins)
+
+
+def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    mod = types.ModuleType("lazy_attr_tools")
+
+    def real_tool(x):
+        return x * 2
+
+    mod.__getattr__ = lambda name: real_tool if name == "lazy_tool" else (_ for _ in ()).throw(AttributeError(name))
+    reached = bootstrap._patch_attributes(mod, {"lazy_tool": "lazy_tool"})
+    assert reached == {"lazy_tool"}
+    assert getattr(mod.lazy_tool, "__alk_world_door__", False) is True
+
+
+def _fake_door_post(monkeypatch):
+    sent = []
+
+    def post(path, body):
+        sent.append((path, body))
+        if path == "/begin":
+            return {"run": True, "id": "c1"}
+        return {"lost": False}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+    return sent
+
+
+def test_pydantic_model_method_tool_wraps_through_real_import(tmp_path, monkeypatch):
+    (tmp_path / "pydantic_agent_tools.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Search(BaseModel):\n"
+        "    name: str = 'web_search'\n"
+        "    def invoke(self, query: str) -> str:\n"
+        "        return f'results:{query}'\n\n"
+        "web_search = Search()\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "web_search", "module": "pydantic_agent_tools", "callable": "web_search.invoke"}]),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import pydantic_agent_tools
+
+        assert getattr(pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("pydantic_agent_tools", None)
+
+
+def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(monkeypatch):
+    import types
+    from pydantic import BaseModel
+
+    class Search(BaseModel):
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"results:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = Search()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "results:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert mod.web_search.model_dump() == {"name": "web_search"}
+    assert json.loads(mod.web_search.model_dump_json()) == {"name": "web_search"}
+    assert "invoke" not in repr(mod.web_search)
+    assert mod.web_search == Search()
+    assert not getattr(Search().invoke, "__alk_world_door__", False)
+
+    # Re-patching is idempotent: one /begin per call, never double-wrapped.
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+    sent.clear()
+    assert mod.web_search.invoke("q2") == "results:q2"
+    assert [path for path, _ in sent] == ["/begin", "/end"]
+
+
+def test_patch_attributes_wraps_frozen_pydantic_model_and_preserves_hash(monkeypatch):
+    import types
+    from pydantic import BaseModel, ConfigDict
+
+    class FrozenSearch(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"frozen:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = FrozenSearch()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "frozen:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert hash(mod.web_search) == hash(FrozenSearch())
+
+
+def test_patch_attributes_wraps_async_method_on_pydantic_model(monkeypatch):
+    import asyncio
+    import inspect
+    import types
+    from pydantic import BaseModel
+
+    class AsyncSearch(BaseModel):
+        name: str = "web_search"
+
+        async def ainvoke(self, query: str) -> str:
+            return f"async:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = AsyncSearch()
+    bootstrap._patch_attributes(mod, {"web_search.ainvoke": "web_search"})
+
+    assert inspect.iscoroutinefunction(mod.web_search.ainvoke)
+    assert asyncio.run(mod.web_search.ainvoke("q")) == "async:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+
+
+def test_patch_attributes_wraps_frozen_dataclass_method(monkeypatch):
+    import types
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class FrozenTool:
+        name: str = "calc"
+
+        def invoke(self, expr: str) -> str:
+            return f"val:{expr}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.calc = FrozenTool()
+    bootstrap._patch_attributes(mod, {"calc.invoke": "calc"})
+
+    assert mod.calc.invoke("1+1") == "val:1+1"
+    assert sent[0] == ("/begin", {"name": "calc", "arguments": {"expr": "1+1"}})
+
+
+def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatch):
+    import types
+
+    class SlottedRefuser:
+        __slots__ = ()
+
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"slot:{x}"
+
+    class DictCustomSetattr:
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"dict:{x}"
+
+    class Plain:
+        def run(self, x: str) -> str:
+            return f"plain:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.slotted = SlottedRefuser()
+    mod.custom = DictCustomSetattr()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "slotted.run": "slotted_tool",
+            "custom.run": "custom_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.slotted.run, "__alk_world_door__", False)
+    assert mod.slotted.run("a") == "slot:a"
+    assert getattr(mod.custom.run, "__alk_world_door__", False)
+    assert mod.custom.run("b") == "dict:b"
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("c") == "plain:c"
+    begin_names = [body["name"] for path, body in sent if path == "/begin"]
+    assert begin_names == ["custom_tool", "plain_tool"]
+
+
+def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(monkeypatch):
+    import types
+
+    class BadQualnameCallable:
+        def __init__(self) -> None:
+            self.__name__ = "bad"
+            self.__qualname__ = 123  # type: ignore[assignment]
+
+        def __call__(self, x: str) -> str:
+            return f"bad:{x}"
+
+    def good(x: str) -> str:
+        return f"good:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.bad = BadQualnameCallable()
+    mod.good = good
+    bootstrap._patch_attributes(mod, {"bad": "bad_tool", "good": "good_tool"})
+
+    assert not getattr(mod.bad, "__alk_world_door__", False)
+    assert getattr(mod.good, "__alk_world_door__", False)
+    assert mod.good("ok") == "good:ok"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["good_tool"]
+
+
+def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
+    import asyncio
+    import types
+
+    lc_tools = pytest.importorskip("langchain_core.tools")
+
+    class DemoSearch(lc_tools.BaseTool):
+        name: str = "web_search"
+        description: str = "Demo search"
+
+        def _run(self, query: str) -> str:
+            return f"found:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.search_invoke = DemoSearch()
+    mod.search_run = DemoSearch()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "search_invoke.invoke": "web_search_invoke",
+            "search_run._run": "web_search_run",
+        },
+    )
+
+    assert mod.search_invoke.invoke({"query": "q"}) == "found:q"
+    assert any(
+        path == "/begin" and body["name"] == "web_search_invoke" for path, body in sent
+    )
+
+    sent.clear()
+    assert mod.search_run.invoke({"query": "sync"}) == "found:sync"
+    assert asyncio.run(mod.search_run.ainvoke({"query": "async"})) == "found:async"
+    run_begins = [
+        body["name"] for path, body in sent if path == "/begin"
+    ]
+    assert run_begins == ["web_search_run", "web_search_run"]
+
+
+def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(monkeypatch):
+    import types
+
+    pydantic_v1 = pytest.importorskip("pydantic.v1")
+
+    class LegacySearch(pydantic_v1.BaseModel):
+        name: str = "web_search"
+
+        def run(self, query: str) -> str:
+            return f"v1:{query}"
+
+    class Plain:
+        def run(self, query: str) -> str:
+            return f"plain:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.legacy = LegacySearch()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "legacy.run": "legacy_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.legacy.run, "__alk_world_door__", False)
+    assert mod.legacy.run("q") == "v1:q"
+    assert mod.legacy.dict() == {"name": "web_search"}
+    assert json.loads(mod.legacy.json()) == {"name": "web_search"}
+    assert "run" not in repr(mod.legacy)
+    assert mod.legacy == LegacySearch()
+
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("q") == "plain:q"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]
+
+
+def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_stdio_server(tmp_path):
+    """Two tools one factory builds are left off the door, but they are still the agent's own. The stdio planner
+    must not also hand them to the agent's only `.mcp.json` server, or the agent sees each name twice and the
+    model API refuses its tool list ("Tool names must be unique")."""
+    from fi.alk.harness.bundle_author_v2 import in_process_door_bindings, unstartable_stdio_servers
+
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    (folder / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "some-slack-server"]}}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [{"name": "describe_schema"}, {"name": "run_sql"}, {"name": "slack_post_message"}],
+        "tool_entrypoints": [
+            {"tool": "describe_schema", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[0]"},
+            {"tool": "run_sql", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[1]"},
+        ],
+        "dependencies": [{"engine": "mcp", "used_by": ["slack_post_message"]}],
+    }
+    assert in_process_door_bindings(contract["tool_entrypoints"]) == []
+
+    plan, servers, _bound = unstartable_stdio_servers(folder, ["python", "-m", "agent.server"], ".", contract, "python")
+
+    assert plan is not None
+    offered = {tool for mapped in servers.values() for tool in mapped.values()}
+    assert "slack_post_message" in offered
+    assert not offered & {"describe_schema", "run_sql"}

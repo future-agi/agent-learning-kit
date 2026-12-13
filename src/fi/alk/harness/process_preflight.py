@@ -32,6 +32,7 @@ from pydantic import ValidationError
 
 from .artifacts import _SECRET_FILES
 from .public_material import inspect_public_file, is_public_npm_config
+from .world_roles import WORLD_DATABASE_PARTS
 from .bundle import CapabilityProtocol
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -40,6 +41,7 @@ from .bundle_v2 import (
     EnvironmentBundleV2,
     ManagedEngine,
     ManagedProcess,
+    ProcessUser,
     RuntimeKindV2,
     SecretPurpose,
     SourceProcess,
@@ -108,8 +110,16 @@ _SQL_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 # §2b closed placeholder vocabulary.
 _PLACEHOLDER = re.compile(r"\{\{([^{}]+)\}\}")
-_FIXED_PLACEHOLDERS = {"JOB_ID", "WORLD_INDEX", "WORLD_DIR", "DB_NAME"}
+_SITE_KEY = "SITE_KEY"
+_FIXED_PLACEHOLDERS = {"JOB_ID", "WORLD_INDEX", "WORLD_DIR", "DB_NAME", _SITE_KEY}
+# The world database's address as the door's own role, beside the capability it belongs to.
+_WORLD_DOOR_DATABASE_URL = "WORLD_DOOR_DATABASE_URL"
+_WORLD_DATABASE_URL = "WORLD_DATABASE_URL"
+# The world's reader login's address (`world_roles.WORLD_READER_DATABASE_URL`), beside the same capability.
+_WORLD_READER_DATABASE_URL = "WORLD_READER_DATABASE_URL"
 _NAMED_PLACEHOLDER = re.compile(r"^(PORT|HOST)_(.+)$")
+# Mirrored from `process_runtime.WORKER_CHANNEL_PLACEHOLDER`, like the port bands below.
+_WORKER_CHANNEL_PLACEHOLDER = re.compile(r"^WORKER_CHANNEL_([A-Za-z0-9_.-]+)$")
 
 # §2a: Dockerfile-style install lines requiring root privileges have no process-copy equivalent —
 # the provisioner never runs as root and never will (§0's guest is unprivileged throughout).
@@ -164,6 +174,8 @@ def preflight_bundle(
     parallelism: int,
     secret_refs: dict[str, str],
     allow_compose: bool = False,
+    for_authoring: bool = False,
+    policy_endpoint: bool = False,
 ) -> None:
     """Run the complete §2e checklist against a sealed v2 bundle directory, in the contract's own
     numbered order. Raises ``PreflightError`` on the first violation; returns ``None`` when clean.
@@ -194,6 +206,10 @@ def preflight_bundle(
             raise ValueError(
                 f"secret_refs[{alias!r}] = {purpose!r} is not a SecretPurpose value"
             )
+
+    if manifest.runtime.kind is RuntimeKindV2.SCENARIOS_ONLY and not for_authoring:
+        reason = manifest.metadata.get("target_runtime_unavailable") or "This bundle contains scenarios only."
+        raise PreflightError("engine_unsupported", str(reason))
 
     if manifest.runtime.kind is RuntimeKindV2.COMPOSE and not allow_compose:
         # §2a: "a hosted job with kind: compose fails preflight" — not one of §2e's seven numbered
@@ -235,10 +251,12 @@ def preflight_bundle(
                     "HTTP setup secrets require declared target-provider aliases",
                 )
 
-    if manifest.runtime.kind is RuntimeKindV2.PROCESS:
+    if manifest.runtime.kind in {RuntimeKindV2.PROCESS, RuntimeKindV2.SCENARIOS_ONLY}:
         _verify_placeholder_vocabulary(manifest)  # 5
         _verify_no_root_build_commands(manifest)  # 5 (§2a)
-        _verify_secret_purposes(manifest, secret_refs)  # 5
+        _verify_secret_purposes(
+            manifest, secret_refs, policy_endpoint=policy_endpoint
+        )  # 5
         _verify_provider_lifecycle(manifest)  # 5
         _verify_provider_import(manifest)  # 5
         _verify_depends_on(manifest)  # 5
@@ -443,6 +461,15 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for slug, capability in manifest.capabilities.items()
         if not capability.configuration_name
     }
+    has_world_postgres = any(
+        capability.configuration_name == _WORLD_DATABASE_URL
+        and capability.protocol is CapabilityProtocol.POSTGRES
+        for capability in manifest.capabilities.values()
+    )
+    allowed_config_world_tokens = {
+        *({_WORLD_DATABASE_URL} if _WORLD_DATABASE_URL in known_configuration_names else ()),
+        *(WORLD_DATABASE_PARTS if has_world_postgres else ()),
+    }
     for process in manifest.processes:
         if not isinstance(process, SourceProcess):
             continue
@@ -457,8 +484,42 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
         for key, value in process.environment.items():
             for match in _PLACEHOLDER.finditer(value):
                 token = match.group(1)
+                if key == "ALK_SUBPROCESS_COMMAND" and token in {
+                    "user_message",
+                    "new_message_content",
+                }:
+                    # Expanded per turn by subprocess_http_adapter.py, not at bundle boot.
+                    continue
+                if token == _SITE_KEY:
+                    # The per-world site key belongs only to svc-tools (site-server), never the agent.
+                    if process.user is ProcessUser.SVC_TOOLS:
+                        continue
+                    raise PreflightError(
+                        "unknown_placeholder",
+                        f"{process.name}.environment.{key}: {{{{{token}}}}} is only available to "
+                        "svc-tools processes",
+                    )
                 if token in _FIXED_PLACEHOLDERS:
                     continue
+                if token == _WORLD_DOOR_DATABASE_URL:
+                    # The door's own database role: only the door's processes take it.
+                    if process.user is ProcessUser.SVC_DOOR and _WORLD_DATABASE_URL in known_configuration_names:
+                        continue
+                    raise PreflightError(
+                        "unknown_placeholder",
+                        f"{process.name}.environment.{key}: {{{{{token}}}}} is the world's door's alone",
+                    )
+                if token == _WORLD_READER_DATABASE_URL and _WORLD_DATABASE_URL in known_configuration_names:
+                    continue
+                if token in WORLD_DATABASE_PARTS and has_world_postgres:
+                    continue
+                if _WORKER_CHANNEL_PLACEHOLDER.match(token):
+                    if "tool-proxy" in known_names:
+                        continue
+                    raise PreflightError(
+                        "unknown_placeholder",
+                        f"{process.name}.environment.{key}: {{{{{token}}}}} needs this bundle's tool proxy",
+                    )
                 named = _NAMED_PLACEHOLDER.match(token)
                 if named:
                     _, name = named.groups()
@@ -482,6 +543,19 @@ def _verify_placeholder_vocabulary(manifest: EnvironmentBundleV2) -> None:
                     f"{process.name}.environment.{key}: {{{{{token}}}}} is not in the closed "
                     "placeholder vocabulary",
                 )
+        for config_path, resource in process.config_files.items():
+            for key, value in resource.values.items():
+                if "{{WORLD_" not in value:
+                    continue
+                match = _PLACEHOLDER.fullmatch(value)
+                token = match.group(1) if match else ""
+                if token in allowed_config_world_tokens:
+                    continue
+                raise PreflightError(
+                    "unknown_placeholder",
+                    f"{process.name}.config_files.{config_path}.{key}: {value!r} is not an "
+                    "allowed world database placeholder",
+                )
 
 
 def _verify_no_root_build_commands(manifest: EnvironmentBundleV2) -> None:
@@ -497,36 +571,35 @@ def _verify_no_root_build_commands(manifest: EnvironmentBundleV2) -> None:
 
 
 def _verify_secret_purposes(
-    manifest: EnvironmentBundleV2, secret_refs: dict[str, str]
+    manifest: EnvironmentBundleV2,
+    secret_refs: dict[str, str],
+    *,
+    policy_endpoint: bool = False,
 ) -> None:
     """§2b: both directions, scoped to `target_provider` only — `source_checkout` and any other
     gateway-only purpose never crosses into the guest (§0 step 3) and has nothing to claim here."""
-    simulator_claimants = [
-        process.name
-        for process in manifest.processes
-        if isinstance(process, SourceProcess)
-        and SecretPurpose.SIMULATOR_PROVIDER in process.secret_purposes
-    ]
-    if simulator_claimants:
-        raise PreflightError(
-            "secret_purpose_forbidden",
-            "customer processes cannot claim simulator_provider credentials: "
-            + ", ".join(sorted(simulator_claimants)),
-        )
+    # Credentials only the harness holds: the simulator's, the trace exporter's,
+    # the trainer's (RL path B), remote browser providers, and capture site logins.
+    for purpose in (
+        SecretPurpose.SIMULATOR_PROVIDER,
+        SecretPurpose.OBSERVABILITY_EXPORT,
+        SecretPurpose.POLICY_ENDPOINT,
+        SecretPurpose.BROWSER_PROVIDER,
+        SecretPurpose.TARGET_SITE_LOGIN,
+    ):
+        claimants = [
+            process.name
+            for process in manifest.processes
+            if isinstance(process, SourceProcess) and purpose in process.secret_purposes
+        ]
+        if claimants:
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"customer processes cannot claim {purpose.value} credentials: "
+                + ", ".join(sorted(claimants)),
+            )
 
-    export_claimants = [
-        process.name
-        for process in manifest.processes
-        if isinstance(process, SourceProcess)
-        and SecretPurpose.OBSERVABILITY_EXPORT in process.secret_purposes
-    ]
-    if export_claimants:
-        raise PreflightError(
-            "secret_purpose_forbidden",
-            "customer processes cannot claim observability_export credentials: "
-            + ", ".join(sorted(export_claimants)),
-        )
-
+    from .policy_relay import is_known_model_env_var
     from .secrets import process_secret_environment_names
 
     target_names = process_secret_environment_names(
@@ -556,8 +629,25 @@ def _verify_secret_purposes(
         if isinstance(process, SourceProcess)
     )
     lifecycle = manifest.metadata.get("provider_lifecycle")
-    lifecycle_claims_target_provider = bool(
-        isinstance(lifecycle, dict) and lifecycle.get("required_secrets")
+    lifecycle_required_secrets = (
+        lifecycle.get("required_secrets")
+        if isinstance(lifecycle, dict)
+        and isinstance(lifecycle.get("required_secrets"), (list, tuple))
+        else ()
+    )
+    for req_name in lifecycle_required_secrets:
+        if (
+            isinstance(req_name, str)
+            and req_name in secret_refs
+            and secret_refs[req_name] != SecretPurpose.TARGET_PROVIDER.value
+        ):
+            raise PreflightError(
+                "secret_purpose_forbidden",
+                f"provider_lifecycle.required_secrets may only reference target_provider secrets, not {req_name!r}",
+            )
+    lifecycle_claims_target_provider = bool(lifecycle_required_secrets)
+    lifecycle_requires_non_model_secret = any(
+        not is_known_model_env_var(str(name)) for name in lifecycle_required_secrets
     )
     provider_import_claims_target_provider = isinstance(
         manifest.metadata.get("provider_import"), dict
@@ -569,9 +659,35 @@ def _verify_secret_purposes(
     connect_only_claims_target_provider = isinstance(connect_only, dict) and str(
         connect_only.get("connector") or ""
     ).lower() in {"vapi", "retell", "retell_chat", "livekit"}
+    has_policy_endpoint = policy_endpoint or (
+        SecretPurpose.POLICY_ENDPOINT.value in secret_refs.values()
+    )
+    non_agent_process_claims_target_provider = any(
+        SecretPurpose.TARGET_PROVIDER in process.secret_purposes
+        and process.user is not ProcessUser.SVC_AGENT
+        for process in manifest.processes
+        if isinstance(process, SourceProcess)
+    )
     guest_claims_target_provider = (
         process_claims_target_provider
         or lifecycle_claims_target_provider
+        or provider_import_claims_target_provider
+        or connect_only_claims_target_provider
+    )
+    # On RL Path B, the platform omits the agent's model target_provider key so PolicyRelay supplies
+    # the loopback token instead; non-agent processes (e.g. svc-tools) and non-model lifecycle
+    # secrets (e.g. provider API or tool keys) still require theirs.
+    requires_target_provider_ref = (
+        (
+            non_agent_process_claims_target_provider
+            if has_policy_endpoint
+            else process_claims_target_provider
+        )
+        or (
+            lifecycle_requires_non_model_secret
+            if has_policy_endpoint
+            else lifecycle_claims_target_provider
+        )
         or provider_import_claims_target_provider
         or connect_only_claims_target_provider
     )
@@ -580,7 +696,7 @@ def _verify_secret_purposes(
             "secret_unclaimed",
             "a target_provider secret ref is not listed by any process",
         )
-    if guest_claims_target_provider and not ref_has_target_provider:
+    if requires_target_provider_ref and not ref_has_target_provider:
         raise PreflightError(
             "secret_missing",
             "a process or provider lifecycle requires target_provider secrets but the job "
@@ -632,6 +748,22 @@ def _verify_provider_import(manifest: EnvironmentBundleV2) -> None:
             "capability_unresolved",
             f"{spec.public_capability!r} must name an HTTP capability",
         )
+    if spec.request_binding:
+        # Only per-tool admission puts the world secret on the clone's tools, and the runner
+        # registers each call's token in the world's PostgreSQL.
+        if spec.admission != "per_tool":
+            raise PreflightError(
+                "bundle_manifest_invalid",
+                "provider_import request_binding requires admission 'per_tool'",
+            )
+        if not any(
+            item.protocol is CapabilityProtocol.POSTGRES
+            for item in manifest.capabilities.values()
+        ):
+            raise PreflightError(
+                "capability_unresolved",
+                "provider_import request_binding requires a postgres capability",
+            )
 
 
 def _verify_depends_on(manifest: EnvironmentBundleV2) -> None:
@@ -897,6 +1029,10 @@ def _verify_seed_files_on_disk_and_listed(
 
 def _verify_no_sql_store(manifest: EnvironmentBundleV2) -> None:
     if manifest.runtime.kind is not RuntimeKindV2.PROCESS:
+        return
+    if (manifest.metadata or {}).get("public_benchmark"):
+        # Public benchmark worlds own their per-trial domain state inside the benchmark world
+        # server / verifier rather than a managed Postgres store.
         return
     if not any(
         capability.protocol is CapabilityProtocol.POSTGRES

@@ -19,6 +19,7 @@ from .bundle_v2 import (
     ReadinessProbeV2,
     RuntimeKindV2,
     load_bundle_v2,
+    readiness_probe_path,
     seal_bundle_v2,
 )
 from .process_preflight import preflight_bundle
@@ -32,12 +33,35 @@ def enabled() -> bool:
     )
 
 
+def _disable_agents_sdk_tracing(service: dict) -> None:
+    environment = service.get("environment")
+    if isinstance(environment, dict):
+        environment["OPENAI_AGENTS_DISABLE_TRACING"] = "1"
+        return
+    kept = [
+        item
+        for item in environment or []
+        if not (isinstance(item, str) and item.partition("=")[0] == "OPENAI_AGENTS_DISABLE_TRACING")
+    ]
+    service["environment"] = [*kept, "OPENAI_AGENTS_DISABLE_TRACING=1"]
+
+
 def runtime_capability_briefing() -> str:
     heading = (
         "\n\n## Available execution capabilities\n\n"
-        "Generated native process execution supports Python or source-declared pinned Bun, "
-        "not arbitrary native Node.js startup. Do not translate a Node.js project to Bun "
-        "without source evidence or invent a replacement entrypoint or runtime. "
+        "Generated native process execution supports Python, source-declared pinned Bun, "
+        "or Node (single package or npm/pnpm/yarn workspace member): runtime.workdir holds "
+        "the package's package.json, and either that folder or its workspace root holds "
+        "at most one lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock); npm projects "
+        "without a lockfile install natively with npm install --ignore-scripts --no-package-lock "
+        "(pnpm, yarn, and pinned non-npm require their lockfile, and multiple or unsupported "
+        "lockfiles are refused). "
+        "packageManager is optional except for Yarn 2+ (unpinned installs use the image's "
+        "bundled package manager version). The command may be node, a package.json script "
+        "run through npm, pnpm, or yarn, or a local package binary. It runs on the image's "
+        "Node, not a version the source asks for. Read a Node.js project as "
+        "runtime.language=node; do not translate it to Bun without source evidence or "
+        "invent a replacement entrypoint or runtime. "
     )
     if not enabled():
         return heading + (
@@ -129,13 +153,16 @@ def validate_source(
 
 def compile_bundle(*, source, job, authoring, output, contract, include_scenarios=True):
     from .bundle_author_v2 import (
+        EnvironmentPlanV2,
         _copy_scenarios,
         _copy_sub_goal_catalogue,
         _copy_chat_authoring,
         _compile_source_tool_handlers,
         _files,
+        door_outcome,
         source_fingerprint,
     )
+    from .world_door import DOOR_FILE
 
     runtime = contract.get("runtime") or {}
     from .contract import (
@@ -185,6 +212,12 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
         }
     if directories:
         document["x-alk-directories"] = directories
+    if job.routes_target_model_through_gateway():
+        # The Agents SDK's own trace export would send the gateway key to OpenAI. No kit hook runs
+        # in any service of a Compose project run as is, and an Agents SDK agent can be an
+        # additional service, so every service gets the switch; nothing else reads it.
+        for service in document["services"].values():
+            _disable_agents_sdk_tracing(service)
     base = selection.compose_file.parent
 
     from .contract import RuntimeSecretFile
@@ -252,6 +285,17 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             _copy_sub_goal_catalogue(authoring, temporary)
         _copy_chat_authoring(authoring, temporary, include_simulator=include_scenarios)
         _compile_source_tool_handlers(contract, temporary)
+        # A compose build runs no door of the world's in front of the agent's tools: sealed as a native build seals it.
+        no_door = EnvironmentPlanV2(packaging="compose", control_service=None, processes=(), capabilities={}, readiness=())
+        (temporary / DOOR_FILE).write_text(
+            json.dumps(door_outcome(no_door, contract), sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if include_scenarios:
+            from .call_runner import write_worker_limits
+
+            # Sealed as on a native build, after door.json, so the platform reads each worker's flag and what each
+            # scenario relies on.
+            write_worker_limits(temporary)
         (temporary / "compose.json").write_text(json.dumps(document, indent=2))
         manifest = EnvironmentBundleV2(
             schema_version=BUNDLE_V2_SCHEMA_VERSION,
@@ -272,7 +316,8 @@ def compile_bundle(*, source, job, authoring, output, contract, include_scenario
             },
             readiness=[
                 ReadinessProbeV2(
-                    capability="target_http", path=interface.get("health_path") or "/"
+                    capability="target_http",
+                    path=readiness_probe_path(interface.get("health_path")),
                 )
             ],
             files=_files(temporary),
@@ -503,6 +548,8 @@ async def validate_native(
                     else (),
                     scenario_id=scenario.scenario_id,
                     timeout=_chat_target_timeout_seconds(),
+                    job=job,
+                    runtime=runtime,
                 )
         evidence_path = authoring / "generic-harness" / "native-no-action.json"
         evidence_path.parent.mkdir(parents=True, exist_ok=True)
