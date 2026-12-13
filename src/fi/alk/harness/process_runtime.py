@@ -4051,7 +4051,7 @@ def spawn_source_process(
             # ownership has already moved from svc-control to svc-agent. One job's hooks never
             # change between attempts, so a copy of the other kind is not expected here. The
             # agent's user can leave a link at any of these names, so none is written through
-            # one (TH-12544): place_file refuses it, failing the spawn below.
+            # one: place_file refuses it, failing the spawn below.
             user_files.place_file(
                 sitecustomize_hook,
                 # The LiveKit file carries the mark hook's guarded import itself, so
@@ -4247,7 +4247,7 @@ def spawn_source_process(
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
             # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
-            # copy goes by descriptor and never follows one (TH-12542). Copies come out writable.
+            # copy goes by descriptor and never follows one. Copies come out writable.
             user_files.copy_tree(
                 build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
             )
