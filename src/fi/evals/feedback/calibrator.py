@@ -630,8 +630,8 @@ class ThresholdCalibrator:
         # Filter to entries with both a correct label (score or passed) and an original score
         usable = [
             e for e in entries
-            if (e.correct_score is not None or e.correct_passed is not None)
-            and e.original_score is not None
+            if e.original_score is not None
+            and (e.correct_score is not None or e.correct_passed is not None)
         ]
 
         if len(usable) < 5:
@@ -640,7 +640,7 @@ class ThresholdCalibrator:
                 f"'{metric_name}', but only {len(usable)} found. Submit more feedback first."
             )
 
-        # Derive correct_passed if not explicitly set
+        # Derive correct_passed from numeric label if not explicitly set
         for e in usable:
             if e.correct_passed is None and e.correct_score is not None:
                 e.correct_passed = e.correct_score >= 0.5
@@ -668,7 +668,7 @@ class ThresholdCalibrator:
                 best_threshold = t
                 best_matrix = (tp, fp, tn, fn)
 
-        # Compute score statistics
+        # Compute score statistics (numeric scores when provided, else 1.0/0.0 from boolean labels)
         scores = [
             e.correct_score if e.correct_score is not None else (1.0 if e.correct_passed else 0.0)
             for e in usable
@@ -678,12 +678,16 @@ class ThresholdCalibrator:
 
         tp, fp, tn, fn = best_matrix
         cm_metrics = compute_confusion_metrics(tp, fp, tn, fn)
+        true_f1 = self._f1(tp, fp, fn)
 
         profile = CalibrationProfile(
             eval_name=metric_name,
             optimal_threshold=round(best_threshold, 3),
             sample_size=len(usable),
             accuracy_at_threshold=cm_metrics["accuracy"],
+            optimize_for=self.optimize_for,
+            objective_score=best_score,
+            f1_at_threshold=true_f1,
             score_mean=round(mean, 4),
             score_std=round(math.sqrt(variance), 4),
             true_positives=tp,
@@ -700,7 +704,8 @@ class ThresholdCalibrator:
 
         logger.info(
             f"Calibrated '{metric_name}': threshold={profile.optimal_threshold} "
-            f"accuracy={profile.accuracy_at_threshold:.1%} kappa={profile.cohens_kappa:.3f} "
+            f"accuracy={profile.accuracy_at_threshold:.1%} f1={profile.f1_at_threshold:.1%} "
+            f"kappa={profile.cohens_kappa:.3f} optimize_for={profile.optimize_for} "
             f"(n={profile.sample_size})"
         )
 

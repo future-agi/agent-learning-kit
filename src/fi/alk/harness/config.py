@@ -31,7 +31,7 @@ from .backends.files import (
 
 # The first backend's default, kept importable because callers and tests name it. The model a
 # run actually gets comes from chosen_model, which asks the selected backend.
-DEFAULT_MODEL = "claude-sonnet-4-6"
+DEFAULT_MODEL = "gemini-3.7-flash"
 
 SKILLS_ROOT = Path(__file__).parent / "skills"
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -120,7 +120,9 @@ def refuse_a_model_we_cannot_afford(model: str) -> None:
     if any(word in named for word in FORBIDDEN):
         raise ValueError(
             f"refusing to run on {model!r}: this harness may only spend on "
-            f"{', '.join(BILLABLE)} models. Set ALK_HARNESS_MODEL to a Gemini model."
+            f"{', '.join(BILLABLE)} models. Set ALK_HARNESS_MODEL={DEFAULT_MODEL} "
+            "with AGENTCC_API_KEY (default claude backend via Agent Command Center) "
+            "or ALK_HARNESS=vertex-gemini ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER=1 (Vertex AI)."
         )
     if not any(word in named for word in BILLABLE):
         raise ValueError(

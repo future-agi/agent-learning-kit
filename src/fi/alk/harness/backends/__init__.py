@@ -147,8 +147,16 @@ def resolve(name: str | None = None) -> HarnessBackend:
     # as the harness having nothing to say rather than as the wrong pairing.
     wanted = os.environ.get("ALK_HARNESS_MODEL", "").strip()
     if wanted and not backend.can_drive(wanted):
+        if backend.name == "claude" and "gemini" in wanted.lower():
+            raise ValueError(
+                f"harness backend {backend.name!r} cannot drive model {wanted!r} without an "
+                "Agent Command Center gateway. Set AGENTCC_API_KEY (or ALK_CLAUDE_GATEWAY_URL + "
+                "ALK_CLAUDE_GATEWAY_API_KEY) to route through the gateway, or run on Vertex AI "
+                f"directly with ALK_HARNESS=vertex-gemini {GOOGLE_ADK_APPROVAL_ENV}=1 "
+                f"ALK_HARNESS_MODEL={wanted}."
+            )
         raise ValueError(
             f"harness backend {backend.name!r} cannot drive model {wanted!r}; "
-            f"its default is {backend.default_model!r}"
+            f"try ALK_HARNESS_MODEL={backend.default_model!r} or select a compatible ALK_HARNESS backend"
         )
     return backend
