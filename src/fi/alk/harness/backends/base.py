@@ -199,6 +199,9 @@ class WorkerSpec:
     max_turns: int = 40
     # Empty inherits the parent's model.
     model: str = ""
+    # The one folder this worker's file tools may read, whatever session it runs in.
+    # None takes the parent's (`SessionSpec.read_root`).
+    read_root: str | None = None
 
     def granted(self, parent: "SessionSpec") -> list[str]:
         """Every tool name this worker may call, falling back to the parent's."""
@@ -272,6 +275,10 @@ class SessionSpec:
     # Additional save tools that end this specific unattended stage once they succeed (beyond the
     # harness-wide TERMINAL_SAVE_TOOLS). Interactive callers leave this empty.
     extra_terminal_save_tools: frozenset[str] = frozenset()
+    # The one folder the file tools may read, for the session and its workers alike.
+    # A call that reaches outside it is refused with where it may read. None leaves
+    # them unconfined. A worker with a folder of its own is held to that one instead.
+    read_root: str | None = None
 
     def granted(self) -> list[str]:
         """Every tool name this session may call, qualified the way the model calls it."""

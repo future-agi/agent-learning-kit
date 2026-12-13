@@ -758,7 +758,8 @@ jobs:
               tests/harness/test_observe_adapters.py \
               tests/harness/test_runtime_repair_observed.py \
               tests/harness/test_input_requests_observed.py \
-              tests/test_pydantic_floor.py
+              tests/test_pydantic_floor.py \
+              tests/test_hosted_runner.py
             echo "::endgroup::"
           done
 

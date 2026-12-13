@@ -318,3 +318,59 @@ def test_live_schema_adapter_fires_through_hook_on_alembic_schema_unsupported_wr
     out = capsys.readouterr().out
     assert "kit adaptation: live_schema captured alembic ok" in out
     assert "kit adaptation: live_schema applied" in out
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _AsyncioAtDeadline:
+    """`asyncio` with every `wait_for` already at its deadline, raising the TimeoutError of the Python it stands for.
+
+    On Python 3.11+ that is the builtin TimeoutError. On 3.10 it is asyncio's own, a separate class; on this
+    interpreter `asyncio.TimeoutError` is the builtin one, so a catch that names only the builtin would pass every
+    other test here and still miss the deadline on a real 3.10."""
+
+    def __init__(self, timeout_error: type[Exception]) -> None:
+        self.TimeoutError = timeout_error
+
+    async def wait_for(self, awaitable: Any, timeout: float | None) -> Any:
+        # The work is never started: its coroutine is closed, so nothing runs and nothing is left unawaited.
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        raise self.TimeoutError()
+
+    def __getattr__(self, name: str) -> Any:
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+@pytest.mark.parametrize(
+    "timeout_error",
+    [TimeoutError, _Python310AsyncioTimeoutError],
+    ids=["python311-plus", "python310"],
+)
+def test_live_schema_adapter_past_its_deadline_returns_none_and_logs_tool_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    timeout_error: type[Exception],
+) -> None:
+    """A capture past its deadline ends the adapter with the tool_timeout line on every supported Python, including
+    3.10, where `asyncio.wait_for` raises asyncio's own TimeoutError rather than the builtin one."""
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.setattr(live, "_make_capture_work_dir", lambda _authoring: work)
+
+    def _never_started(**_kwargs: Any) -> CaptureResult:
+        pytest.fail("a capture past its deadline is never started")
+
+    monkeypatch.setattr(live, "capture", _never_started)
+    monkeypatch.setattr(live, "asyncio", _AsyncioAtDeadline(timeout_error))
+    ctx = _ctx(tmp_path, "source_schema_alembic_unsupported: custom TypeDecorator")
+
+    assert asyncio.run(LiveSchemaAdapter()(ctx)) is None
+    out = capsys.readouterr().out
+    assert "kit adaptation: live_schema failed - tool_timeout" in out

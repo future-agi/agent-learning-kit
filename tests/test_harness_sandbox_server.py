@@ -4946,6 +4946,100 @@ def test_an_idle_server_shuts_down_cleanly(tmp_path, caplog):
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def _count_cancels(cancels):
+    """From here on, each task the running loop starts adds itself to ``cancels`` on every cancel() it is sent."""
+
+    class Counted(asyncio.Task):
+        def cancel(self, *args, **kwargs):
+            cancels.append(self)
+            return super().cancel(*args, **kwargs)
+
+    asyncio.get_running_loop().set_task_factory(
+        lambda loop, coro, **kwargs: Counted(coro, loop=loop, **kwargs)
+    )
+
+
+def test_on_the_python310_branch_a_service_stop_leaves_a_cancelled_jobs_cleanup_running(
+    tmp_path, monkeypatch, fake_worker
+):
+    """Python 3.10 has no Task.cancelling(): cancel() records its request, and the service stop that follows finds it
+    there and sends no second cancel, which would cut the job's environment cleanup short."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    monkeypatch.setattr(sandbox_server, "_CANCEL_RESPONSE_SECONDS", 0.3)
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 0.3)
+    released = threading.Event()
+    monkeypatch.setattr(sandbox_server, "stop", lambda _output: released.wait(10))
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            job_id = sandbox.submit(LocalSandboxRequest(source_path=str(source))).job.job_id
+            task = sandbox._tasks[job_id]
+            await _until(lambda: _running(fake_worker))
+            answer = await sandbox.cancel(job_id)
+            recorded = task in sandbox._cancel_requested
+        still_cleaning = not task.done()
+        released.set()
+        await asyncio.wait({task}, timeout=10)
+        return answer, recorded, still_cleaning, [one for one in cancels if one is task]
+
+    answer, recorded, still_cleaning, sent = asyncio.run(scenario())
+
+    assert answer.status.detail == "canceled; environment cleanup still running"
+    assert recorded
+    assert still_cleaning
+    assert len(sent) == 1
+
+
+def test_on_the_python310_branch_the_server_stops_its_jobs_before_it_exits(
+    tmp_path, monkeypatch, fake_worker, stops
+):
+    """Without Task.cancelling(), the service stop cancels a job nobody cancelled, once, and records that it did."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    # Bounded, so a stop that never cancels the job fails here rather than waiting out the real grace.
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 10)
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            response = sandbox.submit(LocalSandboxRequest(source_path=str(source)))
+            task = sandbox._tasks[response.job.job_id]
+            await _until(lambda: _running(fake_worker))
+        # Still inside this loop: only the lifespan can have stopped the job by now.
+        assert task.done()
+        assert fake_worker.children[0].poll() is not None
+        recorded = task in sandbox._cancel_requested
+        return response.job.job_id, recorded, [one for one in cancels if one is task]
+
+    job_id, recorded, sent = asyncio.run(scenario())
+
+    assert recorded
+    assert len(sent) == 1
+    assert len(stops) == 1
+    state = json.loads((sandbox.jobs_root / job_id / "state.json").read_text())
+    assert state["stage"] == "failed"
+    assert state["failure"]["code"] == "service_stopped"
+
+
 def test_the_guard_swaps_every_worker_start():
     seen = []
 

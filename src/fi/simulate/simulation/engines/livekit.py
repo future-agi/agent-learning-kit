@@ -14,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from typing import Any, AsyncIterable, AsyncIterator
 from uuid import uuid4
 
@@ -1243,6 +1243,7 @@ class _TestRunnerAgent(Agent):
         )
         if getattr(self, "_mood", None) is not None:
             chat_ctx = self._mood.brief(chat_ctx)
+        chat_ctx = _caller_echo_brief(chat_ctx, getattr(self, "_persona", None))
         self._saying = ""
         turn = id(chat_ctx)
         started = time.monotonic()
@@ -1514,6 +1515,97 @@ class _CallerMood:
         briefed = chat_ctx.copy()
         briefed.add_message(role="system", content=f"Where you are now: {line}")
         return briefed
+
+
+# A caller turn this long that shares this much of its wording with an earlier caller turn is the
+# same line said again. Short turns ('yes, that's right') are left alone.
+_ECHO_MIN_WORDS = 5
+_ECHO_OVERLAP = 0.7
+_ASKED_TO_REPEAT = re.compile(
+    r"\brepeat|\bsay (?:that|it|this) again\b|\bsay again\b|\bone more time\b|\bcome again\b"
+    r"|\bpardon\b|\b(?:didn.?t|did not|couldn.?t|could not) (?:catch|hear)\b",
+    re.IGNORECASE,
+)
+_REPETITION_LICENSE = re.compile(
+    r"repeat|repetiti|unheard|over and over|again and again|broken record", re.IGNORECASE
+)
+# The persona fields that describe how the person behaves, as opposed to lines they say.
+_LICENSE_KEYS = (
+    "personality", "communication_style", "communicationStyle", "traits", "keywords", "metadata",
+)
+_ECHO_BRIEF = (
+    'You already said: "{line}". Do not say it again: answer what the agent just said, make your '
+    "next point in new words, or close if you have what you called for. Only if the agent is "
+    "asking again for something you already gave do you give it again, saying that you already did."
+)
+
+
+def _texts(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _texts(item)
+    elif isinstance(value, (list, tuple, set)):
+        for item in value:
+            yield from _texts(item)
+
+
+def _repetition_licensed(persona: Any) -> bool:
+    """Whether the scenario has this caller repeat themselves, so the echo brief stays out of it.
+
+    Read from free text because no structured field says so; authored difficulties read like 'the
+    caller repeats themselves as if unheard'.
+    """
+    data = getattr(persona, "persona", None)
+    data = data if isinstance(data, Mapping) else {}
+    identity = getattr(persona, "identity", None)
+    described = [
+        getattr(persona, "situation", None),
+        [data.get(key) for key in _LICENSE_KEYS],
+        getattr(identity, "style_notes", None),
+    ]
+    return any(_REPETITION_LICENSE.search(text) for text in _texts(described))
+
+
+def _says_the_same(words: set[str], earlier: str) -> bool:
+    other = _word_set(earlier)
+    return len(words & other) / len(words | other) >= _ECHO_OVERLAP
+
+
+def _caller_echo_brief(chat_ctx: Any, persona: Any) -> Any:
+    """The context for the caller's reply, told not to say again a line it has already said.
+
+    Computed from the context alone and never from state kept between turns, because llm_node
+    also runs speculatively and a discarded run must not use anything up. It reacts to a repeat
+    that was already spoken: the first repeat is heard, and the guard stops the ones after it.
+    """
+    messages = getattr(chat_ctx, "messages", None)
+    if not callable(messages):
+        return chat_ctx
+    said: list[str] = []
+    heard = ""
+    for message in messages():
+        text = str(getattr(message, "text_content", "") or "").strip()
+        if not text:
+            continue
+        role = getattr(message, "role", None)
+        if role == "assistant":
+            said.append(text)
+        elif role == "user":
+            heard = text
+    if len(said) < 2:
+        return chat_ctx
+    latest = _word_set(said[-1])
+    if len(latest) < _ECHO_MIN_WORDS:
+        return chat_ctx
+    if not any(_says_the_same(latest, earlier) for earlier in said[:-1]):
+        return chat_ctx
+    if _ASKED_TO_REPEAT.search(heard) or _repetition_licensed(persona):
+        return chat_ctx
+    briefed = chat_ctx.copy()
+    briefed.add_message(role="system", content=_ECHO_BRIEF.format(line=said[-1]))
+    return briefed
 
 
 def _with_opening_line(chat_ctx: Any, opening: Any) -> Any:
