@@ -7170,16 +7170,15 @@ def scenario_tools(
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
-        # Only sub-goals the suite actually names ship.
-        dropped = unused_sub_goals(catalogue, kept)
-        if dropped:
-            catalogue.sub_goals = [
-                one for one in catalogue.sub_goals if one.name not in set(dropped)
-            ]
-            save_catalogue(catalogue, destination)
+        # Reported, never removed: a save can come partway through a build, and the catalogue is
+        # shared with the other tools of the session, so a later scenario may still name these.
+        unnamed = unused_sub_goals(catalogue, kept)
+        if unnamed:
             noted.append(
-                f"{len(dropped)} sub-goals no scenario names were left out of the catalogue: "
-                + ", ".join(dropped[:12])
+                f"{len(unnamed)} sub-goals no scenario names yet; they stay in the catalogue so "
+                "later scenarios can name them: "
+                + ", ".join(unnamed[:12])
+                + (f" and {len(unnamed) - 12} more" if len(unnamed) > 12 else "")
             )
         # Advisory only: a remark that fails must never cost the save.
         for remark in (
