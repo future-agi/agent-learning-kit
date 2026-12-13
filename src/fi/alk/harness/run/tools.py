@@ -537,17 +537,23 @@ def run_tools(
             mark = _record_verdict(record)
             # Two record shapes share this file: live runs carry settled/judged, local runs
             # carry checkpoints. Both say what failed, and both deserve to be read.
-            failed = [
+            details = [
                 f"{one.get('name')}: {one.get('said') or one.get('detail') or ''}"
                 for one in (record.get("settled") or record.get("checkpoints") or [])
                 if not (one.get("held") if "held" in one else one.get("passed"))
             ]
+            if mark == "PENDING":
+                details += [
+                    f"{name}: judgment pending" for name in (record.get("judged") or [])
+                ]
+            if mark == "VOID":
+                details += [str(problem) for problem in (record.get("problems") or [])]
             met = record.get("met", record.get("checkpoints_met", "?"))
             of = record.get("of")
             scored = f"{met}/{of}" if of is not None else str(met)
             lines.append(
                 f"{mark}  {record.get('scenario')}  {scored}"
-                + ("\n  - " + "\n  - ".join(failed) if failed else "")
+                + ("\n  - " + "\n  - ".join(details) if details else "")
             )
         passed = sum(1 for record in results if record.get("passed"))
         return _ok("\n".join(lines) + f"\n\n{passed} of {len(results)} passed")
