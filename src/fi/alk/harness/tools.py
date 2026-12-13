@@ -2648,9 +2648,12 @@ def contract_tools(
         # One deadline for everything this call waits on, so waiting on the scan leaves the
         # checks less time rather than starting the clock again.
         deadline = asyncio.get_running_loop().time() + SAVE_DEADLINE
+        # Likewise one count of the session's failures: one that lands while this call scans is
+        # this call's to report when it checks, not one to send again and find cut.
+        seen = checker.failures_seen()
         if found is None:
             try:
-                answer = await checker.scan(deadline=deadline)
+                answer = await checker.scan(deadline=deadline, seen=seen)
             except ChildKeepsEnding as worn:
                 return _end_the_stage(worn)
             if isinstance(answer, NotInTime):
@@ -2999,6 +3002,7 @@ def contract_tools(
                 asked=asked_before,
                 held=held,
                 deadline=deadline,
+                seen=seen,
             )
         except ChildKeepsEnding as worn:
             nudged.update(asked_before)

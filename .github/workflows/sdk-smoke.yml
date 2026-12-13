@@ -640,6 +640,7 @@ jobs:
               tests/harness/test_authoring_runtime_validation.py \
               tests/harness/test_failure_file.py \
               tests/harness/test_contract_tools_subfolder.py \
+              tests/harness/test_native_workspace.py \
               tests/harness/test_secret_paths.py \
               tests/harness/test_import_roots.py \
               tests/harness/test_source_data_invariants_folder.py \
@@ -814,6 +815,13 @@ jobs:
           tests/test_harness_sandbox_server.py
           tests/harness/test_builder_chat.py::test_the_seams_work_per_delta_is_bounded_by_the_delta
           tests/harness/test_instrumentation_evidence.py::test_an_adversarial_workspace_field_is_answered_within_its_budget
+      - name: Run the MCP stand-in tests on the mcp extra
+        # The world's MCP endpoint (world_mcp) is built on the mcp the `mcp` extra pins (<2, as
+        # uv.lock and the image have it). The installs above leave mcp at whatever another
+        # package pulls in (2.x), so the extra is installed here, last, before the stand-in tests.
+        run: |
+          uv pip install --system --python "$(command -v python)" '.[mcp]'
+          python -m pytest -q tests/harness/test_mcp_stdio.py
 
   kit-tests-contract:
     # Uncontended single-worker contract AST scan and QUICK_SECONDS=1.0 micro-benchmarks,
