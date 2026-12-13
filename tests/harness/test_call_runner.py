@@ -1839,6 +1839,65 @@ def test_phone_connect_only_rejects_customer_dialer_override() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("connector", "extra_config", "expected_error"),
+    [
+        (
+            "phone",
+            {"target_system_prompt": "You help callers book appointments."},
+            "phone_connect_only_requires_e164_phone_number",
+        ),
+        (
+            "vapi",
+            {"assistant_id": "existing-assistant"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+        (
+            "retell",
+            {"agent_id": "existing-agent"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+    ],
+)
+@pytest.mark.parametrize("phone_number", ["+1234", "+123456", "+1234567890123456"])
+def test_connect_only_phone_number_rejects_invalid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    expected_error: str,
+    phone_number: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        AgentConnection(
+            connector=connector,
+            mode=ProviderExecutionMode.CONNECT_ONLY,
+            config={"phone_number": phone_number, **extra_config},
+        )
+
+
+@pytest.mark.parametrize(
+    ("connector", "extra_config"),
+    [
+        ("phone", {"target_system_prompt": "You help callers book appointments."}),
+        ("vapi", {"assistant_id": "existing-assistant"}),
+        ("retell", {"agent_id": "existing-agent"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "phone_number", ["+1234567", "+14155551234", "+123456789012345"]
+)
+def test_connect_only_phone_number_accepts_valid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    phone_number: str,
+) -> None:
+    connection = AgentConnection(
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={"phone_number": phone_number, **extra_config},
+    )
+    assert connection.config["phone_number"] == phone_number
+
+
 def test_phone_connect_only_does_not_launch_customer_source(tmp_path: Path) -> None:
     job = _job(
         connector="phone",
