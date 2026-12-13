@@ -104,6 +104,7 @@ from .world_door import (
     NOT_STOPPED,
     door_failure,
     world_failed,
+    APPROVAL_MISSING,
     APPROVAL_REQUIRED,
     APPROVAL_UNKNOWN,
     DOOR_FILE,
@@ -2949,6 +2950,13 @@ def fault_notices(
         method = str(fault.get("method") or "").upper()
         if method:
             rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
+        # Refusals for missing approval occur before numbered faults run, so they exercise an approval_required
+        # hold but do not consume a numbered fault's on_call slot.
+        approval_refused = 0
+        if mode != APPROVAL_REQUIRED:
+            filtered = [row for row in rows if row.get("refusal_code") != APPROVAL_MISSING]
+            approval_refused = len(rows) - len(filtered)
+            rows = filtered
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
             isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
@@ -2979,7 +2987,10 @@ def fault_notices(
             for row in agent_rows
             if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others)
+        made = max(
+            len(rows),
+            sum(1 for call in calls if named_alike(action, call.name)) - others - approval_refused,
+        )
         if made >= on_call:
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "

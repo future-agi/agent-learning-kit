@@ -2805,13 +2805,16 @@ class PostgresLog:
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
         clause = " AND actor_id = 'agent'" if self.records_actors() else ""
         extra: tuple[str, ...] = ()
+        if "refusal_code" in self._table_columns():
+            clause += " AND (refusal_code IS NULL OR refusal_code <> %s)"
+            extra = (APPROVAL_MISSING,)
         if method:
             self._ensure_call_columns()
             if "method" not in self._table_columns():
                 # A log that keeps no method cannot tell a GET of the route from its DELETE: this door's count numbers.
                 return 0
             clause += " AND upper(method) = %s"
-            extra = (method.upper(),)
+            extra = (*extra, method.upper())
         if self._records_action() and "{" in action:
             # A route with a part: every call of the route, whichever part it named.
             match, params = "action ~ %s", ("^" + action_pattern(action) + "$",)
@@ -2956,6 +2959,7 @@ class MemoryLog:
             calls_in(one)
             for one in self.rows()
             if one.get("actor_id") == AGENT
+            and one.get("refusal_code") != APPROVAL_MISSING
             and (
                 action_matches(str(one["action"]), action)
                 if one.get("action")
