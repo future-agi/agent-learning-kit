@@ -4715,7 +4715,7 @@ def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
     from fi.alk.harness import checks
     from fi.alk.harness.world import handler_host
     from fi.alk.harness.world import tools as world_tools
-    from fi.alk.harness.world.mutate import EMPTIED, SILENCED
+    from fi.alk.harness.world.mutate import damage
     from fi.alk.harness.world.snapshot import read_manifest
 
     root = _mutation_world(tmp_path)
@@ -4740,9 +4740,9 @@ def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
     )
 
     assert blinded == ["hollow"]
-    assert set(survived) == {EMPTIED, SILENCED}
-    # Both checks on each of the two damaged copies, every one in the child on an isolated copy.
-    assert in_child == [("world-check", "process", True)] * 4
+    assert set(survived) == set(damage())
+    # Both checks on every damaged copy, always in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * (2 * len(damage()))
 
 
 def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
@@ -4774,7 +4774,9 @@ def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
     )
 
     assert blinded == ["hollow"]
-    assert in_process == [False] * 4
+    from fi.alk.harness.world.mutate import damage
+
+    assert in_process == [False] * (2 * len(damage()))
 
 
 @pytest.mark.parametrize(
@@ -12105,9 +12107,11 @@ def test_check_world_says_when_the_list_of_call_actors_is_empty(tmp_path, monkey
         tools = {one.name: one.handler for one in server.tools}
         return asyncio.run(tools["check_world"]({}))["content"][0]["text"]
 
-    assert "No actor speaks on calls yet" in said()
+    empty = said()
+    assert "No additional actors are configured" in empty
+    assert "Otherwise no additional actor is needed" in empty
     save_call_actors(destination, _listed(_SECOND))
-    assert "No actor speaks on calls yet" not in said()
+    assert "No additional actors are configured" not in said()
 
 
 def test_the_coverage_plan_and_the_world_view_name_the_environment_s_call_actors(

@@ -2336,6 +2336,99 @@ def _is_node_command(command: Sequence[str]) -> bool:
     return _node_command_body(command) is not None
 
 
+_FILE_RUNNERS = frozenset(
+    {
+        "node",
+        "uv",
+        "poetry",
+        "pipenv",
+        "tsx",
+        "ts-node",
+        "ts-node-esm",
+        "bun",
+        "deno",
+        "npx",
+    }
+)
+_PYTHON_RUNNER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_INLINE_CODE_OPTIONS = frozenset({"-m", "-c", "-e", "--eval", "-p", "--print"})
+_STARTED_FAMILIES = {
+    **dict.fromkeys((".py",), "python"),
+    **dict.fromkeys((".ts", ".tsx", ".mts", ".cts"), "typescript"),
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs"), "javascript"),
+}
+
+
+def _started_operand(command: Sequence[str]) -> int | None:
+    if not command:
+        return None
+    if _is_node_command(command):
+        try:
+            operands = _node_startup_operands(command)
+        except BundleAuthorError:
+            operands = None
+        if operands is not None:
+            return next(
+                (index for index, role, _ in operands if role == "entry script"), None
+            )
+    head = Path(command[0]).name
+    if head not in _FILE_RUNNERS and not _PYTHON_RUNNER.fullmatch(head):
+        return None
+    for index in range(1, len(command)):
+        token = command[index]
+        if token in _INLINE_CODE_OPTIONS:
+            return None
+        if not token.startswith("-") and Path(token).suffix in _STARTED_FAMILIES:
+            return index
+    return None
+
+
+def _job_entry(root: Path, job: HarnessJob) -> Path | None:
+    entry = getattr(job.source, "entry", None)
+    return root / entry if entry else None
+
+
+def _starting_entry(command: list[str], folder: Path, entry: Path | None) -> list[str]:
+    index = _started_operand(command)
+    if entry is None or index is None:
+        return command
+    try:
+        folder = folder.resolve()
+        wanted = entry.resolve()
+        started = (folder / command[index]).resolve()
+    except (OSError, RuntimeError):
+        return command
+    family = _STARTED_FAMILIES.get(wanted.suffix)
+    if (
+        family is None
+        or family != _STARTED_FAMILIES.get(started.suffix)
+        or wanted == started
+        or not wanted.is_relative_to(folder)
+        or not started.is_relative_to(folder)
+        or not wanted.is_file()
+        or not started.is_file()
+    ):
+        return command
+    return [
+        *command[:index],
+        wanted.relative_to(folder).as_posix(),
+        *command[index + 1 :],
+    ]
+
+
+def _python_entry(folder: Path, entry: Path | None) -> str | None:
+    if entry is None or entry.suffix != ".py":
+        return None
+    try:
+        folder = folder.resolve()
+        wanted = entry.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not wanted.is_relative_to(folder) or not wanted.is_file():
+        return None
+    return wanted.relative_to(folder).as_posix()
+
+
 def _node_install_step_info(process: Any) -> tuple[str, str] | None:
     """Return ``(lockfile, install_folder)`` when ``process`` carries an admitted Node install step."""
     if not isinstance(process, SourceProcess):
@@ -3540,7 +3633,9 @@ def _docker_python(root: Path) -> str:
     return f"python{candidate}"
 
 
-def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None:
+def _dockerfile_run(
+    root: Path, project: Path | None = None, entry: Path | None = None
+) -> list[str] | None:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
     project = project or root
@@ -3569,6 +3664,7 @@ def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None
         or not all(isinstance(item, str) for item in argv)
     ):
         raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}")
+    argv = _starting_entry(argv, root, entry)
     if argv[0] == "python":
         argv[0] = (
             ".venv/bin/python" if (project / "requirements.txt").is_file() else "uv"
@@ -3583,7 +3679,9 @@ def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None
     return argv
 
 
-def _undeclared_node_dockerfile_run(root: Path, workdir: str) -> list[str] | None:
+def _undeclared_node_dockerfile_run(
+    root: Path, workdir: str, entry: Path | None = None
+) -> list[str] | None:
     """The Node launcher CMD of the Dockerfile in runtime.workdir, for a process that declares no language.
 
     That CMD can be the only sign of a Node agent. It is read only when the root Dockerfile has no
@@ -3593,7 +3691,7 @@ def _undeclared_node_dockerfile_run(root: Path, workdir: str) -> list[str] | Non
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder)
+        command = _dockerfile_run(folder, entry=entry)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -4099,6 +4197,52 @@ def _install_root_for(root: Path, run_folder: Path, found: Path) -> tuple[Path, 
                 )
             return parent, found.relative_to(run_folder).as_posix()
     return run_folder, found.relative_to(run_folder).as_posix()
+
+
+def _python_server_run_folder(
+    component: Path, selected: Path, command: Sequence[str]
+) -> Path:
+    """A package-qualified Python module or Uvicorn app uses its proven import root.
+
+    Selecting ``hrdesk`` selects the agent's source, not a different import name:
+    ``hrdesk.app:app`` and ``python -m hrdesk.cli`` still need the containing project
+    on sys.path. Only move when that exact module exists inside the selected package;
+    explicit app-dir and already resolvable targets retain their meaning.
+    """
+    tokens = _unwrap_runner_prefix(command)
+    if not tokens or not (selected / "__init__.py").is_file():
+        return selected
+    if Path(tokens[0]).name == "uvicorn":
+        arguments = tokens[1:]
+        modules = []
+    elif (
+        _INTERPRETER.fullmatch(Path(tokens[0]).name)
+        and len(tokens) >= 3
+        and tokens[1] == "-m"
+    ):
+        arguments = tokens[3:]
+        modules = [] if tokens[2] == "uvicorn" else [tokens[2]]
+    else:
+        return selected
+    if any(item.partition("=")[0] in _IMPORT_FOLDER_OPTIONS for item in arguments):
+        return selected
+    if not modules:
+        modules = [
+            target[1]
+            for item in arguments
+            if (target := re.fullmatch(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*):[\w.]+", item))
+        ]
+    for name in modules:
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", name):
+            continue
+        module = Path(*name.split("."))
+        for suffix in (module.with_suffix(".py"), module / "__init__.py"):
+            if (selected / suffix).exists():
+                return selected
+            app = (component / suffix).resolve()
+            if app.is_relative_to(selected.resolve()) and app.is_file():
+                return component
+    return selected
 
 
 def _runtime_component(
@@ -6602,12 +6746,15 @@ def resolve_environment_plan(
     # A generated contract may correctly identify the HTTP seam but omit its start command.
     # The repository's exec-form Dockerfile CMD is an explicit source-owned declaration; use it
     # before falling back to a guessed agent.py entrypoint. This works for any HTTP framework.
+    named_entry = _job_entry(root, job)
     if not runtime_command and interface.get("kind") == "http" and not compose:
         language = runtime_model.language.lower()
         if subfolder:
             runtime_command = (
                 _dockerfile_run(
-                    run_folder, project=_runtime_component(root, runtime_workdir)
+                    run_folder,
+                    project=_runtime_component(root, runtime_workdir),
+                    entry=named_entry,
                 )
                 or []
             )
@@ -6615,17 +6762,20 @@ def resolve_environment_plan(
             # A declared Node process launches in runtime.workdir, so that Dockerfile is the one.
             runtime_command = (
                 _dockerfile_run(
-                    _runtime_component(root, runtime_workdir, python_project=False)
+                    _runtime_component(root, runtime_workdir, python_project=False),
+                    entry=named_entry,
                 )
                 or []
             )
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder)
+                _dockerfile_run(run_folder, entry=named_entry)
                 or (
                     not language
-                    and _undeclared_node_dockerfile_run(root, runtime_workdir)
+                    and _undeclared_node_dockerfile_run(
+                        root, runtime_workdir, entry=named_entry
+                    )
                 )
                 or []
             )
@@ -7106,6 +7256,8 @@ def resolve_environment_plan(
             or bool(runtime_model.execution == "native" and runtime_command)
         )
         entry = "agent.py"
+        if not (run_folder / entry).is_file():
+            entry = _python_entry(run_folder, named_entry) or entry
         if is_declared_runtime or is_graph:
             if js_runtime == "node" and runtime_workdir.strip():
                 _reject_node_workdir_symlinks(root, runtime_workdir)
@@ -7249,12 +7401,16 @@ def resolve_environment_plan(
                 # A framework server runs as the sandbox needs it (`langgraph dev` without its file watcher).
                 else server_command(runtime_command)
                 or (
-                    _dockerfile_run(run_folder, project=component)
+                    _dockerfile_run(run_folder, project=component, entry=named_entry)
                     if subfolder
-                    else _dockerfile_run(component)
+                    else _dockerfile_run(component, entry=named_entry)
                 )
             ),
-            run_folder=run_folder if subfolder and not js_runtime else None,
+            run_folder=(
+                _python_server_run_folder(component, run_folder, runtime_command)
+                if is_http_runtime and subfolder and not js_runtime
+                else run_folder if subfolder and not js_runtime else None
+            ),
             python_version_override=input_policy.python_version_override(),
             python_extras_override=input_policy.python_extras_override(),
             node_lockfile=input_policy.node_lockfile_override(),
@@ -7452,7 +7608,9 @@ def resolve_environment_plan(
             process = _python_component_command(
                 source=root,
                 component=(
-                    run_folder if subfolder else root if is_callback else component
+                    _python_server_run_folder(component, run_folder, runtime_command)
+                    if is_http_runtime and subfolder and not js_runtime
+                    else run_folder if subfolder else root if is_callback else component
                 ),
                 process=process,
             )
@@ -7893,7 +8051,11 @@ def resolve_environment_plan(
             (tool_entrypoints or [])
             if contract_interface_kind == "command"
             and not isinstance(selected, ComposeSelection)
-            else [],
+            else [
+                entry for entry in (tool_entrypoints or [])
+                if entry.get("mode") == "unreachable"
+                and not isinstance(selected, ComposeSelection)
+            ],
         )
     elif (
         voice
@@ -7995,6 +8157,8 @@ def _source_tool_trace_environment(
 ) -> dict[str, str]:
     if runtime.language.lower() not in {"", "python", "py"}:
         return {}
+    from .tool_certification import traced_framework_tool_bindings
+
     declared = []
     for raw in entries:
         entry = ToolEntry.model_validate(raw)
@@ -8006,6 +8170,8 @@ def _source_tool_trace_environment(
                     "callable": entry.callable,
                 }
             )
+        elif entry.mode == "unreachable":
+            declared.extend(traced_framework_tool_bindings(entry, source))
     # Every Python agent's framework spans are read for its tool calls and the agent that made
     # each, so any multi-agent source is observed without changes to it.
     environment = {
@@ -8026,7 +8192,7 @@ def _source_tool_trace_environment(
     return environment
 
 
-_SOURCE_TOOL_TRACE_VERSION = 1
+_SOURCE_TOOL_TRACE_VERSION = 2
 
 # Spans switched on where kit dev had them off; the reader adds a span as a call only to an empty list.
 _SPANS_NEWLY_ON = "ALK_TOOL_SPANS_JOIN"

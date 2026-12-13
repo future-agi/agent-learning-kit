@@ -52,6 +52,9 @@ class BuilderClient:
         self.queries: list[dict] = []
         self.applied = applied
 
+    async def commands(self):
+        return []
+
     async def emit(self, kind, **kwargs):
         self.events.append({"kind": kind, **kwargs})
         acknowledged = kwargs.get("acknowledge_through")
@@ -2657,8 +2660,11 @@ def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
         assert runtime._failed_turns == 1
 
 
-def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turn_delay", [0, 0.6])
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch, turn_delay):
     async def act(stage):
+        # Slow turns also poll the client's command queue before completing.
+        await asyncio.sleep(turn_delay)
         await _tool(stage, "nudge", "report_update").handler(
             {"changed": False, "notes": "ok"}
         )

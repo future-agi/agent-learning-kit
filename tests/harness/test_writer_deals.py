@@ -624,7 +624,8 @@ def test_with_no_number_named_a_round_is_dealt_in_the_default_shares(tmp_path, m
     assert all(len(cells) <= cases_per_writer() for cells in deals.values())
 
 
-def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixed_caller", [False, True])
+def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_path, monkeypatch, fixed_caller):
     """What every writer needs goes into one file with the summary and every deal's cells; a writer's whole brief
     is a line naming that file and its deal, so a round of any size is briefed in one message."""
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
@@ -632,12 +633,14 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     handlers, kept = _server(authoring, monkeypatch, 1000, _grid(), can_grow=True)
+    monkeypatch.setattr(tools_module, "_fixed_authenticated_caller", lambda contract: fixed_caller)
     shared = "Records live in the agent's own process: leave setup_code empty.\nhurried: the person has two minutes."
 
     said = _text(asyncio.run(handlers["suite_progress"]({"writers": 48, "for_writers": shared})))
 
     where = tools_module.round_file(authoring)
     written = where.read_text(encoding="utf-8")
+    assert ("one fixed caller" in written) is fixed_caller
     deals = _deals_in(said)
     assert len(deals) == 48 and str(where) in said
     # Outside the authoring tree, which is sealed and shipped; nothing of the round is left inside it.
@@ -656,6 +659,7 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     left = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"for_writers": learned}))))
     written = where.read_text(encoding="utf-8")
     assert learned in written and shared not in written
+    assert ("one fixed caller" in written) is fixed_caller
     assert _deals_in(written) == left and len(left[first]) == len(deals[first]) - 3
 
 

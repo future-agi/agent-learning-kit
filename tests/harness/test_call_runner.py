@@ -7707,3 +7707,102 @@ def test_extract_traceback_keeps_mixed_case_bare_error_line() -> None:
     assert parsed is not None
     assert parsed.detail == "Error: bad voice settings"
     assert parsed.permanent is False
+
+
+def test_transcript_document_carries_media_connected_offset_and_ttfw(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            transcript="assistant: Hello\nuser: Hi",
+            messages=[
+                {"role": "assistant", "content": "Hello", "started_speaking_at": 113.5},
+                {"role": "user", "content": "Hi", "started_speaking_at": 115.0},
+            ],
+            result_metadata={
+                "recording_offset_ms": 13500,
+                "media_connected_offset_ms": 12000,
+                "ttfw_ms": 1500,
+                "stop_reason": "provider_disconnected",
+            },
+        )
+
+    adapter = FakeAdapter()
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    sealed = {kind: data for kind, _key, data in adapter.uploads}
+    transcript = json.loads(sealed[cr.ArtifactKind.TRANSCRIPT])
+    assert transcript["recording_offset_ms"] == 13500
+    assert transcript["media_connected_offset_ms"] == 12000
+    assert transcript["ttfw_ms"] == 1500
+
+
+def test_provider_media_lost_counts_as_transport_infrastructure_failure() -> None:
+    from fi.alk.harness.run.simulation import _voice_infrastructure_failure
+
+    short_media_lost = {
+        "transcript": "assistant: Hello, how can I help?\nuser: Hi there.",
+        "failure": {
+            "code": "provider_media_lost",
+            "retryable": True,
+        },
+    }
+    assert _voice_infrastructure_failure(1, short_media_lost)
+    assert not _voice_infrastructure_failure(1, short_media_lost, has_agent_calls=True)
+
+
+def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    combined = tmp_path / "combined.wav"
+    stereo = tmp_path / "stereo.wav"
+    customer = tmp_path / "customer.wav"
+    assistant = tmp_path / "assistant.wav"
+    combined.write_bytes(b"RIFF-combined")
+    stereo.write_bytes(b"RIFF-stereo")
+    customer.write_bytes(b"RIFF-customer")
+    assistant.write_bytes(b"RIFF-assistant")
+
+    async def place_call(spec):
+        report = _report(transcript="assistant: Hello\nuser: Hi")
+        result = report.test_cases[0].result
+        assert result is not None
+        result.audio_combined_path = str(combined)
+        result.audio_stereo_path = str(stereo)
+        result.audio_input_path = str(customer)
+        result.audio_output_path = str(assistant)
+        return report
+
+    adapter = FakeAdapter(refuse_kinds=frozenset({cr.ArtifactKind.RECORDING_STEREO}))
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    outcome = _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert len(outcome.recording_artifacts) == 3
+    assert [path for _, path in outcome.uploaded_files] == [
+        str(combined),
+        str(stereo),
+        str(customer),
+        str(assistant),
+    ]
+    by_path = dict((path, aid) for aid, path in outcome.uploaded_files)
+    assert by_path[str(combined)] is not None
+    assert by_path[str(stereo)] is None
+    assert by_path[str(customer)] is not None
+    assert by_path[str(assistant)] is not None
+    assert set(outcome.recording_artifacts) == {
+        by_path[str(combined)],
+        by_path[str(customer)],
+        by_path[str(assistant)],
+    }

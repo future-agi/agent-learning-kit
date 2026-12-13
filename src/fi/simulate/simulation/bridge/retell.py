@@ -154,6 +154,7 @@ class RetellWebCallConnector(ProviderConnector):
         self._ice: list[RTCIceServer] = []
         self._connected = False
         self._resamplers: dict[int, PCMResampler] = {}
+        self._end_cause: str | None = None
 
     @classmethod
     def from_target(cls, target: RetellTargetConfig) -> "RetellWebCallConnector":
@@ -311,7 +312,7 @@ class RetellWebCallConnector(ProviderConnector):
             if pc.connectionState == "connected":
                 self._pc_connected.set()
             if pc.connectionState in {"failed", "closed"}:
-                self._agent_disconnected.set()
+                self._mark_ended(f"media_{pc.connectionState}")
 
         await pc.setLocalDescription(await pc.createOffer())
         sessions_url = _sessions_url(self._config.api_url, self._call_id)
@@ -353,12 +354,18 @@ class RetellWebCallConnector(ProviderConnector):
             return
         if not isinstance(event, dict) or event.get("type") != "status":
             return
-        if event.get("state") in CLOSING_STATES:
+        state = event.get("state")
+        if state in CLOSING_STATES:
             logger.info(
                 "retell_webcall_status",
-                extra={"call_id": self._call_id, "state": event.get("state")},
+                extra={"call_id": self._call_id, "state": state},
             )
-            self._agent_disconnected.set()
+            self._mark_ended(f"provider_ended:{state}")
+
+    def _mark_ended(self, cause: str) -> None:
+        if self._end_cause is None:
+            self._end_cause = cause
+        self._agent_disconnected.set()
 
     def _session_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self._access_token}"}
@@ -402,6 +409,7 @@ class RetellWebCallConnector(ProviderConnector):
                 try:
                     frame = frame_task.result()
                 except MediaStreamError:
+                    self._mark_ended("agent_track_ended")
                     break
                 frame_task = None
                 pcm = _mono_pcm(frame, resampler)
@@ -417,7 +425,7 @@ class RetellWebCallConnector(ProviderConnector):
 
     async def disconnect(self) -> None:
         self._connected = False
-        self._agent_disconnected.set()
+        self._mark_ended("local_disconnect")
         try:
             if self._caller_track is not None:
                 self._caller_track.stop()
@@ -462,3 +470,7 @@ class RetellWebCallConnector(ProviderConnector):
     @property
     def call_id(self) -> str | None:
         return self._call_id
+
+    @property
+    def end_cause(self) -> str | None:
+        return self._end_cause

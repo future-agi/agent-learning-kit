@@ -50,6 +50,7 @@ VOICE_COMMUNICATION_STYLE_GUIDES: dict[str, str] = {
 # Deliberately narrow. Cartesia documents five SSML tags and one nonverbalism, but `<speed>` and
 # `<volume>` carry a decimal that a token stream can split ("1", ".", "0"), which makes the tag
 # be read out. What is left is the three that are safe to hand a model writing a turn at a time.
+# engines/livekit.py repeats this cue grammar (_STAGE_DIRECTION, _DELIVERY_MARKUP, _CUE_OPENINGS, _UNCLOSED_CUE).
 CARTESIA_DELIVERY_CUES = """# HOW YOU SOUND
 
 Your voice follows your mood, and your mood moves with the call: patient at first, sharper when

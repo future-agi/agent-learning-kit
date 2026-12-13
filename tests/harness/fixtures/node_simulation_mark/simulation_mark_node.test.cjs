@@ -902,6 +902,13 @@ test("a call file replaced while the hook reads it never gives one call's span t
     const span = (name, start) => ({ traceId: "0af7651916cd43dd8448eb211c80319c", spanId: "b7ad6b7169203331", name,
       startTimeUnixNano: String(start), endTimeUnixNano: String(start + 1000n), attributes: [] });
     let armed = false;
+    let observedB = false;
+    const readFileSync = fs.readFileSync;
+    fs.readFileSync = function (target, ...rest) {
+      const result = readFileSync.call(this, target, ...rest);
+      if (typeof target === "number" && String(result).trim() === "call-b") observedB = true;
+      return result;
+    };
     const replaceWithB = () => {
       armed = false;
       fs.writeFileSync(file + ".tmp", "call-b");
@@ -919,7 +926,14 @@ test("a call file replaced while the hook reads it never gives one call's span t
     fs.renameSync(file + ".tmp", file);
     const startA = fs.statSync(file, { bigint: true }).mtimeNs;
     armed = true;
-    await wait(250);
+    // Polling can be delayed on a busy runner. Start B's span only after the
+    // hook has actually observed B, beyond its one-millisecond clock boundary.
+    const deadline = Date.now() + 5000;
+    while (!observedB) {
+      if (Date.now() > deadline) throw new Error("hook did not observe call-b");
+      await wait(10);
+    }
+    await wait(5);
     const duringB = ns();
     await wait(250);
     const spans = [span("a", startA + 1000n), span("b", duringB)];
