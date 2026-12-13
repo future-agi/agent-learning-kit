@@ -1,3 +1,5 @@
+import contextlib
+import errno
 import json
 from typing import Any
 import logging
@@ -17,6 +19,7 @@ from fi.alk.harness.generated_runtime import (
     GENERATED_DOCKERFILE,
     GeneratedRuntimeError,
     detect_generated_runtime,
+    planned_component,
     prepare_generated_runtime,
 )
 from fi.alk.harness import provision as provisioning
@@ -229,6 +232,103 @@ def test_node_start_runtime_runs_declared_build_phase(tmp_path: Path) -> None:
     plan = detect_generated_runtime(source, Runtime())
 
     assert "RUN npm run build" in plan.dockerfile
+
+
+def test_the_nested_component_probe_never_lists_an_ignored_folder(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The ignored folders are passed over by name, so none of them is listed."""
+    source = tmp_path / "repo"
+    for decoy in ("node_modules/a", ".venv/a", ".git/a", "agent/node_modules/a"):
+        source.joinpath(decoy).mkdir(parents=True)
+        source.joinpath(decoy, "package.json").write_text("{}")
+    source.joinpath("agent/package.json").write_text("{}")
+    listed: list[str] = []
+    real = os.scandir
+    monkeypatch.setattr(
+        os, "scandir", lambda path: listed.append(os.fspath(path)) or real(path)
+    )
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+    walked = [Path(path).relative_to(source.resolve()).parts for path in listed]
+    assert () in walked
+    ignored = {"node_modules", ".venv", ".git"}
+    assert not [parts for parts in walked if ignored & set(parts)]
+
+
+def test_a_folder_the_probe_cannot_search_holds_no_component(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A folder the process may not enter (a database's bind-mounted data, say) is read as
+    holding no component, and the component beside it is still found. Listing it and reaching
+    a file in it are both denied, as they are for a folder the user can't search."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    source.joinpath("pgdata").mkdir()
+    denied = source.resolve() / "pgdata"
+    real_stat, real_scandir = os.stat, os.scandir
+
+    def stat_outside(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if denied in Path(path).parents:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_stat(path, *args, **kwargs)
+
+    def list_outside(path: Any) -> Any:
+        if Path(path) == denied:
+            raise PermissionError(errno.EACCES, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "stat", stat_outside)
+    monkeypatch.setattr(os, "scandir", list_outside)
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+
+
+def test_a_link_loop_does_not_hide_the_folders_listed_after_it(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A link that can't be followed is passed over alone; the folders listed after it are
+    still probed."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    source.joinpath("0loop").symlink_to("0loop")
+    real = os.scandir
+
+    def by_name(path: Any) -> Any:
+        # The loop sorts ahead of the component, so it is listed first.
+        with real(path) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+        return contextlib.nullcontext(entries)
+
+    monkeypatch.setattr(os, "scandir", by_name)
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+
+
+def test_the_nested_component_probe_never_follows_a_link_out_of_the_tree(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A link to a folder outside the tree is not followed: the folder it leads to is not
+    listed, and the manifest in it makes no component, so the one in the tree is still found."""
+    source = tmp_path / "repo"
+    source.joinpath("agent").mkdir(parents=True)
+    source.joinpath("agent/package.json").write_text("{}")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.joinpath("package.json").write_text("{}")
+    source.joinpath("linked").symlink_to(outside, target_is_directory=True)
+    listed: list[str] = []
+    real = os.scandir
+    monkeypatch.setattr(
+        os, "scandir", lambda path: listed.append(os.fspath(path)) or real(path)
+    )
+
+    assert planned_component(source, Runtime()) == ("node", source.resolve() / "agent")
+    walked = [Path(path).relative_to(source.resolve()).parts for path in listed]
+    assert () in walked
+    assert not [parts for parts in walked if "linked" in parts]
 
 
 def test_python_optional_group_is_inferred_from_grounded_entrypoint(

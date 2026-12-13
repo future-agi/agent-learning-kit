@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 from contextlib import closing
 import sys
 import tempfile
@@ -3634,17 +3635,81 @@ def _docker_python(root: Path) -> str:
     return f"python{candidate}"
 
 
+class DockerfileUnread(ValueError):
+    """A Dockerfile the save leaves unread (a link to a file, or one past its byte budget or
+    unreadable, or a link or pipe put at the path after it was checked). Bundling may read it and
+    start its CMD, so the command is not known. Not a BundleAuthorError, so a caller that passes
+    over a refused CMD does not pass over this."""
+
+
+def _bounded_dockerfile(dockerfile: Path, largest: int) -> str | None:
+    """The Dockerfile's text when it is a regular file, not a link, of at most ``largest`` bytes;
+    None when no regular file is there: none at all, a folder, or a link that leads to no regular
+    file (dangling, looping or to a folder). Bundling reads none of them. A link to a file, or a
+    file past ``largest`` or unreadable, raises DockerfileUnread. A larger one is not cut short,
+    since its last CMD could lie past the cut. A link, a pipe or a device put at the path after
+    the checks raises it too: the open does not follow the link or wait on the pipe."""
+    try:
+        # The followed type first: a link to no regular file passes on like a missing one.
+        if not dockerfile.is_file():
+            return None
+        if dockerfile.is_symlink():
+            raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is a link")
+        # Read what is opened, not the path again. A link put at the path since the checks isn't
+        # followed (ELOOP, an OSError, so unread as a link is); a pipe or a device put there is
+        # opened without waiting on it, then refused as no regular file.
+        descriptor = os.open(dockerfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                raise DockerfileUnread(
+                    f"dockerfile_unread: {dockerfile} is not a regular file"
+                )
+            if status.st_size > largest:
+                raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+            chunks: list[bytes] = []
+            held = 0
+            # A read can return less than asked for; what counts is largest + 1 or the end.
+            while held <= largest:
+                chunk = os.read(descriptor, largest + 1 - held)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                held += len(chunk)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile}") from exc
+    # The file can grow after its size was read, so what was read is measured too.
+    raw = b"".join(chunks)
+    if len(raw) > largest:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _dockerfile_run(
-    root: Path, project: Path | None = None, entry: Path | None = None
+    root: Path,
+    project: Path | None = None,
+    entry: Path | None = None,
+    *,
+    largest: int | None = None,
 ) -> list[str] | None:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
+    # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
+    # that many bytes or unreadable raises DockerfileUnread: the CMD it may name is not known.
     project = project or root
     dockerfile = root / "Dockerfile"
-    if not dockerfile.is_file():
+    if largest is not None:
+        text = _bounded_dockerfile(dockerfile, largest)
+    elif dockerfile.is_file():
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = None
+    if text is None:
         return None
     commands = []
-    for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if stripped.upper().startswith("CMD "):
             commands.append(stripped[4:].strip())
