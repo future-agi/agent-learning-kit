@@ -199,6 +199,7 @@ class FeedbackCollector:
         metric_name: str,
         threshold_range: tuple = (0.3, 0.9),
         steps: int = 13,
+        optimize_for: str = "accuracy",
     ):
         """Run threshold calibration for a metric.
 
@@ -210,5 +211,5 @@ class FeedbackCollector:
         Returns:
             CalibrationProfile with optimal threshold.
         """
-        calibrator = ThresholdCalibrator(self.store)
+        calibrator = ThresholdCalibrator(self.store, optimize_for=optimize_for)
         return calibrator.calibrate(metric_name, threshold_range, steps)

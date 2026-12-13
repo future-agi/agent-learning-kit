@@ -528,16 +528,16 @@ def run_keyed_cua_live_proof(
     seed: int,
     cua_surface: str = "browser",
     name: str = "cua-keyed-live-proof",
+    execution_result: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The one owner-keyed live-proof entry (WORKFLOW Step 5 real-keys ground
-    rule). Refuses LOUDLY without a key (``CuaKeyedLaneUnavailable`` ->
-    ``cua_judge_key_unavailable``) — never a fake number, never a release
-    prerequisite. With a key, it builds the manifest and marks the run
-    ``live_lane`` / ``fidelity_tier=keyed_live_model``.
+    """The one owner-keyed live-proof entry. Refuses LOUDLY without a key
+    (``CuaKeyedLaneUnavailable`` -> ``cua_judge_key_unavailable``).
 
-    The keyed run itself (calling the GRADE judge / a real browser / a VM) is left
-    to the caller's runtime; this returns the keyed manifest + the honest
-    evidence-class stamp so an owner can execute it once with real keys/infra."""
+    Without a completed ``execution_result`` (action, observed state/screenshot,
+    provider result, and score/judgment), this helper only prepares the manifest
+    and returns ``status="prepared"`` with ``evidence_class="local_gate"`` — it
+    never stamps an unrun manifest as ``live_lane``. Only when a completed
+    ``execution_result`` is supplied is ``evidence_class="live_lane"`` assigned."""
     if not cua_judge_key_present():
         raise CuaKeyedLaneUnavailable(
             "cua_judge_key_unavailable: the keyed real-browser/VM lane requires a "
@@ -554,9 +554,31 @@ def run_keyed_cua_live_proof(
         seed=seed,
         cua_surface=cua_surface,
     )
+    if execution_result is None:
+        return {
+            "status": "prepared",
+            "executed": False,
+            "manifest": manifest,
+            "evidence_class": "local_gate",
+            "target_evidence_class": "live_lane",
+            "fidelity_tier": "keyed_live_model",
+            "cua_surface": cua_surface,
+        }
+    has_action = bool(execution_result.get("action") or execution_result.get("actions"))
+    has_obs = bool(execution_result.get("screenshot") or execution_result.get("observed_state"))
+    has_provider = execution_result.get("provider_result") is not None
+    has_score = execution_result.get("score") is not None or execution_result.get("judgment") is not None
+    if not (has_action and has_obs and has_provider and has_score):
+        raise ValueError(
+            "incomplete_live_proof_execution: live_lane evidence requires linked "
+            "action, observed state/screenshot, provider_result, and score/judgment"
+        )
     return {
+        "status": "executed",
+        "executed": True,
         "manifest": manifest,
-        "evidence_class": "live_lane",          # the ONLY honest live_lane
+        "execution_result": dict(execution_result),
+        "evidence_class": "live_lane",
         "fidelity_tier": "keyed_live_model",
         "cua_surface": cua_surface,
     }

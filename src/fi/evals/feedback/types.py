@@ -79,6 +79,11 @@ class CalibrationProfile:
     score_mean: float = 0.0
     score_std: float = 0.0
 
+    # Optimization objective metadata
+    optimize_for: str = "accuracy"
+    objective_score: float = 0.0
+    f1_at_threshold: float = 0.0
+
     # Confusion matrix at the optimal threshold
     true_positives: int = 0
     false_positives: int = 0

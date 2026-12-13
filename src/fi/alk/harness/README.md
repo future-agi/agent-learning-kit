@@ -131,18 +131,30 @@ GOOGLE_CLOUD_PROJECT=your-gcp-project-id
 `.env.acceptance` is git-ignored. It holds a path to a private key: **never commit it, never
 paste its contents into Slack or a PR.**
 
-Now load it into your terminal, and pick a model:
+Now load it into your terminal, and pick a supported Gemini model and backend:
+
+**Option A — Agent Command Center gateway (default `claude` backend):**
+
+```bash
+export AGENTCC_API_KEY=your-agentcc-api-key
+export ALK_HARNESS_MODEL=gemini-3.7-flash
+```
+
+**Option B — Direct Vertex AI via Google ADK (`vertex-gemini` backend):**
 
 ```bash
 set -a; . ./.env.acceptance; set +a
 export CLOUD_ML_REGION=global
-export ALK_HARNESS_MODEL=claude-sonnet-4-6
+export ALK_HARNESS=vertex-gemini
+export ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER=1
+export ALK_HARNESS_MODEL=gemini-3.7-flash
 ```
 
 - `set -a; . ./file; set +a` means "read this file and export everything in it". The leading
   `. ` (dot space) is what runs it in your *current* shell, so the variables stick around.
-- `ALK_HARNESS_MODEL` picks the model. **Use `claude-sonnet-4-6` or better.** Haiku is cheaper
-  but has twice misread an agent's modality, and modality decides how every later test is run.
+- `ALK_HARNESS_MODEL` picks the Gemini model (**default: `gemini-3.7-flash`**). The packaged
+  harness enforces Gemini-only spend (`BILLABLE=("gemini",)`), so pair a Gemini model with either
+  `AGENTCC_API_KEY` (default backend) or `ALK_HARNESS=vertex-gemini` + `ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER=1`.
 - `ALK_HARNESS_DEAL_ABOVE` (optional, default 9): with more scenarios than this left to write, the suite
   is dealt to parallel writers. Setting it to `100000` switches dealing off, so one session writes the suite.
 - `ALK_HARNESS_CASES_PER_WRITER` (optional, default 16): how many scenarios one dealt writer takes.
@@ -174,12 +186,16 @@ real.
 ## The short version
 
 ```bash
-cd path/to/agent-learning-kit
-set -a; . ./.env.acceptance; set +a
-export CLOUD_ML_REGION=global ALK_HARNESS_MODEL=claude-sonnet-4-6
+# Option A: Agent Command Center gateway (works from a pip wheel or checkout)
+export AGENTCC_API_KEY=your-agentcc-api-key
+export ALK_HARNESS_MODEL=gemini-3.7-flash
 
-.venv/bin/python harness-ui/server.py     # a web page, on :8777
-.venv/bin/python -m fi.alk.harness        # the same thing in the terminal
+# Option B: Direct Vertex AI
+# set -a; . ./.env.acceptance; set +a
+# export CLOUD_ML_REGION=global ALK_HARNESS=vertex-gemini ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER=1 ALK_HARNESS_MODEL=gemini-3.7-flash
+
+agent-learn harness ui                    # a web page, on :8777 (pip or checkout)
+python -m fi.alk.harness                  # the same thing in the terminal
 ```
 
 Either one is the whole interface. Both open with "which agent would you like to test, and where

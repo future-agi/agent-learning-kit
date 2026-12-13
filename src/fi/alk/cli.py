@@ -5395,6 +5395,7 @@ def _practice(args: Sequence[str]) -> int:
     p_replay.add_argument("--due", action="store_true")
     p_replay.add_argument("--all", action="store_true", dest="all_records")
     p_replay.add_argument("--store", default=None)
+    p_replay.add_argument("--manifest", default=None)
     p_ab = sub.add_parser("ab")
     p_ab.add_argument("manifest_dir")
     p_ab.add_argument("--output", "-o", default=None)
@@ -5484,15 +5485,83 @@ def _practice(args: Sequence[str]) -> int:
     if parsed.subcommand == "replay":
         from fi.alk.practice import _schedule
         from fi.alk.practice._store import ConsolidationStore
+        from fi.alk.tasks import make_cell_scorer
         store = ConsolidationStore(parsed.store)
         records = store.active_records()
         selected = _schedule.due_reviews(records, round_no=10 ** 9) if not parsed.all_records else records
-        rows = [{"record": r.get("record_id"), "rows_replayed": len(r.get("deck") or []),
-                 "passed": True, "new_interval": r.get("schedule", {}).get("interval_rounds")}
-                for r in selected]
+        if selected and not parsed.manifest:
+            payload = {
+                "status": "refused",
+                "exit_code": 1,
+                "replayed": [],
+                "findings": [{
+                    "type": "replay_manifest_required",
+                    "level": "error",
+                    "reason": "replay requires --manifest with a runnable practice.base_agent to re-execute saved rows",
+                    "remediation": "pass --manifest <practice_manifest.json>",
+                }],
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+            return 1
+        scorer = None
+        if selected and parsed.manifest:
+            replay_manifest = _load_structured_file(Path(parsed.manifest))
+            pblock = dict(replay_manifest.get("practice") or replay_manifest)
+            sim_inline = dict((pblock.get("simulation") or {}).get("inline") or {})
+            base_agent = pblock.get("base_agent") or replay_manifest.get("base_agent")
+            if not isinstance(base_agent, Mapping) or not str(base_agent.get("type") or "").strip():
+                payload = {
+                    "status": "refused",
+                    "exit_code": 1,
+                    "replayed": [],
+                    "findings": [{
+                        "type": "agent_invalid",
+                        "level": "error",
+                        "reason": "replay manifest must declare a runnable practice.base_agent",
+                    }],
+                }
+                print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+                return 1
+            scenario = None
+            for b in sim_inline.get("scenarios") or []:
+                if isinstance(b, Mapping) and isinstance(b.get("scenario"), Mapping):
+                    scenario = dict(b["scenario"])
+                    break
+            if scenario is None and sim_inline.get("personas"):
+                scenario = {"name": str(sim_inline.get("name") or "replay"), "dataset": list(sim_inline["personas"])}
+            scorer = make_cell_scorer(
+                agent=dict(base_agent),
+                objective=dict(sim_inline.get("objective") or {}),
+                scenario=scenario,
+                threshold=float(pblock.get("threshold", 0.5)),
+                evidence_class=str(pblock.get("evidence_class", "local_gate")),
+            )
+        rows = []
+        for r in selected:
+            cells_to_run = list(r.get("cells") or [])
+            deck_items = list(r.get("deck") or [])
+            targets = [c for c in cells_to_run if isinstance(c, Mapping)] or [
+                {"intent": str(item)} for item in deck_items
+            ]
+            if not targets:
+                targets = [{"intent": str(r.get("record_id") or "replay")}]
+            outcomes = [scorer(cell) for cell in targets]
+            executed_all = all(bool(o.get("executed", True)) and o.get("verdict") != "void" for o in outcomes)
+            passed = executed_all and all(o.get("verdict") == "pass" for o in outcomes)
+            event = "review_pass" if passed else "review_fail"
+            due_round = int((r.get("schedule") or {}).get("due_round") or 0)
+            updated = _schedule.transition(r, event, max(due_round, 1))
+            store.update_record(updated)
+            rows.append({
+                "record": r.get("record_id"),
+                "rows_replayed": len(targets),
+                "executed": executed_all,
+                "passed": passed,
+                "new_interval": (updated.get("schedule") or {}).get("interval_rounds"),
+            })
         payload = {"status": "ok", "exit_code": 0, "replayed": rows,
                    "findings": [{"type": "replay_due", "level": "info",
-                                 "reason": f"{len(rows)} spaced reviews selected"}]}
+                                 "reason": f"{len(rows)} spaced reviews replayed"}]}
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
         return 0
 
