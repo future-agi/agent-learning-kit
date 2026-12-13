@@ -2967,14 +2967,13 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     tmp_path: Path, servers: dict[str, Any] | None, contract: dict[str, Any]
 ) -> None:
     """The same agent with servers the sandbox can start (python, uvx), a web server, or no `.mcp.json`, whatever
-    shape its contract has: no plan, no world-mcp, the run starts from the build tree with the customer's file as
-    written, and the tools stay the agent's own."""
+    shape its contract has: no plan, no world-mcp, the run starts from its fresh private copy of the build tree with the customer's file as written, and the tools stay the agent's own."""
     bundle, launched, world_side = _launch_run(tmp_path, servers, contract)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment
     assert WORLD_MCP_URL_ENV not in control.environment
     assert not any(p.name == "world-mcp" for p in bundle.processes)
-    assert launched["cwd"] == tmp_path / "build" / "agent"
+    assert launched["cwd"] == tmp_path / "worlds" / "w0" / "agent" / "runtime"
     config = launched["cwd"] / ".mcp.json"
     if servers is None:
         assert not config.exists()
