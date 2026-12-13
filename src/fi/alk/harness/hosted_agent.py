@@ -15,6 +15,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import replace
@@ -24,6 +25,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bundle_v2 import _canonical_json
+
+logger = logging.getLogger(__name__)
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -337,7 +340,15 @@ class McpAgent:
             arguments = json.loads(raw or "{}")
         except ValueError:
             return "error: the arguments are not valid JSON"
-        result = await self._session.call_tool(name, arguments)
+        try:
+            result = await self._session.call_tool(name, arguments)
+        except CallAborted:
+            raise
+        except Exception as exc:  # noqa: BLE001 - world MCP transport failure is platform infra
+            raise CallAborted(
+                f"world_mcp_call_failed: {type(exc).__name__}: {exc}",
+                code="call_failed",
+            ) from exc
         return ("error: " if _result_is_error(result) else "") + _text(result)
 
     async def close(self) -> None:
@@ -461,14 +472,23 @@ class HostedAgentCallRunner:
         )
         calls = trace or ()
         transcript.calls = list(calls)
-        transcript_id = await self._adapter.upload_artifact(
-            transcript.artifact(),
-            kind=ArtifactKind.TRANSCRIPT,
-            scenario_key=scenario.scenario_key,
-        )
-        await _upload_tool_trace(
-            self._adapter, calls, scenario_key=scenario.scenario_key, binding=None
-        )
+        transcript_id: str | None = None
+        try:
+            transcript_id = await self._adapter.upload_artifact(
+                transcript.artifact(),
+                kind=ArtifactKind.TRANSCRIPT,
+                scenario_key=scenario.scenario_key,
+            )
+            await _upload_tool_trace(
+                self._adapter, calls, scenario_key=scenario.scenario_key, binding=None
+            )
+        except Exception:  # noqa: BLE001 - never mask the original call failure
+            if failure is None:
+                raise
+            logger.warning(
+                "hosted agent failure artifact upload failed; keeping original failure",
+                exc_info=True,
+            )
         outcome = CallOutcome(
             calls=calls,
             turns=len(transcript.exchanges),
@@ -485,7 +505,11 @@ class HostedAgentCallRunner:
             failure.partial = replace(outcome, stop_reason="user_canceled")
             raise failure
         if failure is not None:
-            if failure.partial is None:
+            if (
+                failure.partial is None
+                and failure.code != "world_unavailable"
+                and (transcript.exchanges or agent.tokens > 0)
+            ):
                 failure.partial = outcome
             raise failure
         return outcome

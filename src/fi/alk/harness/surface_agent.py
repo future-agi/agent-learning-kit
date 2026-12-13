@@ -14,6 +14,7 @@ import asyncio
 import base64
 import ipaddress
 import json
+import logging
 import re
 import time
 import uuid
@@ -27,6 +28,8 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import world_snapshot
+
+logger = logging.getLogger(__name__)
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -168,6 +171,15 @@ async def run_surface_episode(
             except (TimeoutError, asyncio.TimeoutError):
                 status = "deadline_exceeded"
                 break
+            except CallAborted:
+                raise
+            except Exception as exc:  # noqa: BLE001 - sandbox observe failure is platform infra
+                raise _attach_spent(
+                    CallAborted(
+                        f"surface_observe_failed: {type(exc).__name__}: {exc}",
+                        code="call_failed",
+                    )
+                ) from exc
 
             turn_obs = {
                 **dict(obs),
@@ -1102,17 +1114,25 @@ class SurfaceAgentCallRunner:
         if transcript is not None:
             transcript.calls = list(all_calls)
             if callable(getattr(self._adapter, "upload_artifact", None)):
-                transcript_id = await self._adapter.upload_artifact(
-                    transcript.artifact(),
-                    kind=ArtifactKind.TRANSCRIPT,
-                    scenario_key=scenario.scenario_key,
-                )
-                await _upload_tool_trace(
-                    self._adapter,
-                    all_calls,
-                    scenario_key=scenario.scenario_key,
-                    binding=None,
-                )
+                try:
+                    transcript_id = await self._adapter.upload_artifact(
+                        transcript.artifact(),
+                        kind=ArtifactKind.TRANSCRIPT,
+                        scenario_key=scenario.scenario_key,
+                    )
+                    await _upload_tool_trace(
+                        self._adapter,
+                        all_calls,
+                        scenario_key=scenario.scenario_key,
+                        binding=None,
+                    )
+                except Exception:  # noqa: BLE001 - never mask the original call failure
+                    if failure is None:
+                        raise
+                    logger.warning(
+                        "surface failure artifact upload failed; keeping original failure",
+                        exc_info=True,
+                    )
 
         canonical_messages: tuple[Any, ...] = (
             tuple(episode.messages)
@@ -1140,7 +1160,7 @@ class SurfaceAgentCallRunner:
             failure.partial = replace(outcome, stop_reason="user_canceled")
             raise failure
         if failure is not None:
-            if failure.partial is None:
+            if failure.partial is None and failure.code != "world_unavailable":
                 failure.partial = outcome
             raise failure
         return outcome

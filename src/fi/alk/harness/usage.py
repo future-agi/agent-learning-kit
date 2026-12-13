@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .job import FailureDomain
+from .job import FAILURE_CODE_DOMAIN, FailureDomain
 from .outbound import HostedCapabilities, Transport, TransportError
 
 
@@ -28,34 +28,10 @@ SIMULATOR_FUNDING_ALIAS = "ALK_SIMULATOR_FUNDING"
 UsageAction = Literal["text_call", "voice_call"]
 UsageOutcome = Literal["completed", "failed"]
 Funding = Literal["platform", "customer"]
-_FAILURE_DOMAINS_BY_CODE = {
-    "usage_exhausted": FailureDomain.PLATFORM_SYNC,
-    "usage_check_failed": FailureDomain.PLATFORM_SYNC,
-    "world_unavailable": FailureDomain.ENVIRONMENT,
-    # Text rehearsal's own endings: the agent's setup or the scenario cannot be driven with text.
-    "text_rehearsal_no_reply": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_unsupported_transport": FailureDomain.ENVIRONMENT,
-    "text_rehearsal_call_actors_unsupported": FailureDomain.ENVIRONMENT,
-    "target_agent_failed": FailureDomain.AGENT,
-    "target_agent_stalled": FailureDomain.AGENT,
-    "target_agent_tool_failed": FailureDomain.AGENT,
-    "egress_blocked": FailureDomain.AGENT,
-    "target_auth_failed": FailureDomain.AGENT,
-    "target_timeout": FailureDomain.AGENT,
-    "target_protocol_error": FailureDomain.AGENT,
-    "policy_protocol_error": FailureDomain.AGENT,
-    "policy_bypassed": FailureDomain.AGENT,
-    "duplicate_commit": FailureDomain.AGENT,
-    "simulator_stalled": FailureDomain.SIMULATOR,
-    "driver_crashed": FailureDomain.SIMULATOR,
-    "evidence_missing": FailureDomain.SIMULATOR,
-}
-
-
 def failure_domain_for_code(code: str | None) -> FailureDomain:
     """Map the scheduler's closed failure codes to the usage-report domain."""
 
-    return _FAILURE_DOMAINS_BY_CODE.get(
+    return FAILURE_CODE_DOMAIN.get(
         str(code or ""),
         FailureDomain.INFRASTRUCTURE,
     )
