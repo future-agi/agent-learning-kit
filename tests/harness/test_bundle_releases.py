@@ -645,7 +645,7 @@ def test_the_joint_judge_decides_together_and_its_off_script_report_leaves_no_la
 
 
 def test_off_script_a_failed_check_still_fails_the_trial_unless_the_judge_says_the_contradiction_caused_it(built, judge):
-    """TH-12811: an off-script report erases only the fact-based check failures the judge ties to the contradiction."""
+    """an off-script report erases only the fact-based check failures the judge ties to the contradiction."""
 
     def person():
         return _Customer("Hi, I'd like to return two polo shirts.", "Please go ahead.", "Thanks. [DONE]")

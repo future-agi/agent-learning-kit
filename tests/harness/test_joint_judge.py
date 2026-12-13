@@ -184,7 +184,7 @@ def test_the_judge_is_shown_the_failed_fact_based_checks_and_names_those_the_con
 
 
 def test_a_contradiction_the_agent_introduced_is_not_off_script(monkeypatch):
-    """TH-12811: the customer agreeing with a wrong value the agent stated first is the agent's doing."""
+    """the customer agreeing with a wrong value the agent stated first is the agent's doing."""
     verdicts, _, said = _run_with_failed_checks(
         monkeypatch,
         [

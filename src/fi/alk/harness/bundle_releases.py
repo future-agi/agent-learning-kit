@@ -295,7 +295,7 @@ def _decision_parts(
     parts: dict[str, bool | None] = {}
     pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
     lacking: set[str] = set()
-    # Each sub-goal whose code check failed, and whether the check reads the scenario's fixed facts (TH-12811).
+    # Each sub-goal whose code check failed, and whether the check reads the scenario's fixed facts.
     failed_checks: dict[str, bool] = {}
     failed_said: dict[str, str] = {}
     for name in scenario.sub_goals:

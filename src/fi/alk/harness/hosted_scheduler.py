@@ -968,7 +968,7 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_call_actors_unsupported",
     }
 )
-# `caller_off_script` reaches `_fault` only when no hard failure is left (TH-12811): the try runs once more on a
+# `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
 # fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
     {"evidence_missing", "target_agent_stalled", "simulator_stalled", "caller_off_script"}
@@ -4455,7 +4455,7 @@ class HostedScheduler:
         caused: frozenset[str] = frozenset()
         # Each sub-goal whose code check failed, and whether that check reads the scenario's fixed facts
         # (`reference`). Should the customer go off script, the judge decides which of the fact-based ones
-        # the contradiction caused; the rest still count against the agent (TH-12811).
+        # the contradiction caused; the rest still count against the agent.
         failed_checks: dict[str, bool] = {}
         failed_said: dict[str, str] = {}
         for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results)):

@@ -24,7 +24,7 @@ The rules are the hosted path's, preserved deliberately:
   still counts against it.
 * An unmeasured trial never produces a grade: the trial was not the one the scenario describes.
 * An off-script caller (the simulated customer contradicted a fact fixed for them) voids only
-  what the contradiction could have caused (TH-12811). A write the world applied twice, and a
+  what the contradiction could have caused. A write the world applied twice, and a
   failed code check that does not read the scenario's fixed facts (no ``reference``), still fail
   the trial. A failed check that reads those facts fails it too, unless the judge says the
   contradiction caused it. With no such failure left, the trial is ungraded.
@@ -45,7 +45,7 @@ from .judge import INCONCLUSIVE, UNMEASURED
 # The reward definition. Bump it whenever `decide` or `reward_for` changes what a trial earns, so
 # every reward names the rules that scored it and two rewards are comparable only when it matches
 # (T32). The sealed releases' digests pin the checks and sub-goals; this pins the decision.
-# v2 (TH-12811): an off-script caller no longer erases a duplicate write or a failed check the
+# v2: an off-script caller no longer erases a duplicate write or a failed check the
 # contradiction did not cause, so an off-script trial can now earn a zero.
 REWARD_DEFINITION = "futureagi.reward.v2"
 

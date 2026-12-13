@@ -4684,7 +4684,7 @@ def _confirmed() -> FakeSubGoal:
     ],
 )
 def test_off_script_a_failed_check_that_reads_no_fixed_fact_still_fails_the_trial(monkeypatch, why) -> None:
-    """TH-12811's regression: one off-script report must not erase a deterministic failure."""
+    """Regression: one off-script report must not erase a deterministic failure."""
     from fi.alk.harness.joint_judge import OFF_SCRIPT
 
     async def _all(goals, world, calls, *, messages=()):
@@ -7072,7 +7072,7 @@ def test_off_slot_judging_preserves_off_script_undecided_and_both_reconciliation
         by_key = {r.scenario_key: r for r in result.receipts}
         assert by_key["s-off-script"].status == "errored"
         assert by_key["s-off-script"].failure.code == "caller_off_script"
-        # Judged after the world was released, and still run once more on a fresh world (TH-12811).
+        # Judged after the world was released, and still run once more on a fresh world.
         assert by_key["s-off-script"].scenario_attempt == 2
         assert by_key["s-off-script"].sub_goals[0].held is True
 

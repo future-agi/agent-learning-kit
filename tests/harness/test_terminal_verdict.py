@@ -102,7 +102,7 @@ def test_an_off_script_caller_with_no_hard_failure_is_never_graded() -> None:
 
 
 def test_a_failed_check_that_reads_no_fixed_fact_fails_the_trial_even_off_script() -> None:
-    """TH-12811: "no refund over the cap" does not depend on what the customer said."""
+    """"no refund over the cap" does not depend on what the customer said."""
     decision = decide(
         [_Result("no_over_cap_refund", held=False), _Result("confirmed", held=True, judged=True)],
         off_script="the customer gave a different first name",
@@ -173,7 +173,7 @@ def test_off_script_judged_and_voided_sub_goals_read_inconclusive_and_hard_failu
 
 
 def test_the_reward_definition_names_the_off_script_rules() -> None:
-    """Off-script trials can now earn a zero, so the rules that scored a reward changed (TH-12811)."""
+    """Off-script trials can now earn a zero, so the rules that scored a reward changed."""
     assert REWARD_DEFINITION == "futureagi.reward.v2"
 
 
