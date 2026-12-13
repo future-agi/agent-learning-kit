@@ -80,9 +80,9 @@ class FeedbackCollector:
         Raises:
             ValueError: If neither correct_score nor correct_reason is provided.
         """
-        if correct_score is None and not correct_reason:
+        if correct_score is None and correct_passed is None and not correct_reason:
             raise ValueError(
-                "Feedback must include at least one of: correct_score, correct_reason. "
+                "Feedback must include at least one of: correct_score, correct_passed, correct_reason. "
                 "If the result was correct, use confirm() instead."
             )
 

@@ -2289,7 +2289,7 @@ async def _gate(args: argparse.Namespace) -> int:
 
 async def _ui(args: argparse.Namespace) -> int:
     try:
-        from .ui.server import serve
+        from .ui.server import serve_async
     except ImportError as exc:
         print(
             f"harness-ui dependencies are not installed ({exc}). "
@@ -2297,7 +2297,7 @@ async def _ui(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    return serve(host=args.host, port=args.port, sessions_dir=args.sessions_dir)
+    return await serve_async(host=args.host, port=args.port, sessions_dir=args.sessions_dir)
 
 
 def build_parser() -> argparse.ArgumentParser:

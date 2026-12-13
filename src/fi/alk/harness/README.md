@@ -135,6 +135,8 @@ Now load it into your terminal, and pick a supported Gemini model and backend:
 
 **Option A — Agent Command Center gateway (default `claude` backend):**
 
+Create an API key under **AI Gateway → Gateway keys** in Future AGI. By default, requests route through `https://gateway.futureagi.com` (override with `AGENTCC_BASE_URL` if using a self-hosted or staging gateway).
+
 ```bash
 export AGENTCC_API_KEY=your-agentcc-api-key
 export ALK_HARNESS_MODEL=gemini-3.7-flash

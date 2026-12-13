@@ -8,10 +8,9 @@ that can read server-sent events can draw this.
 Run from the repo root, with the same environment the CLI uses. The last two variables are what
 the run stage needs to place live calls; without them it still opens and says what is missing.
 
-    set -a; . ./.env.acceptance; set +a
-    export CLOUD_ML_REGION=global ALK_HARNESS_MODEL=claude-haiku-4-5
-    export ACCEPTANCE_LIVEKIT_URL=ws://localhost:7880 ACCEPTANCE_MAX_SECONDS=210
-    .venv/bin/python harness-ui/server.py
+    export AGENTCC_API_KEY=your-agentcc-api-key
+    export ALK_HARNESS_MODEL=gemini-3.7-flash
+    agent-learn harness ui
 
 Then open http://localhost:8777
 """
@@ -35,7 +34,7 @@ from pydantic import BaseModel  # noqa: E402
 
 from fi.alk.harness import sessions  # noqa: E402
 from fi.alk.harness.chat import Conversation  # noqa: E402
-from fi.alk.harness.config import chosen_model, credentials_hint  # noqa: E402
+from fi.alk.harness.config import ARTIFACTS_ROOT, chosen_model, credentials_hint  # noqa: E402
 from fi.alk.harness.run import run_suite  # noqa: E402
 from fi.alk.harness.scenarios import load as load_scenarios  # noqa: E402
 from fi.alk.harness.understand import load as load_contract  # noqa: E402
@@ -45,11 +44,11 @@ app = FastAPI(title="harness")
 # Where agents live. Almost never inside this repo: the harness is in one place and the agent
 # being tested is somewhere else on disk nearly every time.
 WORKSPACE = REPO.parent
-SESSIONS = REPO / "artifacts" / "sessions"
+SESSIONS = ARTIFACTS_ROOT / "sessions"
 # Which session was last opened, so a restart or a refresh comes back to it instead of to a
 # blank page. One line on disk, because anything held only in the process is lost by restarting
 # it — which is exactly when you most want it back.
-OPEN = REPO / "artifacts" / ".open-session"
+OPEN = ARTIFACTS_ROOT / ".open-session"
 
 sessions.SESSIONS = SESSIONS
 
@@ -568,10 +567,11 @@ def configure_sessions_dir(sessions_dir: Path | str | None) -> None:
     if sessions_dir is not None:
         SESSIONS = Path(sessions_dir).expanduser().resolve()
         OPEN = SESSIONS.parent / ".open-session"
+        sessions.SESSIONS = SESSIONS
 
 
 def serve(*, host: str = "127.0.0.1", port: int = 8777, sessions_dir: Path | str | None = None) -> int:
-    """Launch the local harness session viewer over HTTP."""
+    """Launch the local harness session viewer over HTTP (synchronous entry point)."""
     import uvicorn
 
     configure_sessions_dir(sessions_dir)
@@ -581,10 +581,29 @@ def serve(*, host: str = "127.0.0.1", port: int = 8777, sessions_dir: Path | str
     uvicorn.run(app, host=host, port=port, log_level="warning")
     return 0
 
-if __name__ == "__main__":
+
+async def serve_async(
+    *, host: str = "127.0.0.1", port: int = 8777, sessions_dir: Path | str | None = None
+) -> int:
+    """Launch the local harness session viewer inside an active asyncio event loop."""
     import uvicorn
 
+    configure_sessions_dir(sessions_dir)
     print(f"model:       {chosen_model()}")
     print(credentials_hint())
-    print("\nopen http://localhost:8777\n")
-    uvicorn.run(app, host="127.0.0.1", port=8777, log_level="warning")
+    print(f"\nopen http://{host}:{port}\n")
+    config = uvicorn.Config(app, host=host, port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    await server.serve()
+    return 0
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Launch the local harness session viewer.")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8777)
+    parser.add_argument("--sessions-dir", dest="sessions_dir", default=None)
+    cli_args = parser.parse_args()
+    raise SystemExit(serve(host=cli_args.host, port=cli_args.port, sessions_dir=cli_args.sessions_dir))

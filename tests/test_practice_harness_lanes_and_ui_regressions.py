@@ -496,3 +496,197 @@ def test_cua_and_image_live_proof_helpers_never_stamp_unrun_manifest_as_live_lan
     assert img_prep["status"] == "prepared"
     assert img_prep["executed"] is False
     assert img_prep["evidence_class"] != "live_lane"
+
+
+def test_for_roles_follows_harness_model_for_option_a_and_option_b(monkeypatch):
+    from fi.alk.harness.config import DEFAULT_MODEL, refuse_a_model_we_cannot_afford
+    from fi.alk.harness.run.models import for_roles
+
+    # Option A: AGENTCC_API_KEY + ALK_HARNESS_MODEL=gemini-3.7-flash with ALK_HARNESS unset
+    monkeypatch.delenv("ALK_HARNESS", raising=False)
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-only-key")
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-3.7-flash")
+    monkeypatch.delenv("ALK_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("ALK_USER_MODEL", raising=False)
+    monkeypatch.delenv("ALK_JUDGE_MODEL", raising=False)
+
+    roles_a = for_roles()
+    assert roles_a == {
+        "agent": "gemini-3.7-flash",
+        "user": "gemini-3.7-flash",
+        "judge": "gemini-3.7-flash",
+    }
+    for m in roles_a.values():
+        refuse_a_model_we_cannot_afford(m)
+
+    # Option B: ALK_HARNESS=vertex-gemini with ALK_HARNESS_MODEL unset -> defaults to Gemini
+    monkeypatch.delenv("AGENTCC_API_KEY", raising=False)
+    monkeypatch.delenv("ALK_HARNESS_MODEL", raising=False)
+    monkeypatch.setenv("ALK_HARNESS", "vertex-gemini")
+
+    roles_b = for_roles()
+    assert roles_b == {
+        "agent": DEFAULT_MODEL,
+        "user": DEFAULT_MODEL,
+        "judge": DEFAULT_MODEL,
+    }
+    for m in roles_b.values():
+        refuse_a_model_we_cannot_afford(m)
+
+
+def test_harness_ui_cli_starts_in_running_loop_and_loads_saved_session(tmp_path):
+    import socket
+    import threading
+    import time
+    import urllib.request
+    import json
+
+    from fi.alk.harness import cli as harness_cli
+    from fi.alk.harness import config as harness_config
+    from fi.alk.harness import sessions as harness_sessions
+    from fi.alk.harness.ui import server as ui_server
+
+    # Default sessions directory must match ARTIFACTS_ROOT / "sessions"
+    orig_sessions = ui_server.SESSIONS
+    orig_open = ui_server.OPEN
+    orig_mod_sessions = harness_sessions.SESSIONS
+    try:
+        assert ui_server.SESSIONS == harness_config.ARTIFACTS_ROOT / "sessions"
+
+        # Seed a saved session in a temporary directory
+        sessions_dir = tmp_path / "sessions"
+        sess_dir = sessions_dir / "2026-12-13_000000_demo-agent"
+        sess_dir.mkdir(parents=True)
+        (sess_dir / "session.json").write_text(
+            json.dumps(
+                {
+                    "id": "2026-12-13_000000_demo-agent",
+                    "name": "demo-agent",
+                    "created_at": "2026-12-13T00:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        ui_server.configure_sessions_dir(sessions_dir)
+        assert ui_server.SESSIONS == sessions_dir.resolve()
+        assert harness_sessions.SESSIONS == sessions_dir.resolve()
+
+        # Find a free ephemeral port and start via harness_cli.main(["ui", ...])
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        server_holder = []
+        orig_uvicorn_server = __import__("uvicorn").Server
+
+        class _CapturingServer(orig_uvicorn_server):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                server_holder.append(self)
+
+        import uvicorn
+
+        uvicorn.Server = _CapturingServer  # type: ignore[misc]
+        errors: list[BaseException] = []
+
+        def _run_cli() -> None:
+            try:
+                harness_cli.main(
+                    [
+                        "ui",
+                        "--host",
+                        "127.0.0.1",
+                        "--port",
+                        str(port),
+                        "--sessions-dir",
+                        str(sessions_dir),
+                    ]
+                )
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        thread = threading.Thread(target=_run_cli, daemon=True)
+        thread.start()
+        try:
+            deadline = time.time() + 10.0
+            root_status = None
+            while time.time() < deadline:
+                if errors:
+                    raise errors[0]
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1.0) as resp:
+                        root_status = resp.status
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            assert root_status == 200, f"harness ui did not bind on :{port} (errors={errors})"
+
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/sessions", timeout=2.0) as resp:
+                assert resp.status == 200
+                payload = json.loads(resp.read().decode("utf-8"))
+                # Payload is a list or dict containing sessions; confirm our saved session id appears
+                assert "2026-12-13_000000_demo-agent" in json.dumps(payload)
+        finally:
+            uvicorn.Server = orig_uvicorn_server  # type: ignore[misc]
+            for srv in server_holder:
+                srv.should_exit = True
+            thread.join(timeout=5.0)
+            assert not errors, f"harness ui raised: {errors}"
+    finally:
+        ui_server.SESSIONS = orig_sessions
+        ui_server.OPEN = orig_open
+        harness_sessions.SESSIONS = orig_mod_sessions
+
+
+def test_feedback_collector_accepts_boolean_correct_passed_alone():
+    from types import SimpleNamespace
+
+    from fi.evals.feedback.collector import FeedbackCollector
+    from fi.evals.feedback.store import InMemoryFeedbackStore
+
+    collector = FeedbackCollector(store=InMemoryFeedbackStore())
+    result = SimpleNamespace(eval_name="judge", score=0.4, reason="borderline", passed=False)
+    entry = collector.submit(result=result, inputs={"query": "hi"}, correct_passed=True)
+    assert entry.correct_passed is True
+    assert entry.correct_score is None
+
+
+def test_readme_quickstart_option_a_and_b_produce_gemini_roles_and_graded_scenarios(monkeypatch):
+    """Verify both documented README quickstart options resolve Gemini roles for all stages
+    (authoring + calls) and never trigger the forbidden-model guard."""
+    from fi.alk.harness.backends import resolve
+    from fi.alk.harness.config import chosen_model, refuse_a_model_we_cannot_afford
+    from fi.alk.harness.run.models import for_roles
+
+    # Option A: README quickstart (AGENTCC_API_KEY + ALK_HARNESS_MODEL=gemini-3.7-flash)
+    monkeypatch.delenv("ALK_HARNESS", raising=False)
+    monkeypatch.delenv("ALK_AGENT_MODEL", raising=False)
+    monkeypatch.delenv("ALK_USER_MODEL", raising=False)
+    monkeypatch.delenv("ALK_JUDGE_MODEL", raising=False)
+    monkeypatch.setenv("AGENTCC_API_KEY", "test-only-key")
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-3.7-flash")
+
+    backend_a = resolve()
+    model_a = chosen_model()
+    assert backend_a.can_drive(model_a)
+    roles_a = for_roles(None)
+    assert set(roles_a.values()) == {"gemini-3.7-flash"}
+    for role_model in roles_a.values():
+        refuse_a_model_we_cannot_afford(role_model)
+        assert backend_a.can_drive(role_model)
+
+    # Option B: README quickstart (ALK_HARNESS=vertex-gemini + approval + gemini-3.7-flash)
+    monkeypatch.delenv("AGENTCC_API_KEY", raising=False)
+    monkeypatch.setenv("ALK_HARNESS", "vertex-gemini")
+    monkeypatch.setenv("ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "1")
+    monkeypatch.setenv("ALK_HARNESS_MODEL", "gemini-3.7-flash")
+
+    backend_b = resolve()
+    model_b = chosen_model()
+    assert backend_b.can_drive(model_b)
+    roles_b = for_roles(None)
+    assert set(roles_b.values()) == {"gemini-3.7-flash"}
+    for role_model in roles_b.values():
+        refuse_a_model_we_cannot_afford(role_model)
+        assert backend_b.can_drive(role_model)
