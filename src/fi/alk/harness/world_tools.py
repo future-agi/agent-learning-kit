@@ -166,7 +166,7 @@ class AttachedServers:
         args, cwd = list(registered.argv[1:]), self._cwd
         if server.attach.database_reader is not None:
             if not self._reader_url:
-                raise ToolError(f"{server.id} needs the world's reader role")
+                raise RuntimeError(f"{server.id} needs the world's reader role")
             env["WORLD_READER_URL"] = self._reader_url
         if server.attach.directory is not None:
             # Resolved, because the server compares real paths; and its working directory, so a
@@ -217,7 +217,7 @@ class AttachedServers:
                         tool.name: tool for tool in (await session.list_tools()).tools
                     }
                     if missing := sorted(set(server.tools) - set(offered)):
-                        raise ToolError(f"{server.id} offers no {', '.join(missing)}")
+                        raise RuntimeError(f"{server.id} offers no {', '.join(missing)}")
                     for tool in server.tools:
                         name = f"{server.id}__{tool}"
                         self._sessions[name] = (session, tool)
@@ -258,7 +258,11 @@ class AttachedServers:
             part.text for part in result.content if getattr(part, "type", "") == "text"
         )
         if result.isError:
-            raise ToolError(text or f"{name} failed")
+            # Attached MCP servers report every failure (DB outage, malformed SQL, server
+            # error) through one `isError` flag without distinguishing world rules. Raising
+            # RuntimeError records a fault rather than a `WORLD_RULE` refusal so `answered()`
+            # never counts a broken query or database error as an answer.
+            raise RuntimeError(text or f"{name} failed")
         if result.structuredContent is not None:
             return result.structuredContent
         try:
