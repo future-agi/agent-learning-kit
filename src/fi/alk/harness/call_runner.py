@@ -83,7 +83,7 @@ from fi.simulate.simulation.call_actors import (
     with_others,
 )
 
-from .actor_dispatch import ActorDispatcher, DoorActs, build_dispatcher, with_acts, world_summary
+from .actor_dispatch import ActorDispatcher, DoorActs, PreRunWriteFailed, build_dispatcher, with_acts, world_summary
 from .actor_meter import ActorMeter
 from .egress_failure import (
     analyze_blocked_egress,
@@ -6497,7 +6497,15 @@ class CallRunnerImpl:
             if actors is None:
                 return await place()
             # What the actors wrote before T0 is in the world before the call starts.
-            await actors.replay()
+            try:
+                await actors.replay()
+            except PreRunWriteFailed as exc:
+                if isinstance(actors.read_log, _ActionLog):
+                    await asyncio.to_thread(actors.read_log.close)
+                # The world is missing the history the scenario starts from: a setup failure, never the agent's.
+                raise CallAborted(
+                    str(exc), partial=self._timing_only_outcome(started_at), code="setup_crashed"
+                ) from exc
             if actors.pre_run:
                 await asyncio.to_thread(self._records.rebase, id(runtime), records_dsn)
             acting = asyncio.create_task(actors.run())
@@ -6534,6 +6542,9 @@ class CallRunnerImpl:
                 f"({outer_timeout:.0f}s)",
                 partial=self._timing_only_outcome(started_at),
             ) from exc
+        except CallAborted:
+            # Already says why the call stopped and with which code (a setup failure stays one).
+            raise
         except Exception as exc:  # noqa: BLE001 - post-dial machinery failure, never let it escape raw
             raise CallAborted(
                 f"voice_call_runner_crashed: {type(exc).__name__}: {exc}",
