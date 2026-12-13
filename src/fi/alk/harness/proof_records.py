@@ -3,7 +3,12 @@ and rule, each leak, and the proof record saved per case. Files on disk are read
 
 from __future__ import annotations
 
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Any, Literal, TypedDict
+
+try:
+    from typing import NotRequired
+except ImportError:  # Python 3.10
+    from typing_extensions import NotRequired
 
 
 class JudgeVerdict(TypedDict):

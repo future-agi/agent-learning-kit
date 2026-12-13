@@ -2089,10 +2089,14 @@ def _classify_build_step_failure(
     requires_python: str | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
     if pyproject_path.is_file():
-        try:
-            import tomllib
+        from ._toml import tomllib
 
-            doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        try:
+            doc = (
+                {}
+                if tomllib is None
+                else tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            )
         except (OSError, ValueError):
             doc = {}
         project_table = doc.get("project") if isinstance(doc, dict) else None
