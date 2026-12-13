@@ -2881,7 +2881,7 @@ def test_call_aborted_with_partial_evidence_is_reported_not_null() -> None:
 
 
 def test_failed_history_leaves_checks_unjudged() -> None:
-    # A pre-run history write the world did not commit is a setup failure (TH-12334): the trial is
+    # A pre-run history write the world did not commit is a setup failure: the trial is
     # errored on the first attempt, never retried, and no check is run against the missing history.
     async def scenario() -> None:
         outbound = FakeOutbound()
