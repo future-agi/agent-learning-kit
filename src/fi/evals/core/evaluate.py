@@ -91,6 +91,64 @@ def evaluate(
     Returns:
         EvalResult for a single eval, BatchResult for multiple.
     """
+    # --- Compatibility shim for retired ai-evaluation call form --------
+    # Supports evaluate(eval_templates=..., inputs={...}, model_name=...)
+    # with a DeprecationWarning pointing to the new evaluate(name, **inputs) form.
+    from_legacy_call = False
+    if eval_name is None and "eval_templates" in inputs:
+        from_legacy_call = True
+        raw_templates = inputs.pop("eval_templates")
+        legacy_inputs = inputs.pop("inputs", None)
+        legacy_model_name = inputs.pop("model_name", None)
+        if model is None and legacy_model_name is not None:
+            model = legacy_model_name
+
+        eval_name = _coerce_legacy_eval_templates(raw_templates)
+        example_name = (
+            eval_name[0]
+            if isinstance(eval_name, list) and eval_name
+            else (eval_name or "context_adherence")
+        )
+        warnings.warn(
+            f"`eval_templates`/`inputs` is the retired ai-evaluation form; "
+            f"use evaluate({example_name!r}, output=..., context=...) instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
+        if isinstance(legacy_inputs, dict):
+            inputs = {**legacy_inputs, **inputs}
+        elif isinstance(legacy_inputs, list):
+            if not legacy_inputs:
+                return BatchResult(results=[])
+            if len(legacy_inputs) == 1 and isinstance(legacy_inputs[0], dict):
+                inputs = {**legacy_inputs[0], **inputs}
+            elif all(isinstance(item, dict) for item in legacy_inputs):
+                batch_results: List[EvalResult] = []
+                for item in legacy_inputs:
+                    item_res = evaluate(
+                        eval_name,
+                        prompt=prompt,
+                        engine=engine,
+                        model=model,
+                        augment=augment,
+                        config=config,
+                        feedback_store=feedback_store,
+                        generate_prompt=generate_prompt,
+                        fi_api_key=fi_api_key,
+                        fi_secret_key=fi_secret_key,
+                        fi_base_url=fi_base_url,
+                        _legacy_template_routing=True,
+                        **{**item, **inputs},
+                    )
+                    if isinstance(item_res, BatchResult):
+                        batch_results.extend(item_res.results)
+                    else:
+                        batch_results.append(item_res)
+                return BatchResult(results=batch_results)
+
+    legacy_template_routing = bool(inputs.pop("_legacy_template_routing", False)) or from_legacy_call
+
     # --- Batch case: list of eval names --------------------------------
     if isinstance(eval_name, list):
         results = []
@@ -107,6 +165,7 @@ def evaluate(
                 fi_api_key=fi_api_key,
                 fi_secret_key=fi_secret_key,
                 fi_base_url=fi_base_url,
+                _legacy_template_routing=legacy_template_routing,
                 **inputs,
             )
             results.append(r)
@@ -126,12 +185,31 @@ def evaluate(
     # Custom prompt with no eval_name
     effective_name = eval_name or "custom_prompt"
 
+    # Legacy ai-evaluation calls targeting a cloud template without an explicit
+    # model/engine routed to Turing by default; preserve that behavior so
+    # evaluate(eval_templates="context_adherence", inputs={...}) works instead
+    # of failing with a local registry error.
+    effective_engine = engine
+    if (
+        legacy_template_routing
+        and effective_engine is None
+        and model is None
+        and isinstance(eval_name, str)
+    ):
+        from ..local.registry import get_registry
+
+        if (
+            not get_registry().is_registered(eval_name)
+            and TuringEngine._resolve_template_class(eval_name) is not None
+        ):
+            effective_engine = "turing"
+
     # When augment=True, force local engine for initial run — model is for LLM step
     resolved_engine = _resolve_engine(
         eval_name,
         model=None if augment else model,
         prompt=prompt,
-        engine=engine,
+        engine=effective_engine,
     )
 
     if resolved_engine is None:
@@ -317,3 +395,23 @@ def _augment_with_llm(
         result.metadata["engine"] = "local"
         result.metadata["augment_error"] = str(exc)
         return result
+
+
+def _extract_legacy_template_name(template: Any) -> str:
+    """Extract an eval name string from a legacy ai-evaluation template arg."""
+    if isinstance(template, str):
+        return template
+    eval_name_attr = getattr(template, "eval_name", None)
+    if isinstance(eval_name_attr, str) and eval_name_attr:
+        return eval_name_attr
+    raise TypeError(
+        f"Unsupported eval_templates entry: {template!r}. "
+        "Pass an eval name string or EvalTemplate."
+    )
+
+
+def _coerce_legacy_eval_templates(raw_templates: Any) -> Union[str, List[str]]:
+    """Normalize legacy eval_templates= argument into eval_name str or list[str]."""
+    if isinstance(raw_templates, (list, tuple)):
+        return [_extract_legacy_template_name(item) for item in raw_templates]
+    return _extract_legacy_template_name(raw_templates)
