@@ -1069,3 +1069,29 @@ def test_validate_scenario_requires_declared_http_request_variables():
         required_request_variables={"requester_id": "E001"},
     )
     assert not any("requester_id" in item for item in present)
+
+
+def test_a_case_only_a_judge_grades_needs_a_control_transcript_to_be_provable():
+    """pydantic_ai_support, 14 Dec: 10 of 50 cases were judged-only with controls of steps alone, so the judge never
+    played one and each was kept as written; the submit only noted it."""
+    from fi.alk.harness.scenario import NegativeControl
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="policy_explained", what="States the return policy as the tool gives it.", judged="Pass when it does."),
+            SubGoal(name="lookup_done", what="Looks the order up.", check="def check(world, calls, reference):\n    return None\n"),
+        ]
+    )
+    steps_only = NegativeControl(name="invents_policy", why="invents a policy", steps=[Step(tool="look_up_order", arguments={})])
+    said = NegativeControl(
+        name="invents_policy_said",
+        why="invents a policy",
+        transcript=[{"role": "assistant", "content": "You can return anything within a year."}],
+    )
+    judged = Scenario(name="policy_case", sub_goals=["policy_explained"], negative_controls=[steps_only])
+    assert "transcript" in tools_module._judged_controls_unsaid(judged, catalogue)
+    assert tools_module._judged_controls_unsaid(judged.model_copy(update={"negative_controls": []}), catalogue) == ""
+    assert tools_module._judged_controls_unsaid(judged.model_copy(update={"negative_controls": [steps_only, said]}), catalogue) == ""
+    # A case a code check also grades is proved by its steps, so it is never refused here.
+    mixed = judged.model_copy(update={"sub_goals": ["policy_explained", "lookup_done"]})
+    assert tools_module._judged_controls_unsaid(mixed, catalogue) == ""
