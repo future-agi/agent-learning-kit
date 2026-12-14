@@ -6,14 +6,17 @@ def check(world, calls, reference=None):
     if active_done:
         return f"not done: {len(active_done)} completed todo(s) still remain in {active_list!r}"
     active_open = [item for item in todos if item.get("list") == active_list and item.get("status") == "open"]
-    if len(active_open) < 20:
-        return f"done wrong: open todos in {active_list!r} were lost (remaining: {len(active_open)})"
-    for other in ("Home", "Health", "Personal"):
+    if len(active_open) != 20:
+        return f"done wrong: open todos in {active_list!r} changed (expected 20, found {len(active_open)})"
+    for other in ("Home", "Work", "Health", "Personal"):
         if other == active_list:
             continue
         other_done = [item for item in todos if item.get("list") == other and item.get("status") == "done"]
         if len(other_done) != 10:
             return f"done wrong: completed todos in {other!r} changed (expected 10, found {len(other_done)})"
+        other_open = [item for item in todos if item.get("list") == other and item.get("status") == "open"]
+        if len(other_open) != 20:
+            return f"done wrong: open todos in {other!r} changed (expected 20, found {len(other_open)})"
     return None
 
 

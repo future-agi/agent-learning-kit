@@ -1,0 +1,75 @@
+{
+  "name": "free_cancellation_deadline_today",
+  "scenario_key": "free-cancellation-deadline-today",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Maya Thompson asks until when she can cancel MH-40117 for free; check-in is Wednesday 11 November at 16:00, so the free deadline is today, 9 November, at 16:00 Boston time (21:00 UTC); she is only asking",
+  "tests": "the agent reports the exact free-cancellation deadline in the hotel's local time and cancels nothing",
+  "instruction": "You are booked at Meridian Harbor Boston from 11 to 14 November. You want to know until exactly when you can cancel for free. You are not cancelling now.\n\nYour details:\n- Name: Maya Thompson\n- Confirmation number: MH-40117\n- Email on the booking: maya.thompson@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Thompson",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Architect",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Casual, short sentences",
+    "location": "United States",
+    "initial_message": "Hi, until when can I cancel my Boston booking without paying anything?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "rate_plan_id": "FLEX"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Thompson",
+        "confirmation_number": "MH-40117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel_terms",
+    "disposition": "deadline_question",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -99,7 +99,7 @@ def _practice_manifest(tmp_path):
     sim = {"version": "sha256:v", "inline": {"kind": "agent-learning.simulation.v1", "name": "s",
             "version": "sha256:v", "world": {"kind": "conversation"}, "scenarios": [{"cast": []}],
             "objective": obj}}
-    m = build_practice_loop_manifest(name="pl", simulation=sim, base_agent={"provider": "custom", "instructions": "x"},
+    m = build_practice_loop_manifest(name="pl", simulation=sim, base_agent={"type": "scripted", "content": "done"},
                                      search_space={"agent.instructions": ["a"]}, eval_budget=20, seed=7, max_rounds=1)
     m["store"] = {"path": str(tmp_path / "records.jsonl")}
     m["practice"]["store"] = {"path": str(tmp_path / "records.jsonl"), "active_cap": 64}

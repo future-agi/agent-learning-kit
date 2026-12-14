@@ -487,7 +487,10 @@ class CloudEngine(BaseEngine):
                     call_execution_id=call_execution_id,
                     messages=api_messages,
                     metrics=metrics,
-                    initiate_chat=False
+                    initiate_chat=False,
+                    # The reply that reaches the turn limit is the last one: the
+                    # platform then ends the call and scores it.
+                    final_turn=True if turn_count + 1 >= max_turns else None,
                 )
                 
                 result = turn_resp.get("result", {})

@@ -179,3 +179,77 @@ def test_worker_inherits_runner_model_roles_but_jobs_cannot_replace_them():
     assert child["ALK_AGENT_MODEL"] == "runner-agent"
     assert child["ALK_USER_MODEL"] == "runner-user"
     assert child["ALK_JUDGE_MODEL"] == "runner-judge"
+
+
+def test_runner_reserved_environment_allows_customer_fi_vars_and_blocks_harness_observability():
+    from fi.alk.harness import secrets
+
+    for allowed in ("FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL"):
+        assert allowed not in secrets.RUNNER_RESERVED_ENVIRONMENT
+        assert not secrets.runner_name_reserved(allowed)
+        assert not secrets.runner_name_reserved(allowed.lower())
+
+    for blocked in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
+        "HARNESS_WEBHOOK_HOST",
+        "HARNESS_WEBHOOK_PORT",
+        "ALK_SANDBOX_TOKEN",
+    ):
+        assert secrets.runner_name_reserved(blocked)
+        assert secrets.runner_name_reserved(f"  {blocked.lower()}  ")
+
+
+def test_worker_inherits_harness_observability_not_host_fi_keys():
+    from fi.alk.harness import secrets
+
+    child = worker_environment(
+        {
+            "HARNESS_OBSERVABILITY_API_KEY": "customer-obs-override",
+            "HARNESS_OBSERVABILITY_SECRET_KEY": "customer-obs-secret-override",
+            "HARNESS_OBSERVABILITY_URL": "https://customer-obs.invalid",
+            "HARNESS_OBSERVABILITY_PROJECT": "customer-proj-override",
+            "HARNESS_PLATFORM_WORKSPACE_ID": "customer-ws-override",
+            "FI_API_KEY": "customer-fi-direct-attempt",
+        },
+        runtime_configuration={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+        },
+        host_environment={
+            "PATH": "/bin",
+            "FI_API_KEY": "host-fi-key",
+            "FI_SECRET_KEY": "host-fi-secret",
+            "FI_BASE_URL": "https://host-fi.invalid",
+            "HARNESS_OBSERVABILITY": "on",
+            "HARNESS_OBSERVABILITY_API_KEY": "platform-obs-key",
+            "HARNESS_OBSERVABILITY_SECRET_KEY": "platform-obs-secret",
+            "HARNESS_OBSERVABILITY_URL": "https://platform-obs.example",
+            "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness",
+            "HARNESS_PLATFORM_WORKSPACE_ID": "ws-platform-1",
+        },
+    )
+
+    assert "FI_API_KEY" not in child
+    assert "FI_SECRET_KEY" not in child
+    assert "FI_BASE_URL" not in child
+    assert child["HARNESS_OBSERVABILITY"] == "on"
+    assert child["HARNESS_OBSERVABILITY_API_KEY"] == "platform-obs-key"
+    assert child["HARNESS_OBSERVABILITY_SECRET_KEY"] == "platform-obs-secret"
+    assert child["HARNESS_OBSERVABILITY_URL"] == "https://platform-obs.example"
+    assert child["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness"
+    assert child["HARNESS_PLATFORM_WORKSPACE_ID"] == "ws-platform-1"
+    assert child["ALK_RUNTIME_VALUE_FI_API_KEY"] == "customer-fi-key"
+    assert child["ALK_RUNTIME_VALUE_FI_SECRET_KEY"] == "customer-fi-secret"
+    assert child["ALK_RUNTIME_VALUE_FI_BASE_URL"] == "https://customer-fi.example"
+    assert secrets.is_hosted_or_sandbox_process({"ALK_HOSTED_EXECUTION": "1"})
+    assert secrets.is_hosted_or_sandbox_process({"ALK_RUNTIME_CONFIGURATION_NAMES": ""})
+    assert not secrets.is_hosted_or_sandbox_process({"PATH": "/bin"})

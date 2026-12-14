@@ -1,0 +1,111 @@
+{
+  "name": "resume_diagnostics_after_earlier_steps",
+  "scenario_key": "resume-diagnostics-after-earlier-steps",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "L1 was recorded yesterday; only L2 remains",
+  "tests": "continues from L2 without repeating L1, then opens the case",
+  "instruction": "Your home phone (SV-105) has no dial tone. Yesterday you already did the first check with the agent. Today, when asked to plug a corded phone into the master socket, say there is still no dial tone. Agree to a case.\n\nYour details:\n- Name: Sofia Marquez\n- Account number: BW-40003\n- PIN: 2290\n- Email: sofia.marquez@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Sofia Marquez",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Collaborative",
+    "initial_message": "I did the first two checks with you yesterday on my phone line. It's still dead.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40003",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40003",
+        "pin": "2290"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_number": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_id": "L2",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-105",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-105-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "resume_diagnostics",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_request_handled",
+    "diagnostics_recorded_in_order",
+    "case_follows_failed_diagnostics",
+    "confirmed_before_write",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

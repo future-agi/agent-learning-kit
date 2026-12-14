@@ -10,6 +10,9 @@ from ..base_metric import BaseMetric
 from .types import StructuredInput, ValidationMode, ValidationError
 from .validators import JSONValidator, YAMLValidator, BaseValidator
 
+# Highest score for output that fails schema validation.
+_MAX_NON_COMPLIANT_SCORE = 0.9999
+
 
 class SchemaCompliance(BaseMetric[StructuredInput]):
     """
@@ -133,11 +136,14 @@ class SchemaCompliance(BaseMetric[StructuredInput]):
                 "parsed": result.parsed,
             }
 
-        # Calculate partial compliance score
-        score = self._calculate_partial_score(compliance_breakdown)
+        # Calculate partial compliance score; a schema violation never scores
+        # as fully compliant, even with a zero weight or a large schema.
+        score = round(self._calculate_partial_score(compliance_breakdown), 4)
+        if score >= 1.0:
+            score = _MAX_NON_COMPLIANT_SCORE
 
         return {
-            "output": round(score, 4),
+            "output": score,
             "reason": f"Partial compliance: {len(result.errors)} error(s)",
             "syntax_valid": True,
             "schema_valid": False,
@@ -173,6 +179,10 @@ class SchemaCompliance(BaseMetric[StructuredInput]):
 
         # Estimate expected fields from schema
         expected_fields = self._count_schema_fields(schema)
+
+        # Value (enum, const, pattern and other keywords) and extra-field
+        # errors count as constraint violations.
+        error_counts["constraint"] += error_counts["value"] + error_counts["extra"]
 
         # Calculate compliance ratios
         breakdown = {

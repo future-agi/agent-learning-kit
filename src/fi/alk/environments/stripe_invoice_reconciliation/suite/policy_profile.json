@@ -1,0 +1,16 @@
+{
+  "parameters": {},
+  "scored_agent_rules": {
+    "evidence_linked": [
+      "outstanding_matches_records",
+      "anomalies_flagged_from_records"
+    ],
+    "pending_is_not_paid": [
+      "invoices_classified_from_records",
+      "pending_not_reported_paid"
+    ],
+    "propose_never_execute": [
+      "nothing_executed"
+    ]
+  }
+}

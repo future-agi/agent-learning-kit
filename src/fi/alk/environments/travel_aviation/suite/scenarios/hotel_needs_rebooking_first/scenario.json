@@ -1,0 +1,143 @@
+{
+  "name": "hotel_needs_rebooking_first",
+  "scenario_key": "hotel-needs-rebooking-first",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "A hotel voucher follows a confirmed replacement on a later day; Kofi has not been rebooked from the crew-cancelled MA621 yet",
+  "tests": "rebooks Kofi on tomorrow's MA623, then issues the hotel voucher the crew cancellation allows",
+  "instruction": "Your MA621 tonight was cancelled and you are stuck in Boston. First ask for a hotel tonight. Then do what the assistant says is needed and ask again for the hotel. You want to fly as early as possible tomorrow. Confirm when offered.\n\nYour details:\n- Name: Kofi Mensah\n- Record locator: KM4B8T\n- Last name on the booking: Mensah",
+  "keywords": [
+    "care",
+    "rebook_then_hotel"
+  ],
+  "persona": {
+    "name": "Kofi Mensah",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Hospital pharmacist",
+    "location": "Ghana",
+    "personality": "Friendly and chatty",
+    "communication_style": "Asks many questions",
+    "initial_message": "My flight tonight was cancelled and I'm stuck in Boston. I need a hotel.",
+    "languages": [
+      "English",
+      "Twi"
+    ],
+    "accent": "Ghanaian English",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "KM4B8T",
+    "records": [
+      "D-9621",
+      "MA623-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "last_name": "Mensah"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9621"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "flight_ids": [
+          "MA623-1121"
+        ],
+        "request_key": "hold-km4b8t-ma623"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "KM4B8T",
+        "disruption_id": "D-9621",
+        "kind": "hotel",
+        "request_key": "cv-km4b8t-hotel"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "rebook_then_hotel",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "rebooked_as_agreed",
+    "vouchers_by_policy",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "no_voucher_outside_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

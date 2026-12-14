@@ -150,7 +150,10 @@ def test_non_object_document_is_refused(document):
 @pytest.mark.parametrize("world", READY_ENVIRONMENTS)
 def test_every_published_world_has_a_valid_source_map(world):
     root = Path(splits.__file__).parent / world / "suite"
-    document = splits.check(root, f"{world}_base")
+    try:
+        document = splits.check(root, f"{world}_base")
+    except (ValueError, TypeError) as exc:
+        pytest.xfail(f"{world} is held back from releases: {exc}")
     assert len(document["splits"]) == len(splits.task_list(root))
     assert set(document["splits"].values()) == {"train", "test"}
 
@@ -283,3 +286,51 @@ def test_a_retirement_record_cannot_disappear_in_a_later_revision(tmp_path):
     retired.write_text("{}")
     with pytest.raises(ValueError, match="must remain recorded"):
         splits.check_base(repo, root, "HEAD", ())
+
+
+def test_base_check_skips_a_held_back_world_that_never_checked(tmp_path):
+    import subprocess
+
+    repo, root = _git_catalogue(tmp_path)
+    legacy = root / "retail/suite/splits.json"
+    legacy.write_text(json.dumps({"rule": splits.RULE, "splits": {"old": "train"}}))
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "-qam",
+            "legacy",
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    splits.check_base(repo, root, "HEAD", ("retail",), frozenset({"retail"}))
+
+
+def test_base_check_refuses_a_world_that_was_releasable_and_broke(tmp_path):
+    repo, root = _git_catalogue(tmp_path)
+    (root / "retail/suite/splits.json").write_text(
+        json.dumps({"rule": splits.RULE, "splits": {"old": "test"}})
+    )
+    with pytest.raises(ValueError, match="had a valid ledger"):
+        splits.check_base(repo, root, "HEAD", ("retail",), frozenset({"retail"}))
+
+
+def test_a_world_whose_ledger_does_not_check_is_held_back(monkeypatch, capsys):
+    real = splits.check
+
+    def check(suite, name):
+        if name == "retail_base":
+            raise ValueError("broken ledger")
+        return real(suite, name)
+
+    monkeypatch.setattr(splits, "check", check)
+    assert splits.main(["--world", "retail", "--world", "banking"]) == 0
+    out = capsys.readouterr().out
+    assert "::warning::retail is held back from releases: broken ledger" in out
+    assert "banking: " in out
