@@ -362,6 +362,8 @@ def test_save_checker_propagates_provider_owned_tools_in_both_modes(
         tools=[{"name": "emit_expense_alert", "args": [], "returns": "dict"}],
         tool_entrypoints=[],
     )
+    # The agent needs no settings: without an answer the check asks before it saves.
+    payload["runtime"]["required_environment"] = {"agent": []}
     checker = SaveChecker(source_root=repo, scan_root=repo, subfolder=None, mode=mode)
 
     async def _run() -> tuple[Any, Any]:
