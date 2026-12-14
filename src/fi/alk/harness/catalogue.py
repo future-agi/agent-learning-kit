@@ -149,19 +149,38 @@ class Catalogue(BaseModel):
     # Deliberately separate from sub-goals: these assess every scenario, while a sub-goal only
     # applies where a scenario names it.
     suite_evals: list[SuiteEval] = Field(default_factory=default_suite_evals)
-    _by_name: dict[str, SubGoal] | None = PrivateAttr(default=None)
+    _by_name: dict[str, tuple[int, SubGoal]] | None = PrivateAttr(default=None)
+    _by_name_list: list[SubGoal] | None = PrivateAttr(default=None)
     _by_name_len: int = PrivateAttr(default=-1)
 
+    def _rebuild_by_name(self) -> dict[str, tuple[int, SubGoal]]:
+        index: dict[str, tuple[int, SubGoal]] = {}
+        for idx, one in enumerate(self.sub_goals):
+            index.setdefault(one.name, (idx, one))
+        self._by_name = index
+        self._by_name_list = self.sub_goals
+        self._by_name_len = len(self.sub_goals)
+        return index
+
     def named(self, name: str) -> SubGoal | None:
-        if self._by_name is None or self._by_name_len != len(self.sub_goals):
-            index: dict[str, SubGoal] = {}
-            for one in self.sub_goals:
-                index.setdefault(one.name, one)
-            self._by_name = index
-            self._by_name_len = len(self.sub_goals)
-        found = self._by_name.get(name)
-        if found is not None and found.name == name:
-            return found
+        if (
+            self._by_name is None
+            or self._by_name_list is not self.sub_goals
+            or self._by_name_len != len(self.sub_goals)
+        ):
+            self._rebuild_by_name()
+        assert self._by_name is not None
+        entry = self._by_name.get(name)
+        if entry is not None:
+            idx, found = entry
+            if self.sub_goals[idx] is found and found.name == name:
+                return found
+            entry = self._rebuild_by_name().get(name)
+            return entry[1] if entry is not None else None
+        for one in self.sub_goals:
+            if one.name == name:
+                entry = self._rebuild_by_name().get(name)
+                return entry[1] if entry is not None else None
         return None
 
     def names(self) -> set[str]:
