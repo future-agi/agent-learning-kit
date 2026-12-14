@@ -104,8 +104,10 @@ ARTIFACT_CHUNKED_UPLOAD_THRESHOLD_BYTES = 64 * 1024 * 1024
 FLUSH_WINDOW_SECONDS = 120
 
 
-# ==========================================================================================# Canonicalization -- the byte-exact serialization every digest in the contract is built from.
-# ==========================================================================================
+# =================================================================================================
+# Canonicalization -- the byte-exact serialization every digest in the contract is built from.
+# =================================================================================================
+
 
 class OutboundError(RuntimeError):
     """Generic typed failure for this module's canonicalization/digest layer -- same `code`/
@@ -426,8 +428,10 @@ def _masked(text: str, extra_secret_values: tuple[str, ...]) -> str:
     return masked if plain_masked == plain else plain_masked
 
 
-# ==========================================================================================# Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
-# ==========================================================================================
+# =================================================================================================
+# Capabilities -- `/run/futureagi/capabilities.json`, "Authentication" section.
+# =================================================================================================
+
 
 class CapabilitiesError(RuntimeError):
     """A capability declaration is missing, malformed, or fails a shape rule.
@@ -704,8 +708,10 @@ def load_capabilities(
     return capabilities
 
 
-# ==========================================================================================# Channel 1 -- Events. The closed `type` vocabulary and each type's payload shape.
-# ==========================================================================================
+# =================================================================================================
+# Channel 1 -- Events. The closed `type` vocabulary and each type's payload shape.
+# =================================================================================================
+
 
 class DegradeReason(str, Enum):
     # C4 v1.3 §2 (FROZEN) -- the `parallelism_degraded` reason vocabulary, closed at EXACTLY
@@ -1088,8 +1094,10 @@ def build_event_record(
     return draft.model_dump(mode="json")
 
 
-# ==========================================================================================# Spool -- durable on-disk queue + monotonic sequence allocator.
-# ==========================================================================================
+# =================================================================================================
+# Spool -- durable on-disk queue + monotonic sequence allocator.
+# =================================================================================================
+
 
 @dataclass(frozen=True)
 class SpooledRecord:
@@ -1827,8 +1835,10 @@ if hasattr(os, "register_at_fork"):  # POSIX-only, like fcntl (N30)
     )
 
 
-# ==========================================================================================# Transport -- the HTTP boundary every channel client speaks through, and its production impl.
-# ==========================================================================================
+# =================================================================================================
+# Transport -- the HTTP boundary every channel client speaks through, and its production impl.
+# =================================================================================================
+
 
 @dataclass(frozen=True)
 class TransportResponse:
@@ -1932,9 +1942,11 @@ def _parse_retry_after(headers: Mapping[str, str] | None) -> float | None:
     return parsed if parsed >= 0 else None
 
 
-# ==========================================================================================# Error map -- the contract's closed status-code vocabulary ("Error responses" / "Failure semantics
+# =================================================================================================
+# Error map -- the contract's closed status-code vocabulary ("Error responses" / "Failure semantics
 # summary"), and the shared retry engine every channel client drives it through.
-# ==========================================================================================
+# =================================================================================================
+
 
 class ChannelOutcome(str, Enum):
     """Every way one outbound HTTP attempt can resolve, per the contract's failure table. Not a
@@ -2304,9 +2316,11 @@ def _perform_with_retry(
         sleep(delay)
 
 
-# ==========================================================================================# Channel 1 -- Events client. Batches spooled events, advances the watermark only on confirmed
+# =================================================================================================
+# Channel 1 -- Events client. Batches spooled events, advances the watermark only on confirmed
 # delivery.
-# ==========================================================================================
+# =================================================================================================
+
 
 @dataclass(frozen=True)
 class EventsFlushResult:
@@ -2586,8 +2600,10 @@ class EventsClient:
         )
 
 
-# ==========================================================================================# Channel 2 -- Result receipts. Typed `ResultReceiptDraft` + delivery.
-# ==========================================================================================
+# =================================================================================================
+# Channel 2 -- Result receipts. Typed `ResultReceiptDraft` + delivery.
+# =================================================================================================
+
 
 class ScenarioStatus(str, Enum):
     PASSED = "passed"
@@ -3051,8 +3067,10 @@ class ResultsClient:
         )
 
 
-# ==========================================================================================# Channel 3 -- Artifacts. Content-addressed upload + `ArtifactManifestDraft` + delivery.
-# ==========================================================================================
+# =================================================================================================
+# Channel 3 -- Artifacts. Content-addressed upload + `ArtifactManifestDraft` + delivery.
+# =================================================================================================
+
 
 class ArtifactKind(str, Enum):
     RECORDING_COMBINED = "recording_combined"
