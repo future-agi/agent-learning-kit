@@ -323,12 +323,12 @@ def test_an_adk_runner_using_an_agent_fixture_is_not_an_agent(tmp_path: Path) ->
     _write(tmp_path, {"app/agent.py": agent, "tests/test_runner.py": runner})
     assert _entries(_walk(tmp_path)) == ["app/agent.py"]
 
-    # Don't exclude an entire examples or tests folder: a real definition still counts.
+    # Real agent definitions outside test paths (including examples) remain discoverable,
+    # while test files stay excluded from runnable agent candidates.
     _write(tmp_path, {"examples/demo.py": agent, "tests/test_agent.py": runner + agent})
     assert sorted(_entries(_walk(tmp_path))) == [
         "app/agent.py",
         "examples/demo.py",
-        "tests/test_agent.py",
     ]
 
 
