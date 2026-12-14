@@ -8,7 +8,6 @@ import itertools
 import json
 import os
 import random
-import re
 import subprocess
 import sys
 import time
@@ -6348,3 +6347,86 @@ def test_every_script_rule_package_counts_as_an_sdk_of_its_own() -> None:
     packages = {package for _, rule, _ in scan_walk._JS_AGENT_RULES for package in rule}
 
     assert packages <= fd._JS_SDK_SELF_PACKAGES
+
+
+def test_each_package_json_is_read_at_most_once_and_nested_sdk_self_repo_is_filtered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    polyglot = tmp_path / "polyglot"
+    _write(
+        polyglot,
+        {
+            "py_agent/pyproject.toml": "[project]\nname = 'py-agent'\n",
+            "py_agent/agent.py": GRAPH,
+            "vercel_app/package.json": json.dumps(
+                {
+                    "name": "vercel-app",
+                    "main": "src/agent.ts",
+                    "dependencies": {"ai": "4", "@ai-sdk/openai": "1"},
+                }
+            ),
+            "vercel_app/src/agent.ts": (
+                'import { ToolLoopAgent } from "ai";\n'
+                'import { openai } from "@ai-sdk/openai";\n'
+                'export const a = new ToolLoopAgent({ model: openai("gpt-4o") });\n'
+            ),
+            "mastra_app/package.json": json.dumps(
+                {
+                    "name": "mastra-app",
+                    "main": "src/agent.ts",
+                    "dependencies": {"@mastra/core": "0.10.0"},
+                }
+            ),
+            "mastra_app/src/agent.ts": (
+                'import { Agent } from "@mastra/core/agent";\n'
+                'export const a = new Agent({ name: "bot" });\n'
+            ),
+            "supervisor_app/package.json": json.dumps(
+                {
+                    "name": "supervisor-app",
+                    "main": "src/agent.ts",
+                    "dependencies": {"@langchain/langgraph-supervisor": "0.0.15"},
+                }
+            ),
+            "supervisor_app/src/agent.ts": (
+                "import { createSupervisor } from '@langchain/langgraph-supervisor';\n"
+                "export const sup = createSupervisor({ agents: [], llm });\n"
+            ),
+        },
+    )
+
+    pkg_reads: list[str] = []
+    real_read = scan_walk._CappedReader.read
+
+    def spy_read(self: scan_walk._CappedReader, path: str) -> bytes:
+        if os.path.basename(path) == "package.json":
+            pkg_reads.append(os.path.relpath(path, polyglot))
+        return real_read(self, path)
+
+    monkeypatch.setattr(scan_walk._CappedReader, "read", spy_read)
+    result = _walk(polyglot)
+    assert sorted(_entries(result)) == [
+        "mastra_app/src/agent.ts",
+        "py_agent/agent.py",
+        "supervisor_app/src/agent.ts",
+        "vercel_app/src/agent.ts",
+    ]
+    assert len(pkg_reads) == len(set(pkg_reads)) == 3
+
+    sdk_repo = tmp_path / "sdk_repo"
+    _write(
+        sdk_repo,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "@langchain/langgraph",
+                    "main": "src/graph.ts",
+                }
+            ),
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+        },
+    )
+    assert _entries(_walk(sdk_repo)) == []

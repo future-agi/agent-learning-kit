@@ -751,9 +751,7 @@ def _skip_generic(tokens: list[tuple[str, str, int]], idx: int) -> int:
     return idx
 
 
-def _clamp_unmatched(
-    open_idx: int, end: int, matches: dict[int, int] | None
-) -> int:
+def _clamp_unmatched(open_idx: int, end: int, matches: dict[int, int] | None) -> int:
     if matches is not None and open_idx not in matches:
         return min(end, open_idx + 1 + _MAX_UNMATCHED_TOKENS)
     return end
@@ -1192,9 +1190,7 @@ def _env_read_kind(
     ):
         check += 4
     if (
-        check < n
-        and tokens[check][0] == "OP"
-        and tokens[check][1] in ("??", "||", "?")
+        check < n and tokens[check][0] == "OP" and tokens[check][1] in ("??", "||", "?")
     ) or _is_ternary_branch_for(tokens, start, env_name):
         return "optional"
     if end < n and tokens[end][:2] == ("OP", "!"):
@@ -1538,7 +1534,11 @@ def _assigned_var_index(
                 return -1
             elif v in (";", ",", "{", "}", "=") and depth == 0:
                 break
-        elif depth == 0 and k == "ID" and v in ("const", "let", "var", "return", "export"):
+        elif (
+            depth == 0
+            and k == "ID"
+            and v in ("const", "let", "var", "return", "export")
+        ):
             break
         cand -= 1
     if tokens[j][0] == "ID":
@@ -2002,7 +2002,9 @@ def _scan_function_scopes(
                         and k - bound[3] <= _GUARD_TOKEN_REACH
                         and _if_guard_throws(tokens, k + 1, matches)
                     ):
-                        record_param_read(fn_name, bound[0], bound[1], "required", bound[2])
+                        record_param_read(
+                            fn_name, bound[0], bound[1], "required", bound[2]
+                        )
             # Property/subscript read on param: `env.AGENTCC_MODEL` or `env["AGENTCC_MODEL"]`
             if (
                 tk == "ID"
@@ -2017,14 +2019,19 @@ def _scan_function_scopes(
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, k, end_i, matches, env_name=name)
+                            ek = _env_read_kind(
+                                tokens, k, end_i, matches, env_name=name
+                            )
                             slot: int | str = (
                                 pos_params[tv]
                                 if tv in pos_params
                                 else obj_prop_params[tv]
                             )
                             record_param_read(fn_name, slot, name, ek, ln)
-                            if ek == "unclear" and len(bound_param_vars) < _NAMES_PER_FILE:
+                            if (
+                                ek == "unclear"
+                                and len(bound_param_vars) < _NAMES_PER_FILE
+                            ):
                                 bvar = _bound_var_decl_before(tokens, k)
                                 if bvar is not None:
                                     bound_param_vars[(block_stack[-1][1], bvar)] = (
@@ -2379,10 +2386,9 @@ def _scan_zod_object_fields(
                         k += 1
                         break
                     if cv == "." and k + 2 < limit and tokens[k + 1][0] == "ID":
-                        if (
-                            tokens[k + 1][1] in _ZOD_OPTIONAL_METHODS
-                            and tokens[k + 2][:2] == ("OP", "(")
-                        ):
+                        if tokens[k + 1][1] in _ZOD_OPTIONAL_METHODS and tokens[k + 2][
+                            :2
+                        ] == ("OP", "("):
                             is_optional = True
                 k += 1
             z_kind: EnvKind = "optional" if is_optional else "required"
@@ -2861,7 +2867,9 @@ def scan_js_file(
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
+                            ek = _env_read_kind(
+                                tokens, i, end_i, matches, env_name=name
+                            )
                             _keep_read(candidate_props, name, ek, ln)
 
         # 5. `.bindTools(...)`
@@ -3117,7 +3125,10 @@ def scan_js_file(
                                 arg_steps = 0
                                 while k < obj_limit and depth > 0:
                                     arg_steps += 1
-                                    if work is not None and arg_steps % _WORK_CHUNK == 0:
+                                    if (
+                                        work is not None
+                                        and arg_steps % _WORK_CHUNK == 0
+                                    ):
                                         work.charge(_WORK_CHUNK)
                                     tk, tv, _ = tokens[k]
                                     if tk == "OP":

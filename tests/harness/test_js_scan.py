@@ -472,8 +472,7 @@ def test_unbalanced_brackets_and_inline_object_loops_stay_linear_and_charged() -
 
     shapes = [
         lambda n: (
-            "import { StateGraph as f } from '@langchain/langgraph';\n"
-            + "f(1, " * n
+            "import { StateGraph as f } from '@langchain/langgraph';\n" + "f(1, " * n
         ),
         lambda n: (
             "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n"
@@ -667,9 +666,13 @@ def test_unified_multi_framework_and_static_member_builds(
 
 
 def test_unified_sdk_implied_keys_default_subpath_and_ai_sdk_factories() -> None:
-    renamed_default = "import MyOpenAI from 'openai';\nexport const c = new MyOpenAI();\n"
+    renamed_default = (
+        "import MyOpenAI from 'openai';\nexport const c = new MyOpenAI();\n"
+    )
     named_helper = "import { toFile } from 'openai';\nexport const f = toFile(buf);\n"
-    cjs_member = "const OpenAI = require('openai');\nexport const f = OpenAI.toFile(buf);\n"
+    cjs_member = (
+        "const OpenAI = require('openai');\nexport const f = OpenAI.toFile(buf);\n"
+    )
     subpath_client = (
         "import { ChatOpenAI } from '@langchain/openai/chat_models';\n"
         "export const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
@@ -683,8 +686,7 @@ def test_unified_sdk_implied_keys_default_subpath_and_ai_sdk_factories() -> None
         "export const g = new GoogleGenAI({ vertexai: true });\n"
     )
     ai_sdk_default = (
-        "import { openai } from '@ai-sdk/openai';\n"
-        "export const m = openai('gpt-4o');\n"
+        "import { openai } from '@ai-sdk/openai';\nexport const m = openai('gpt-4o');\n"
     )
     ai_sdk_keyed = (
         "import { createOpenAI } from '@ai-sdk/openai';\n"
@@ -712,7 +714,9 @@ def test_unified_sdk_implied_keys_default_subpath_and_ai_sdk_factories() -> None
     assert js_scan.scan_js_file(second_unkeyed.encode()).keys == ("OPENAI_API_KEY",)
 
 
-def test_unified_env_objects_lowercase_aliases_template_block_stack_and_guards() -> None:
+def test_unified_env_objects_lowercase_aliases_template_block_stack_and_guards() -> (
+    None
+):
     source = """
     const host = "example.com";
     const url = `https://${host}/api`;
@@ -850,7 +854,9 @@ def test_parse_package_json_entries_bytes_and_guarded_reads_linear_scaling() -> 
     entries = js_scan.parse_package_json_entries_bytes(bom_pkg, "apps/web")
     assert "apps/web/dist/main.js" in entries
     assert "apps/web/src/main.ts" in entries
-    assert js_scan.parse_package_json_entries_bytes(b"[" * 3_000 + b"]" * 3_000, "") == ()
+    assert (
+        js_scan.parse_package_json_entries_bytes(b"[" * 3_000 + b"]" * 3_000, "") == ()
+    )
     assert js_scan.parse_package_json_entries_bytes(b" " * (70 * 1024), "") == ()
 
     def make_guards(count: int) -> bytes:

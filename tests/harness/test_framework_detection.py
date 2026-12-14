@@ -2446,3 +2446,55 @@ def test_a_package_json_of_an_sdk_or_one_not_read_names_no_framework(
     _write(tmp_path, {"package.json": package, "src/index.ts": "export const x = 1;\n"})
 
     assert detect_framework(tmp_path, raise_faults=True) == UNKNOWN
+
+
+def test_js_lexical_conflict_does_not_fall_back_to_package_json_and_nested_sdk_self_repo_stays_unknown(
+    tmp_path: Path,
+) -> None:
+    conflict = tmp_path / "conflict"
+    _write(
+        conflict,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "mixed-bot",
+                    "dependencies": {
+                        "@langchain/langgraph": "0.2.0",
+                        "@openai/agents": "0.1.0",
+                    },
+                }
+            ),
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "src/agent.ts": (
+                "import { Agent } from '@openai/agents';\n"
+                "export const a = new Agent({ name: 'a' });\n"
+            ),
+        },
+    )
+    assert detect_framework(conflict) == UNKNOWN
+    assert detect_framework(conflict, language="javascript") == UNKNOWN
+
+    sdk_repo = tmp_path / "sdk_repo"
+    _write(
+        sdk_repo,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "@langchain/langgraph",
+                    "dependencies": {"@langchain/core": "0.3.0"},
+                }
+            ),
+            "src/graph.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+        },
+    )
+    assert detect_framework(sdk_repo / "src", repo_root=sdk_repo) == UNKNOWN
+    assert (
+        detect_framework(sdk_repo / "src", repo_root=sdk_repo, language="javascript")
+        == UNKNOWN
+    )
