@@ -8,6 +8,7 @@ PR-review vulns: verdict forgery (BH-01) and oracle reads (BH-02). Multi-languag
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 from pathlib import Path
@@ -225,3 +226,138 @@ def test_docker_lane_voids_when_the_candidate_cannot_run_as_cand(monkeypatch) ->
     assert out["raw"].get("infra_error") is True
     assert not any(c[:4] == ("exec", "-i", "-u", _grader._CAND_USER) for c in calls)
     assert not any(c[0] == "cp" and str(c[-1]).endswith(":/grader") for c in calls)
+
+def _command_graded_row(rc, reward):
+    from fi.alk.bench._coding import _coding_row
+    from fi.alk.bench._grader import _result_from_grader
+
+    graded = _result_from_grader(rc, reward, {"grader_exit": rc})
+    return _coding_row({"id": "t"}, graded, evidence_class="captured_fixture", sandbox="subprocess")
+
+
+def test_a_command_graded_verdict_is_the_grader_exit_code_not_its_score():
+    failed = _command_graded_row(1, {"score": 1})
+    assert failed["verdict"] == "fail"
+    assert failed["result"]["scalar"] == 1.0
+
+    partial = _command_graded_row(0, {"score": 0.9})
+    assert partial["verdict"] == "pass"
+    assert partial["result"]["scalar"] == 0.9
+
+    assert _command_graded_row(0, None)["verdict"] == "pass"
+    assert _command_graded_row(2, None)["verdict"] == "fail"
+
+
+def test_a_command_graded_score_outside_zero_to_one_is_ignored():
+    import math
+
+    from fi.alk.bench import _coding_aggregate
+
+    rows = []
+    for rc, score in ((0, 5), (1, -1), (0, float("nan")), (1, float("inf")), (0, 10**400)):
+        row = _command_graded_row(rc, {"score": score})
+        assert row["result"]["scalar"] == (1.0 if rc == 0 else 0.0), score
+        assert row["raw"]["rejected_reward_score"] == repr(score)
+        rows.append(row)
+    mean = _coding_aggregate(rows)["mean_score"]
+    assert math.isfinite(mean) and 0.0 <= mean <= 1.0
+    assert mean == 0.6
+
+
+def test_a_failing_grader_exit_stays_in_pass_fail_beside_its_checks():
+    row = _command_graded_row(1, {"score": 1, "checks": {"case_0": True, "grader": True}})
+    assert row["result"]["pass_fail"] == {"case_0": True, "grader": False}
+    assert row["verdict"] == "fail"
+
+    passed = _command_graded_row(0, {"checks": {"case_0": True}})
+    assert passed["result"]["pass_fail"] == {"case_0": True, "grader": True}
+
+
+# --- agent-learn bench --submission-file ---------------------------------------------------
+
+
+_BENCH_SUITES = Path(__file__).parent.parent / "examples" / "bench_suites"
+
+
+def _bench_from_submission_file(tmp_path, suite_name, reference_key):
+    """Run `agent-learn bench` on a shipped suite with each task's reference in a file."""
+    from fi.alk.cli import main
+
+    suite = _BENCH_SUITES / suite_name
+    tasks = json.loads(suite.read_text("utf-8"))["tasks"]
+    submission = {task["id"]: task[reference_key] for task in tasks}
+    submission_file = tmp_path / "submission.json"
+    submission_file.write_text(json.dumps(submission), encoding="utf-8")
+    out = tmp_path / "result.json"
+    code = main(
+        [
+            "bench",
+            str(suite),
+            "--mode",
+            "artifact_in",
+            "--submission-file",
+            str(submission_file),
+            "--sandbox",
+            "subprocess",
+            "--no-telemetry",
+            "--quiet",
+            "-o",
+            str(out),
+        ]
+    )
+    payload = json.loads(out.read_text("utf-8")) if out.exists() else None
+    return code, payload, submission
+
+
+def test_bench_submission_file_keeps_a_command_graded_file_map(tmp_path):
+    code, payload, submission = _bench_from_submission_file(
+        tmp_path, "coding_command_starter.json", "reference_files"
+    )
+
+    assert code == 0
+    assert payload["aggregate"]["pass_rate"] == 1.0
+    rows = payload["per_task"]
+    assert len(rows) == len(submission)
+    assert all(row["verdict"] == "pass" for row in rows)
+    assert all(row["raw"]["grader_exit"] == 0 for row in rows)
+
+
+def test_bench_submission_file_keeps_a_voice_turn_list(tmp_path):
+    code, payload, submission = _bench_from_submission_file(
+        tmp_path, "voice_starter.json", "reference_dialogue"
+    )
+
+    assert code == 0
+    rows = payload["per_task"]
+    assert len(rows) == len(submission)
+    assert all(row["verdict"] == "pass" for row in rows)
+    assert all(row["raw"]["turns"] == len(submission[row["task_id"]]) for row in rows)
+
+
+def test_command_graded_fails_a_candidate_path_outside_the_work_dir(tmp_path, monkeypatch):
+    import tempfile
+
+    from fi.alk.bench._grader import UnsafeFilePathError, _write_tree, run_command_graded
+
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    task = {"id": "t", "grader_cmd": "true"}
+    outside = ("../escaped.txt", "a/../../escaped.txt", str(tmp_path / "escaped.txt"), ".")
+
+    for sandbox in ("subprocess", "docker"):
+        for path in outside:
+            out = run_command_graded(task, {path: "x"}, sandbox=sandbox)
+            assert out["result"]["scalar"] == 0.0
+            assert "grader_exit" not in out["raw"]
+            assert not out["raw"].get("infra_error")
+    with pytest.raises(UnsafeFilePathError):
+        _write_tree(scratch, {"../escaped.txt": "x", "kept.txt": "y"})
+    assert not (scratch / "kept.txt").exists()
+    assert not (scratch / "escaped.txt").exists()
+    assert not (tmp_path / "escaped.txt").exists()
+
+    nested = {"id": "t", "grader_cmd": "test -f sub/ok.txt"}
+    out = run_command_graded(nested, {"sub/ok.txt": "x"}, sandbox="subprocess")
+    assert out["raw"]["grader_exit"] == 0
+    assert out["result"]["scalar"] == 1.0
