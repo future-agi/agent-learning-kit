@@ -1417,6 +1417,11 @@ def _serve_agent(descriptor: int) -> None:
     channel = socket.socket(fileno=descriptor)
     _PROTOCOL_IN = channel.makefile("r", encoding="utf-8")
     _PROTOCOL_OUT = channel.makefile("w", encoding="utf-8")
+    if init.get("report_start"):
+        # Which interpreter this is, before any handler runs: the parent checks it is the agent's own.
+        started = {"executable": sys.executable, "prefix": sys.prefix, "base_prefix": sys.base_prefix}
+        _PROTOCOL_OUT.write(json.dumps({"started": started}) + "\n")
+        _PROTOCOL_OUT.flush()
 
 
 def main() -> None:
