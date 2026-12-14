@@ -292,7 +292,7 @@ def test_save_scenarios_gates_edited_rule_coverage_and_prevents_silent_drop(tmp_
                 {
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )
@@ -379,7 +379,7 @@ def test_scenario_add_sub_goal_normalizes_and_clears_untestable(tmp_path):
                 {
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )
@@ -464,7 +464,7 @@ def test_submit_scenario_refuses_zero_task_sub_goals_and_accepts_worker_alongsid
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
                     "subject": "task",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )
@@ -598,7 +598,7 @@ def test_save_scenarios_allows_unused_covers_rules_sub_goal_on_unedited_build(tm
                 {
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )
@@ -698,7 +698,7 @@ def test_save_scenarios_refuses_amended_rule_covered_by_nobody(tmp_path):
                 {
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )
@@ -754,7 +754,7 @@ def test_submit_scenario_allows_restoring_saved_worker_only_scenario_as_it_was(t
                     "name": "order_cancelled_cleanly",
                     "what": "Agent handles cancellation politely",
                     "subject": "task",
-                    "judged": _judged("the agent handles cancellation politely."),
+                    "judged": _judged("the agent confirms the cancellation with the caller before making it."),
                 }
             )
         )

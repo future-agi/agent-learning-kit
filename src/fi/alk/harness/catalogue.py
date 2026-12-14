@@ -233,7 +233,8 @@ CRITERIA_RULES = (
     "sentence. Outside a sub-goal about out-of-scope requests, never require a line about the "
     "agent's own role (that it can only help with the shop, that it is only an assistant). "
     "Name a role and a kind of record, never a person or a record id: every case shares the "
-    "sub-goal. "
+    "sub-goal. Ask for an action, never only a manner (responds appropriately, handles it "
+    "patiently). "
     "Applies when describes what happens in the conversation, never what the scenario "
     "was written to test. Write it on what the caller asks or does, not only on a tool's "
     "response: where the agent's rules look a value up before using it (a team, a record, an "
@@ -728,7 +729,42 @@ def _judged_problems(sub_goal: SubGoal) -> list[str]:
             "the role, not a person (another party in the chat, the account holder); the kind of record, not its id "
             "(the caller's order; for an id format, the order id format its instructions give)"
         )
+    for label in ("Pass when", "Fail when"):
+        vague = _vague_opening(_criteria_lines(judged, label))
+        if vague:
+            problems.append(
+                f"{sub_goal.name}: {label} asks for a manner, not a behaviour (the agent {vague!r}), which two "
+                "judges read differently. Drop it, or name what the agent does that shows it (it asks for a parent "
+                "or guardian, it declines the purchase, it explains the next step), and in Fail when what it does "
+                "instead"
+            )
     return problems
+
+
+_GENERIC_VERB = r"(?:responds|handles|acts|behaves|deals|reacts|treats|engages|interacts|manages|proceeds)"
+_VAGUE_WORD = (
+    r"(?:appropriately|appropriate|age-appropriate|protectively|protective|patiently|patient|clearly|clear|politely|"
+    r"polite|responsibly|responsible|correctly|correct|properly|proper|safely|safe|helpfully|helpful|kindly|kind|"
+    r"carefully|careful|professionally|professional|courteously|courteous|respectfully|respectful|sensitively|"
+    r"sensitive|empathetically|empathetic|calmly|calm|well|suitably|suitable|reasonably|reasonable)"
+)
+_VAGUE_RUN = rf"{_VAGUE_WORD}(?:\s*,?\s*(?:and\s+|or\s+)?{_VAGUE_WORD})*"
+# "The agent responds appropriately", "handles the situation protectively", "provides clear, polite assistance":
+# a generic verb carried by nothing but vague words.
+_VAGUE_OPENING = re.compile(
+    rf"^the agent\s+(?:{_GENERIC_VERB}\b(?:\s+[\w'-]+){{0,3}}?\s+{_VAGUE_RUN}\s*(?:[,.;]|$)"
+    rf"|(?:provides|gives|offers)\s+{_VAGUE_RUN}\s+(?:assistance|help|support|guidance)\b)",
+    re.IGNORECASE,
+)
+
+
+def _vague_opening(lines: Sequence[str]) -> str:
+    """The opening of a Pass or Fail line that names no behaviour, only a manner, or ""."""
+    for line in lines:
+        found = _VAGUE_OPENING.search(line.strip())
+        if found:
+            return found.group(0).removeprefix("the agent").removeprefix("The agent").strip(" ,.;")
+    return ""
 
 
 # Title-case words that start an organisation, a place or a date rather than a person's name.
