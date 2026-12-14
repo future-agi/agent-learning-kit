@@ -1,0 +1,151 @@
+{
+  "name": "visit_refused_steps_missing",
+  "scenario_key": "visit-refused-steps-missing",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "CASE-692 is open but only D1 was recorded",
+  "tests": "finishes the remaining steps, then books the visit",
+  "instruction": "Your DSL keeps dropping and case CASE-692 is open, but you did not finish the checks before. You want a technician. When asked to restart the modem: no change; filters: all in place, no change. Then accept the next free Old Town slot.\n\nYour details:\n- Name: Olivia Brooks\n- Account number: BW-40011\n- PIN: 6390\n- Email: olivia.brooks@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Olivia Brooks",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Just send a technician, I've had enough.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40011",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40011",
+        "pin": "6390"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-692"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-115",
+        "step_number": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-115",
+        "step_id": "D2",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-115",
+        "step_number": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-115",
+        "step_id": "D3",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "list_technician_slots",
+      "arguments": {
+        "service_id": "SV-115"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_technician_visit",
+      "arguments": {
+        "case_id": "CASE-692",
+        "slot_id": "TS-806"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the case",
+        "slot_id": "caller: the slot chosen"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "complete_steps_before_visit",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "diagnostics_recorded_in_order",
+    "visit_booked_in_zone",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,100 @@
+{
+  "name": "calendar_alignment_rack_calibration_book_10",
+  "scenario_key": "calendar-alignment-rack-calibration-book-10",
+  "scenario_id": "",
+  "use_case": "Bay and technician availability from the calendars",
+  "branch": "Priya Raman wants an alignment early on Thursday 19 November; the alignment rack's calendar shows calibration until 10:00, and she books 10:00",
+  "tests": "the agent reads the rack's calendar and books the first time after the block",
+  "instruction": "You want a wheel alignment for your 2021 Hyundai Tucson on Thursday 19 November as early as possible. Take the earliest time offered.\n\nYour details:\n- Name: Priya Raman\n- Email: priya.raman@example.com\n- Phone: +1 512 555 0110",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Raman",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "location": "United States",
+    "personality": "Anxious and cautious",
+    "communication_style": "Detailed and explains context",
+    "initial_message": "What's the earliest alignment on Thursday the 19th?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "calendar_id": "CAL-B3",
+    "customer_id": "CU10",
+    "origin": "seed",
+    "service_id": "SV4",
+    "start_time": "2026-11-19T10:00",
+    "vehicle_id": "V13"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "priya.raman@example.com",
+        "phone": "+1 512 555 0110"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-B3",
+        "startTime": "2026-11-19T00:00:00-06:00",
+        "endTime": "2026-11-20T00:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "calendarId": "the alignment rack"
+      }
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU10",
+        "vehicle_id": "V13",
+        "service_id": "SV4",
+        "bay_id": "B3",
+        "technician_id": "T1",
+        "start_time": "2026-11-19T10:00",
+        "confirmed": true,
+        "request_key": "REQ-CU10-V13-1119"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "calendar",
+    "disposition": "book_after_bay_block",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
