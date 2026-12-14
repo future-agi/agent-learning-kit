@@ -668,7 +668,7 @@ def test_ci_runs_this_file():
     workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "sdk-smoke.yml"
     text = workflows.read_text(encoding="utf-8")
     # A whole line of the main pytest list, so the Zipkin step's node ids do not count.
-    assert "tests/test_evals_otel_redirects.py" in {line.strip() for line in text.splitlines()}
+    assert "tests/test_evals_otel_redirects.py" in {line.strip().rstrip("\\").strip() for line in text.splitlines()}
     for name in (
         "test_zipkin_trace_export_does_not_follow_a_redirect",
         "test_a_zipkin_exporter_that_opts_in_follows_the_redirect",
