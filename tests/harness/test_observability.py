@@ -1340,7 +1340,7 @@ def test_a_longer_run_than_the_four_digit_value_is_kept(text):
     assert out == text
 
 
-def test_the_non_secret_settings_are_exactly_these_27_names():
+def test_the_non_secret_settings_are_exactly_these_28_names():
     assert observability.NON_SECRET_SETTINGS == frozenset(
         {
             "AGENTCC_BASE_URL",
@@ -1350,6 +1350,7 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "ALK_HARNESS",
             "ALK_HARNESS_MODEL",
             "ALK_HARNESS_THINKING",
+            "ALK_HARNESS_THINKING_LEVEL",
             "ALK_JUDGE_MODE",
             "ALK_VERTEX_LOCATION",
             "ALK_VOICEMAIL_SCENARIOS",
@@ -1372,7 +1373,7 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "SIMULATOR_TTS_PROVIDER",
         }
     )
-    assert len(observability.NON_SECRET_SETTINGS) == 27
+    assert len(observability.NON_SECRET_SETTINGS) == 28
 
 
 def test_a_lone_surrogate_in_plain_text_does_not_cost_the_attribute_its_export():

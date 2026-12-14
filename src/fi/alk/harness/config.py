@@ -90,6 +90,25 @@ def thinking_config() -> dict[str, Any]:
     return {"type": "disabled"}
 
 
+_VALID_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+
+
+def thinking_level(model: str | None = None) -> str | None:
+    """Return the configured Gemini 4 thinking level from ``ALK_HARNESS_THINKING_LEVEL``.
+
+    Forwarded strictly for ``gemini-4-*`` models (with or without a provider prefix such as
+    ``vertex_ai/`` or ``google/``); returns ``None`` for all other models or unset/invalid values.
+    """
+    raw = os.environ.get("ALK_HARNESS_THINKING_LEVEL", "").strip().lower()
+    if raw not in _VALID_THINKING_LEVELS:
+        return None
+    effective = (model or chosen_model() or "").strip().lower()
+    bare = effective.rsplit("/", 1)[-1]
+    if not bare.startswith("gemini-4-"):
+        return None
+    return raw.upper()
+
+
 def provisioning(enabled: bool | None = None) -> bool:
     """Compatibility switch for callers selecting the legacy provisioning surface.
 
