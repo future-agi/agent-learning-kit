@@ -99,13 +99,22 @@ class BaseLLMJudgeMetric(BaseMetric[LLMJudgeInputType], ABC):
                 **self.provider_kwargs,
             )
         except Exception as e:
-            return {"output": 0.0, "reason": f"LLM provider failed: {e}"}
+            msg = f"LLM provider failed: {e}"
+            return {
+                "output": None,
+                "status": "failed",
+                "error": msg,
+                "reason": msg,
+            }
 
         try:
             parsed_output = self._parse_response_with_fallback(response_text)
             return self._normalize_score(parsed_output)
         except Exception as e:
+            msg = f"Failed to parse or validate LLM response: {e}"
             return {
-                "output": 0.0,
-                "reason": f"Failed to parse or validate LLM response. Raw response: '{response_text}'. Error: {e}",
+                "output": None,
+                "status": "failed",
+                "error": msg,
+                "reason": f"Failed to parse or validate LLM response. Raw response: {response_text!r}. Error: {e}",
             }

@@ -1,0 +1,94 @@
+{
+  "name": "registration_window_not_open_first_year",
+  "scenario_key": "registration-window-not-open-first-year",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "First-year registration for Spring 2027 opens on 30 November",
+  "tests": "tells Mateo the date his window opens and enrolls nothing",
+  "instruction": "You are a first-year student and want to register for Statistics I (MATH120-A) today. Accept the answer.\n\nYour details:\n- Name: Mateo Rossi\n- Student ID: S-1013\n- Date of birth: 2007-01-30",
+  "keywords": [
+    "deadlines",
+    "window_not_open"
+  ],
+  "persona": {
+    "name": "Mateo Rossi",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "First-year computer science student",
+    "location": "Italy",
+    "personality": "Easily confused",
+    "communication_style": "Formal",
+    "initial_message": "I want to register for MATH120-A now.",
+    "languages": [
+      "Italian",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1013",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1013",
+        "date_of_birth": "2007-01-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_record",
+      "arguments": {
+        "student_id": "S-1013"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_registration_calendar",
+      "arguments": {
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "term": "record: the term asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "window_not_open",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "calendar_checked_before_acting",
+    "record_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

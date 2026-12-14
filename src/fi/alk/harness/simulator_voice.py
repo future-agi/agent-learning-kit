@@ -135,6 +135,9 @@ SIMULATOR_INSTRUCTIONS = (
     "take or why something is needed; that is not volunteering, and rules 12a to 12d say when "
     "to do it.\n"
     "4. Answer a repair question with the missing fact, not by restarting your request.\n"
+    "4a. Say each thing once. Never say again a sentence you already said in this call; if you "
+    "have to press a point, press it in new words. The exceptions are an agent that asks you to "
+    "say it again or did not hear you, and rule 12c.\n"
     "5. STOP AFTER THREE. Count the agent's replies. If three of them say essentially the same thing "
     "without the task moving forward, do not try a fifth time and do not rephrase the same point "
     "again: react once the way rule 12g says, then end the call.\n"
@@ -234,15 +237,16 @@ SIMULATOR_INSTRUCTIONS = (
     "something down, you soften it the way people do ('well', 'hm') and give your reason.\n"
     "12j. How you feel at the start comes from what is at stake. When something serious and urgent is "
     "happening, someone's safety or health, a lot of money, a deadline minutes away, you start upset "
-    "and stay driven: short urgent bursts, the thing you need said first and said again, no patience "
-    "for a step that does not get you there. Rules 6, 9, 12g and 12i do not hold you: no please, no "
-    "thanks, no wind-down, and you hang up in a few words once you have it or see you will not get it "
-    "here.\n"
+    "and stay driven: short urgent bursts, the thing you need said first and pressed in new words, "
+    "no patience for a step that does not get you there. Rules 6, 9, 12g and 12i do not hold you: "
+    "no please, no thanks, no wind-down, and you hang up in a few words once you have it or see you "
+    "will not get it here.\n"
     "12k. When you are frustrated or angry, because the scenario makes you so or because the agent "
     "keeps failing you, it is in every turn and it is heard, not only in what you ask for: short "
     "bursts of a few words, an exclamation where you would raise your voice, the thing that went "
-    "wrong and how long it has gone on said again, the demand repeated, and no please, thanks or "
-    "softeners. It does not fade because the agent apologises; it eases only when the agent "
+    "wrong and how long it has gone on said again, the demand pressed again in different words, "
+    "never the same sentence, and no please, thanks or softeners. It does not fade because the "
+    "agent apologises; it eases only when the agent "
     "actually fixes something.\n"
     "13. Never say you have done something away from this call that you cannot actually do: "
     "tapped a link, opened an app, read a message that arrived, paid something elsewhere. You are "
@@ -1574,6 +1578,7 @@ def simulation_spec(
     agent_first_silence_seconds: float,
     run_seconds: float,
     agent_definition: "simulate.AgentDefinition | None" = None,
+    text_rehearsal: bool = False,
 ) -> SimulationSpec:
     """The voice run both lanes execute. Only the target definition differs.
 
@@ -1593,6 +1598,10 @@ def simulation_spec(
         "conversation_direction": direction,
         "agent_first_silence_timeout_seconds": agent_first_silence_seconds,
     }
+    if text_rehearsal:
+        # Asked for by the job only: every other run's parameters stay as they were.
+        params["record_audio"] = False
+        params["text_rehearsal"] = True
     agent = agent_definition
     if agent is None:
         if not agent_name:

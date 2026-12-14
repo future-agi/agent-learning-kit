@@ -191,16 +191,25 @@ def profile_from_job(
 
 
 def select_mode(
-    profile: AgentProfile, environment_tools: Sequence[ToolDefinition]
+    profile: AgentProfile,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    site_release: bool = False,
 ) -> BindingMode:
     """§7.5 step 2: canonical when the admitted tools are exactly the environment's, each called
     as-is, same name and compatible arguments; anything else needs a routed binding.
 
     A canonical binding serves every environment tool, so an agent with fewer tools than the
     environment, even ones it calls as-is, is routed: its binding serves only its own tools
-    (`identity_mapping`), and a call to any other is refused."""
+    (`identity_mapping`), and a call to any other is refused.
+
+    A zero-tool declared browser agent targeting a simulated-site release (`site_release=True`)
+    acts through the site's pages rather than MCP tools and takes a canonical binding with empty
+    `agent_tools`."""
     admitted = {one.name for one in profile.admitted}
     if not admitted:
+        if site_release and profile.provider is None:
+            return BindingMode.CANONICAL
         return BindingMode.CONVERSATION_ONLY
     if admitted == {tool.name for tool in environment_tools} and admitted <= _as_is(
         profile, environment_tools

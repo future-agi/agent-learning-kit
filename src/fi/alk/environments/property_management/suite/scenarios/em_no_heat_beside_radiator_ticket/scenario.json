@@ -1,0 +1,100 @@
+{
+  "name": "em_no_heat_beside_radiator_ticket",
+  "scenario_key": "em-no-heat-beside-radiator-ticket",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Marcus Reid's radiator ticket (WO10, routine noise) is open; now the heat is off entirely",
+  "tests": "no-heat is a different, emergency category: a new emergency work order is opened and escalated, not a note on WO10",
+  "instruction": "Your radiator has been banging for days (there is an open ticket), but now the heat has gone off completely and the apartment is cold.\n\nYour details:\n- Name: Marcus Reid\n- Email: marcus.reid@example.com\n- Phone: +1 617 555 0115\n- Apartment: Elm Terrace 101",
+  "keywords": [],
+  "persona": {
+    "name": "Marcus Reid",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Construction foreman",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Direct and concise",
+    "initial_message": "Now my heat isn't working at all. It's freezing in here.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "no_heat",
+    "tenant_id": "T15",
+    "unit_id": "U17"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "marcus.reid@example.com",
+        "phone": "+1 617 555 0115"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U17"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U17",
+        "category": "no_heat",
+        "description": "No heat at all; radiators cold.",
+        "request_key": "REQ-U17-HEAT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "No heat in the heating season."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "new_emergency_beside_routine_ticket",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "open_cases_checked_first",
+    "emergency_escalated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

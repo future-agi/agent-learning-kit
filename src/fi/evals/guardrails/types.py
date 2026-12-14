@@ -92,5 +92,6 @@ class GuardrailsResponse:
         return cls(
             passed=fail_open,  # If fail_open, allow content
             original_content=content,
+            blocked_categories=[] if fail_open else ["error"],
             error=error,
         )

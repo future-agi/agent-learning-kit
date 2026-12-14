@@ -2006,6 +2006,45 @@ def test_artifact_budget_tracker_reserves_recording_headroom_from_trace_and_othe
     assert tracker.would_admit(ArtifactKind.RECORDING_COMBINED, 100, digest="d3")
 
 
+def test_artifact_budget_tracker_keeps_the_protected_share_for_evidence() -> None:
+    tracker = ArtifactBudgetTracker(max_artifact_bytes=100, protected_evidence_bytes=10)
+    # 90 bytes are available to media (B - P); 91-byte media is refused, 90-byte is admitted.
+    assert not tracker.would_admit(ArtifactKind.RECORDING_COMBINED, 91, digest="rec-91")
+    assert not tracker.would_admit(ArtifactKind.TRACE, 91, digest="trace-91")
+    assert not tracker.would_admit(ArtifactKind.OTHER, 91, digest="other-91")
+    assert tracker.would_admit(ArtifactKind.RECORDING_COMBINED, 90, digest="rec-90")
+    tracker.record(ArtifactKind.RECORDING_COMBINED, 90, digest="rec-90")
+
+    # Once B - P is filled, further media (recordings, trace, other) is refused.
+    assert not tracker.would_admit(
+        ArtifactKind.RECORDING_COMBINED, 1, digest="rec-extra"
+    )
+    assert not tracker.would_admit(ArtifactKind.TRACE, 1, digest="trace-extra")
+    assert not tracker.would_admit(ArtifactKind.OTHER, 1, digest="other-extra")
+
+    # Tier-0 evidence kinds remain admitted even after media hits B - P.
+    assert tracker.would_admit(ArtifactKind.RESULT, 10, digest="res-1")
+    assert tracker.would_admit(ArtifactKind.LOG, 10, digest="log-1")
+    assert tracker.would_admit(ArtifactKind.TRANSCRIPT, 25, digest="tr-1")
+
+
+def test_artifact_budget_tracker_protected_share_larger_than_budget_refuses_all_media() -> (
+    None
+):
+    tracker = ArtifactBudgetTracker(
+        max_artifact_bytes=100, protected_evidence_bytes=250
+    )
+    assert not tracker.would_admit(ArtifactKind.RECORDING_COMBINED, 1, digest="rec-1")
+    assert not tracker.would_admit(ArtifactKind.RECORDING_VIDEO, 1, digest="vid-1")
+    assert not tracker.would_admit(ArtifactKind.TRACE, 1, digest="trace-1")
+    assert not tracker.would_admit(ArtifactKind.OTHER, 1, digest="other-1")
+
+    # Tier-0 evidence kinds stay admitted even when P > B.
+    assert tracker.would_admit(ArtifactKind.RESULT, 50, digest="res-1")
+    assert tracker.would_admit(ArtifactKind.LOG, 50, digest="log-1")
+    assert tracker.would_admit(ArtifactKind.TRANSCRIPT, 50, digest="tr-1")
+
+
 # --- ResultReceiptDraft / build_result_receipt / build_skipped_receipt -----------------------------
 
 
@@ -4138,3 +4177,19 @@ def test_a_worker_s_sub_goal_names_its_subject_and_a_task_sub_goal_is_unchanged(
     assert receipt["sub_goals"][0]["subject"] == "worker:refund"
     assert "subject" not in receipt["sub_goals"][1] and "subject" not in plain["sub_goals"][0]
     ResultReceiptDraft.model_validate(receipt)
+
+
+def test_a_receipt_carries_a_text_rehearsal_mode_and_one_without_it_is_unchanged() -> (
+    None
+):
+    plain = _passed_receipt()
+    assert "mode" not in plain["call"]
+    receipt = _passed_receipt(call={**plain["call"], "mode": "text_rehearsal"})
+    assert receipt["call"]["mode"] == "text_rehearsal"
+    assert {k: v for k, v in receipt["call"].items() if k != "mode"} == plain["call"]
+    assert receipt["digest"] == whole_object_digest(
+        {k: v for k, v in receipt.items() if k != "digest"}
+    )
+    ResultReceiptDraft.model_validate(receipt)
+    with pytest.raises(ValidationError):
+        _passed_receipt(call={**plain["call"], "mode": "audio"})

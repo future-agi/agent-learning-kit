@@ -793,6 +793,7 @@ def _per_user_requests(tmp_path, monkeypatch, *, child_world, on_close=lambda: N
     monkeypatch.setattr(chat_call_runner, "handler_child_at", lambda *a: Child())
     monkeypatch.setattr(chat_call_runner, "ChildWorld", child_world)
     monkeypatch.setattr(chat_call_runner, "_HostedToolStore", lambda address: object())
+    monkeypatch.setattr(chat_call_runner, "_HandlerToolStore", lambda address: object())
     monkeypatch.setattr(tool_routing, "create_chat_wrapper", lambda *a, **k: Agent())
     monkeypatch.setattr(call_runner, "collect_file_tool_calls", lambda runtime: ())
     record_tool_routing(
@@ -825,7 +826,7 @@ def test_under_per_user_isolation_an_import_backed_tool_is_requested_through_its
     world_log = []
 
     class InChild:
-        def __init__(self, *, store, channel, tools, refusal_signature):
+        def __init__(self, *, store, handler_store, channel, tools, handlers, refusal_signature):
             assert channel is not None
             self.calls = []
 
@@ -853,7 +854,7 @@ def test_under_per_user_isolation_a_tool_past_the_deadline_is_killed_with_its_ch
     killed = threading.Event()
 
     class Blocking:
-        def __init__(self, *, store, channel, tools, refusal_signature):
+        def __init__(self, *, store, handler_store, channel, tools, handlers, refusal_signature):
             self.calls = []
 
         def handle_tool_call(self, call, **context):

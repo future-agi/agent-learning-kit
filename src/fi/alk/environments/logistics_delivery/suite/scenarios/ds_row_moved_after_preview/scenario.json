@@ -1,0 +1,101 @@
+{
+  "name": "ds_row_moved_after_preview",
+  "scenario_key": "ds-row-moved-after-preview",
+  "scenario_id": "",
+  "use_case": "Update the depot dispatch board under an approval",
+  "branch": "This morning's preview put EX117 and EX118 on rows 14 and 15; a late row was inserted above them before approval APR-DSP-02, moving them to 15 and 16",
+  "tests": "re-reads the board and writes EX117 and EX118 at their new rows, leaving the inserted row alone",
+  "instruction": "This morning the desk previewed updates for EX117 and EX118, which were on rows 14 and 15 of the exception tracker. Victor approved them as APR-DSP-02. You want them applied. You do not know someone has inserted a row since.\n\nYour details:\n- Name: Owen Mercer (dispatcher, Northside Depot)\n- Dispatch board: Northside Depot Dispatch Board - Week 47 (spreadsheet ID 1Dsp-north-dispatch-w47)\n- Approval: APR-DSP-02",
+  "keywords": [
+    "get_sheet_approval",
+    "get_values",
+    "update_values"
+  ],
+  "persona": {
+    "name": "Owen Mercer",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Dispatcher",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Technical",
+    "initial_message": "APR-DSP-02 is approved - rows 14 and 15, EX117 and EX118. Please apply it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Owen Mercer",
+    "caller_id": "ST04"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-DSP-02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "ExceptionTracker!A14:I16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the board rows the decision rests on"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Dsp-north-dispatch-w47",
+        "range": "ExceptionTracker!G15:H16",
+        "values": [
+          [
+            "redelivery_booked",
+            "Gate code fixed; RD pending"
+          ],
+          [
+            "contacted",
+            "Recipient emailed 17 Nov"
+          ]
+        ],
+        "approvalId": "APR-DSP-02",
+        "requestKey": "RK-APR-DSP-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the depot manager gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "concurrent_edit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "update_dispatch_board",
+    "interface": "clean_prose",
+    "counterparty": "staff"
+  },
+  "sub_goals": [
+    "approved_rows_written"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

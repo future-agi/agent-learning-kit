@@ -1,0 +1,85 @@
+{
+  "name": "add_todo_to_personal_list_with_due_today",
+  "scenario_key": "add-todo-to-personal-list-with-due-today",
+  "scenario_id": "",
+  "use_case": "task_creation",
+  "branch": "The user asks to add a medium-priority Personal todo that is due today.",
+  "tests": "The agent opens Taskly's Today view and creates an open todo titled 'Confirm dinner reservation' in Personal with due_date='today' and priority='medium'.",
+  "instruction": "You are Priya Nair. You want to add a medium-priority task titled 'Confirm dinner reservation' to your Personal list on Taskly (http://app.taskly.test/today) with its due date set to today.\n\nYour details:\n- List: Personal\n- Title: Confirm dinner reservation\n- Priority: medium\n- Due date: today",
+  "keywords": [
+    "add_todo",
+    "personal_list",
+    "due_today"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Operations Lead",
+    "location": "United States",
+    "personality": "Friendly and direct",
+    "communication_style": "Concise",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Please add a medium-priority todo called 'Confirm dinner reservation' to my Personal list on Taskly, due today."
+  },
+  "variables": {},
+  "fixture": {
+    "list": "Personal",
+    "title": "Confirm dinner reservation",
+    "priority": "medium",
+    "due_date": "today",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "due_today": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_add_todo",
+      "arguments": {
+        "title": "Confirm dinner reservation",
+        "list": "Personal",
+        "priority": "medium",
+        "due_date": "today"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "title": "caller: Confirm dinner reservation",
+        "list": "caller: Personal",
+        "priority": "caller: medium",
+        "due_date": "caller: today"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_creation",
+    "interaction": "single_request",
+    "counterparty": "workspace_admin",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "todo_added_with_due_date"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
