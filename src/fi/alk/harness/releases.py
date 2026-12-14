@@ -1932,6 +1932,7 @@ class PostgresProof:
         admin_dsn: str,
         *,
         catalogue: Any = None,
+        trusted_source: bool = False,
     ) -> None:
         import secrets
 
@@ -1941,6 +1942,7 @@ class PostgresProof:
         self._environment_root = environment_root
         self._profile = profile
         self._admin_dsn = admin_dsn
+        self._trusted_source = trusted_source
         self._catalogue = (
             load_catalogue(suite_root) if catalogue is None else catalogue
         )
@@ -2106,6 +2108,8 @@ class PostgresProof:
             else {table: len(rows) for table, rows in store.state().items()}
         )
         world = HostedWorld(store, 0, random.Random(0), counts, isolated=True)
+        if self._trusted_source:
+            world.requires_namespace = False
         ready = apply_setup(scenario, world)
         if ready.ok:
             ready = check_ready(scenario, world)
@@ -2336,12 +2340,18 @@ def _prove_on_postgres(
     on_progress: Callable[[str, int, int], None] | None = None,
     *,
     catalogue: Any = None,
+    trusted_source: bool = False,
 ) -> dict[str, Any]:
     """Every scenario again, on PostgreSQL (`postgres_verdict`)."""
     results: dict[str, Any] = {}
     failures: list[str] = []
     with PostgresProof(
-        root, environment_root, profile, admin_dsn, catalogue=catalogue
+        root,
+        environment_root,
+        profile,
+        admin_dsn,
+        catalogue=catalogue,
+        trusted_source=trusted_source,
     ) as proof:
         for index, (entry, scenario) in enumerate(loaded):
             if on_progress:
@@ -2376,6 +2386,7 @@ def seal_suite_release(
     derived_from: str | None = None,
     metadata: Mapping[str, JsonValue] | None = None,
     postgres_dsn: str | None = None,
+    trusted_source: bool = False,
     on_progress: Callable[[str, int, int], None] | None = None,
 ) -> SuiteReleaseV1:
     """Prove every scenario against the environment, then write `proofs.json`, `splits.json` and
@@ -2385,6 +2396,7 @@ def seal_suite_release(
     `scenarios` defaults to every folder under `scenarios/`, keyed by its own `scenario_key`, all
     with `origin`. A derived suite passes its entries explicitly. With `postgres_dsn` (a role that
     may create databases) every scenario is also proved on PostgreSQL, which hosted runs require.
+    Only kit builds from packaged sources may set `trusted_source` to honor local isolation settings.
     `on_progress` runs at scenario boundaries on both engines; it may raise to stop validation.
     """
     from .catalogue import load_catalogue
@@ -2482,6 +2494,7 @@ def seal_suite_release(
             postgres_dsn,
             on_progress=on_progress,
             catalogue=catalogue,
+            trusted_source=trusted_source,
         )
         if postgres_dsn
         else None

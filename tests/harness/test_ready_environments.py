@@ -212,8 +212,26 @@ def test_a_release_with_every_world_held_back_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
-def test_a_published_world_is_what_the_list_names(tmp_path, scenario_launcher):
-    # ready._source resolves retail from the kit's allowlist, so a child process suffices here.
+def test_postgres_proofs_require_namespaces_by_default(tmp_path, monkeypatch):
+    from fi.alk.harness.releases import PolicyProfile, PostgresProof
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.world import handler_host
+
+    def unavailable(command, **kwargs):
+        raise handler_host.HandlerHostError("namespace unavailable")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "namespace_command", unavailable)
+    here = HERE / "retail"
+    environment = tmp_path / "environment"
+    ready.build_environment(here, environment)
+    with PostgresProof(here / "suite", environment, PolicyProfile(), DSN) as proof:
+        with pytest.raises(handler_host.HandlerHostError, match="namespace unavailable"):
+            proof.attempt(Scenario(name="default"), [])
+
+
+@pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
+def test_a_published_world_is_what_the_list_names(tmp_path):
     out = tmp_path / "out"
 
     manifest = ready.publish(
