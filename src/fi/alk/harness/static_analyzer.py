@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
 import os
 import posixpath
 import re
@@ -26,6 +27,8 @@ except ImportError:
         import tomli as tomllib
     except ImportError:
         tomllib = None
+
+logger = logging.getLogger(__name__)
 
 _JS_EXTS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 _JS_FRONTEND_FOLDERS = frozenset({"frontend", "client", "renderer", "components"})
@@ -445,6 +448,9 @@ def _compute_prebuild_verdict(result: dict[str, Any]) -> str:
         return "warn"
 
     agent_found = bool(result.get("agent_found"))
+    walk_meta = (
+        result.get("walk_meta") if isinstance(result.get("walk_meta"), dict) else {}
+    )
     run_mode_obj = (
         result.get("run_mode") if isinstance(result.get("run_mode"), dict) else {}
     )
@@ -461,6 +467,8 @@ def _compute_prebuild_verdict(result: dict[str, Any]) -> str:
     ]
 
     if not agent_found:
+        if walk_meta.get("stopped"):
+            return "warn"
         if runtime_blocks:
             return "block"
         if str(result.get("structural_negative_reason") or "").strip():
@@ -593,6 +601,20 @@ def _unreadable_target_result(
     }
 
 
+def _has_symlink_in_rel(base: Path, rel_parts: list[str]) -> bool:
+    cur = base
+    for part in rel_parts:
+        if not part or part == ".":
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _resolve_target_dir(
     target_dir: Path,
     repo_root: Path | None,
@@ -601,10 +623,27 @@ def _resolve_target_dir(
     base = Path(target_dir)
     clean_sub = (subfolder or "").strip().strip("/")
     try:
+        if base.is_symlink():
+            fallback_root = Path(repo_root).resolve() if repo_root is not None else base
+            return base, fallback_root, "target_unreadable"
         resolved_base = base.resolve()
-        resolved_root = (
-            Path(repo_root).resolve() if repo_root is not None else resolved_base
-        )
+        if repo_root is not None:
+            root_path = Path(repo_root)
+            if root_path.is_symlink():
+                return base, root_path, "target_unreadable"
+            resolved_root = root_path.resolve()
+            try:
+                rel_to_root = base.relative_to(root_path)
+            except ValueError:
+                rel_to_root = None
+            if rel_to_root is not None and _has_symlink_in_rel(
+                root_path, list(rel_to_root.parts)
+            ):
+                return base, resolved_root, "target_unreadable"
+            if not resolved_base.is_relative_to(resolved_root):
+                return base, resolved_root, "target_unreadable"
+        else:
+            resolved_root = resolved_base
     except OSError:
         return (
             base,
@@ -613,16 +652,25 @@ def _resolve_target_dir(
         )
 
     if clean_sub:
-        if ".." in clean_sub.split("/"):
+        sub_parts = clean_sub.split("/")
+        if ".." in sub_parts:
+            return base / clean_sub, resolved_root, "target_unreadable"
+        if _has_symlink_in_rel(base, sub_parts):
             return base / clean_sub, resolved_root, "target_unreadable"
         sub_candidate = base / clean_sub
         try:
+            sub_exists = sub_candidate.exists()
             sub_is_dir = sub_candidate.is_dir()
         except OSError:
             return sub_candidate, resolved_root, "target_unreadable"
         if sub_is_dir:
-            target = sub_candidate.resolve()
+            try:
+                target = sub_candidate.resolve()
+            except OSError:
+                return sub_candidate, resolved_root, "target_unreadable"
             root = resolved_root
+        elif sub_exists:
+            return sub_candidate, resolved_root, "target_not_directory"
         elif resolved_base != resolved_root or (
             repo_root is None and resolved_base.as_posix().endswith("/" + clean_sub)
         ):
@@ -635,6 +683,8 @@ def _resolve_target_dir(
         root = resolved_root
 
     try:
+        if not target.is_relative_to(root):
+            return target, root, "target_unreadable"
         if not target.exists():
             return target, root, "target_not_found"
         if not target.is_dir():
@@ -735,6 +785,21 @@ def analyze_target(
         fw_info = pre_fw_info
 
     framework = fw_info["framework"] if agent_found else "none"
+    framework_label = fw_info.get("framework_label") if agent_found else None
+    framework_version = fw_info.get("framework_version") if agent_found else None
+    secondary_frameworks = (
+        fw_info.get("secondary_frameworks", []) if agent_found else []
+    )
+    framework_legacy = (
+        fw_info.get("legacy", {"name": "none", "version": None, "label": None})
+        if agent_found
+        else {"name": "none", "version": None, "label": None}
+    )
+    detector_framework = (
+        str(framework_label).strip().lower()
+        if framework == "other" and framework_label
+        else framework
+    )
 
     try:
         from .static_tools_prompts import extract_tools_and_prompts
@@ -742,8 +807,11 @@ def analyze_target(
         tp_kwargs: dict[str, Any] = {"repo_root": root}
         if _supports_kwarg(extract_tools_and_prompts, "candidate_entrypoints"):
             tp_kwargs["candidate_entrypoints"] = candidate_entrypoints
-        tp = extract_tools_and_prompts(target, entrypoints, framework, **tp_kwargs)
+        tp = extract_tools_and_prompts(
+            target, entrypoints, detector_framework, **tp_kwargs
+        )
     except (ImportError, OSError, ValueError, RuntimeError):
+        logger.warning("static_tools_prompts failed for %s", target, exc_info=True)
         tp = {
             "tools": [],
             "tool_names": [],
@@ -764,8 +832,11 @@ def analyze_target(
         er_kwargs: dict[str, Any] = {"repo_root": root, "existing_env": None}
         if _supports_kwarg(analyze_env_and_runtime, "candidate_entrypoints"):
             er_kwargs["candidate_entrypoints"] = candidate_entrypoints
-        er = analyze_env_and_runtime(target, entrypoints, framework, **er_kwargs)
+        er = analyze_env_and_runtime(
+            target, entrypoints, detector_framework, **er_kwargs
+        )
     except (ImportError, OSError, ValueError, RuntimeError):
+        logger.warning("static_env_runtime failed for %s", target, exc_info=True)
         existing_env = _build_existing_env(walk.agents, selected_set)
         er = {
             "env_vars": {
@@ -818,8 +889,11 @@ def analyze_target(
         or walk.has_llm_or_agent_signals
         or (manifest_has_llm and (walk.source_outside_side or walk.script_outside_side))
     )
+    walk_stopped = bool(walk.stopped)
     structural_negative_reason = (
-        walk.structural_negative_reason if not agent_found else ""
+        walk.structural_negative_reason
+        if (not agent_found and not walk_stopped)
+        else ""
     )
 
     manifest_paths = _manifest_entry_paths(target)
@@ -828,7 +902,9 @@ def analyze_target(
     has_manifest_entry = any(e in manifest_paths for e in entrypoints)
 
     if not agent_found:
-        if structural_negative_reason or not has_llm_or_agent_signals:
+        if walk_stopped:
+            agent_confidence = "low"
+        elif structural_negative_reason or not has_llm_or_agent_signals:
             agent_confidence = "high"
         else:
             agent_confidence = "low"
@@ -888,13 +964,13 @@ def analyze_target(
         "entrypoints": entrypoints,
         "candidate_entrypoints": candidate_entrypoints,
         "framework": framework,
-        "framework_version": fw_info.get("framework_version"),
-        "framework_label": fw_info.get("framework_label"),
-        "framework_confidence": fw_info.get("confidence", "high"),
-        "secondary_frameworks": fw_info.get("secondary_frameworks", []),
-        "framework_legacy": fw_info.get(
-            "legacy", {"name": "none", "version": None, "label": None}
-        ),
+        "framework_version": framework_version,
+        "framework_label": framework_label,
+        "framework_confidence": fw_info.get("confidence", "high")
+        if agent_found
+        else ("low" if walk_stopped else "high"),
+        "secondary_frameworks": secondary_frameworks,
+        "framework_legacy": framework_legacy,
         "tools": tp.get("tools", []),
         "tool_names": tp.get("tool_names", []),
         "tools_confidence": tp.get("tools_confidence", "high"),
@@ -963,8 +1039,12 @@ def analyze_target(
                 static_result["start_command"] = str(
                     rm_after.get("start_command") or ""
                 )
-        except (ImportError, OSError, ValueError, RuntimeError):
-            pass
+        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+            logger.warning("static_fallback_llm failed for %s", target, exc_info=True)
+            static_result["llm_fallback"]["skipped_reason"] = "error"
+            static_result["llm_fallback"]["error"] = (
+                f"{type(exc).__name__}: {str(exc)[:180]}"
+            )
 
     static_result["verdict"] = _compute_prebuild_verdict(static_result)
     static_result["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)

@@ -411,12 +411,7 @@ _SECRET_ARGUMENTS = frozenset(
         "secret",
         "secret_key",
         "token",
-        "base_url",
-        "url",
-        "uri",
-        "endpoint",
         "azure_endpoint",
-        "host",
         "dsn",
         "connection_string",
         "signing_secret",
@@ -429,7 +424,10 @@ _SECRET_ARGUMENTS = frozenset(
         "tavily_api_key",
     }
 )
-_URL_ARGUMENTS = frozenset({"base_url", "url", "uri", "endpoint", "azure_endpoint", "host"})
+_COMPAT_BASE_URL_CALLS = frozenset(
+    {"ChatOpenAI", "OpenAI", "AsyncOpenAI", "OpenAIEmbeddings", "OpenAIChat"}
+)
+_COMPAT_API_KEY_ARGS = frozenset({"api_key", "openai_api_key"})
 _OPTIONAL_OVERRIDE_URLS = frozenset(
     {
         "BASE_URL",
@@ -446,6 +444,7 @@ _OPTIONAL_OVERRIDE_URLS = frozenset(
 )
 _EXIT_CALLS = frozenset({"sys.exit", "exit", "quit", "os._exit"})
 _MISSING_ERRORS = frozenset({"KeyError", "LookupError"})
+_BROAD_FALLBACK_ERRORS = frozenset({"KeyError", "LookupError", "Exception", "BaseException"})
 _SIMPLE_CAST_CALLS = frozenset({"int", "float", "str", "bool", "Path", "bytes"})
 _STRING_NORMALIZERS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "casefold"})
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -663,6 +662,17 @@ _JS_APP_FRAMEWORK_DEPS = frozenset(
         "@sveltejs/kit",
         "react",
         "vue",
+    }
+)
+_JS_AGENT_FRAMEWORK_DEPS = frozenset(
+    {
+        "@langchain/langgraph",
+        "@openai/agents",
+        "@anthropic-ai/claude-agent-sdk",
+        "ai",
+        "@mastra/core",
+        "@livekit/agents",
+        "llamaindex",
     }
 )
 _JS_PEER_AGENT_FRAMEWORKS = frozenset(
@@ -2255,6 +2265,7 @@ def _inspect_python_ast(
     has_models: bool,
     has_tools: bool,
     raw_llm_hint: bool = False,
+    has_builds: bool = False,
 ) -> _AstSignals:
     if len(data) > _MAX_AST_BYTES:
         return _NO_AST
@@ -2565,6 +2576,7 @@ def _inspect_python_ast(
     )
     is_mcp_server_only = (
         (has_mcp_server_import or has_mcp_server_tool)
+        and not has_builds
         and not has_provider
         and not has_models
         and not has_chat_call
@@ -2721,15 +2733,30 @@ def _catches_missing(handler: ast.ExceptHandler) -> bool:
     return any(_dotted(error) in _MISSING_ERRORS for error in caught)
 
 
-def _is_required_kwarg(arg: str | None, env_name: str) -> bool:
+def _catches_fallback(handler: ast.ExceptHandler) -> bool:
+    if handler.type is None:
+        return True
+    caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(_dotted(error) in _BROAD_FALLBACK_ERRORS for error in caught)
+
+
+def _is_required_kwarg(arg: str | None, env_name: str, call: ast.Call | None = None) -> bool:
     if not arg:
         return False
     low = arg.lower()
-    if low not in _SECRET_ARGUMENTS:
-        return False
-    if low in _URL_ARGUMENTS and env_name in _OPTIONAL_OVERRIDE_URLS:
-        return False
-    return True
+    if low in _SECRET_ARGUMENTS:
+        return True
+    if (
+        low == "base_url"
+        and env_name not in _OPTIONAL_OVERRIDE_URLS
+        and call is not None
+        and _call_name(call) in _COMPAT_BASE_URL_CALLS
+    ):
+        return any(
+            kw.arg and kw.arg.lower() in _COMPAT_API_KEY_ARGS
+            for kw in call.keywords
+        )
+    return False
 
 
 def _assigned_target_key(stmt: ast.AST) -> tuple[str, str] | None:
@@ -2878,20 +2905,21 @@ class _EnvReads:
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 self._collect_base_settings(node)
-            if names is None and isinstance(node, ast.Compare):
+            if (
+                names is None
+                and isinstance(node, ast.Compare)
+                and len(node.ops) == 1
+                and isinstance(node.ops[0], (ast.In, ast.NotIn))
+                and self._aliased(node.comparators[0])
+            ):
+                key = _literal(node.left)
                 if (
-                    len(node.ops) == 1
-                    and isinstance(node.ops[0], (ast.In, ast.NotIn))
-                    and self._aliased(node.comparators[0])
+                    key
+                    and _good_env_name(key)
+                    and key not in _OS_ENVIRONMENT
+                    and not _is_reserved_env(key)
                 ):
-                    key = _literal(node.left)
-                    if (
-                        key
-                        and _good_env_name(key)
-                        and key not in _OS_ENVIRONMENT
-                        and not _is_reserved_env(key)
-                    ):
-                        self._record(key, "optional", getattr(node, "lineno", 0), "optional_if")
+                    self._record(key, "optional", getattr(node, "lineno", 0), "optional_if")
             read = self._read(node)
             if read is None:
                 continue
@@ -2930,7 +2958,7 @@ class _EnvReads:
                     if shadowed:
                         continue
                     env_name, lineno = self.module_env_vars[kw.value.id]
-                    if not _is_required_kwarg(kw.arg, env_name):
+                    if not _is_required_kwarg(kw.arg, env_name, node):
                         continue
                     if (
                         not _good_env_name(env_name)
@@ -3280,9 +3308,15 @@ class _EnvReads:
             return "optional", "optional_if"
         if isinstance(above, ast.comprehension) and any(test is top for test in above.ifs):
             return "optional", "optional_if"
-        if isinstance(parent, ast.keyword) and _is_required_kwarg(parent.arg, name):
-            kind = self._when_reached(parent)
-            return kind, ("call_arg" if kind == "required" else "conditional")
+        if isinstance(parent, ast.keyword):
+            owner_call = self.parents.get(parent)
+            if _is_required_kwarg(
+                parent.arg,
+                name,
+                owner_call if isinstance(owner_call, ast.Call) else None,
+            ):
+                kind = self._when_reached(parent)
+                return kind, ("call_arg" if kind == "required" else "conditional")
         if isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node:
             checked = self._checked_next(parent, name)
             if checked == "passed" and _empty_fallback(node):
@@ -3341,7 +3375,13 @@ class _EnvReads:
                 break
             if isinstance(following, _SIMPLE_STATEMENTS) and any(
                 isinstance(part, ast.keyword)
-                and _is_required_kwarg(part.arg, env_name)
+                and _is_required_kwarg(
+                    part.arg,
+                    env_name,
+                    self.parents.get(part)
+                    if isinstance(self.parents.get(part), ast.Call)
+                    else None,
+                )
                 and isinstance(part.value, ast.Name)
                 and part.value.id == var_name
                 for part in ast.walk(following)
@@ -3399,16 +3439,41 @@ class _EnvReads:
                         return False
         return True
 
+    def _stmt_is_env_lookup(self, stmt: ast.AST) -> bool:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            value: ast.AST | None = stmt.value
+        elif isinstance(stmt, ast.AnnAssign):
+            value = stmt.value
+        else:
+            return False
+        while isinstance(value, ast.Call):
+            if self._read(value) is not None:
+                return True
+            fn = _dotted(value.func)
+            leaf = fn.rsplit(".", 1)[-1] if fn else ""
+            if (
+                isinstance(value.func, ast.Attribute)
+                and value.func.attr in _STRING_NORMALIZERS
+                and not value.args
+                and not value.keywords
+            ):
+                value = value.func.value
+            elif leaf in _SIMPLE_CAST_CALLS and len(value.args) == 1:
+                value = value.args[0]
+            else:
+                return False
+        return value is not None and self._read(value) is not None
+
     def _try_guards_env(self, try_node: ast.Try, body_stmt: ast.AST) -> bool:
         matching = [
             handler
             for handler in try_node.handlers
-            if handler.type is None or _catches_missing(handler)
+            if _catches_fallback(handler)
         ]
         if not matching:
             return False
         target_key = _assigned_target_key(body_stmt)
-        if target_key is not None:
+        if target_key is not None and self._stmt_is_env_lookup(body_stmt):
             for handler in matching:
                 if _body_assigns_target(handler.body, target_key):
                     return True
@@ -3487,7 +3552,10 @@ class _EnvReads:
 
 
 def classify_python_env_ast(tree: ast.Module) -> dict[str, tuple[EnvKind, int, str]]:
-    reads = _EnvReads(tree, None, _Work(_FILE_WORK))
+    try:
+        reads = _EnvReads(tree, None, _Work(_FILE_WORK))
+    except (_OverBudget, RecursionError):
+        return {}
     return {
         name: (kind, line, reads.reasons.get(name, ""))
         for name, (kind, line) in reads.found.items()
@@ -3633,6 +3701,7 @@ def _python_facts(
             has_models=bool(models),
             has_tools=bool(own.tools),
             raw_llm_hint=raw_llm_hint,
+            has_builds=bool(builds),
         )
         if needs_ast
         else _NO_AST
@@ -4391,7 +4460,10 @@ def _sign(
         or facts.is_browser_client_only
         or facts.is_react_hook_only
         or facts.is_viz_only
-        or facts.ast.is_mcp_server_only
+        or (
+            facts.ast.is_mcp_server_only
+            and not _effective_builds(facts, shadowed_openai=shadowed_openai)
+        )
     ):
         return None
     if _is_never_agent_path(path):
@@ -5047,9 +5119,10 @@ class _Walk:
                         or ("dev" in scripts and not is_lib_bundler_dev)
                     )
                     main_val = doc.get("main")
-                    has_dist_main = isinstance(main_val, str) and main_val.lstrip(
-                        "./"
-                    ).startswith(("dist/", "build/", "lib/"))
+                    main_norm = main_val[2:] if isinstance(main_val, str) and main_val.startswith("./") else main_val
+                    has_dist_main = isinstance(main_norm, str) and main_norm.startswith(
+                        ("dist/", "build/", "lib/")
+                    )
                     is_published_lib = bool(
                         not doc.get("private")
                         and (
@@ -5061,27 +5134,39 @@ class _Walk:
                     )
                     dep_keys = {str(k).lower() for k in deps}
                     peer_keys = {str(k).lower() for k in peer}
+                    has_langgraph_json = os.path.isfile(
+                        os.path.join(self.top, proj, _LANGGRAPH)
+                        if proj
+                        else os.path.join(self.top, _LANGGRAPH)
+                    )
+                    has_agent_fw_dep = bool(dep_keys & _JS_AGENT_FRAMEWORK_DEPS)
                     is_self = bool(
                         pkg_name in _JS_SDK_SELF_PACKAGES
                         or pkg_name.startswith("@ai-sdk/")
                         or (
-                            is_published_lib
+                            not has_langgraph_json
                             and (
-                                "@ai-sdk/provider" in dep_keys
-                                or "@ai-sdk/provider" in peer_keys
+                                (
+                                    is_published_lib
+                                    and (
+                                        "@ai-sdk/provider" in dep_keys
+                                        or "@ai-sdk/provider" in peer_keys
+                                    )
+                                )
+                                or (
+                                    is_published_lib
+                                    and not doc.get("bin")
+                                    and not has_app_scripts
+                                    and bool(peer_keys & _JS_PEER_AGENT_FRAMEWORKS)
+                                )
+                                or (
+                                    is_published_lib
+                                    and not doc.get("bin")
+                                    and not has_app_scripts
+                                    and not (dep_keys & _JS_APP_FRAMEWORK_DEPS)
+                                    and not has_agent_fw_dep
+                                )
                             )
-                        )
-                        or (
-                            is_published_lib
-                            and not doc.get("bin")
-                            and not has_app_scripts
-                            and bool(peer_keys & _JS_PEER_AGENT_FRAMEWORKS)
-                        )
-                        or (
-                            is_published_lib
-                            and not doc.get("bin")
-                            and not has_app_scripts
-                            and not (dep_keys & _JS_APP_FRAMEWORK_DEPS)
                         )
                     )
             except _FILE_ERRORS:
@@ -5441,34 +5526,37 @@ class _Walk:
                         sub_libs = 0
                         sub_with_scripts = 0
                         try:
-                            for entry in os.scandir(pkg_dir):
-                                sub_py = os.path.join(entry.path, _PYPROJECT)
-                                if (
-                                    entry.is_dir()
-                                    and not entry.is_symlink()
-                                    and os.path.isfile(sub_py)
-                                ):
-                                    sub_raw = self._manifest(sub_py)
-                                    sub_doc = (
-                                        _tomllib.loads(
-                                            sub_raw[:32_768].decode(
-                                                "utf-8-sig", errors="ignore"
-                                            )
-                                        )
-                                        if sub_raw is not None
-                                        else None
-                                    )
-                                    if isinstance(sub_doc, dict) and isinstance(
-                                        sub_doc.get("build-system"), dict
+                            with os.scandir(pkg_dir) as pkg_entries:
+                                for entry in pkg_entries:
+                                    sub_py = os.path.join(entry.path, _PYPROJECT)
+                                    if (
+                                        entry.is_dir()
+                                        and not entry.is_symlink()
+                                        and os.path.isfile(sub_py)
                                     ):
-                                        sub_libs += 1
-                                        sub_proj = (
-                                            sub_doc.get("project")
-                                            if isinstance(sub_doc.get("project"), dict)
-                                            else {}
+                                        sub_raw = self._manifest(sub_py)
+                                        sub_doc = (
+                                            _tomllib.loads(
+                                                sub_raw[:32_768].decode(
+                                                    "utf-8-sig", errors="ignore"
+                                                )
+                                            )
+                                            if sub_raw is not None
+                                            else None
                                         )
-                                        if sub_proj.get("scripts"):
-                                            sub_with_scripts += 1
+                                        if isinstance(sub_doc, dict) and isinstance(
+                                            sub_doc.get("build-system"), dict
+                                        ):
+                                            sub_libs += 1
+                                            sub_proj = (
+                                                sub_doc.get("project")
+                                                if isinstance(
+                                                    sub_doc.get("project"), dict
+                                                )
+                                                else {}
+                                            )
+                                            if sub_proj.get("scripts"):
+                                                sub_with_scripts += 1
                         except (OSError, ValueError, RecursionError):
                             pass
                         if (
@@ -5646,13 +5734,14 @@ class _Walk:
             pkg_root = os.path.join(self.top, "packages")
             js_sub_libs = 0
             try:
-                for ent in os.scandir(pkg_root):
-                    if (
-                        ent.is_dir()
-                        and not ent.is_symlink()
-                        and self._is_js_sdk_self_project(f"packages/{ent.name}")
-                    ):
-                        js_sub_libs += 1
+                with os.scandir(pkg_root) as root_entries:
+                    for ent in root_entries:
+                        if (
+                            ent.is_dir()
+                            and not ent.is_symlink()
+                            and self._is_js_sdk_self_project(f"packages/{ent.name}")
+                        ):
+                            js_sub_libs += 1
             except OSError:
                 pass
             if js_sub_libs >= 2:
@@ -5700,7 +5789,7 @@ class _Walk:
                     or facts.ast.has_agent_loop
                 )
                 and not facts.has_mock_llm
-                and not facts.ast.is_mcp_server_only
+                and (bool(facts.builds) or not facts.ast.is_mcp_server_only)
             ):
                 return False
         return has_mcp_srv
@@ -7116,7 +7205,7 @@ class _Description:
     def _fault(self, what: str) -> None:
         # A fault in the kit that hits every file logs one trace, not one per file.
         if not self.faults:
-            logger.warning("agent description: %s", what)
+            logger.warning("agent description: %s", what, exc_info=True)
         self.faults += 1
         self.short = True
 

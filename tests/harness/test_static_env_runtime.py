@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
 from fi.alk.harness import static_env_runtime as ser
 from fi.alk.harness.scan_walk import walk_repo
-from fi.alk.harness.static_env_runtime import analyze_env_and_runtime, analyze_env_vars
+from fi.alk.harness.static_env_runtime import (
+    analyze_env_and_runtime,
+    analyze_env_vars,
+)
 
 GRAPH = "from langgraph.graph import StateGraph\nStateGraph(dict)\n"
 
@@ -27,26 +33,41 @@ def _write(folder: Path, files: dict[str, str]) -> None:
         ("x = os.getenv('MAYBE_KEY')\n", ()),
         ("x = os.environ['DB_HOST']\n", ("DB_HOST",)),
         (
-            "def connect():\n"
-            "    try:\n"
-            "        return connect_db(host=os.environ['DB_HOST'])\n"
-            "    except Exception:\n"
-            "        return None\n",
+            (
+                "def connect():\n"
+                "    try:\n"
+                "        return connect_db(host=os.environ['DB_HOST'])\n"
+                "    except Exception:\n"
+                "        return None\n"
+            ),
             ("DB_HOST",),
         ),
         (
-            "try:\n"
-            "    x = os.environ['OPT_KEY']\n"
-            "except KeyError:\n"
-            "    x = 'fallback'\n",
+            (
+                "try:\n"
+                "    x = os.environ['OPT_KEY']\n"
+                "except KeyError:\n"
+                "    x = 'fallback'\n"
+            ),
             (),
         ),
         (
-            "def read_opt():\n"
-            "    try:\n"
-            "        return os.environ['OPT_KEY']\n"
-            "    except KeyError:\n"
-            "        return 'fallback'\n",
+            (
+                "try:\n"
+                "    x = os.environ['OPT_EXC_KEY']\n"
+                "except Exception:\n"
+                "    x = 'default'\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "def read_opt():\n"
+                "    try:\n"
+                "        return os.environ['OPT_KEY']\n"
+                "    except KeyError:\n"
+                "        return 'fallback'\n"
+            ),
             (),
         ),
         (
@@ -54,22 +75,32 @@ def _write(folder: Path, files: dict[str, str]) -> None:
             (),
         ),
         (
-            "from os import environ\n"
-            "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
-            "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
-            "def make_llm():\n"
-            "    return Client(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n",
+            (
+                "from os import environ\n"
+                "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+                "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+                "def make_llm():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+            ),
             ("GROQ_API_KEY", "GROQ_BASE_URL"),
         ),
         (
-            "port = int(os.environ.get('DB_PORT', 3306))\n"
-            "flag = os.environ.get('SHOW_ERROR_TRACEBACKS', '').lower() in {'1', 'true'}\n",
+            "lf = Langfuse(host=os.getenv('LANGFUSE_HOST'))\n",
             (),
         ),
         (
-            "token = os.getenv('API_TOKEN')\n"
-            "if not token:\n"
-            "    raise ValueError('missing')\n",
+            (
+                "port = int(os.environ.get('DB_PORT', 3306))\n"
+                "flag = os.environ.get('SHOW_ERROR_TRACEBACKS', '').lower() in {'1', 'true'}\n"
+            ),
+            (),
+        ),
+        (
+            (
+                "token = os.getenv('API_TOKEN')\n"
+                "if not token:\n"
+                "    raise ValueError('missing')\n"
+            ),
             ("API_TOKEN",),
         ),
         (
@@ -77,13 +108,17 @@ def _write(folder: Path, files: dict[str, str]) -> None:
             (),
         ),
         (
-            "if os.environ.get('LIVEKIT_WS_URL') and not os.environ.get('LIVEKIT_URL'):\n"
-            "    os.environ['LIVEKIT_URL'] = os.environ['LIVEKIT_WS_URL']\n",
+            (
+                "if os.environ.get('LIVEKIT_WS_URL') and not os.environ.get('LIVEKIT_URL'):\n"
+                "    os.environ['LIVEKIT_URL'] = os.environ['LIVEKIT_WS_URL']\n"
+            ),
             (),
         ),
         (
-            "def f(api_key=None):\n"
-            "    return api_key or os.getenv('DIRECT_API_KEY', 'EMPTY')\n",
+            (
+                "def f(api_key=None):\n"
+                "    return api_key or os.getenv('DIRECT_API_KEY', 'EMPTY')\n"
+            ),
             (),
         ),
     ],
@@ -399,3 +434,187 @@ def test_cold_import_without_optional_dependencies(
     monkeypatch.setattr(ser, "yaml", None)
     res_no_yaml = ser.analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
     assert res_no_yaml["env_vars"]["required"] == ["DB_HOST", "SECRET_TOKEN"]
+
+
+def test_js_runner_script_extraction_is_linear_and_immune_to_redos() -> None:
+    payload = "node " + "--import --! " * 25 + "nope"
+    t0 = time.perf_counter()
+    hit = ser._find_js_runner_target(payload)
+    script_hit = ser._extract_concrete_js_script(
+        payload, "npm", {}, [], "unknown", False, False
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert hit is None
+    assert script_hit is None
+    assert elapsed_ms < 50.0
+    assert ser._find_js_runner_target("node --import tsx src/server.ts") == (
+        "node",
+        "src/server.ts",
+    )
+
+
+def test_symlink_confinement_rejects_outside_backend_and_entrypoints(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside"
+    repo = tmp_path / "repo"
+    _write(
+        outside,
+        {
+            "requirements.txt": "torch==2.5.0\ncuda-python==12.0\n",
+            "secret.py": "import os\nOUTSIDE_LEAK = os.environ['OUTSIDE_LEAK']\n",
+        },
+    )
+    _write(
+        repo,
+        {
+            "agent.py": GRAPH + "import os\nAPP_KEY = os.environ['APP_KEY']\n",
+        },
+    )
+    (repo / "backend").symlink_to(outside, target_is_directory=True)
+    (repo / "linked_ep.py").symlink_to(outside / "secret.py")
+
+    res = analyze_env_and_runtime(
+        repo,
+        ["agent.py", "linked_ep.py", "../outside/secret.py"],
+        "langgraph",
+    )
+    assert res["env_vars"]["required"] == ["APP_KEY"]
+    assert "OUTSIDE_LEAK" not in res["env_vars"]["all_names"]
+    assert res["run_mode"]["install_command"] == ""
+    assert not any(
+        w["code"] == "gpu_cuda_required" for w in res["run_mode"]["runtime_warnings"]
+    )
+
+
+def test_pyproject_toml_date_value_does_not_crash_runtime_analysis(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[project]\nname = 'date-agent'\nversion = '0.1.0'\n"
+                "dependencies = ['langgraph']\n"
+                "[tool.release]\nreleased = 2026-01-15\n"
+            ),
+            "agent.py": GRAPH + "import os\nK = os.environ['MY_KEY']\n",
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["agent.py"], "langgraph")
+    assert res["env_vars"]["required"] == ["MY_KEY"]
+    assert res["run_mode"]["language"] == "python"
+
+
+def test_exclude_subfolders_isolates_runtime_manifests_and_package_json(
+    tmp_path: Path,
+) -> None:
+    py_repo = tmp_path / "py_repo"
+    _write(
+        py_repo,
+        {
+            "agent.py": (GRAPH + "from fastapi import FastAPI\napp = FastAPI()\n"),
+            "requirements.txt": "langgraph\nfastapi\nuvicorn\n",
+            "child_agent/package.json": json.dumps(
+                {
+                    "name": "child-web",
+                    "scripts": {"dev": "next dev"},
+                    "dependencies": {"next": "15.0.0"},
+                }
+            ),
+            "child_agent/app/route.ts": (
+                "export const k = process.env.CHILD_SECRET!;\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(
+        py_repo,
+        ["agent.py"],
+        "langgraph",
+        exclude_subfolders=("child_agent",),
+    )
+    assert "CHILD_SECRET" not in res["env_vars"]["all_names"]
+    assert res["run_mode"]["language"] == "python"
+    assert res["run_mode"]["mode"] == "http_server"
+    assert "next" not in res["run_mode"]["start_command"]
+
+    ts_repo = tmp_path / "ts_repo"
+    _write(
+        ts_repo,
+        {
+            "index.ts": (
+                "import { Agent } from '@openai/agents';\n"
+                "export const a = new Agent({ name: 'root' });\n"
+            ),
+            "apps/child_agent/package.json": json.dumps(
+                {
+                    "name": "child-app",
+                    "scripts": {"dev": "next dev"},
+                    "dependencies": {"next": "15.0.0"},
+                }
+            ),
+            "child_agent/package.json": json.dumps(
+                {
+                    "name": "child-pkg",
+                    "scripts": {"start": "node child.js"},
+                    "dependencies": {"express": "4.19.0"},
+                }
+            ),
+        },
+    )
+    ts_res = analyze_env_and_runtime(
+        ts_repo,
+        ["index.ts"],
+        "openai_agents",
+        exclude_subfolders=("child_agent", "apps/child_agent"),
+    )
+    assert "next" not in ts_res["run_mode"]["start_command"]
+    assert "child.js" not in ts_res["run_mode"]["start_command"]
+    assert ts_res["run_mode"]["install_command"] == ""
+
+
+def test_run_mode_overrides_port_bool_and_env_override_subtraction(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "futureagi.json": json.dumps(
+                {
+                    "mode": "http_server",
+                    "start_command": "uvicorn app:app --port 8080",
+                    "port": True,
+                    "env_vars": {"required": ["OPT_PROMOTED"]},
+                }
+            ),
+            ".hidden/agent.py": (
+                GRAPH + "import os\nv = os.getenv('OPT_PROMOTED', 'default')\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["./.hidden/agent.py"], "langgraph")
+    assert res["env_vars"]["required"] == ["OPT_PROMOTED"]
+    assert "OPT_PROMOTED" not in res["env_vars"]["optional"]
+    assert res["run_mode"]["mode"] == "http_server"
+    assert res["run_mode"]["port"] is not True
+
+
+def test_get_ts_parser_creates_distinct_parsers_for_thread_safety() -> None:
+    if ser.tree_sitter is None:
+        pytest.skip("tree-sitter not installed")
+
+    def _grab(_: int) -> int:
+        p = ser._get_ts_parser(".ts")
+        assert p is not None
+        return id(p)
+
+    p1 = ser._get_ts_parser(".ts")
+    p2 = ser._get_ts_parser(".ts")
+    assert p1 is not None and p2 is not None
+    assert p1 is not p2
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_grab, range(8)))
+    assert len(results) == 8

@@ -10,8 +10,11 @@ from typing import Any
 
 import pytest
 
+from fi.alk.harness import framework_detection as fd
+from fi.alk.harness import scan_walk as sw
 from fi.alk.harness import static_analyzer as sa
 from fi.alk.harness import static_fallback_llm as sfl
+from fi.alk.harness import ts_ast
 from fi.alk.harness.ts_ast import (
     _strip_jsonc,
     load_tsconfig_paths,
@@ -698,16 +701,16 @@ def test_pyproject_declares_scan_static_and_scan_llm_extras() -> None:
     }
     expected_static = {
         "tree-sitter",
-        "tree-sitter-python",
         "tree-sitter-javascript",
         "tree-sitter-typescript",
         "dockerfile-parse",
-        "pip-requirements-parser",
-        "python-dotenv",
-        "pyyaml",
     }
-    assert expected_static <= static_names
+    assert expected_static == static_names
+    assert "pip-requirements-parser" not in static_names
+    assert "python-dotenv" not in static_names
+    assert "pyyaml" not in static_names
 
+    llm_specs = extras["scan-llm"]
     llm_names = {
         req.split(";")[0]
         .split(">=")[0]
@@ -716,9 +719,12 @@ def test_pyproject_declares_scan_static_and_scan_llm_extras() -> None:
         .split("[")[0]
         .strip()
         .lower()
-        for req in extras["scan-llm"]
+        for req in llm_specs
     }
     assert "anthropic" in llm_names
+    assert any(
+        req.lower().startswith("anthropic>=") and "<" in req for req in llm_specs
+    )
 
     for existing_extra in (
         "all",
@@ -773,3 +779,311 @@ def test_cold_import_without_optional_scan_packages(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def _make_candidate(entry: str, builds: tuple[str, ...] = ()) -> sw.Candidate:
+    return sw.Candidate(
+        entry=entry,
+        subfolder="",
+        sign="framework",
+        side=False,
+        builds=builds,
+        build_may_stop="",
+        partial=False,
+        env_names=(),
+        tools=0,
+        prompt_files=0,
+        evidence=(),
+    )
+
+
+def _make_walk_result(
+    *,
+    agents: tuple[sw.Candidate, ...] = (),
+    stopped: str = "",
+    structural_negative_reason: str = "",
+) -> sw.WalkResult:
+    return sw.WalkResult(
+        agents=agents,
+        more_than_fifty=False,
+        stopped=stopped,  # type: ignore[arg-type]
+        unread_files=0,
+        source_outside_side=False,
+        candidate_outside_side=False,
+        script_outside_side=False,
+        only_weak_outside_side=False,
+        paths_left_out=0,
+        upload_others=0,
+        upload_others_side=0,
+        structural_negative_reason=structural_negative_reason,
+    )
+
+
+@pytest.mark.parametrize("stop_reason", ["limit", "clock", "memory"])
+def test_early_stopped_walk_returns_low_confidence_warn_never_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_reason: str
+) -> None:
+    _write_files(tmp_path, {"README.md": "# Large repo\n"})
+
+    def _fake_walk(*args: Any, **kwargs: Any) -> sw.WalkResult:
+        return _make_walk_result(
+            agents=(),
+            stopped=stop_reason,
+            structural_negative_reason="docs_or_collection_root",
+        )
+
+    monkeypatch.setattr(sa, "walk_repo", _fake_walk)
+
+    result = sa.analyze_target(tmp_path)
+
+    assert result["agent_found"] is False
+    assert result["agent_confidence"] == "low"
+    assert result["confidence"] == "low"
+    assert result["verdict"] == "warn"
+    assert result["truncated"] is True
+    assert result["walk_meta"]["stopped"] == stop_reason
+
+
+def test_symlink_subfolder_escaping_repo_root_fails_closed(tmp_path: Path) -> None:
+    outside = _write_files(
+        tmp_path / "outside",
+        {
+            "requirements.txt": "langgraph>=0.2\n",
+            "app.py": (
+                "from langgraph.graph import StateGraph\n"
+                "graph = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "sub").symlink_to(outside, target_is_directory=True)
+
+    res_sub = sa.analyze_target(repo, repo_root=repo, subfolder="sub")
+    res_pre = sa.analyze_target(repo / "sub", repo_root=repo, subfolder="sub")
+    res_direct = sa.analyze_target(repo / "sub")
+
+    for res in (res_sub, res_pre, res_direct):
+        assert res["agent_found"] is False
+        assert res["target_unreadable"] is True
+        assert res["confidence"] == "low"
+        assert res["verdict"] == "warn"
+        assert isinstance(res["error"], str)
+        assert res["error"].startswith("target_unreadable:")
+
+
+def test_analyze_target_records_llm_fallback_error_and_logs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "requirements.txt": "openai>=1.50\n",
+            "helper.py": "import openai\n",
+        },
+    )
+
+    def _raise(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("fallback crashed")
+
+    monkeypatch.setattr(sfl, "maybe_refine_with_llm", _raise)
+
+    with caplog.at_level("WARNING", logger=sa.__name__):
+        result = sa.analyze_target(tmp_path, use_llm_fallback=True)
+
+    assert result["llm_fallback"]["skipped_reason"] == "error"
+    assert "RuntimeError: fallback crashed" in (result["llm_fallback"]["error"] or "")
+    assert any("static_fallback_llm failed" in rec.message for rec in caplog.records)
+
+
+def test_analyze_target_passes_framework_label_for_other_and_clears_on_no_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "requirements.txt": "agno>=1.0\n",
+            "app.py": "from agno.agent import Agent\nagent = Agent()\n",
+        },
+    )
+    seen_fw: list[str] = []
+
+    def _fake_tp(
+        target: Path, entrypoints: list[str], framework: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen_fw.append(f"tp:{framework}")
+        return {
+            "tools": [],
+            "tool_names": [],
+            "tools_confidence": "high",
+            "prompt": {
+                "has_prompt": False,
+                "prompt_text": "",
+                "prompt_files": [],
+                "prompt_source": "",
+                "evidence": [],
+                "confidence": "high",
+            },
+        }
+
+    def _fake_er(
+        target: Path, entrypoints: list[str], framework: str, **kwargs: Any
+    ) -> dict[str, Any]:
+        seen_fw.append(f"er:{framework}")
+        return {
+            "env_vars": {
+                "required": [],
+                "optional": [],
+                "either_or_groups": [],
+                "all_names": [],
+                "evidence": {},
+                "confidence": "high",
+            },
+            "run_mode": {
+                "mode": "cli",
+                "install_command": "",
+                "install_family": "pip",
+                "start_command": "python app.py",
+                "language": "python",
+                "runtime_version": None,
+                "port": None,
+                "has_dockerfile": False,
+                "has_compose": False,
+                "runtime_supported": True,
+                "runtime_warnings": [],
+                "runtime_blocks": [],
+                "confidence": "high",
+            },
+        }
+
+    from fi.alk.harness import static_env_runtime as ser
+    from fi.alk.harness import static_tools_prompts as stp
+
+    monkeypatch.setattr(stp, "extract_tools_and_prompts", _fake_tp)
+    monkeypatch.setattr(ser, "analyze_env_and_runtime", _fake_er)
+    monkeypatch.setattr(
+        sa,
+        "detect_framework_rich",
+        lambda *args, **kwargs: {
+            "framework": "other",
+            "framework_label": "agno",
+            "framework_version": "1.2.3",
+            "confidence": "high",
+            "secondary_frameworks": ["langchain"],
+            "legacy": {"name": "other", "version": "1.2.3", "label": "agno"},
+            "evidence": [],
+        },
+    )
+    monkeypatch.setattr(
+        sa,
+        "walk_repo",
+        lambda *args, **kwargs: _make_walk_result(
+            agents=(_make_candidate(entry="app.py", builds=("agno",)),),
+        ),
+    )
+
+    res = sa.analyze_target(tmp_path)
+    assert seen_fw == ["tp:agno", "er:agno"]
+    assert res["framework"] == "other"
+    assert res["framework_label"] == "agno"
+
+    monkeypatch.setattr(
+        sa,
+        "walk_repo",
+        lambda *args, **kwargs: _make_walk_result(
+            agents=(_make_candidate(entry="tests/test_app.py", builds=("agno",)),),
+        ),
+    )
+    res_no_agent = sa.analyze_target(tmp_path)
+    assert res_no_agent["agent_found"] is False
+    assert res_no_agent["framework"] == "none"
+    assert res_no_agent["framework_label"] is None
+    assert res_no_agent["framework_version"] is None
+    assert res_no_agent["secondary_frameworks"] == []
+    assert res_no_agent["framework_legacy"] == {
+        "name": "none",
+        "version": None,
+        "label": None,
+    }
+
+
+def test_read_manifest_packages_confines_climb_and_guards_malformed_toml(
+    tmp_path: Path,
+) -> None:
+    outside = _write_files(
+        tmp_path / "outside",
+        {
+            "pyproject.toml": (
+                '[project]\nname = "outside-pkg"\ndependencies = ["langgraph>=0.2"]\n'
+            )
+        },
+    )
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    (repo / "escape").symlink_to(outside, target_is_directory=True)
+    (repo / "backend").symlink_to(outside, target_is_directory=True)
+
+    assert fd.read_manifest_packages(repo / "escape", repo_root=repo) == ({}, set())
+    assert fd.read_manifest_packages(outside, repo_root=repo) == ({}, set())
+    pkgs, self_names = fd.read_manifest_packages(repo, repo_root=repo)
+    assert "langgraph" not in pkgs
+    assert "outside-pkg" not in self_names
+
+    malformed = _write_files(
+        tmp_path / "malformed",
+        {
+            "uv.lock": "package = 42\n",
+            "poetry.lock": 'package = "bad"\n',
+            "pyproject.toml": (
+                'tool = "not-a-table"\n'
+                '[project]\nname = "bad"\ndependencies = "not-a-list"\n'
+            ),
+        },
+    )
+    assert fd.read_manifest_packages(malformed, repo_root=malformed) == ({}, {"bad"})
+
+
+def test_ts_ast_thread_safe_parser_iterative_walk_var_guards_and_retell() -> None:
+    p1 = ts_ast._get_parser("ts")
+    p2 = ts_ast._get_parser("ts")
+    if p1 is not None:
+        assert p1 is not p2
+        assert ts_ast._get_language("ts") is ts_ast._get_language("ts")
+
+    deep_js = ("(" * 1200 + "1" + ")" * 1200 + ";\n").encode("utf-8")
+    deep_facts = ts_ast.analyze_ts_file(deep_js, "deep.js")
+    assert deep_facts is not None
+
+    guard_ts = (
+        b"const REQ_KEY = process.env.REQ_KEY;\n"
+        b"const OPT_A = process.env.OPT_A;\n"
+        b"const OPT_B = process.env.OPT_B;\n"
+        b"if (!REQ_KEY) { throw new Error('missing'); }\n"
+        b"if (!OPT_A && !OPT_B) { throw new Error('need one'); }\n"
+        b"if (flag || !OPT_B) { throw new Error('conditional'); }\n"
+    )
+    guard_facts = ts_ast.analyze_ts_file(guard_ts, "env.ts")
+    if guard_facts is not None and guard_facts.parsed_ok:
+        kinds = {name: kind for name, kind, _ in guard_facts.env_reads}
+        assert kinds.get("REQ_KEY") == "required"
+        assert kinds.get("OPT_A") != "required"
+        assert kinds.get("OPT_B") != "required"
+
+    retell_mcp_ts = (
+        b"import Retell from 'retell-sdk';\n"
+        b"import OpenAI from 'openai';\n"
+        b"import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';\n"
+        b"const retell = new Retell({ apiKey: process.env.RETELL_API_KEY });\n"
+        b"const openai = new OpenAI();\n"
+        b"const server = new McpServer({ name: 'hybrid', version: '1.0.0' });\n"
+        b"export async function run(messages: any[]) {\n"
+        b"  return openai.chat.completions.create({ model: 'gpt-4o', messages });\n"
+        b"}\n"
+    )
+    retell_facts = ts_ast.analyze_ts_file(retell_mcp_ts, "hybrid.ts")
+    if retell_facts is not None and retell_facts.parsed_ok:
+        build_names = {fw for fw, _ in retell_facts.builds}
+        assert "retell" in build_names
+        assert retell_facts.is_mcp_server_only is False

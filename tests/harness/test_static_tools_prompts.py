@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import pytest
@@ -337,3 +339,166 @@ def test_exclude_subfolders_prevents_monorepo_tool_leakage(tmp_path: Path) -> No
     )
 
     assert result["tool_names"] == ["root_tool"]
+
+
+def test_prompt_extraction_never_leaks_dotenv_or_symlinks(tmp_path: Path) -> None:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text(
+        "OUTSIDE_SECRET_VALUE=top-secret-outside-prompt-text-12345",
+        encoding="utf-8",
+    )
+
+    repo = _write(
+        tmp_path / "repo",
+        {
+            ".env": "OPENAI_API_KEY=sk-live-secret-dotenv-value-99999\nDB_PASSWORD=supersecret\n",
+            "prompts/real.md": "You are a real prompt loaded safely from disk for customers.",
+            "agent.py": (
+                "from langchain_openai import ChatOpenAI\n"
+                "def build_system_prompt():\n"
+                '    with open(".env") as f:\n'
+                "        _ = f.read()\n"
+                '    return "You are a helpful support assistant for billing inquiries."\n'
+                "def load_env_directly():\n"
+                '    with open(".env") as f:\n'
+                "        return f.read()\n"
+                "def load_real_prompt():\n"
+                '    with open("prompts/real.md") as f:\n'
+                "        return f.read()\n"
+                "llm = ChatOpenAI()\n"
+                "llm.invoke([\n"
+                '    {"role": "system", "content": build_system_prompt()},\n'
+                '    {"role": "system", "content": load_env_directly()},\n'
+                '    {"role": "system", "content": load_real_prompt()},\n'
+                "])\n"
+            ),
+        },
+    )
+    os.symlink("../.env", repo / "prompts" / "system.txt")
+    os.symlink(str(outside_secret), repo / "prompts" / "outside.md")
+
+    result = extract_tools_and_prompts(repo, ["agent.py"], "langchain", repo_root=repo)
+    prompt = result["prompt"]
+
+    assert prompt["has_prompt"] is True
+    assert "helpful support assistant" in prompt["prompt_text"]
+    assert "real prompt loaded safely" in prompt["prompt_text"]
+    assert "sk-live-secret-dotenv-value" not in prompt["prompt_text"]
+    assert "supersecret" not in prompt["prompt_text"]
+    assert "OUTSIDE_SECRET_VALUE" not in prompt["prompt_text"]
+    assert all(".env" not in pf for pf in prompt["prompt_files"])
+    assert "prompts/system.txt" not in prompt["prompt_files"]
+    assert "prompts/outside.md" not in prompt["prompt_files"]
+
+
+def test_exclude_subfolders_blocks_candidate_entrypoints(tmp_path: Path) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "main.py": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "def root_tool(x: str) -> str:\n"
+                "    return x\n"
+            ),
+            "child_agent/agent.py": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "def leaked_child_tool(x: str) -> str:\n"
+                "    return x\n"
+            ),
+        },
+    )
+
+    result = extract_tools_and_prompts(
+        repo,
+        ["main.py"],
+        "langgraph",
+        repo_root=repo,
+        candidate_entrypoints=["child_agent/agent.py"],
+        exclude_subfolders=("child_agent",),
+    )
+
+    assert result["tool_names"] == ["root_tool"]
+
+
+def test_js_ts_default_install_prompts_without_tree_sitter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(stp, "tree_sitter", None)
+    monkeypatch.setattr(stp, "_TS_LANGUAGES", {})
+
+    inline_repo = _write(
+        tmp_path / "inline_app",
+        {
+            "app/api/chat/route.ts": (
+                "import { streamText } from 'ai';\n"
+                "export async function POST(req: Request) {\n"
+                "  return streamText({\n"
+                "    model,\n"
+                "    system: `You are a thorough research assistant who cites every source accurately.`,\n"
+                "    messages: [],\n"
+                "  });\n"
+                "}\n"
+            ),
+        },
+    )
+    inline_res = extract_tools_and_prompts(
+        inline_repo, ["app/api/chat/route.ts"], "vercel_ai", repo_root=inline_repo
+    )
+    assert inline_res["prompt"]["has_prompt"] is True
+    assert "thorough research assistant" in inline_res["prompt"]["prompt_text"]
+
+    dynamic_repo = _write(
+        tmp_path / "dynamic_app",
+        {
+            "app/api/chat/route.ts": (
+                "import { streamText } from 'ai';\n"
+                "export async function POST(req: Request) {\n"
+                "  return streamText({\n"
+                "    model,\n"
+                "    system: buildDynamicPrompt(req),\n"
+                "    messages: [],\n"
+                "  });\n"
+                "}\n"
+            ),
+        },
+    )
+    dynamic_res = extract_tools_and_prompts(
+        dynamic_repo, ["app/api/chat/route.ts"], "vercel_ai", repo_root=dynamic_repo
+    )
+    assert not (
+        dynamic_res["prompt"]["has_prompt"] is False
+        and dynamic_res["prompt"]["confidence"] == "high"
+    )
+
+
+def test_linear_regexes_deep_ast_and_fresh_ts_parsers(tmp_path: Path) -> None:
+    t0 = time.monotonic()
+    assert stp._STRONG_PERSONA_RE.search("\n" * 6000 + ". " * 6000 + "end") is None
+    assert len(stp._PLACEHOLDER_STRIP_RE.sub("", "{" * 6000)) == 6000
+    assert stp._strip_jsonc_comments("/*" + "*" * 6000) == ""
+    assert stp._strip_js_comments_keep_lines("/*" + "*" * 6000) == ""
+    assert time.monotonic() - t0 < 0.5
+
+    deep_expr = " + ".join('"a"' for _ in range(400))
+    repo = _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "from langchain_openai import ChatOpenAI\n"
+                f"SYSTEM_PROMPT = {deep_expr}\n"
+                "llm = ChatOpenAI()\n"
+            ),
+        },
+    )
+    res = extract_tools_and_prompts(repo, ["agent.py"], "langchain", repo_root=repo)
+    assert isinstance(res["tools"], list)
+
+    if stp.tree_sitter is not None:
+        p1 = stp._get_ts_parser(".ts")
+        p2 = stp._get_ts_parser(".ts")
+        assert p1 is not None and p2 is not None
+        assert p1 is not p2

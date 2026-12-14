@@ -5,6 +5,7 @@ import json
 import os
 import posixpath
 import re
+import stat
 import textwrap
 import time
 import warnings
@@ -20,20 +21,18 @@ except ImportError:
     yaml = None
 
 try:
-    import jinja2
-except ImportError:
-    jinja2 = None
-
-try:
     import tree_sitter
     import tree_sitter_javascript
-    import tree_sitter_python
     import tree_sitter_typescript
 except ImportError:
     tree_sitter = None
     tree_sitter_javascript = None
-    tree_sitter_python = None
     tree_sitter_typescript = None
+
+try:
+    from .backends.files import secret_text as _backends_secret_text
+except ImportError:
+    _backends_secret_text = None
 
 
 _MAX_FILE_BYTES = 512 * 1024
@@ -942,7 +941,7 @@ _PROMPT_FILE_NAME_RE = re.compile(
 )
 
 _STRONG_PERSONA_RE = re.compile(
-    r"(?:^|\n|\.\s+)\s*(?:you are (?:an?|the)\b|your (?:role|job|task|goal|mission)\s+is\b|"
+    r"(?:^|[\n.])[ \t]*(?:you are (?:an?|the)\b|your (?:role|job|task|goal|mission)[ \t]+is\b|"
     r"act as (?:an?|the)\b|你是一名|你是|作为一名|你的任务是)",
     re.IGNORECASE,
 )
@@ -966,8 +965,8 @@ _JS_FACTORY_TOOL_RE = re.compile(
 )
 
 _BAD_TOOL_CHARS_RE = re.compile(r"[\$\{\}\(\)\[\]<>`;,]")
-_XML_TAG_STRIP_RE = re.compile(r"<[^>\n]{1,120}>")
-_PLACEHOLDER_STRIP_RE = re.compile(r"\$\{[^}]*\}|\{[^}]*\}")
+_XML_TAG_STRIP_RE = re.compile(r"<[^<>\n]{1,120}>")
+_PLACEHOLDER_STRIP_RE = re.compile(r"\$\{[^{}\n]{0,200}\}|\{[^{}\n]{0,200}\}")
 
 _PY_SCAN_FAST_TOKENS = (
     "tool",
@@ -1276,7 +1275,7 @@ _PY_POS_CALL_SHORTS = frozenset(
     }
 )
 
-_TS_PARSERS: dict[str, Any] = {}
+_TS_LANGUAGES: dict[str, Any] = {}
 
 
 @dataclass
@@ -1367,16 +1366,6 @@ def _safe_load_yaml(raw: str) -> Any:
         return None
 
 
-def _safe_parse_jinja(raw: str) -> bool:
-    if jinja2 is None:
-        return False
-    try:
-        jinja2.Environment().parse(raw)
-        return True
-    except (jinja2.TemplateSyntaxError, ValueError, TypeError):
-        return False
-
-
 def _safe_unparse(node: ast.AST) -> str:
     try:
         return ast.unparse(node)
@@ -1398,32 +1387,37 @@ def _safe_resolve_file(path: Path) -> Path | None:
         return None
 
 
-def _get_ts_parser(ext: str) -> Any | None:
+def _get_ts_language(ext: str) -> Any | None:
     if tree_sitter is None:
         return None
     key = (
         "tsx"
         if ext in (".tsx", ".jsx")
-        else (
-            "ts" if ext in (".ts", ".mts", ".cts") else ("py" if ext == ".py" else "js")
-        )
+        else ("ts" if ext in (".ts", ".mts", ".cts") else "js")
     )
-    if key in _TS_PARSERS:
-        return _TS_PARSERS[key]
+    if key in _TS_LANGUAGES:
+        return _TS_LANGUAGES[key]
     try:
         if key == "tsx":
             lang = tree_sitter.Language(tree_sitter_typescript.language_tsx())
         elif key == "ts":
             lang = tree_sitter.Language(tree_sitter_typescript.language_typescript())
-        elif key == "py":
-            lang = tree_sitter.Language(tree_sitter_python.language())
         else:
             lang = tree_sitter.Language(tree_sitter_javascript.language())
-        parser = tree_sitter.Parser(lang)
-        _TS_PARSERS[key] = parser
-        return parser
+        _TS_LANGUAGES[key] = lang
+        return lang
     except (AttributeError, TypeError, ValueError, RuntimeError):
-        _TS_PARSERS[key] = None
+        _TS_LANGUAGES[key] = None
+        return None
+
+
+def _get_ts_parser(ext: str) -> Any | None:
+    lang = _get_ts_language(ext)
+    if lang is None or tree_sitter is None:
+        return None
+    try:
+        return tree_sitter.Parser(lang)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
         return None
 
 
@@ -1457,8 +1451,11 @@ def _format_handoff_tool_name(
     return candidate if _is_valid_tool_name(candidate) else None
 
 
-_JSONC_TOKEN_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/')
-_JSONC_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
+_JSONC_STRING = r'"(?:[^"\\\n]|\\.)*"?'
+_JSONC_TOKEN_RE = re.compile(
+    f"({_JSONC_STRING})" + r"|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?"
+)
+_JSONC_TRAILING_COMMA_RE = re.compile(f"({_JSONC_STRING})" + r"|,(\s*[}\]])")
 
 
 def _strip_jsonc_comments(raw: str) -> str:
@@ -1543,10 +1540,94 @@ def _looks_minified(text: str) -> bool:
     return len(lines) >= 3 and (len(text) / len(lines)) > 500
 
 
-def _safe_read_text(path: Path) -> str | None:
+_PROMPT_READ_EXTS = (
+    _PROMPT_ASSET_EXTS | _YAML_EXTS | frozenset({".xml", ".tmpl", ".hbs"})
+)
+_FALLBACK_SECRET_RE = re.compile(
+    r"(?:^|/)(?:\.env(?:\.[^/]*)?|[^/]*\.env(?:\.[^/]*)?|\.secrets|\.dev\.vars(?:\.[^/]*)?|"
+    r"\.netrc|\.npmrc|\.pypirc|\.aws|\.ssh|\.kube|\.docker|\.git-credentials|\.pgpass|"
+    r"id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?|"
+    r"[^/]*(?:secret|credential|service[-_]?account|firebase-adminsdk)[^/]*\."
+    r"(?:json|ya?ml|toml|ini|cfg|conf|properties|xml|txt|csv)|"
+    r"[^/]*\.(?:pem|key|p12|pfx|jks|keystore|p8|pk8|ppk|tfvars|tfstate)(?:\.backup)?)(?:/|$)",
+    re.IGNORECASE,
+)
+
+
+def _is_secret_rel_text(rel_posix: str) -> bool:
+    if not rel_posix:
+        return False
+    norm = rel_posix.replace("\\", "/")
+    fname = norm.rsplit("/", 1)[-1].lower()
+    if (
+        fname == ".env"
+        or fname.startswith(".env.")
+        or fname.endswith(".env")
+        or ".env." in fname
+    ):
+        return True
+    if _backends_secret_text is not None:
+        return bool(_backends_secret_text(norm, env_allowed=False))
+    return bool(_FALLBACK_SECRET_RE.search(norm))
+
+
+def _is_confined_no_symlink(path: Path, root_resolved: Path) -> bool:
     try:
-        st = path.stat()
-        if st.st_size > _MAX_FILE_BYTES:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=False)
+        if not resolved.is_relative_to(root_resolved):
+            return False
+        cur = path
+        seen = 0
+        while cur != root_resolved and seen < 256:
+            seen += 1
+            if cur.is_symlink():
+                return False
+            if cur.resolve(strict=False) == root_resolved:
+                return True
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+        return cur == root_resolved
+    except (OSError, ValueError):
+        return False
+
+
+def _is_secret_path(path: Path, root_resolved: Path | None = None) -> bool:
+    if _is_secret_rel_text(path.name):
+        return True
+    if root_resolved is not None:
+        try:
+            rel = path.relative_to(root_resolved).as_posix()
+            if _is_secret_rel_text(rel):
+                return True
+        except ValueError:
+            pass
+        try:
+            resolved = path.resolve(strict=False)
+            if resolved.is_relative_to(root_resolved):
+                rel_res = resolved.relative_to(root_resolved).as_posix()
+                if _is_secret_rel_text(rel_res):
+                    return True
+        except (OSError, ValueError):
+            return True
+    return False
+
+
+def _safe_read_text(path: Path, *, root_resolved: Path | None = None) -> str | None:
+    try:
+        if path.is_symlink():
+            return None
+        if root_resolved is not None and not _is_confined_no_symlink(
+            path, root_resolved
+        ):
+            return None
+        if _is_secret_path(path, root_resolved):
+            return None
+        st = path.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_FILE_BYTES:
             return None
         return path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -1592,13 +1673,37 @@ def _safe_resolve_under(
             norm = _norm_rel_under("" if base_rel == "." else base_rel, s)
             if norm is not None:
                 hit = file_index.get(norm)
-                if hit is not None:
+                if (
+                    hit is not None
+                    and _is_confined_no_symlink(hit, root_resolved)
+                    and not _is_secret_path(hit, root_resolved)
+                ):
                     return hit
     try:
-        candidate = (base_dir / s).resolve(strict=False)
+        base_res = base_dir.resolve()
+        if not base_res.is_relative_to(root_resolved):
+            return None
+        if not _is_confined_no_symlink(base_dir, root_resolved):
+            return None
+        raw_candidate = base_res / s
+        cur = base_res
+        for part in Path(s).parts:
+            if part in ("", "."):
+                continue
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        if not _is_confined_no_symlink(raw_candidate, root_resolved):
+            return None
+        candidate = raw_candidate.resolve(strict=False)
         if not candidate.is_relative_to(root_resolved):
             return None
-        if candidate.is_file():
+        if _is_secret_path(raw_candidate, root_resolved) or _is_secret_path(
+            candidate, root_resolved
+        ):
+            return None
+        st = candidate.lstat()
+        if stat.S_ISREG(st.st_mode):
             return candidate
     except OSError:
         return None
@@ -1930,6 +2035,7 @@ def _collect_files(
     ep_exact: set[str] | None = None,
     has_unscoped_ep: bool = True,
     exclude_subfolders: Iterable[str] | None = None,
+    deadline: float | None = None,
 ) -> tuple[
     list[Path],
     list[Path],
@@ -1942,18 +2048,23 @@ def _collect_files(
     dict[str, Path],
     dict[Path, str],
 ]:
-    ep_norm = [
-        ep.strip().replace("\\", "/").lstrip("./")
-        for ep in entrypoints
-        if ep and ep.strip()
-    ]
-    ep_set = {e.lower() for e in ep_norm}
-    ep_dirs = {e.rsplit("/", 1)[0].lower() if "/" in e else "" for e in ep_norm}
     excluded_sub = {
         s.strip().replace("\\", "/").strip("/").lower()
         for s in (exclude_subfolders or ())
         if s and s.strip()
     }
+    ep_norm = [
+        ep_clean
+        for ep in entrypoints
+        if ep
+        and (ep_clean := ep.strip().replace("\\", "/").lstrip("./"))
+        and not any(
+            ep_clean.lower() == ex or ep_clean.lower().startswith(ex + "/")
+            for ex in excluded_sub
+        )
+    ]
+    ep_set = {e.lower() for e in ep_norm}
+    ep_dirs = {e.rsplit("/", 1)[0].lower() if "/" in e else "" for e in ep_norm}
 
     ep_allowed_prefixes: set[str] = set()
     for e in ep_norm:
@@ -1990,6 +2101,8 @@ def _collect_files(
 
     stack: list[tuple[Path, str]] = [(target_resolved, "")]
     while stack:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         cur, rel_dir = stack.pop()
         rel_dir_low = rel_dir.lower()
         parts_low = rel_dir_low.split("/") if rel_dir_low else []
@@ -2009,14 +2122,13 @@ def _collect_files(
         for entry in entries:
             try:
                 is_sym = entry.is_symlink()
-                if not is_sym and entry.is_dir(follow_symlinks=False):
+                if is_sym:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
                     d = entry.name
                     dl = d.lower()
                     child_rel = dl if not rel_dir_low else f"{rel_dir_low}/{dl}"
-                    if (
-                        child_rel in excluded_sub
-                        and child_rel not in ep_allowed_prefixes
-                    ):
+                    if child_rel in excluded_sub:
                         continue
                     if child_rel in ep_allowed_prefixes or not _is_skipped_dir_name(dl):
                         subdirs.append((d, cur / d))
@@ -2032,7 +2144,13 @@ def _collect_files(
                 stack.append((child_path, child_rel_orig))
 
         file_entries.sort(key=lambda e: e.name)
-        for entry in file_entries:
+        for entry_idx, entry in enumerate(file_entries):
+            if (
+                deadline is not None
+                and entry_idx % 64 == 0
+                and time.monotonic() > deadline
+            ):
+                break
             fname = entry.name
             low_name = fname.lower()
             dot_idx = low_name.rfind(".")
@@ -2041,30 +2159,17 @@ def _collect_files(
             if ext not in _INDEXED_EXTS and not is_mcp_cfg:
                 continue
             try:
-                is_sym = entry.is_symlink()
+                if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                    continue
             except OSError:
                 continue
-            if is_sym:
-                fresolved = _safe_resolve_file(cur / fname)
-                if (
-                    fresolved is None
-                    or not fresolved.is_relative_to(sandbox_resolved)
-                    or not fresolved.is_file()
-                ):
-                    continue
-                fpath = fresolved
-            else:
-                try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                fpath = cur / fname
-
             rel = fname if not rel_dir else f"{rel_dir}/{fname}"
+            if _is_secret_rel_text(rel):
+                continue
+            fpath = cur / fname
+
             file_index[rel] = fpath
-            if not is_sym or fpath not in path_to_rel:
-                path_to_rel[fpath] = rel
+            path_to_rel[fpath] = rel
 
             if is_mcp_cfg:
                 mcp_files.append(fpath)
@@ -2456,8 +2561,9 @@ def _parse_single_py_file(
     file_index: dict[str, Path],
     *,
     require_interest: bool = False,
+    root_resolved: Path | None = None,
 ) -> tuple[_PyFileIndex | None, list[Path]]:
-    src = _safe_read_text(p)
+    src = _safe_read_text(p, root_resolved=root_resolved)
     if not src:
         return (None, [])
     src_low = src.lower()
@@ -2473,7 +2579,7 @@ def _parse_single_py_file(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             tree = ast.parse(src)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return (None, [])
     idx = _PyFileIndex(
         path=p,
@@ -2697,8 +2803,12 @@ def _build_py_indexes(
     max_bytes: int | None = None,
     skip_paths: set[Path] | None = None,
     deadline: float | None = None,
+    sandbox_root: Path | None = None,
 ) -> dict[Path, _PyFileIndex]:
     target_resolved = target_dir.resolve()
+    root_resolved = (
+        sandbox_root.resolve() if sandbox_root is not None else target_resolved
+    )
     f_idx = file_index if file_index is not None else {}
     p_rel = path_to_rel if path_to_rel is not None else {}
     py_module_map: dict[str, Path] = {}
@@ -2751,7 +2861,12 @@ def _build_py_indexes(
             attempted.add(cur_p)
             rel = p_rel.get(cur_p) or _rel_posix(cur_p, target_resolved)
             idx, imported = _parse_single_py_file(
-                cur_p, rel, py_module_map, f_idx, require_interest=(depth >= 2)
+                cur_p,
+                rel,
+                py_module_map,
+                f_idx,
+                require_interest=(depth >= 2),
+                root_resolved=root_resolved,
             )
             if idx is not None:
                 indexes[cur_p] = idx
@@ -2775,7 +2890,12 @@ def _build_py_indexes(
         attempted.add(pr)
         rel = p_rel.get(pr) or _rel_posix(pr, target_resolved)
         idx, _ = _parse_single_py_file(
-            pr, rel, py_module_map, f_idx, require_interest=True
+            pr,
+            rel,
+            py_module_map,
+            f_idx,
+            require_interest=True,
+            root_resolved=root_resolved,
         )
         if idx is not None:
             indexes[pr] = idx
@@ -3038,7 +3158,7 @@ def _py_read_external_file(
             base, raw_path, sandbox_root, sandbox_resolved=sandbox_root
         )
         if resolved is not None:
-            content = _read_prompt_asset_content(resolved)
+            content = _read_prompt_asset_content(resolved, root_resolved=sandbox_root)
             if content:
                 return (content, _rel_posix(resolved, target_dir), 1)
     return None
@@ -3067,10 +3187,10 @@ def _py_resolve_path_expr(
             )
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
         left = _py_resolve_path_expr(
-            node.left, fidx, indexes, sandbox_root, target_dir, local_env, depth
+            node.left, fidx, indexes, sandbox_root, target_dir, local_env, depth + 1
         )
         right = _py_resolve_path_expr(
-            node.right, fidx, indexes, sandbox_root, target_dir, local_env, depth
+            node.right, fidx, indexes, sandbox_root, target_dir, local_env, depth + 1
         )
         if right:
             if not left or left in (".", fidx.path.name):
@@ -3103,11 +3223,11 @@ def _py_resolve_path_expr(
                 sandbox_root,
                 target_dir,
                 local_env,
-                depth,
+                depth + 1,
             )
     if isinstance(node, ast.Attribute) and node.attr == "parent":
         base = _py_resolve_path_expr(
-            node.value, fidx, indexes, sandbox_root, target_dir, local_env, depth
+            node.value, fidx, indexes, sandbox_root, target_dir, local_env, depth + 1
         )
         if base in (None, fidx.path.name, "."):
             return "."
@@ -3184,10 +3304,10 @@ def _py_resolve_str(
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
         left = _py_resolve_str(
-            node.left, fidx, indexes, sandbox_root, target_dir, env, depth
+            node.left, fidx, indexes, sandbox_root, target_dir, env, depth + 1
         )
         right = _py_resolve_str(
-            node.right, fidx, indexes, sandbox_root, target_dir, env, depth
+            node.right, fidx, indexes, sandbox_root, target_dir, env, depth + 1
         )
         if left and right:
             return (left[0] + right[0], left[1], left[2])
@@ -3199,7 +3319,7 @@ def _py_resolve_str(
 
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
         return _py_resolve_str(
-            node.left, fidx, indexes, sandbox_root, target_dir, env, depth
+            node.left, fidx, indexes, sandbox_root, target_dir, env, depth + 1
         )
 
     if isinstance(node, ast.Lambda):
@@ -3398,22 +3518,28 @@ def _py_resolve_str(
             return _py_read_external_file(
                 node.func.value, fidx, indexes, sandbox_root, target_dir, env, depth + 1
             )
-        if (
-            short == "read"
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Call)
-        ):
-            inner = node.func.value
-            if _py_dotted_name(inner.func).split(".")[-1] == "open" and inner.args:
-                return _py_read_external_file(
-                    inner.args[0],
-                    fidx,
-                    indexes,
-                    sandbox_root,
-                    target_dir,
-                    env,
-                    depth + 1,
-                )
+        if short == "read" and isinstance(node.func, ast.Attribute):
+            recv = node.func.value
+            if isinstance(recv, ast.Name) and recv.id in env:
+                recv = env[recv.id]
+            if isinstance(recv, ast.Call):
+                open_short = _py_dotted_name(recv.func).split(".")[-1]
+                if open_short == "open":
+                    path_arg: ast.AST | None = None
+                    if recv.args:
+                        path_arg = recv.args[0]
+                    elif isinstance(recv.func, ast.Attribute):
+                        path_arg = recv.func.value
+                    if path_arg is not None:
+                        return _py_read_external_file(
+                            path_arg,
+                            fidx,
+                            indexes,
+                            sandbox_root,
+                            target_dir,
+                            env,
+                            depth + 1,
+                        )
         if short in ("load_prompt", "read_prompt", "get_prompt_file") and node.args:
             ext_hit = _py_read_external_file(
                 node.args[0], fidx, indexes, sandbox_root, target_dir, env, depth + 1
@@ -3544,20 +3670,13 @@ def _py_resolve_func_return_str(
                 if (
                     isinstance(item.context_expr, ast.Call)
                     and _py_dotted_name(item.context_expr.func).split(".")[-1] == "open"
-                    and item.context_expr.args
                     and isinstance(item.optional_vars, ast.Name)
-                ):
-                    ext_hit = _py_read_external_file(
-                        item.context_expr.args[0],
-                        fidx,
-                        indexes,
-                        sandbox_root,
-                        target_dir,
-                        local_env,
-                        depth + 1,
+                    and (
+                        item.context_expr.args
+                        or isinstance(item.context_expr.func, ast.Attribute)
                     )
-                    if ext_hit:
-                        return ext_hit
+                ):
+                    local_env[item.optional_vars.id] = item.context_expr
 
     for lname, elts in list_accum.items():
         if elts:
@@ -6394,7 +6513,10 @@ def _scan_python_files(
     for path, fidx in indexes.items():
         if deadline is not None and time.monotonic() > deadline:
             break
-        _scan_single_py_file(path, fidx)
+        try:
+            _scan_single_py_file(path, fidx)
+        except RecursionError:
+            continue
 
     if swarm_handoff_hits and not any(
         "handoff" in h.kind or h.name.lower().startswith("transfer_to_")
@@ -6521,7 +6643,7 @@ def _load_tsconfig_paths(
         cfg = base / "tsconfig.json"
         if not cfg.is_file():
             continue
-        raw = _safe_read_text(cfg)
+        raw = _safe_read_text(cfg, root_resolved=sandbox_resolved)
         if not raw:
             continue
         cleaned = _strip_jsonc_comments(raw)
@@ -6673,7 +6795,7 @@ def _parse_single_js_file(
     *,
     require_interest: bool = False,
 ) -> tuple[_JsFileIndex | None, list[Path]]:
-    text = _safe_read_text(p)
+    text = _safe_read_text(p, root_resolved=sandbox_resolved)
     if not text or _looks_minified(text):
         return (None, [])
     has_interest = _js_has_scan_interest(text)
@@ -7227,7 +7349,9 @@ def _js_resolve_str(
         if ident in jidx.imports:
             tgt_path, orig_name, is_raw = jidx.imports[ident]
             if is_raw or tgt_path.suffix.lower() in _PROMPT_ASSET_EXTS:
-                content = _read_prompt_asset_content(tgt_path)
+                content = _read_prompt_asset_content(
+                    tgt_path, root_resolved=sandbox_root
+                )
                 if content:
                     return (content, _rel_posix(tgt_path, target_dir), 1)
             tgt = indexes.get(tgt_path)
@@ -7359,7 +7483,9 @@ def _js_resolve_str(
                         base, p_str, sandbox_root, sandbox_resolved=sandbox_root
                     )
                     if resolved is not None:
-                        content = _read_prompt_asset_content(resolved)
+                        content = _read_prompt_asset_content(
+                            resolved, root_resolved=sandbox_root
+                        )
                         if content:
                             return (content, _rel_posix(resolved, target_dir), 1)
         if short == "text" and callee.startswith("Bun.file"):
@@ -7379,7 +7505,9 @@ def _js_resolve_str(
                                     sandbox_resolved=sandbox_root,
                                 )
                                 if resolved is not None:
-                                    content = _read_prompt_asset_content(resolved)
+                                    content = _read_prompt_asset_content(
+                                        resolved, root_resolved=sandbox_root
+                                    )
                                     if content:
                                         return (
                                             content,
@@ -9028,8 +9156,26 @@ def _scan_js_files(
     )
 
 
+_JS_REGEX_STR = (
+    r'"(?:[^"\\\n]|\\.)*"?'
+    r"|'(?:[^'\\\n]|\\.)*'?"
+    r"|`(?:[^`\\]|\\.)*`?"
+)
 _JS_REGEX_COMMENT_OR_STR = re.compile(
-    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/'
+    f"({_JS_REGEX_STR})" + r"|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?"
+)
+_JS_REGEX_PROMPT_PROP = re.compile(
+    r"(?<![\w$])(?:system|systemPrompt|system_prompt|systemInstruction|"
+    r"system_instruction|instructions|developerPrompt)\s*:\s*(['\"`])"
+)
+_JS_REGEX_PROMPT_PROP_ANY = re.compile(
+    r"(?<![\w$])(?:system|systemPrompt|system_prompt|systemInstruction|"
+    r"system_instruction|instructions|developerPrompt)\s*:"
+)
+_JS_REGEX_PROMPT_CONST = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]*(?:PROMPT|INSTRUCTION|SYSTEM)[A-Za-z0-9_$]*)"
+    r"\s*(?::\s*string\s*)?=\s*(['\"`])",
+    re.IGNORECASE,
 )
 _JS_REGEX_TOOL_CALL = re.compile(
     r"(?:(?P<lhs>[A-Za-z_$][\w$]*)\s*(?::|=)\s*)?"
@@ -9181,6 +9327,39 @@ def _split_top_level_args(arg_text: str) -> list[str]:
     return parts
 
 
+def _extract_js_quoted(text: str, quote_idx: int, max_chars: int = 8000) -> str | None:
+    if quote_idx < 0 or quote_idx >= len(text):
+        return None
+    quote = text[quote_idx]
+    if quote not in ('"', "'", "`"):
+        return None
+    limit = min(len(text), quote_idx + 1 + max_chars)
+    chars: list[str] = []
+    escaped = False
+    for idx in range(quote_idx + 1, limit):
+        ch = text[idx]
+        if escaped:
+            if ch == "n":
+                chars.append("\n")
+            elif ch == "t":
+                chars.append("\t")
+            elif ch == "r":
+                chars.append("\r")
+            else:
+                chars.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == quote:
+            return "".join(chars)
+        if ch == "\n" and quote != "`":
+            return None
+        chars.append(ch)
+    return None
+
+
 def _scan_js_files_regex(
     js_files: list[Path],
     target_dir: Path,
@@ -9190,17 +9369,23 @@ def _scan_js_files_regex(
     *,
     path_to_rel: dict[Path, str] | None = None,
     deadline: float | None = None,
+    sandbox_root: Path | None = None,
 ) -> tuple[list[_ToolHit], list[_PromptHit], bool, bool, bool]:
     tool_hits: list[_ToolHit] = []
+    prompt_hits: list[_PromptHit] = []
     swarm_hits: list[_ToolHit] = []
+    has_unresolved_prompt = False
     saw_llm = False
     p_rel = path_to_rel or {}
     target_resolved = target_dir.resolve()
+    root_resolved = (
+        sandbox_root.resolve() if sandbox_root is not None else target_resolved
+    )
 
     for fpath in js_files[:_MAX_JS_CODE_FILES]:
         if deadline is not None and time.monotonic() > deadline:
             break
-        raw = _safe_read_text(fpath)
+        raw = _safe_read_text(fpath, root_resolved=root_resolved)
         if not raw or _looks_minified(raw):
             continue
         if _LLM_SDK_IMPORT_RE.search(raw[:4000]):
@@ -9214,6 +9399,48 @@ def _scan_js_files_regex(
             else (1 if _in_ep_subroot(rel, subroots, ep_exact, has_unscoped_ep) else 2)
         )
         cleaned = _strip_js_comments_keep_lines(raw)
+        is_ui_non_prompt = _is_ui_or_non_prompt_module(rel)
+        found_prompt_in_file = False
+
+        for m_pp in _JS_REGEX_PROMPT_PROP.finditer(cleaned):
+            val = _extract_js_quoted(cleaned, m_pp.end() - 1)
+            if val and _looks_like_prompt_text(val, min_len=20):
+                line = cleaned.count("\n", 0, m_pp.start()) + 1
+                prompt_hits.append(
+                    _PromptHit(
+                        text=val.strip(),
+                        file=rel,
+                        line=line,
+                        source="js_regex_prompt",
+                        tier=1,
+                        scope_rank=scope_rank,
+                    )
+                )
+                found_prompt_in_file = True
+
+        if not is_ui_non_prompt:
+            for m_pc in _JS_REGEX_PROMPT_CONST.finditer(cleaned):
+                cname = m_pc.group(1)
+                val = _extract_js_quoted(cleaned, m_pc.end() - 1)
+                if val and _looks_like_prompt_text(val, min_len=20):
+                    line = cleaned.count("\n", 0, m_pc.start()) + 1
+                    prompt_hits.append(
+                        _PromptHit(
+                            text=val.strip(),
+                            file=rel,
+                            line=line,
+                            source=f"js_const:{cname}",
+                            tier=1 if _is_prompt_module_path(rel) else 2,
+                            scope_rank=scope_rank,
+                        )
+                    )
+                    found_prompt_in_file = True
+
+        if not found_prompt_in_file and (
+            _JS_REGEX_PROMPT_PROP_ANY.search(cleaned)
+            or _LLM_SDK_IMPORT_RE.search(raw[:4000])
+        ):
+            has_unresolved_prompt = True
 
         agent_var_names: dict[str, str] = {}
         for m_ag in _JS_REGEX_AGENT_DEF.finditer(cleaned):
@@ -9446,7 +9673,10 @@ def _scan_js_files_regex(
     ):
         tool_hits.extend(swarm_hits)
 
-    return (tool_hits, [], False, False, saw_llm)
+    if not prompt_hits and (saw_llm or js_files):
+        has_unresolved_prompt = True
+
+    return (tool_hits, prompt_hits, False, has_unresolved_prompt, saw_llm)
 
 
 def _scan_json_tool_files(
@@ -9458,14 +9688,18 @@ def _scan_json_tool_files(
     *,
     path_to_rel: dict[Path, str] | None = None,
     deadline: float | None = None,
+    sandbox_root: Path | None = None,
 ) -> list[_ToolHit]:
     hits: list[_ToolHit] = []
     p_rel = path_to_rel or {}
     target_resolved = target_dir.resolve()
+    root_resolved = (
+        sandbox_root.resolve() if sandbox_root is not None else target_resolved
+    )
     for jf in json_tool_files:
         if deadline is not None and time.monotonic() > deadline:
             break
-        raw = _safe_read_text(jf)
+        raw = _safe_read_text(jf, root_resolved=root_resolved)
         if not raw:
             continue
         data = _safe_load_json(raw)
@@ -9494,11 +9728,9 @@ def _scan_json_tool_files(
                 fn_obj = item["function"]
                 nm = fn_obj.get("name") if isinstance(fn_obj.get("name"), str) else None
                 desc = str(fn_obj.get("description") or "")[:300]
-            elif item.get("type") == "function" and isinstance(item.get("name"), str):
-                nm = item["name"]
-                desc = str(item.get("description") or "")[:300]
-            elif isinstance(item.get("name"), str) and any(
-                k in item for k in ("parameters", "input_schema", "inputSchema")
+            elif isinstance(item.get("name"), str) and (
+                item.get("type") == "function"
+                or any(k in item for k in ("parameters", "input_schema", "inputSchema"))
             ):
                 nm = item["name"]
                 desc = str(item.get("description") or "")[:300]
@@ -9614,19 +9846,21 @@ def _looks_like_prompt_text(text: str, min_len: int = 20) -> bool:
     return alpha >= min(15, max(8, len(literal_only) // 4))
 
 
-def _read_prompt_asset_content(path: Path) -> str | None:
+def _read_prompt_asset_content(
+    path: Path, *, root_resolved: Path | None = None
+) -> str | None:
     ext = path.suffix.lower()
+    if ext not in _PROMPT_READ_EXTS:
+        return None
     stem = path.stem.lower()
     if ext in _YAML_EXTS:
         if stem in _EXCLUDED_YAML_STEMS:
             return None
     elif stem in _EXCLUDED_DOC_STEMS:
         return None
-    raw = _safe_read_text(path)
+    raw = _safe_read_text(path, root_resolved=root_resolved)
     if not raw or not raw.strip():
         return None
-    if ext in (".j2", ".jinja", ".jinja2"):
-        _safe_parse_jinja(raw)
     if ext in _YAML_EXTS and yaml is not None:
         parsed_text = _extract_yaml_prompt_text(raw)
         return parsed_text or None
@@ -9700,12 +9934,16 @@ def _scan_yaml_and_prompt_files(
     *,
     path_to_rel: dict[Path, str] | None = None,
     deadline: float | None = None,
+    sandbox_root: Path | None = None,
 ) -> tuple[list[_ToolHit], list[_PromptHit], bool, bool]:
     tool_hits: list[_ToolHit] = []
     prompt_hits: list[_PromptHit] = []
     has_mcp_config = False
     saw_prompt_like_asset = False
     target_resolved = target_dir.resolve()
+    root_resolved = (
+        sandbox_root.resolve() if sandbox_root is not None else target_resolved
+    )
     p_rel = path_to_rel or {}
 
     for yf in yaml_files:
@@ -9735,7 +9973,7 @@ def _scan_yaml_and_prompt_files(
             )
         ):
             continue
-        raw = _safe_read_text(yf)
+        raw = _safe_read_text(yf, root_resolved=root_resolved)
         if not raw:
             continue
         data = _safe_load_yaml(raw)
@@ -9885,7 +10123,7 @@ def _scan_yaml_and_prompt_files(
         if not (in_prompt_dir or matches_name or is_dotprompt):
             continue
         saw_prompt_like_asset = True
-        content = _read_prompt_asset_content(pf)
+        content = _read_prompt_asset_content(pf, root_resolved=root_resolved)
         if not content or not _looks_like_prompt_text(content, min_len=25):
             continue
         scope_rank = (
@@ -9913,7 +10151,7 @@ def _scan_yaml_and_prompt_files(
         if deadline is not None and time.monotonic() > deadline:
             break
         rel = p_rel.get(mf) or _rel_posix(mf, target_resolved)
-        raw = _safe_read_text(mf)
+        raw = _safe_read_text(mf, root_resolved=root_resolved)
         if not raw:
             continue
         data = _safe_load_json(raw)
@@ -10356,10 +10594,26 @@ def extract_tools_and_prompts(
                 "confidence": "high",
             },
         }
+    excluded_sub = {
+        s.strip().replace("\\", "/").strip("/").lower()
+        for s in (exclude_subfolders or ())
+        if s and s.strip()
+    }
     primary_eps = list(
         dict.fromkeys([e for e in (entrypoints or []) if e and e.strip()])
     )
-    filtered_cands = _filter_candidate_entrypoints(primary_eps, candidate_entrypoints)
+    raw_cands = [
+        c
+        for c in (candidate_entrypoints or [])
+        if c
+        and c.strip()
+        and not any(
+            (cl := c.strip().replace("\\", "/").lstrip("./").lower()) == ex
+            or cl.startswith(ex + "/")
+            for ex in excluded_sub
+        )
+    ]
+    filtered_cands = _filter_candidate_entrypoints(primary_eps, raw_cands or None)
     prim_subroots, prim_ep_exact, prim_unscoped = _compute_ep_subroots(primary_eps)
     is_monorepo_pkg_scope = (
         bool(prim_subroots)
@@ -10407,7 +10661,7 @@ def extract_tools_and_prompts(
         combined_eps = list(dict.fromkeys([*primary_eps, *filtered_cands]))
         subroots, ep_exact, has_unscoped_ep = _compute_ep_subroots(combined_eps)
 
-    if not target.exists() or not target.is_dir():
+    if not target.exists() or target.is_symlink() or not target.is_dir():
         return {
             "tools": [],
             "tool_names": [],
@@ -10426,6 +10680,20 @@ def extract_tools_and_prompts(
     sandbox_root = (
         Path(repo_root).resolve() if repo_root is not None else target_resolved
     )
+    if not _is_confined_no_symlink(target, sandbox_root):
+        return {
+            "tools": [],
+            "tool_names": [],
+            "tools_confidence": "low",
+            "prompt": {
+                "has_prompt": False,
+                "prompt_text": "",
+                "prompt_files": [],
+                "prompt_source": "none",
+                "evidence": [],
+                "confidence": "low",
+            },
+        }
     t_start = time.monotonic()
     total_budget = (
         max(0.05, float(budget_seconds))
@@ -10454,6 +10722,7 @@ def extract_tools_and_prompts(
         ep_exact=ep_exact,
         has_unscoped_ep=has_unscoped_ep,
         exclude_subfolders=exclude_subfolders,
+        deadline=deadline,
     )
 
     use_subroot_first = bool(subroots) and not has_unscoped_ep
@@ -10524,6 +10793,7 @@ def extract_tools_and_prompts(
                 eff_unscoped,
                 path_to_rel=path_to_rel,
                 deadline=scan_deadline,
+                sandbox_root=sandbox_root,
             )
             return ({}, set(), rt, rp, rut, rup, rllm)
         built = _build_js_indexes(
@@ -10566,6 +10836,7 @@ def extract_tools_and_prompts(
                     _MAX_CODE_FILES, max(len(py_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
                 deadline=idx_deadline,
+                sandbox_root=sandbox_root,
             )
             py_reachable = _compute_py_reachable(py_indexes, combined_eps)
             py_tools, py_prompts, py_unres_t, py_unres_p, py_llm = _scan_python_files(
@@ -10630,6 +10901,7 @@ def extract_tools_and_prompts(
                     _MAX_CODE_FILES, max(len(py_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
                 deadline=idx_deadline,
+                sandbox_root=sandbox_root,
             )
             py_reachable = _compute_py_reachable(py_indexes, combined_eps)
             py_tools, py_prompts, py_unres_t, py_unres_p, py_llm = _scan_python_files(
@@ -10654,6 +10926,7 @@ def extract_tools_and_prompts(
                     _MAX_CODE_FILES, max(len(py_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
                 deadline=idx_deadline,
+                sandbox_root=sandbox_root,
             )
             py_reachable = _compute_py_reachable(py_indexes, combined_eps)
             py_tools, py_prompts, py_unres_t, py_unres_p, py_llm = _scan_python_files(
@@ -10693,6 +10966,7 @@ def extract_tools_and_prompts(
             has_unscoped_ep,
             path_to_rel=path_to_rel,
             deadline=deadline,
+            sandbox_root=sandbox_root,
         )
     )
     if json_tool_files and time.monotonic() < deadline:
@@ -10705,6 +10979,7 @@ def extract_tools_and_prompts(
                 has_unscoped_ep,
                 path_to_rel=path_to_rel,
                 deadline=deadline,
+                sandbox_root=sandbox_root,
             )
         )
 
@@ -10740,6 +11015,7 @@ def extract_tools_and_prompts(
                 max_bytes=exp_py_bytes,
                 skip_paths=set(py_indexes.keys()),
                 deadline=min(deadline, time.monotonic() + 0.4),
+                sandbox_root=sandbox_root,
             )
             if exp_py_idx:
                 merged_py = {**py_indexes, **exp_py_idx}
@@ -10820,6 +11096,7 @@ def extract_tools_and_prompts(
                 path_to_rel=path_to_rel,
                 max_files=fb_py_budget,
                 deadline=min(deadline, time.monotonic() + 0.6),
+                sandbox_root=sandbox_root,
             )
             fb_py_idx = {k: v for k, v in fb_py_idx.items() if k not in py_indexes}
             if fb_py_idx:
@@ -10866,6 +11143,7 @@ def extract_tools_and_prompts(
             path_to_rel=path_to_rel,
             max_files=len(py_examples),
             deadline=deadline,
+            sandbox_root=sandbox_root,
         )
         ex_py_t, ex_py_p, ex_ut1, ex_up1, ex_llm1 = _scan_python_files(
             ex_py_idx,

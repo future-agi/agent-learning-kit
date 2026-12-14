@@ -216,6 +216,9 @@ jobs:
           tests/harness/test_source_tool_evidence.py
           tests/harness/test_instrumentation_evidence.py
           tests/harness/test_agent_type_refusal.py
+          tests/harness/test_static_analyzer.py
+          tests/harness/test_static_fallback_llm.py
+          tests/harness/test_static_tools_prompts.py
           | tee pytest.out;
           ! grep '^SKIPPED' pytest.out
           | grep -v -e 'root reads a mode-000' -e "case-sensitive disk can't spell"
@@ -549,7 +552,7 @@ jobs:
       - name: Install test dependencies on the newest versions
         if: matrix.dependencies == 'newest'
         run: |
-          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
+          uv pip install --system --python "$(command -v python)" '.[documents,harness-stores,scan-static]' pytest pytest-asyncio pytest-xdist pytest-split 'hypothesis>=6.140'
           python -c "import importlib.metadata as m; print({p: m.version(p) for p in ('openai', 'litellm', 'httpx2')})"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
@@ -731,6 +734,10 @@ jobs:
               tests/harness/test_scan_env_ai.py \
               tests/harness/test_scan_multi_agent_and_scripts.py \
               tests/harness/test_agent_scan.py \
+              tests/harness/test_static_analyzer.py \
+              tests/harness/test_static_env_runtime.py \
+              tests/harness/test_static_fallback_llm.py \
+              tests/harness/test_static_tools_prompts.py \
               tests/harness/test_authoring_entrypoint_find_agents.py \
               tests/harness/test_seed_contract.py \
               tests/harness/test_seed_record_inputs_golden.py \

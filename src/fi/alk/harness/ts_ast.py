@@ -591,7 +591,7 @@ class TsFileFacts:
 
 
 @lru_cache(maxsize=4)
-def _get_parser(kind: str) -> Any | None:
+def _get_language(kind: str) -> Any | None:
     try:
         import tree_sitter
         import tree_sitter_javascript
@@ -600,13 +600,23 @@ def _get_parser(kind: str) -> Any | None:
         return None
     try:
         if kind == "tsx":
-            lang = tree_sitter.Language(tree_sitter_typescript.language_tsx())
-        elif kind == "ts":
-            lang = tree_sitter.Language(tree_sitter_typescript.language_typescript())
-        else:
-            lang = tree_sitter.Language(tree_sitter_javascript.language())
-        return tree_sitter.Parser(lang)
+            return tree_sitter.Language(tree_sitter_typescript.language_tsx())
+        if kind == "ts":
+            return tree_sitter.Language(tree_sitter_typescript.language_typescript())
+        return tree_sitter.Language(tree_sitter_javascript.language())
     except (RuntimeError, TypeError, ValueError, OSError):
+        return None
+
+
+def _get_parser(kind: str) -> Any | None:
+    lang = _get_language(kind)
+    if lang is None:
+        return None
+    try:
+        import tree_sitter
+
+        return tree_sitter.Parser(lang)
+    except (ImportError, RuntimeError, TypeError, ValueError, OSError):
         return None
 
 
@@ -941,9 +951,10 @@ def _find_var_throw_guards(root: Any, data: bytes) -> set[str]:
             conseq = node.child_by_field_name("consequence")
             if cond is not None and conseq is not None and _branch_stops(conseq, data):
                 cond_text = _node_text(cond, data)
-                m = re.search(r"!\s*([A-Za-z_$][\w$]*)", cond_text)
-                if m:
-                    guarded.add(m.group(1))
+                if "&&" not in cond_text and "||" not in cond_text:
+                    m = re.search(r"!\s*([A-Za-z_$][\w$]*)", cond_text)
+                    if m:
+                        guarded.add(m.group(1))
         stack.extend(node.named_children)
     return guarded
 
@@ -1039,13 +1050,10 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
             local_specs_seen.add(spec)
             local_specs.append(spec)
 
-    def walk(
-        node: Any, in_loop: bool, fn_name: str, fn_has_chat: list[bool] | None
-    ) -> None:
-        nonlocal has_chat_call, has_agent_loop, has_tools_or_mcp, has_tool_dispatch
-        nonlocal has_system_prompt, has_server_signal, has_agent_class_or_fn
-        nonlocal has_provider_adapter_type, has_mcp_server_call, raw_llm_hint
-
+    has_zod_env_parse = False
+    stack: list[tuple[Any, bool, str, list[bool] | None]] = [(root, False, "", None)]
+    while stack:
+        node, in_loop, fn_name, fn_has_chat = stack.pop()
         ntype = node.type
         if ntype == "import_statement":
             imp = _extract_import_statement(node, data)
@@ -1053,7 +1061,7 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
                 imports.append(imp)
                 if not imp.is_type_only:
                     note_local(imp.source)
-            return
+            continue
 
         if ntype == "export_statement":
             reimp = _extract_reexport_import(node, data)
@@ -1089,14 +1097,14 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
             ):
                 has_agent_class_or_fn = True
             local_chat = [False]
-            for child in node.named_children:
-                walk(child, False, new_fn_name, local_chat)
-            return
+            for child in reversed(node.named_children):
+                stack.append((child, False, new_fn_name, local_chat))
+            continue
 
         if ntype in _TS_LOOP_NODES:
-            for child in node.named_children:
-                walk(child, True, fn_name, fn_has_chat)
-            return
+            for child in reversed(node.named_children):
+                stack.append((child, True, fn_name, fn_has_chat))
+            continue
 
         if ntype == "variable_declarator":
             lhs = node.child_by_field_name("name")
@@ -1330,7 +1338,7 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
                     and args_node is not None
                     and "process.env" in _node_text(args_node, data)
                 ):
-                    _extract_zod_or_t3_env(root, data, env_map)
+                    has_zod_env_parse = True
                 if callee:
                     calls.append(
                         TsCall(
@@ -1393,10 +1401,11 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
                     ):
                         has_agent_loop = True
 
-        for child in node.named_children:
-            walk(child, in_loop, fn_name, fn_has_chat)
+        for child in reversed(node.named_children):
+            stack.append((child, in_loop, fn_name, fn_has_chat))
 
-    walk(root, False, "", None)
+    if has_zod_env_parse:
+        _extract_zod_or_t3_env(root, data, env_map)
 
     runtime_imports = [imp for imp in imports if not imp.is_type_only]
     imported_sources = {imp.source for imp in runtime_imports}
@@ -1587,6 +1596,19 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
         implied_keys.update({"LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"})
         key_line = key_line or builds_map["livekit"]
 
+    if (
+        "retell" in invokes_map
+        and "retell" not in builds_map
+        and (
+            has_chat_call
+            or has_agent_loop
+            or has_tools_or_mcp
+            or has_system_prompt
+            or bool(provider_imports)
+        )
+    ):
+        builds_map["retell"] = invokes_map["retell"]
+
     has_mcp_server_import = any(
         any(_pkg_matches(src, p) for p in _TS_MCP_SERVER_PACKAGES)
         for src in imported_sources
@@ -1664,19 +1686,6 @@ def analyze_ts_file(data: bytes, path: str = "file.ts") -> TsFileFacts:
         or invokes_map
         or raw_llm_hint
     )
-
-    if (
-        "retell" in invokes_map
-        and "retell" not in builds_map
-        and (
-            has_chat_call
-            or has_agent_loop
-            or has_tools_or_mcp
-            or has_system_prompt
-            or bool(provider_imports)
-        )
-    ):
-        builds_map["retell"] = invokes_map["retell"]
 
     return TsFileFacts(
         imports=tuple(imports),

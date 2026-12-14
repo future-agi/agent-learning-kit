@@ -1503,13 +1503,15 @@ def _read_py_manifests(
                     "utf-8-sig", errors="ignore"
                 )
             )
-            for pkg in doc.get("package") or ():
-                if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-                    k = _norm_pkg_key(pkg["name"])
-                    v = _clean_version_str(pkg.get("version"))
-                    if v:
-                        out.setdefault(k, v)
-        except (OSError, ValueError):
+            pkgs = doc.get("package") if isinstance(doc, dict) else None
+            if isinstance(pkgs, list):
+                for pkg in pkgs:
+                    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+                        k = _norm_pkg_key(pkg["name"])
+                        v = _clean_version_str(pkg.get("version"))
+                        if v:
+                            out.setdefault(k, v)
+        except (OSError, ValueError, RecursionError):
             pass
 
     poetry_lock = base / "poetry.lock"
@@ -1520,13 +1522,15 @@ def _read_py_manifests(
                     "utf-8-sig", errors="ignore"
                 )
             )
-            for pkg in doc.get("package") or ():
-                if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
-                    k = _norm_pkg_key(pkg["name"])
-                    v = _clean_version_str(pkg.get("version"))
-                    if v:
-                        out.setdefault(k, v)
-        except (OSError, ValueError):
+            pkgs = doc.get("package") if isinstance(doc, dict) else None
+            if isinstance(pkgs, list):
+                for pkg in pkgs:
+                    if isinstance(pkg, dict) and isinstance(pkg.get("name"), str):
+                        k = _norm_pkg_key(pkg["name"])
+                        v = _clean_version_str(pkg.get("version"))
+                        if v:
+                            out.setdefault(k, v)
+        except (OSError, ValueError, RecursionError):
             pass
 
     pyproject = base / "pyproject.toml"
@@ -1569,9 +1573,8 @@ def _read_py_manifests(
                                         out[k] is None and v is not None
                                     ):
                                         out[k] = v
-            poetry = (
-                (doc.get("tool") or {}).get("poetry") if isinstance(doc, dict) else None
-            )
+            tool_tbl = doc.get("tool") if isinstance(doc, dict) else None
+            poetry = tool_tbl.get("poetry") if isinstance(tool_tbl, dict) else None
             if isinstance(poetry, dict):
                 if isinstance(poetry.get("name"), str):
                     self_names.add(_norm_pkg_key(poetry["name"]))
@@ -1586,7 +1589,7 @@ def _read_py_manifests(
                         )
                         if k not in out or (out[k] is None and ver is not None):
                             out[k] = ver
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     for req_name in (
@@ -1640,7 +1643,7 @@ def _read_js_manifests(
                             v = _clean_version_str(pval.get("version"))
                             if v:
                                 out.setdefault(str(pname).lower(), v)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
     pnpm_lock = base / "pnpm-lock.yaml"
@@ -1720,7 +1723,7 @@ def _read_js_manifests(
                             v = _clean_version_str(dv if isinstance(dv, str) else None)
                             if k not in out or (out[k] is None and v is not None):
                                 out[k] = v
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
 
 
@@ -1731,19 +1734,43 @@ def read_manifest_packages(
     self_names: set[str] = set()
     bases: list[Path] = []
     cur = Path(folder)
-    top = Path(repo_root).resolve() if repo_root is not None else None
+    top: Path | None = None
+    if repo_root is not None:
+        root_path = Path(repo_root)
+        if root_path.is_symlink():
+            return packages, self_names
+        try:
+            top = root_path.resolve()
+        except OSError:
+            return packages, self_names
+    if cur.is_symlink():
+        return packages, self_names
+    try:
+        folder_res = cur.resolve()
+    except OSError:
+        return packages, self_names
+    boundary = top if top is not None else folder_res
+    if not folder_res.is_relative_to(boundary):
+        return packages, self_names
+    seen_resolved: set[Path] = set()
     while True:
-        bases.append(cur)
-        if top is None:
+        if cur.is_symlink():
             break
         try:
-            if cur.resolve() == top or cur.parent == cur:
-                break
+            cur_res = cur.resolve()
         except OSError:
             break
+        if not cur_res.is_relative_to(boundary):
+            break
+        if cur_res not in seen_resolved:
+            seen_resolved.add(cur_res)
+            bases.append(cur)
+        if top is None or cur_res == top or cur.parent == cur:
+            break
         cur = cur.parent
-    if repo_root is not None and Path(repo_root) not in bases:
-        bases.append(Path(repo_root))
+    if top is not None and top not in seen_resolved:
+        seen_resolved.add(top)
+        bases.append(top)
     for child_name in (
         "backend",
         "server",
@@ -1757,18 +1784,36 @@ def read_manifest_packages(
         "packages",
     ):
         sub = Path(folder) / child_name
-        if sub.is_dir() and not sub.is_symlink():
-            if child_name in ("apps", "packages"):
-                try:
-                    for entry in sorted(os.scandir(sub), key=lambda e: e.name)[:8]:
-                        if entry.is_dir() and not entry.is_symlink():
-                            bases.append(Path(entry.path))
-                except OSError:
-                    pass
-            else:
-                bases.append(sub)
+        if sub.is_symlink() or not sub.is_dir():
+            continue
+        try:
+            sub_res = sub.resolve()
+        except OSError:
+            continue
+        if not sub_res.is_relative_to(boundary):
+            continue
+        if child_name in ("apps", "packages"):
+            try:
+                with os.scandir(sub) as entries:
+                    children = sorted(entries, key=lambda e: e.name)[:8]
+                for entry in children:
+                    if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    ep = Path(entry.path)
+                    try:
+                        ep_res = ep.resolve()
+                    except OSError:
+                        continue
+                    if ep_res.is_relative_to(boundary) and ep_res not in seen_resolved:
+                        seen_resolved.add(ep_res)
+                        bases.append(ep)
+            except OSError:
+                pass
+        elif sub_res not in seen_resolved:
+            seen_resolved.add(sub_res)
+            bases.append(sub)
     for base in bases:
-        if base.is_dir():
+        if base.is_dir() and not base.is_symlink():
             _read_py_manifests(base, packages, self_names)
             _read_js_manifests(base, packages, self_names)
     return packages, self_names

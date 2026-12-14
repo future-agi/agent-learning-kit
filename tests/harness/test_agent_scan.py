@@ -51,7 +51,10 @@ MODEL_HELPER = (
     "    return ChatOpenAI().invoke(x)\n"
 )
 # A TypeScript agent the walk can't list, beside a Python file that only calls a model.
-SCRIPT_BESIDE_A_HELPER = {"web/src/agent.ts": SCRIPT_AGENT, "backend/judge.py": MODEL_HELPER}
+SCRIPT_BESIDE_A_HELPER = {
+    "web/src/agent.ts": SCRIPT_AGENT,
+    "backend/judge.py": MODEL_HELPER,
+}
 CLIENT = "from openai import OpenAI\nOpenAI()\n"
 # Both kinds of file that only call a model: a chat model, and a provider's own client.
 HELPERS = {"chat_model": MODEL_HELPER, "client": CLIENT}
@@ -82,7 +85,9 @@ class FakeChecker:
         self.calls.append(subfolder)
         if self.fail_at is not None and len(self.calls) >= self.fail_at:
             raise self.error
-        return FolderWord({"name": self.name, "version": None, "label": None}, finished=True)
+        return FolderWord(
+            {"name": self.name, "version": None, "label": None}, finished=True
+        )
 
 
 class FakeAi:
@@ -104,7 +109,9 @@ class FakeAi:
 def _outcome(
     kind, pairs=(), *, refused=0, complete=True, retryable=False, uncarried=0
 ) -> AiOutcome:
-    return AiOutcome(kind, tuple(pairs), refused, complete, retryable, "fixed words", uncarried)
+    return AiOutcome(
+        kind, tuple(pairs), refused, complete, retryable, "fixed words", uncarried
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -137,7 +144,11 @@ class FakeEnvAi:
 
     async def __call__(self, source, rows, *, seconds, on_turn_end) -> EnvAiOutcome:
         self.calls.append(
-            {"source": source, "entries": [r.candidate.entry for r in rows], "seconds": seconds}
+            {
+                "source": source,
+                "entries": [r.candidate.entry for r in rows],
+                "seconds": seconds,
+            }
         )
         return self.outcome
 
@@ -274,7 +285,9 @@ def test_a_remote_source_or_a_subfolder_is_refused() -> None:
             }
         ),
         github.model_copy(
-            update={"source": RepositorySource.model_construct(kind=SourceKind.PROVIDER)}
+            update={
+                "source": RepositorySource.model_construct(kind=SourceKind.PROVIDER)
+            }
         ),
         _job(subfolder="services/bot"),
     ]
@@ -337,7 +350,11 @@ def test_none_when_nothing_looks_like_an_agent(tmp_path, ai) -> None:
     assert _scan(_job(), quiet, tmp_path / "out-quiet") == 0
 
     document = _agents(tmp_path / "out-quiet")
-    assert (document["status"], document["agents"], document["truncated"]) == ("none", [], False)
+    assert (document["status"], document["agents"], document["truncated"]) == (
+        "none",
+        [],
+        False,
+    )
     assert ai.calls == []
 
     plain = _write(tmp_path / "plain", {"app/main.py": PLAIN})
@@ -371,7 +388,9 @@ def test_an_agent_only_in_a_scripts_folder_scans_to_none(tmp_path, ai) -> None:
 def test_the_walk_limit_before_any_agent_is_an_error(tmp_path, monkeypatch, ai) -> None:
     source = _write(tmp_path / "source", {"app/main.py": PLAIN})
     monkeypatch.setattr(
-        agent_scan, "walk_repo", lambda *args, **kwargs: _walk(stopped="limit", unread_files=2)
+        agent_scan,
+        "walk_repo",
+        lambda *args, **kwargs: _walk(stopped="limit", unread_files=2),
     )
 
     assert _scan(_job(), source, tmp_path / "out") == 0
@@ -386,7 +405,9 @@ def test_the_walk_limit_before_any_agent_is_an_error(tmp_path, monkeypatch, ai) 
 def test_the_clock_ends_in_a_file(tmp_path, monkeypatch, ai) -> None:
     # A file at the root: the source look finds it in its first folder, before any clock check, so
     # it is the walk's own clock that stops this scan.
-    source = _write(tmp_path / "source", {"README.md": "# notes\n", "a/graph.py": GRAPH})
+    source = _write(
+        tmp_path / "source", {"README.md": "# notes\n", "a/graph.py": GRAPH}
+    )
     monkeypatch.setattr(agent_scan, "CLOCK", -1.0)
 
     assert _scan(_job(), source, tmp_path / "out") == 0
@@ -397,14 +418,19 @@ def test_the_clock_ends_in_a_file(tmp_path, monkeypatch, ai) -> None:
     assert ai.calls == []
 
 
-def test_a_clock_out_during_the_checks_lists_the_agents_unchecked(tmp_path, checker) -> None:
+def test_a_clock_out_during_the_checks_lists_the_agents_unchecked(
+    tmp_path, checker
+) -> None:
     source = _write(tmp_path / "source", {"a/graph.py": GRAPH, "b/graph.py": GRAPH})
     checker.fail_at = 1
 
     assert _scan(_job(), source, tmp_path / "first") == 0
 
     document = _agents(tmp_path / "first")
-    assert (document["status"], _entries(document)) == ("found", ["a/graph.py", "b/graph.py"])
+    assert (document["status"], _entries(document)) == (
+        "found",
+        ["a/graph.py", "b/graph.py"],
+    )
     assert document["truncated"] is True
     assert {agent["framework"]["name"] for agent in document["agents"]} == {"unknown"}
     assert {agent["confidence"] for agent in document["agents"]} == {"low"}
@@ -415,7 +441,10 @@ def test_a_clock_out_during_the_checks_lists_the_agents_unchecked(tmp_path, chec
     assert _scan(_job(), source, tmp_path / "second") == 0
 
     document = _agents(tmp_path / "second")
-    assert (document["status"], _entries(document)) == ("found", ["a/graph.py", "b/graph.py"])
+    assert (document["status"], _entries(document)) == (
+        "found",
+        ["a/graph.py", "b/graph.py"],
+    )
     assert document["agents"][1]["framework"]["name"] == "unknown"
     assert document["truncated"] is True
 
@@ -466,7 +495,9 @@ def test_an_uploads_ai_row_is_at_the_root(tmp_path, ai) -> None:
     assert document["commit_sha"] is None
 
 
-def test_the_ai_runs_unless_an_agent_is_found_outside_side_folders(tmp_path, monkeypatch, ai) -> None:
+def test_the_ai_runs_unless_an_agent_is_found_outside_side_folders(
+    tmp_path, monkeypatch, ai
+) -> None:
     """Agents only in test or example folders still ask the model, given the time; an agent
     outside them doesn't. The weak-sign-beside-TS/JS case has its own tests below."""
     side_only = _write(tmp_path / "side-only", SIDE_ONLY)
@@ -501,7 +532,9 @@ def test_the_ai_runs_unless_an_agent_is_found_outside_side_folders(tmp_path, mon
 
 def test_hints_carry_no_path(tmp_path, monkeypatch, ai) -> None:
     walk = _walk(
-        agents=(_candidate("examples/zebra_place/quokka_bot.py", "examples/zebra_place"),),
+        agents=(
+            _candidate("examples/zebra_place/quokka_bot.py", "examples/zebra_place"),
+        ),
         unread_files=3,
     )
 
@@ -572,7 +605,9 @@ def test_a_crash_after_the_ai_step_keeps_what_was_paid_for(
     assert document["status"] == "found"
     assert sorted(_entries(document)) == ["app/main.py", "examples/bot.py"]
     assert document["truncated"] is True
-    paid = next(agent for agent in document["agents"] if agent["entry"] == "app/main.py")
+    paid = next(
+        agent for agent in document["agents"] if agent["entry"] == "app/main.py"
+    )
     assert paid["framework"]["name"] == "unknown"
     assert not (tmp_path / "broken-check" / "failure.json").exists()
 
@@ -655,7 +690,9 @@ def test_a_model_error_with_walk_rows_keeps_them(tmp_path, ai, retryable) -> Non
     assert not (tmp_path / "out-none" / "agents.json").exists()
 
 
-def test_an_ai_row_the_clock_leaves_unchecked_is_still_written(tmp_path, checker, ai) -> None:
+def test_an_ai_row_the_clock_leaves_unchecked_is_still_written(
+    tmp_path, checker, ai
+) -> None:
     source = _write(tmp_path / "source", SIDE_ONLY)
     ai.outcome = _outcome("pairs", [("app", "app/main.py")])
     checker.fail_at = 2
@@ -663,13 +700,17 @@ def test_an_ai_row_the_clock_leaves_unchecked_is_still_written(tmp_path, checker
     assert _scan(_job(), source, tmp_path / "out") == 0
 
     document = _agents(tmp_path / "out")
-    paid = next(agent for agent in document["agents"] if agent["entry"] == "app/main.py")
+    paid = next(
+        agent for agent in document["agents"] if agent["entry"] == "app/main.py"
+    )
     assert paid["framework"]["name"] == "unknown"
     assert paid["confidence"] == "low"
     assert document["truncated"] is True
 
 
-def test_cost_is_written_on_every_return_with_complete(tmp_path, monkeypatch, ai) -> None:
+def test_cost_is_written_on_every_return_with_complete(
+    tmp_path, monkeypatch, ai
+) -> None:
     # Driven without the helper, so only the work's own `finally` can have written these.
     assert _scan(_job(), tmp_path / "missing", tmp_path / "missing-out") == 1
     assert _read(tmp_path / "missing-out", "cost.json")["complete"] is True
@@ -680,7 +721,9 @@ def test_cost_is_written_on_every_return_with_complete(tmp_path, monkeypatch, ai
 
     side_only = _write(tmp_path / "side-only", SIDE_ONLY)
     during: list[bool] = []
-    ai.during = lambda: during.append(_read(tmp_path / "turn-out", "cost.json")["complete"])
+    ai.during = lambda: during.append(
+        _read(tmp_path / "turn-out", "cost.json")["complete"]
+    )
     ai.outcome = _outcome("pairs", [("app", "app/main.py")], complete=False)
 
     assert _scan(_job(), side_only, tmp_path / "turn-out") == 0
@@ -749,7 +792,9 @@ def test_a_broken_checker_before_the_ai_is_a_crash(tmp_path, checker, ai) -> Non
         ("empty", False, 0, ("none",)),
     ],
 )
-def test_each_ai_outcome_gives_its_exit_code(tmp_path, ai, kind, retryable, code, written) -> None:
+def test_each_ai_outcome_gives_its_exit_code(
+    tmp_path, ai, kind, retryable, code, written
+) -> None:
     source = _write(tmp_path / "source", {"app/main.py": PLAIN})
     ai.outcome = _outcome(kind, retryable=retryable)
     output = tmp_path / "out"
@@ -770,7 +815,9 @@ def test_each_ai_outcome_gives_its_exit_code(tmp_path, ai, kind, retryable, code
         assert not (output / "failure.json").exists()
 
 
-def test_every_failure_goes_through_the_helper(tmp_path, monkeypatch, checker, ai) -> None:
+def test_every_failure_goes_through_the_helper(
+    tmp_path, monkeypatch, checker, ai
+) -> None:
     ran = tmp_path / "ran"
     source = _write(
         tmp_path / "source",
@@ -800,12 +847,20 @@ def test_every_failure_goes_through_the_helper(tmp_path, monkeypatch, checker, a
         patched.setattr(agent_scan, "finish", invalid)
 
     cases = [
-        ("missing", tmp_path / "missing", lambda patched: None, 1, "scan_source_missing"),
+        (
+            "missing",
+            tmp_path / "missing",
+            lambda patched: None,
+            1,
+            "scan_source_missing",
+        ),
         ("broken", source, lambda patched: broken_checker(), 1, "scan_crashed"),
         (
             "retryable",
             plain,
-            lambda patched: setattr(ai, "outcome", _outcome("model_error", retryable=True)),
+            lambda patched: setattr(
+                ai, "outcome", _outcome("model_error", retryable=True)
+            ),
             1,
             "scan_model_error",
         ),
@@ -877,12 +932,16 @@ def test_a_refused_pair_in_the_kept_submit_sets_truncated(tmp_path, ai) -> None:
         assert document["truncated"] is truncated
 
 
-def test_a_crash_after_the_ai_step_logs_its_trace_masked(tmp_path, monkeypatch, caplog, ai) -> None:
+def test_a_crash_after_the_ai_step_logs_its_trace_masked(
+    tmp_path, monkeypatch, caplog, ai
+) -> None:
     source = _write(tmp_path / "source", SIDE_ONLY)
     ai.outcome = _outcome("pairs", [("app", "app/main.py")])
     secret = "FAKE_SECRET_VALUE_123"
     secrets = tmp_path / "secrets.json"
-    secrets.write_text(json.dumps({"SIMULATOR_OPENAI_API_KEY": secret}), encoding="utf-8")
+    secrets.write_text(
+        json.dumps({"SIMULATOR_OPENAI_API_KEY": secret}), encoding="utf-8"
+    )
     monkeypatch.setattr(reading_entry, "_SECRET_FILES", (secrets,))
 
     def crash(*args, **kwargs):
@@ -898,7 +957,9 @@ def test_a_crash_after_the_ai_step_logs_its_trace_masked(tmp_path, monkeypatch, 
     assert _agents(tmp_path / "out")["status"] == "found"
 
 
-def test_an_uploads_crash_after_the_ai_step_still_writes_one_row(tmp_path, checker, ai) -> None:
+def test_an_uploads_crash_after_the_ai_step_still_writes_one_row(
+    tmp_path, checker, ai
+) -> None:
     source = _write(tmp_path / "source", {**SIDE_ONLY, "svc/bot.py": PLAIN})
     ai.outcome = _outcome("pairs", [("app", "app/main.py"), ("svc", "svc/bot.py")])
     # The walk's one side row is checked first; the AI rows' check then breaks.
@@ -944,7 +1005,9 @@ def _beside_a_script_agent(helper: str) -> dict[str, str]:
 
 
 @pytest.mark.parametrize("helper", sorted(HELPERS))
-def test_a_script_agent_beside_a_python_model_helper_is_asked_for(tmp_path, ai, helper) -> None:
+def test_a_script_agent_beside_a_python_model_helper_is_asked_for(
+    tmp_path, ai, helper
+) -> None:
     source = _write(tmp_path / "source", _beside_a_script_agent(helper))
     ai.outcome = _outcome("pairs", [("web", "web/src/agent.ts")])
     output = tmp_path / "out"
@@ -959,10 +1022,16 @@ def test_a_script_agent_beside_a_python_model_helper_is_asked_for(tmp_path, ai, 
 
 
 # Every suffix spelled out, so a suffix dropped from the walk's list fails its own case.
-@pytest.mark.parametrize("suffix", [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"])
-def test_an_agent_in_any_script_suffix_beside_a_helper_is_asked_for(tmp_path, ai, suffix) -> None:
+@pytest.mark.parametrize(
+    "suffix", [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+)
+def test_an_agent_in_any_script_suffix_beside_a_helper_is_asked_for(
+    tmp_path, ai, suffix
+) -> None:
     entry = f"web/agent{suffix}"
-    source = _write(tmp_path / "source", {entry: SCRIPT_AGENT, "backend/judge.py": MODEL_HELPER})
+    source = _write(
+        tmp_path / "source", {entry: SCRIPT_AGENT, "backend/judge.py": MODEL_HELPER}
+    )
     ai.outcome = _outcome("pairs", [("web", entry)])
     output = tmp_path / "out"
 
@@ -990,7 +1059,9 @@ def test_a_script_agent_the_walk_lists_keeps_the_python_helper_beside_it(
     assert sorted(_entries(document)) == ["backend/judge.py", "web/src/agent.ts"]
 
 
-def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(tmp_path, ai) -> None:
+def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(
+    tmp_path, ai
+) -> None:
     scripts = {
         "tailwind.config.js": False,
         "eslint.config.mjs": False,
@@ -1006,7 +1077,9 @@ def test_built_vendored_and_config_scripts_do_not_ask_for_the_model(tmp_path, ai
     }
     for script, asks in scripts.items():
         shape = script.replace("/", "_")
-        source = _write(tmp_path / shape, {"app/main.py": CLIENT, script: "export {};\n"})
+        source = _write(
+            tmp_path / shape, {"app/main.py": CLIENT, script: "export {};\n"}
+        )
         output = tmp_path / f"out-{shape}"
         ai.calls.clear()
 
@@ -1043,7 +1116,9 @@ def test_the_model_is_not_asked_past_a_helper_without_a_script_agent_beside_it(
 
 
 @pytest.mark.parametrize("helper", sorted(HELPERS))
-def test_an_upload_prefers_the_models_row_to_a_python_model_helper(tmp_path, ai, helper) -> None:
+def test_an_upload_prefers_the_models_row_to_a_python_model_helper(
+    tmp_path, ai, helper
+) -> None:
     source = _write(tmp_path / "source", _beside_a_script_agent(helper))
     ai.outcome = _outcome("pairs", [("web", "web/src/agent.ts")])
     output = tmp_path / "out"
@@ -1057,7 +1132,9 @@ def test_an_upload_prefers_the_models_row_to_a_python_model_helper(tmp_path, ai,
     assert document["truncated"] is True
 
 
-def test_an_uploads_model_row_in_a_side_folder_loses_to_a_python_client(tmp_path, ai) -> None:
+def test_an_uploads_model_row_in_a_side_folder_loses_to_a_python_client(
+    tmp_path, ai
+) -> None:
     source = _write(
         tmp_path / "source",
         {**_beside_a_script_agent("client"), "examples/agent.ts": SCRIPT_AGENT},
@@ -1169,7 +1246,9 @@ def test_the_models_row_beside_fifty_helpers_survives_a_crash_after_the_model(
 
 
 def test_a_langchain_chat_model_needs_no_ai_step(tmp_path, ai) -> None:
-    example = Path(__file__).parents[2] / "examples" / "frameworks" / "langchain_agent.py"
+    example = (
+        Path(__file__).parents[2] / "examples" / "frameworks" / "langchain_agent.py"
+    )
     source = tmp_path / "source"
     source.mkdir()
     shutil.copyfile(example, source / "langchain_agent.py")
@@ -1192,7 +1271,9 @@ def test_every_hazard_look_gets_the_scans_one_memo_and_its_deadline(
     real = scan_walk.build_hazard
 
     # The real defaults, so a call that leaves a keyword out is recorded with the default.
-    def recording(source, subfolder, *, deadline=math.inf, clock=time.monotonic, hazards=None):
+    def recording(
+        source, subfolder, *, deadline=math.inf, clock=time.monotonic, hazards=None
+    ):
         looks.append((subfolder, deadline, hazards))
         return real(source, subfolder, deadline=deadline, clock=clock, hazards=hazards)
 
@@ -1237,7 +1318,9 @@ def test_a_file_with_a_chat_model_and_a_client_is_a_low_model_row(
     assert ai.calls == []
     [agent] = document["agents"]
     assert agent["confidence"] == "low"
-    assert "Calls a chat model through LangChain in bot.py, line 4." in agent["evidence"]
+    assert (
+        "Calls a chat model through LangChain in bot.py, line 4." in agent["evidence"]
+    )
     assert "Creates a client for openai in bot.py, line 5." in agent["evidence"]
 
 
@@ -1264,7 +1347,9 @@ def test_an_agent_at_a_path_the_platform_cannot_carry_is_never_reported_as_none(
 
 
 @pytest.mark.parametrize("step", ["run", "result"])
-def test_a_fault_in_the_walk_is_a_crash_not_a_big_repository(tmp_path, monkeypatch, ai, step) -> None:
+def test_a_fault_in_the_walk_is_a_crash_not_a_big_repository(
+    tmp_path, monkeypatch, ai, step
+) -> None:
     """A bug in the walk must not be told to the person as "the repository is too large"."""
     source = _write(tmp_path / "source", {"app/graph.py": GRAPH})
 
@@ -1282,7 +1367,9 @@ def test_a_fault_in_the_walk_is_a_crash_not_a_big_repository(tmp_path, monkeypat
     assert len(ai.calls) == 0
 
 
-def test_the_scan_reads_its_clock_variable_when_it_starts(tmp_path, monkeypatch, ai) -> None:
+def test_the_scan_reads_its_clock_variable_when_it_starts(
+    tmp_path, monkeypatch, ai
+) -> None:
     """The helper's hard stop and the scan's own clock read ALK_SCAN_MAX_SECONDS at the same
     moment, so a shorter clock set at run time ends the scan in its own file."""
     source = _write(tmp_path / "source", {"a/graph.py": GRAPH})
@@ -1300,10 +1387,14 @@ def test_every_scan_logger_masks_secrets() -> None:
     from fi.alk.harness.reading_entry import MaskSecrets
 
     for module in (agent_scan, scan_walk, scan_folders, scan_ai):
-        assert any(isinstance(f, MaskSecrets) for f in module.logger.filters), module.__name__
+        assert any(isinstance(f, MaskSecrets) for f in module.logger.filters), (
+            module.__name__
+        )
 
 
-def test_the_model_steps_limit_is_read_when_it_is_asked(tmp_path, monkeypatch, ai) -> None:
+def test_the_model_steps_limit_is_read_when_it_is_asked(
+    tmp_path, monkeypatch, ai
+) -> None:
     source = _write(tmp_path / "source", SIDE_ONLY)
     monkeypatch.setenv(agent_scan.AI_ENV, "100")
 
@@ -1344,7 +1435,9 @@ def _broom(top: Path, depth: int, siblings: int) -> list[Path]:
     file anywhere. Every folder it made, in no particular order."""
     made, folder = [], top
     for level in range(depth):
-        made += _empty_folders(folder, [f"s{level:02}_{index:03}" for index in range(siblings)])
+        made += _empty_folders(
+            folder, [f"s{level:02}_{index:03}" for index in range(siblings)]
+        )
         folder = folder / f"a{level:02}"
         folder.mkdir(parents=True)
         made.append(folder)
@@ -1412,44 +1505,63 @@ def _held(stack: list[str]) -> int:
 
 
 def test_a_file_beside_many_folders_is_found(tmp_path, monkeypatch) -> None:
-    folders = _empty_folders(tmp_path / "src", [f"folder_{index:04}" for index in range(2_000)])
+    folders = _empty_folders(
+        tmp_path / "src", [f"folder_{index:04}" for index in range(2_000)]
+    )
     _write(tmp_path / "src", {"README.md": "# notes\n"})
     bound = sum(_cost(folder) for folder in folders) // 4
     monkeypatch.setattr(agent_scan, "_LOOK_HELD", bound)
     # The folders come first in the listing, so the bound is passed before the file is seen.
-    _wrap_scandir(monkeypatch, order=lambda entries: sorted(entries, key=lambda e: not e.is_dir()))
+    _wrap_scandir(
+        monkeypatch, order=lambda entries: sorted(entries, key=lambda e: not e.is_dir())
+    )
 
-    word, _, held = agent_scan._look(tmp_path / "src", deadline=math.inf, clock=time.monotonic)
+    word, _, held = agent_scan._look(
+        tmp_path / "src", deadline=math.inf, clock=time.monotonic
+    )
 
     assert word == "file"
     assert held > bound
 
 
 @pytest.mark.parametrize("shape", ["nested", "flat"])
-def test_a_tree_of_empty_folders_past_the_bound_is_the_limit(tmp_path, monkeypatch, ai, shape) -> None:
+def test_a_tree_of_empty_folders_past_the_bound_is_the_limit(
+    tmp_path, monkeypatch, ai, shape
+) -> None:
     source = tmp_path / "src"
     if shape == "nested":
         folders = _broom(source, 30, 40)
     else:
-        folders = _empty_folders(source, [f"folder_{index:04}" for index in range(5_000)])
+        folders = _empty_folders(
+            source, [f"folder_{index:04}" for index in range(5_000)]
+        )
     bound = sum(_cost(folder) for folder in folders) // 4
     monkeypatch.setattr(agent_scan, "_LOOK_HELD", bound)
 
     assert _scan(_job(), source, tmp_path / "out") == 0
 
     document = _agents(tmp_path / "out")
-    assert (document["status"], document["agents"], document["truncated"]) == ("error", [], False)
+    assert (document["status"], document["agents"], document["truncated"]) == (
+        "error",
+        [],
+        False,
+    )
     assert document["error"]["code"] == "scan_limit_reached"
     assert ai.calls == []
 
 
-def test_a_flat_folder_is_held_to_the_bound_partway_through(tmp_path, monkeypatch) -> None:
+def test_a_flat_folder_is_held_to_the_bound_partway_through(
+    tmp_path, monkeypatch
+) -> None:
     source = tmp_path / "src"
     folders = _empty_folders(source, [f"folder_{index:04}" for index in range(5_000)])
     bound = sum(_cost(folder) for folder in folders) // 4
     monkeypatch.setattr(agent_scan, "_LOOK_HELD", bound)
     most: list[int] = [0]
-    _wrap_scandir(monkeypatch, watch=lambda stack, held: most.__setitem__(0, max(most[0], len(stack))))
+    _wrap_scandir(
+        monkeypatch,
+        watch=lambda stack, held: most.__setitem__(0, max(most[0], len(stack))),
+    )
 
     word, _, _ = agent_scan._look(source, deadline=math.inf, clock=time.monotonic)
 
@@ -1461,7 +1573,9 @@ def test_a_flat_folder_is_held_to_the_bound_partway_through(tmp_path, monkeypatc
     assert most[0] * one < sum(_cost(folder) for folder in folders)
 
 
-def test_a_deep_chain_with_its_file_at_the_bottom_is_found(tmp_path, monkeypatch) -> None:
+def test_a_deep_chain_with_its_file_at_the_bottom_is_found(
+    tmp_path, monkeypatch
+) -> None:
     folder = tmp_path / "src"
     for _ in range(60):
         folder = folder / "d"
@@ -1470,7 +1584,9 @@ def test_a_deep_chain_with_its_file_at_the_bottom_is_found(tmp_path, monkeypatch
     # every folder taken on passes three times the deepest one's cost long before the bottom.
     monkeypatch.setattr(agent_scan, "_LOOK_HELD", 3 * _cost(folder))
 
-    word, _, _ = agent_scan._look(tmp_path / "src", deadline=math.inf, clock=time.monotonic)
+    word, _, _ = agent_scan._look(
+        tmp_path / "src", deadline=math.inf, clock=time.monotonic
+    )
 
     assert word == "file"
 
@@ -1498,7 +1614,9 @@ def test_the_look_watches_the_clock(tmp_path, monkeypatch, ai) -> None:
     assert ai.calls == []
 
 
-def test_an_empty_source_is_missing_however_little_time_is_left(tmp_path, monkeypatch) -> None:
+def test_an_empty_source_is_missing_however_little_time_is_left(
+    tmp_path, monkeypatch
+) -> None:
     """The clock is read only after the source's own folder, so a source with nothing in it is missing,
     not out of time."""
     (tmp_path / "src").mkdir()
@@ -1540,7 +1658,10 @@ def test_the_looks_list_never_passes_its_bound(tmp_path, monkeypatch, top) -> No
     bound = sum(len(os.fspath(folder)) + 120 for folder in folders) // 3
     monkeypatch.setattr(agent_scan, "_LOOK_HELD", bound)
     most = [0]
-    _wrap_scandir(monkeypatch, watch=lambda stack, held: most.__setitem__(0, max(most[0], _held(stack))))
+    _wrap_scandir(
+        monkeypatch,
+        watch=lambda stack, held: most.__setitem__(0, max(most[0], _held(stack))),
+    )
 
     word, _, _ = agent_scan._look(source, deadline=math.inf, clock=time.monotonic)
 
@@ -1558,7 +1679,9 @@ def test_the_look_takes_folders_in_name_order(tmp_path, monkeypatch) -> None:
         for child in ("z", "k", "e"):
             (source / name / child).mkdir(parents=True)
     calls: list[str] = []
-    _wrap_scandir(monkeypatch, order=lambda entries: list(reversed(entries)), calls=calls)
+    _wrap_scandir(
+        monkeypatch, order=lambda entries: list(reversed(entries)), calls=calls
+    )
 
     word, _, _ = agent_scan._look(source, deadline=math.inf, clock=time.monotonic)
 
@@ -1566,7 +1689,9 @@ def test_the_look_takes_folders_in_name_order(tmp_path, monkeypatch) -> None:
     below = [os.path.relpath(path, source) for path in calls]
     expected = ["."]
     for name in sorted(names):
-        expected += [name] + [os.path.join(name, child) for child in sorted(("z", "k", "e"))]
+        expected += [name] + [
+            os.path.join(name, child) for child in sorted(("z", "k", "e"))
+        ]
     assert below == expected
 
 
@@ -1599,7 +1724,9 @@ def test_the_looks_count_is_exactly_what_its_list_holds(tmp_path, monkeypatch) -
     assert checked[0] > 400
 
 
-def test_an_entry_that_cannot_be_looked_at_is_passed_over(tmp_path, monkeypatch) -> None:
+def test_an_entry_that_cannot_be_looked_at_is_passed_over(
+    tmp_path, monkeypatch
+) -> None:
     source = _write(tmp_path / "src", {"gone.txt": "x\n", "real.txt": "x\n"})
 
     def gone_first(entries):
@@ -1617,7 +1744,9 @@ def test_an_entry_that_cannot_be_looked_at_is_passed_over(tmp_path, monkeypatch)
 def test_the_clock_is_first_read_after_the_sources_own_folder(tmp_path) -> None:
     (tmp_path / "src" / "only").mkdir(parents=True)
 
-    word, folders, _ = agent_scan._look(tmp_path / "src", deadline=0.0, clock=lambda: 1.0)
+    word, folders, _ = agent_scan._look(
+        tmp_path / "src", deadline=0.0, clock=lambda: 1.0
+    )
 
     assert (word, folders) == ("clock", 1)
 
@@ -1658,7 +1787,9 @@ def test_the_clock_is_read_inside_a_huge_folder_of_links(tmp_path, monkeypatch) 
     assert calls[0] < agent_scan._LOOK_CLOCK_EVERY
 
 
-def test_the_clock_is_read_inside_a_huge_folder_past_the_bound(tmp_path, monkeypatch) -> None:
+def test_the_clock_is_read_inside_a_huge_folder_past_the_bound(
+    tmp_path, monkeypatch
+) -> None:
     """Past the bound the read goes on for a regular file; the clock still stops it."""
     source = tmp_path / "src"
     folders = _empty_folders(source, [f"f{index:05}" for index in range(5_000)])
@@ -1670,15 +1801,23 @@ def test_the_clock_is_read_inside_a_huge_folder_past_the_bound(tmp_path, monkeyp
     assert held > agent_scan._LOOK_HELD
 
 
-def test_the_look_says_why_it_stopped_in_one_line_of_counts(tmp_path, monkeypatch, caplog) -> None:
+def test_the_look_says_why_it_stopped_in_one_line_of_counts(
+    tmp_path, monkeypatch, caplog
+) -> None:
     source = tmp_path / "src"
     folders = _empty_folders(source, [f"folder_{index:03}" for index in range(200)])
-    monkeypatch.setattr(agent_scan, "_LOOK_HELD", sum(_cost(folder) for folder in folders) // 4)
+    monkeypatch.setattr(
+        agent_scan, "_LOOK_HELD", sum(_cost(folder) for folder in folders) // 4
+    )
 
     with caplog.at_level(logging.INFO, logger=agent_scan.logger.name):
         assert _scan(_job(), source, tmp_path / "out") == 0
 
-    lines = [record for record in caplog.records if "the source look stopped" in record.getMessage()]
+    lines = [
+        record
+        for record in caplog.records
+        if "the source look stopped" in record.getMessage()
+    ]
     assert len(lines) == 1 and lines[0].levelno == logging.INFO
     assert "stopped=limit" in lines[0].getMessage()
     assert os.fspath(source) not in lines[0].getMessage()
@@ -2048,9 +2187,11 @@ def test_scan_includes_try_except_environ_subscript_in_required_env_names(
         {
             "db.py": (
                 "import os\n\n"
+                "def open_db(host):\n"
+                "    return host\n\n"
                 "def connect():\n"
                 "    try:\n"
-                '        return os.environ["DB_HOST"]\n'
+                '        return open_db(host=os.environ["DB_HOST"])\n'
                 "    except Exception:\n"
                 "        return None\n"
             ),
@@ -2117,3 +2258,133 @@ def test_scan_monorepo_subfolders_do_not_cross_contaminate_tools_or_envs(
     assert "SUPPORT_API_TOKEN" in agents["agents/support"]["required_env_names"]
     assert "HR_API_TOKEN" not in agents["agents/support"]["required_env_names"]
 
+
+def test_scan_enrichment_fault_emits_tools_counted_false_without_crashing(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    import fi.alk.harness.static_tools_prompts as stp
+
+    def boom(*args, **kwargs):
+        raise ZeroDivisionError("unexpected extractor crash")
+
+    monkeypatch.setattr(stp, "extract_tools_and_prompts", boom)
+    source = _write(tmp_path / "source", {"agent.py": GRAPH})
+
+    with caplog.at_level(logging.WARNING, logger=agent_scan.logger.name):
+        assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["estimates"]["tools"] == 0
+    assert agent["estimates"]["tools_counted"] is False
+    assert "tools" not in agent
+    assert "tool_names" not in agent
+    assert any(
+        "static tool extraction skipped" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_scan_secondary_frameworks_do_not_duplicate_primary_and_env_runs_before_ai(
+    tmp_path, checker, env_ai, monkeypatch
+) -> None:
+    import fi.alk.harness.static_env_runtime as ser
+
+    calls: list[str] = []
+    orig_analyze = ser.analyze_env_and_runtime
+
+    def spy_analyze(*args, **kwargs):
+        calls.append("static_env")
+        return orig_analyze(*args, **kwargs)
+
+    async def spy_env_ai(source, rows, *, seconds, on_turn_end):
+        calls.append("llm_env_ai")
+        return EnvAiOutcome({}, complete=True)
+
+    monkeypatch.setattr(ser, "analyze_env_and_runtime", spy_analyze)
+    monkeypatch.setattr(agent_scan, "classify_required_envs", spy_env_ai)
+
+    source = _write(
+        tmp_path / "source",
+        {
+            "agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "from langchain_openai import ChatOpenAI\n"
+                'API_KEY = os.environ["OPENAI_API_KEY"]\n'
+                'MAYBE = os.getenv("MAYBE_KEY")\n'
+                "graph = StateGraph(dict)\n"
+                "llm = ChatOpenAI()\n"
+            ),
+        },
+    )
+    checker.name = "langgraph"
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    assert calls[:2] == ["static_env", "llm_env_ai"]
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert "langgraph" not in agent["secondary_frameworks"]
+
+
+def test_scan_secondary_frameworks_dedupes_canonical_primary_and_respects_walk_optional(
+    tmp_path, monkeypatch
+) -> None:
+    import fi.alk.harness.static_env_runtime as ser
+
+    def fake_env_runtime(*args, **kwargs):
+        return {
+            "env_vars": {
+                "required": ["OPT_MODEL", "EXTRA_REQ"],
+                "optional": [],
+                "unclear": [],
+                "either_or_groups": [],
+            },
+            "run_mode": {"mode": "cli", "language": "python", "confidence": "high"},
+        }
+
+    monkeypatch.setattr(ser, "analyze_env_and_runtime", fake_env_runtime)
+    source = _write(tmp_path / "source", {"agent.py": GRAPH})
+    candidate = Candidate(
+        entry="agent.py",
+        subfolder="",
+        sign="framework",
+        side=False,
+        builds=("llama_index", "langchain"),
+        build_may_stop="",
+        partial=False,
+        env_names=("OPT_MODEL",),
+        tools=0,
+        prompt_files=0,
+        evidence=(),
+        env_reads=(("OPT_MODEL", "optional", "agent.py", 4),),
+    )
+    row = Row(
+        candidate=candidate,
+        framework={"name": "other", "version": None, "label": "llama_index"},
+        finished=True,
+        found_by_ai=False,
+    )
+    scan = agent_scan._Scan(upload=False, source=source, deadline=math.inf)
+
+    [enriched] = agent_scan._enrich_rows_static(
+        scan,
+        [row],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+
+    assert enriched.secondary_frameworks == ("langchain",)
+    assert "OPT_MODEL" not in enriched.candidate.required_env
+    assert "EXTRA_REQ" in enriched.candidate.required_env
+
+    expired_scan = agent_scan._Scan(upload=False, source=source, deadline=0.5)
+    [expired] = agent_scan._enrich_rows_static(
+        expired_scan,
+        [row],
+        orig_subfolders={"agent.py": ""},
+        all_subfolders=frozenset(),
+        clock=lambda: 0.0,
+    )
+    assert expired.tools_counted is False
+    assert expired.tools is None
+    assert expired.tool_names is None

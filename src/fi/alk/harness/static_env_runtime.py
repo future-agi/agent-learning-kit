@@ -16,7 +16,7 @@ from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 
-from .scan_walk import classify_python_env_ast
+from .scan_walk import _OverBudget, classify_python_env_ast
 
 try:
     import yaml
@@ -688,9 +688,11 @@ PROVIDER_BRANCH_RE = re.compile(
     re.IGNORECASE,
 )
 
-COMPOSE_VAR_RE = re.compile(r"\$\{([A-Z][A-Z0-9_]{1,80})(?:(:?[-?+])([^}]*))?\}")
+COMPOSE_VAR_RE = re.compile(
+    r"\$\{([A-Z][A-Z0-9_]{1,80})(?:(:?[-?+])([^}\n]{0,200}))?\}"
+)
 YAML_INTERP_RE = re.compile(
-    r"(?:\$\{(?:(?:oc\.env|env):)?([A-Z][A-Z0-9_]{1,80})(?:(?:(:?[-?+])|,)([^}]*))?\}|os\.environ/([A-Z][A-Z0-9_]{1,80}))"
+    r"(?:\$\{(?:(?:oc\.env|env):)?([A-Z][A-Z0-9_]{1,80})(?:(?:(:?[-?+])|,)([^}\n]{0,200}))?\}|os\.environ/([A-Z][A-Z0-9_]{1,80}))"
 )
 README_FENCE_RE = re.compile(
     r"```(?:bash|sh|shell|zsh|env|dotenv|console|text|)?\s*\n(.*?)```",
@@ -1392,11 +1394,72 @@ def _is_test_filename(name: str) -> bool:
     return bool(re.search(r"\.(test|spec)\.[jt]sx?$", low))
 
 
+def _strip_dot_slash(raw: str) -> str:
+    cleaned = raw.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _normalize_excluded(
+    exclude_subfolders: Iterable[str],
+) -> tuple[set[str], tuple[str, ...]]:
+    excluded = {
+        _strip_dot_slash(sub).rstrip("/")
+        for sub in (exclude_subfolders or ())
+        if sub and _strip_dot_slash(sub).rstrip("/")
+    }
+    return excluded, tuple(s + "/" for s in excluded)
+
+
+def _is_excluded_rel(
+    rel: str, excluded: set[str], excluded_prefixes: tuple[str, ...]
+) -> bool:
+    if not excluded or not rel:
+        return False
+    norm = rel.strip("/")
+    return norm in excluded or norm.startswith(excluded_prefixes)
+
+
 def _is_within(path: Path, root: Path) -> bool:
     try:
-        path.resolve().relative_to(root.resolve())
-        return True
+        return path.resolve().is_relative_to(root.resolve())
     except (ValueError, OSError):
+        return False
+
+
+def _has_symlink_under(path: Path, root: Path) -> bool:
+    try:
+        cur = path
+        root_res = root.resolve()
+        while True:
+            if cur.is_symlink():
+                return True
+            if cur == root or cur.resolve() == root_res:
+                return False
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+    except OSError:
+        return True
+
+
+def _is_confined_file(path: Path, root: Path) -> bool:
+    try:
+        if _has_symlink_under(path, root):
+            return False
+        return _is_within(path, root) and path.is_file()
+    except OSError:
+        return False
+
+
+def _is_confined_dir(path: Path, root: Path) -> bool:
+    try:
+        if _has_symlink_under(path, root):
+            return False
+        return _is_within(path, root) and path.is_dir()
+    except OSError:
         return False
 
 
@@ -1441,8 +1504,15 @@ def _safe_ast_parse(content: str) -> ast.Module | None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", SyntaxWarning)
             return ast.parse(content)
-    except SyntaxError:
+    except (SyntaxError, ValueError, RecursionError):
         return None
+
+
+def _safe_ast_walk(node: ast.AST) -> list[ast.AST]:
+    try:
+        return list(ast.walk(node))
+    except RecursionError:
+        return []
 
 
 def _is_provider_adapter_path(rel: str) -> bool:
@@ -1463,7 +1533,8 @@ def _collect_minimal_no_agent(
     code_exts = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
     target_str = str(target_dir)
     try:
-        top_entries = sorted(os.scandir(target_str), key=lambda e: e.name)
+        with os.scandir(target_str) as scan_it:
+            top_entries = sorted(scan_it, key=lambda e: e.name)
     except OSError:
         return files, special
     subdirs: list[tuple[str, str]] = []
@@ -1499,7 +1570,8 @@ def _collect_minimal_no_agent(
             if len(files) >= 40:
                 break
             try:
-                sub_entries = sorted(os.scandir(dpath), key=lambda e: e.name)
+                with os.scandir(dpath) as sub_it:
+                    sub_entries = sorted(sub_it, key=lambda e: e.name)
             except OSError:
                 continue
             for ent in sub_entries:
@@ -1532,13 +1604,10 @@ def _collect_scan_files(
     root_res = effective_root.resolve()
     target_str = str(target_res)
     root_str = str(root_res)
-    ep_norm = [ep.strip().lstrip("./").replace("\\", "/") for ep in entrypoints if ep]
-    excluded = {
-        sub.strip().strip("/").replace("\\", "/")
-        for sub in (exclude_subfolders or ())
-        if sub and sub.strip().strip("/")
-    }
-    excluded_prefixes = tuple(s + "/" for s in excluded)
+    ep_norm = [
+        _strip_dot_slash(ep) for ep in entrypoints if ep and _strip_dot_slash(ep)
+    ]
+    excluded, excluded_prefixes = _normalize_excluded(exclude_subfolders)
     allow_examples = any(
         any(part.lower() in EXAMPLE_DIRS for part in ep.split("/")[:-1])
         for ep in ep_norm
@@ -1571,7 +1640,7 @@ def _collect_scan_files(
 
     for ep in ep_norm:
         cand = target_res / ep
-        if cand.is_file() and not cand.is_symlink() and ep not in seen_rels:
+        if _is_confined_file(cand, target_res) and ep not in seen_rels:
             seen_rels.add(ep)
             all_files.append((cand, ep, posixpath.dirname(ep)))
 
@@ -1590,8 +1659,6 @@ def _collect_scan_files(
         ".cjs",
         ".yml",
         ".yaml",
-        ".json",
-        ".toml",
     )
     manifest_names = frozenset(
         {
@@ -1620,7 +1687,8 @@ def _collect_scan_files(
         visited_rel_dirs.add(rel_dir)
 
         try:
-            entries = sorted(os.scandir(cur_str), key=lambda e: e.name)
+            with os.scandir(cur_str) as scan_it:
+                entries = sorted(scan_it, key=lambda e: e.name)
         except OSError:
             continue
 
@@ -1760,7 +1828,9 @@ def _collect_scan_files(
         root_pref = root_str.rstrip("/") + "/"
         while str(cur_anc) == root_str or str(cur_anc).startswith(root_pref):
             try:
-                for ent in sorted(os.scandir(str(cur_anc)), key=lambda e: e.name):
+                with os.scandir(str(cur_anc)) as anc_it:
+                    anc_entries = sorted(anc_it, key=lambda e: e.name)
+                for ent in anc_entries:
                     if ent.is_file(follow_symlinks=False) and not ent.is_symlink():
                         child = Path(ent.path)
                         if _is_safe_env_template(child):
@@ -1790,7 +1860,7 @@ def _const_str(node: ast.AST | None) -> str | None:
 
 
 def _is_provider_if_test(test: ast.AST) -> bool:
-    for sub in ast.walk(test):
+    for sub in _safe_ast_walk(test):
         if isinstance(sub, ast.Name) and PROVIDER_BRANCH_RE.search(sub.id):
             return True
         if isinstance(sub, ast.Attribute) and PROVIDER_BRANCH_RE.search(sub.attr):
@@ -1997,8 +2067,12 @@ def _is_optional_annotation(ann: ast.AST | None) -> bool:
     return False
 
 
-def _extract_base_settings(
-    cls: ast.ClassDef, rel: str, primary: bool, collector: EnvCollector
+def _extract_base_settings_extras(
+    cls: ast.ClassDef,
+    rel: str,
+    primary: bool,
+    collector: EnvCollector,
+    classified: dict[str, tuple[str, int, str]],
 ) -> None:
     prefix = _base_settings_prefix(cls)
     for stmt in cls.body:
@@ -2013,8 +2087,8 @@ def _extract_base_settings(
             continue
 
         alias_names: list[str] = []
+        placeholder_empty = False
         required = True
-        empty_str_default = False
         is_opt_ann = _is_optional_annotation(stmt.annotation)
         val = stmt.value
         if val is None:
@@ -2024,11 +2098,11 @@ def _extract_base_settings(
                 required = True
             elif (
                 isinstance(val.value, str)
-                and (val.value == "" or _is_named_placeholder(val.value))
+                and _is_named_placeholder(val.value)
                 and not is_opt_ann
             ):
                 required = False
-                empty_str_default = True
+                placeholder_empty = True
             else:
                 required = False
         elif isinstance(val, ast.Call):
@@ -2042,10 +2116,11 @@ def _extract_base_settings(
                     ):
                         if (
                             isinstance(first, ast.Constant)
-                            and first.value == ""
+                            and isinstance(first.value, str)
+                            and _is_named_placeholder(first.value)
                             and not is_opt_ann
                         ):
-                            empty_str_default = True
+                            placeholder_empty = True
                         has_real_default = True
                 for kw in val.keywords:
                     if kw.arg == "default":
@@ -2055,10 +2130,11 @@ def _extract_base_settings(
                         ):
                             if (
                                 isinstance(kw.value, ast.Constant)
-                                and kw.value.value == ""
+                                and isinstance(kw.value.value, str)
+                                and _is_named_placeholder(kw.value.value)
                                 and not is_opt_ann
                             ):
-                                empty_str_default = True
+                                placeholder_empty = True
                             has_real_default = True
                     elif kw.arg == "default_factory":
                         has_real_default = True
@@ -2070,6 +2146,11 @@ def _extract_base_settings(
                             kw.value.func
                         ).endswith("AliasChoices"):
                             for a in kw.value.args:
+                                s2 = _const_str(a)
+                                if s2:
+                                    alias_names.append(s2)
+                        elif isinstance(kw.value, (ast.List, ast.Tuple, ast.Set)):
+                            for a in kw.value.elts:
                                 s2 = _const_str(a)
                                 if s2:
                                     alias_names.append(s2)
@@ -2092,36 +2173,49 @@ def _extract_base_settings(
             else [f"{prefix}{fname}".upper()]
         )
         src = f"{rel}:{stmt.lineno}:BaseSettings.{cls.name}"
-        if len(env_names) >= 2 and required:
-            collector.add_pair(set(env_names), primary=primary)
-            for en in env_names:
-                collector.record(
-                    en, src, conditional_required=True, primary=primary, from_ast=True
-                )
-        else:
-            for en in env_names:
-                if required:
+        if len(env_names) >= 2:
+            if required:
+                collector.add_pair(set(env_names), primary=primary)
+                for en in env_names:
                     collector.record(
                         en,
                         src,
-                        hard_required=True,
-                        hard_in_core=True,
+                        conditional_required=True,
                         primary=primary,
                         from_ast=True,
                     )
-                elif empty_str_default:
-                    collector.record(
-                        en,
-                        src,
-                        empty_str_settings=True,
-                        optional_explicit=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                else:
+            else:
+                for en in env_names:
                     collector.record(
                         en, src, optional_explicit=True, primary=primary, from_ast=True
                     )
+        elif placeholder_empty and env_names:
+            collector.record(
+                env_names[0],
+                src,
+                empty_str_settings=True,
+                optional_explicit=True,
+                primary=primary,
+                from_ast=True,
+            )
+        elif env_names and env_names[0] not in classified:
+            if required and not is_opt_ann:
+                collector.record(
+                    env_names[0],
+                    src,
+                    hard_required=True,
+                    hard_in_core=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    env_names[0],
+                    src,
+                    optional_explicit=True,
+                    primary=primary,
+                    from_ast=True,
+                )
 
 
 _PY_ENV_PREFILTER_RE = re.compile(
@@ -2198,7 +2292,7 @@ def _extract_python_env_ast(
     is_provider_file = _is_provider_adapter_path(rel)
 
     class_defs: list[ast.ClassDef] = []
-    for node in ast.walk(tree):
+    for node in _safe_ast_walk(tree):
         if isinstance(node, ast.ClassDef):
             class_defs.append(node)
         elif isinstance(node, ast.Import):
@@ -2306,7 +2400,7 @@ def _extract_python_env_ast(
         "server.py",
     )
     or_pair_keys: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _safe_ast_walk(tree):
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
             env_hits: list[str] = []
             has_real_literal = False
@@ -2326,12 +2420,14 @@ def _extract_python_env_ast(
                         else:
                             env_hits.append(res[0])
                         continue
-                if isinstance(val, ast.Constant):
-                    if (
+                if isinstance(val, ast.Constant) and (
+                    (
                         isinstance(val.value, str)
                         and not _is_named_placeholder(val.value)
-                    ) or isinstance(val.value, (int, float, bool)):
-                        has_real_literal = True
+                    )
+                    or isinstance(val.value, (int, float, bool))
+                ):
+                    has_real_literal = True
             if not has_real_literal and len(env_hits) >= 2:
                 cleaned_hits = [c for h in env_hits if (c := _clean_env_name(h))]
                 if len(cleaned_hits) >= 2 and _is_valid_provider_group(
@@ -2348,7 +2444,10 @@ def _extract_python_env_ast(
                             from_ast=True,
                         )
 
-    py_reads = classify_python_env_ast(tree)
+    try:
+        py_reads = classify_python_env_ast(tree)
+    except (_OverBudget, RecursionError):
+        py_reads = {}
     for name, (kind, lineno, reason) in py_reads.items():
         if name in or_pair_keys and kind != "required":
             continue
@@ -2425,7 +2524,7 @@ def _extract_python_env_ast(
         for base in node.bases:
             bname = _dotted_name(base).split(".")[-1]
             if bname in base_settings_names:
-                _extract_base_settings(node, rel, primary, collector)
+                _extract_base_settings_extras(node, rel, primary, collector, py_reads)
                 break
 
     def _is_environ_obj(node: ast.AST) -> bool:
@@ -2852,7 +2951,10 @@ def _extract_python_env_ast(
             if isinstance(child, ast.expr):
                 _walk_expr(child, in_provider_branch)
 
-    _walk_block(tree.body, False)
+    try:
+        _walk_block(tree.body, False)
+    except RecursionError:
+        pass
 
 
 def _is_valid_provider_group(keys: set[str]) -> bool:
@@ -2867,7 +2969,7 @@ def _is_valid_provider_group(keys: set[str]) -> bool:
     return keys == {"GEMINI_API_KEY", "GOOGLE_API_KEY"}
 
 
-_TS_LOCAL = threading.local()
+_TS_LANG_LOCK = threading.Lock()
 _TS_LANGS: dict[str, Any] = {}
 
 
@@ -2879,24 +2981,21 @@ def _get_ts_parser(suffix: str) -> Any | None:
     ):
         return None
     key = "tsx" if suffix == ".tsx" else ("ts" if suffix == ".ts" else "js")
-    parsers: dict[str, Any] | None = getattr(_TS_LOCAL, "parsers", None)
-    if parsers is None:
-        parsers = {}
-        _TS_LOCAL.parsers = parsers
-    if key in parsers:
-        return parsers[key]
     lang = _TS_LANGS.get(key)
     if lang is None:
-        if key == "tsx":
-            lang = tree_sitter.Language(tree_sitter_typescript.language_tsx())
-        elif key == "ts":
-            lang = tree_sitter.Language(tree_sitter_typescript.language_typescript())
-        else:
-            lang = tree_sitter.Language(tree_sitter_javascript.language())
-        _TS_LANGS[key] = lang
-    parser = tree_sitter.Parser(lang)
-    parsers[key] = parser
-    return parser
+        with _TS_LANG_LOCK:
+            lang = _TS_LANGS.get(key)
+            if lang is None:
+                if key == "tsx":
+                    lang = tree_sitter.Language(tree_sitter_typescript.language_tsx())
+                elif key == "ts":
+                    lang = tree_sitter.Language(
+                        tree_sitter_typescript.language_typescript()
+                    )
+                else:
+                    lang = tree_sitter.Language(tree_sitter_javascript.language())
+                _TS_LANGS[key] = lang
+    return tree_sitter.Parser(lang)
 
 
 def _ts_text(node: Any, src: bytes) -> str:
@@ -2941,7 +3040,7 @@ def _extract_ts_env_fallback(
 
     if primary:
         for m in re.finditer(
-            r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]""",
+            r"""(?:import\s+(?:[^;]{0,400}\s+from\s+)?|require\s*\(\s*)['"]([^'"\n]{1,200})['"]""",
             content,
         ):
             mod = m.group(1)
@@ -5334,18 +5433,34 @@ def _candidate_manifest_dirs(
     target_dir: Path,
     entrypoints: list[str],
     effective_root: Path,
+    *,
+    exclude_subfolders: Iterable[str] = (),
 ) -> tuple[list[Path], list[Path]]:
-    local_dirs: list[Path] = [target_dir.resolve()]
-    seen: set[Path] = {target_dir.resolve()}
+    target_res = target_dir.resolve()
+    root_res = effective_root.resolve()
+    excluded, excluded_prefixes = _normalize_excluded(exclude_subfolders)
+    local_dirs: list[Path] = [target_res]
+    seen: set[Path] = {target_res}
 
     for ep in entrypoints:
-        p = (target_dir / ep.lstrip("./")).resolve()
+        clean_ep = _strip_dot_slash(ep)
+        if not clean_ep or _is_excluded_rel(clean_ep, excluded, excluded_prefixes):
+            continue
+        raw_p = target_res / clean_ep
+        if _has_symlink_under(raw_p, target_res) or not _is_within(raw_p, target_res):
+            continue
+        p = raw_p.resolve()
         cur = p.parent if p.suffix else p
-        while _is_within(cur, target_dir):
-            if cur not in seen and cur.is_dir():
+        while _is_within(cur, target_res):
+            rel_cur = _norm_rel(cur, target_res) if cur != target_res else ""
+            if (
+                cur not in seen
+                and cur.is_dir()
+                and not _is_excluded_rel(rel_cur, excluded, excluded_prefixes)
+            ):
                 seen.add(cur)
                 local_dirs.append(cur)
-            if cur == target_dir.resolve():
+            if cur == target_res:
                 break
             cur = cur.parent
 
@@ -5363,20 +5478,25 @@ def _candidate_manifest_dirs(
         "apps",
         "packages",
     ):
-        cand = (target_dir / subname).resolve()
-        if cand.is_dir() and cand not in seen:
+        if _is_excluded_rel(subname, excluded, excluded_prefixes):
+            continue
+        raw_cand = target_res / subname
+        if not _is_confined_dir(raw_cand, target_res):
+            continue
+        cand = raw_cand.resolve()
+        if cand not in seen:
             seen.add(cand)
             local_dirs.append(cand)
 
     try:
-        for child in sorted(target_dir.iterdir(), key=lambda p: p.name):
+        for child in sorted(target_res.iterdir(), key=lambda p: p.name):
             if (
-                child.is_dir()
-                and not child.is_symlink()
+                not _is_excluded_rel(child.name, excluded, excluded_prefixes)
+                and _is_confined_dir(child, target_res)
                 and child.name.lower() not in SKIP_DIRS
                 and child.resolve() not in seen
                 and any(
-                    (child / m).is_file()
+                    _is_confined_file(child / m, target_res)
                     for m in (
                         "pyproject.toml",
                         "requirements.txt",
@@ -5392,13 +5512,13 @@ def _candidate_manifest_dirs(
         pass
 
     ancestor_dirs: list[Path] = []
-    if target_dir.resolve() != effective_root.resolve():
-        cur = target_dir.resolve().parent
-        while _is_within(cur, effective_root):
+    if target_res != root_res:
+        cur = target_res.parent
+        while _is_within(cur, root_res):
             if cur not in seen and cur.is_dir():
                 seen.add(cur)
                 ancestor_dirs.append(cur)
-            if cur == effective_root.resolve():
+            if cur == root_res:
                 break
             cur = cur.parent
 
@@ -5437,9 +5557,11 @@ def _detect_install(
     has_dockerfile: bool,
     has_compose: bool,
     warnings_list: list[dict[str, Any]],
+    *,
+    exclude_subfolders: Iterable[str] = (),
 ) -> tuple[str, str, Path | None, dict[str, Any], dict[str, Any]]:
     local_dirs, ancestor_dirs = _candidate_manifest_dirs(
-        target_dir, entrypoints, effective_root
+        target_dir, entrypoints, effective_root, exclude_subfolders=exclude_subfolders
     )
     rel_sub = (
         _norm_rel(target_dir, effective_root)
@@ -5967,7 +6089,7 @@ def _inspect_python_entrypoint(path: Path, rel: str) -> dict[str, Any]:
         return sig
 
     imports: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _safe_ast_walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
                 imports.add(a.name)
@@ -6047,7 +6169,7 @@ def _inspect_python_entrypoint(path: Path, rel: str) -> dict[str, Any]:
             ) or fn.endswith((".launch", ".run", ".kickoff", ".serve")):
                 sig["top_level_exec"] = True
 
-    for node in ast.walk(tree):
+    for node in _safe_ast_walk(tree):
         if isinstance(node, ast.Call):
             fn = _dotted_name(node.func)
             leaf = fn.split(".")[-1]
@@ -6060,6 +6182,7 @@ def _inspect_python_entrypoint(path: Path, rel: str) -> dict[str, Any]:
                         kw.arg == "port"
                         and isinstance(kw.value, ast.Constant)
                         and isinstance(kw.value.value, int)
+                        and not isinstance(kw.value.value, bool)
                     ):
                         sig["port"] = kw.value.value
                     if (
@@ -6153,7 +6276,8 @@ def _inspect_js_entrypoint(path: Path, rel: str) -> dict[str, Any]:
             sig["port"] = int(pm.group(1))
         else:
             pm2 = re.search(
-                r"\bport\s*[:=]\s*(?:Number\([^)]*\)\s*\|\|\s*)?(\d{3,5})\b", content
+                r"\bport\s*[:=]\s*(?:Number\([^)\n]{0,120}\)\s*\|\|\s*)?(\d{3,5})\b",
+                content,
             )
             sig["port"] = int(pm2.group(1)) if pm2 else 3000
     if re.search(r"\b(?:cli\.runApp|defineAgent)\b", content) and "@livekit" in content:
@@ -6174,7 +6298,7 @@ def _inspect_js_entrypoint(path: Path, rel: str) -> dict[str, Any]:
 
 
 def _py_module_path(rel: str) -> str:
-    p = rel.strip().lstrip("./").replace("\\", "/").removesuffix(".py")
+    p = _strip_dot_slash(rel).removesuffix(".py")
     if p.endswith(("/__init__", "/__main__")):
         p = p[:-9]
     return p.replace("/", ".")
@@ -6271,6 +6395,60 @@ def _python_cli_cmd(
     return f"{prefix} {rel}"
 
 
+_JS_RUNNER_BINS = frozenset({"tsx", "ts-node", "node", "bun", "nodemon"})
+_JS_RUNNER_VALUE_FLAGS = frozenset(
+    {"--import", "-r", "--require", "--loader", "--tsconfig", "--env-file"}
+)
+_JS_SCRIPT_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs")
+
+
+def _find_js_runner_target(body: str) -> tuple[str, str] | None:
+    try:
+        tokens = shlex.split(body)
+    except ValueError:
+        tokens = body.split()
+    n = len(tokens)
+    for i, tok in enumerate(tokens):
+        if tok not in _JS_RUNNER_BINS:
+            continue
+        j = i + 1
+        if j < n and tokens[j] == "run":
+            j += 1
+        if j < n and tokens[j] == "watch":
+            j += 1
+        while j < n:
+            cur = tokens[j]
+            if not cur or cur in ("&&", "||", "|", ";") or any(c in cur for c in "&|;"):
+                break
+            if cur in _JS_RUNNER_VALUE_FLAGS:
+                j += 2
+                continue
+            if cur.startswith("-"):
+                j += 1
+                continue
+            if cur.lower().endswith(_JS_SCRIPT_EXTS):
+                return (tok, cur)
+            break
+    return None
+
+
+def _rewrite_node_ts_command(start_command: str, install_family: str) -> str:
+    stripped = start_command.strip()
+    if not stripped:
+        return start_command
+    parts = stripped.split()
+    if not parts or parts[0].lower() != "node":
+        return start_command
+    idx = 1
+    while idx < len(parts) and parts[idx].startswith("--"):
+        idx += 1
+    if idx < len(parts) and parts[idx].lower().endswith((".ts", ".tsx")):
+        ts_runner = "bun run" if install_family == "bun" else "npx tsx"
+        rest = " ".join(parts[idx:])
+        return f"{ts_runner} {rest}"
+    return start_command
+
+
 def _extract_concrete_js_script(
     body: str,
     pm: str,
@@ -6300,12 +6478,9 @@ def _extract_concrete_js_script(
     if "mastra" in low and not is_desktop_or_cli:
         return ("http_server", "mastra dev" if "dev" in low else "mastra start", 4111)
 
-    m_file = re.search(
-        r"\b(tsx|ts-node|node|bun|nodemon)\s+(?:run\s+)?(?:watch\s+)?(?:(?:--import|-r|--require|--loader|--tsconfig|--env-file)\s+[^\s]+\s+|--[^\s]+\s+)*([^\s&|;\"']+\.[jt]sx?)",
-        body,
-    )
-    if m_file:
-        runner_bin, target_file = m_file.group(1), m_file.group(2)
+    found_js = _find_js_runner_target(body)
+    if found_js:
+        runner_bin, target_file = found_js
         if ".erb/" not in target_file and "check-port" not in target_file:
             target_base = Path(target_file).name.lower()
             target_parts_low = [p.lower() for p in Path(target_file).parts]
@@ -6498,9 +6673,13 @@ def _analyze_runtime(
     special: dict[str, list[Path]],
     has_agent: bool,
     candidate_entrypoints: list[str] | None = None,
+    *,
+    exclude_subfolders: Iterable[str] = (),
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     warnings_list: list[dict[str, Any]] = []
     blocks: list[dict[str, Any]] = []
+    excluded, excluded_prefixes = _normalize_excluded(exclude_subfolders)
 
     override, override_warn = _read_futureagi_override(target_dir)
     if override_warn:
@@ -6552,6 +6731,7 @@ def _analyze_runtime(
             has_dockerfile,
             has_compose,
             warnings_list,
+            exclude_subfolders=exclude_subfolders,
         )
     )
     runtime_version = _detect_runtime_version(
@@ -6600,12 +6780,15 @@ def _analyze_runtime(
             }
         )
 
-    all_dep_text = json.dumps(pyproject_meta).lower() + json.dumps(pkg_meta).lower()
+    all_dep_text = (
+        json.dumps(pyproject_meta, default=str).lower()
+        + json.dumps(pkg_meta, default=str).lower()
+    )
     for req_cand in (
         target_dir / "requirements.txt",
         (manifest_dir / "requirements.txt") if manifest_dir else None,
     ):
-        if req_cand and req_cand.is_file():
+        if req_cand and _is_confined_file(req_cand, effective_root):
             all_dep_text += (
                 "\n" + (_safe_read_text(req_cand, max_bytes=131_072) or "").lower()
             )
@@ -6658,28 +6841,38 @@ def _analyze_runtime(
     all_eps: list[str] = []
     seen_ep_norm: set[str] = set()
     for ep in list(entrypoints) + list(candidate_entrypoints or [])[:12]:
-        clean_ep = str(ep or "").strip().lstrip("./").replace("\\", "/")
+        clean_ep = _strip_dot_slash(str(ep or ""))
         if clean_ep and clean_ep not in seen_ep_norm:
             seen_ep_norm.add(clean_ep)
             all_eps.append(clean_ep)
 
+    target_res = target_dir.resolve()
+    root_res = effective_root.resolve()
     ep_paths: list[tuple[Path, str]] = []
     ep_parent_dirs: set[Path] = set()
     for clean_ep in all_eps:
-        cand = target_dir / clean_ep
-        if cand.is_file():
+        if _is_excluded_rel(clean_ep, excluded, excluded_prefixes):
+            continue
+        cand = target_res / clean_ep
+        if _is_confined_file(cand, target_res):
             ep_paths.append((cand, clean_ep))
             ep_parent_dirs.add(cand.parent.resolve())
-        elif (effective_root / clean_ep).is_file():
-            ep_paths.append((effective_root / clean_ep, clean_ep))
-            ep_parent_dirs.add((effective_root / clean_ep).parent.resolve())
+        else:
+            alt = root_res / clean_ep
+            if _is_confined_file(alt, root_res):
+                ep_paths.append((alt, clean_ep))
+                ep_parent_dirs.add(alt.parent.resolve())
 
     py_sigs: list[dict[str, Any]] = []
     js_sigs: list[dict[str, Any]] = []
     primary_ep_rels = {
-        str(ep).strip().lstrip("./").replace("\\", "/") for ep in entrypoints if ep
+        _strip_dot_slash(str(ep))
+        for ep in entrypoints
+        if ep and _strip_dot_slash(str(ep))
     }
     for fpath, rel in ep_paths:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         if fpath.suffix.lower() == ".py":
             s = _inspect_python_entrypoint(fpath, rel)
             s["near_ep"] = True
@@ -6693,7 +6886,6 @@ def _analyze_runtime(
 
     seen_py_rels = {s["rel"] for s in py_sigs}
     seen_js_rels = {s["rel"] for s in js_sigs}
-    target_res = target_dir.resolve()
     ep_parent_rels = {posixpath.dirname(rel) for _, rel in ep_paths}
     ep_grandparent_rels = {posixpath.dirname(d) for d in ep_parent_rels if d}
     has_runnable_primary_py = any(
@@ -6712,6 +6904,8 @@ def _analyze_runtime(
     extra_py_inspected = 0
     extra_js_inspected = 0
     for fpath, rel, is_primary in files:
+        if deadline is not None and time.monotonic() > deadline:
+            break
         if not is_primary:
             continue
         suf = fpath.suffix.lower()
@@ -6894,15 +7088,23 @@ def _analyze_runtime(
         cand_pkgs: list[Path] = []
         seen_pkgs: set[Path] = set()
 
-        def _add_pkg(p: Path) -> None:
+        def _add_pkg(p: Path, *, confine_root: Path = target_res) -> None:
+            if not _is_confined_file(p, confine_root):
+                return
             rp = p.resolve()
-            if p.is_file() and rp not in seen_pkgs:
+            if confine_root == target_res:
+                rel_p = _norm_rel(rp, target_res)
+                if _is_excluded_rel(rel_p, excluded, excluded_prefixes):
+                    return
+            if rp not in seen_pkgs:
                 seen_pkgs.add(rp)
                 cand_pkgs.append(p)
 
-        root_pkg_path = target_dir / "package.json"
+        root_pkg_path = target_res / "package.json"
         root_pkg_meta = (
-            _read_package_json(root_pkg_path) if root_pkg_path.is_file() else {}
+            _read_package_json(root_pkg_path)
+            if _is_confined_file(root_pkg_path, target_res)
+            else {}
         )
         if root_pkg_meta.get("workspaces") or (
             isinstance(root_pkg_meta.get("scripts"), dict)
@@ -6911,8 +7113,8 @@ def _analyze_runtime(
             _add_pkg(root_pkg_path)
         for ep_dir in sorted(ep_parent_dirs, key=lambda x: str(x)):
             cur = ep_dir
-            while _is_within(cur, target_dir):
-                if (cur / "package.json").is_file():
+            while _is_within(cur, target_res):
+                if _is_confined_file(cur / "package.json", target_res):
                     _add_pkg(cur / "package.json")
                     break
                 if cur == target_res:
@@ -6920,7 +7122,7 @@ def _analyze_runtime(
                 cur = cur.parent
         _add_pkg(root_pkg_path)
         if manifest_dir:
-            _add_pkg(manifest_dir / "package.json")
+            _add_pkg(manifest_dir / "package.json", confine_root=root_res)
         for sub_glob in (
             "apps/*/package.json",
             "server/package.json",
@@ -6928,7 +7130,9 @@ def _analyze_runtime(
             "packages/*-cli/package.json",
             "packages/*/package.json",
         ):
-            for sp in sorted(target_dir.glob(sub_glob))[:12]:
+            if deadline is not None and time.monotonic() > deadline:
+                break
+            for sp in sorted(target_res.glob(sub_glob))[:12]:
                 if sp.parent.name.lower().startswith("create-"):
                     continue
                 _add_pkg(sp)
@@ -7564,7 +7768,9 @@ def _analyze_runtime(
         ):
             start_command = override["start_command"].strip()
             confidence = "high"
-        if isinstance(override.get("port"), int):
+        if isinstance(override.get("port"), int) and not isinstance(
+            override.get("port"), bool
+        ):
             port = override["port"]
         if isinstance(override.get("language"), str) and override["language"].strip():
             language = override["language"].strip().lower()
@@ -7574,14 +7780,7 @@ def _analyze_runtime(
         ):
             runtime_version = override["runtime_version"].strip()
 
-    m_node_ts = re.match(
-        r"^node\s+(?:--[^\s]+\s+)*(\S+\.tsx?)(.*)$",
-        start_command.strip(),
-        re.IGNORECASE,
-    )
-    if m_node_ts:
-        ts_runner = "bun run" if install_family == "bun" else "npx tsx"
-        start_command = f"{ts_runner} {m_node_ts.group(1)}{m_node_ts.group(2)}"
+    start_command = _rewrite_node_ts_command(start_command, install_family)
 
     return {
         "mode": mode,
@@ -7609,14 +7808,13 @@ def _apply_env_override(target: Path, env_vars: dict[str, Any]) -> None:
                 {c for x in ov_env["required"] if (c := _clean_env_name(str(x)))}
             )
         if isinstance(ov_env.get("optional"), list):
-            req_set = set(env_vars["required"])
             env_vars["optional"] = sorted(
-                {
-                    c
-                    for x in ov_env["optional"]
-                    if (c := _clean_env_name(str(x))) and c not in req_set
-                }
+                {c for x in ov_env["optional"] if (c := _clean_env_name(str(x)))}
             )
+        req_set = set(env_vars["required"])
+        env_vars["optional"] = sorted(
+            {k for k in env_vars["optional"] if k not in req_set}
+        )
         if isinstance(ov_env.get("either_or_groups"), list):
             env_vars["either_or_groups"] = [
                 sorted({c for x in g if (c := _clean_env_name(str(x)))})
@@ -7641,7 +7839,9 @@ def _analyze_env_core(
     budget_seconds: float = SCAN_BUDGET_SECONDS,
 ) -> tuple[dict[str, Any], list[tuple[Path, str, bool]], dict[str, list[Path]]]:
     ep_rel_set = {
-        ep.strip().lstrip("./").replace("\\", "/") for ep in (entrypoints or []) if ep
+        _strip_dot_slash(ep)
+        for ep in (entrypoints or [])
+        if ep and _strip_dot_slash(ep)
     }
     budget = max(0.05, float(budget_seconds))
     deadline = time.monotonic() + budget
@@ -7786,12 +7986,15 @@ def analyze_env_and_runtime(
             special,
             False,
             candidate_entrypoints=None,
+            exclude_subfolders=exclude_subfolders,
+            deadline=time.monotonic() + max(0.05, float(budget_seconds)),
         )
         return {
             "env_vars": env_vars,
             "run_mode": run_mode,
         }
 
+    deadline = time.monotonic() + max(0.05, float(budget_seconds))
     env_vars, files, special = _analyze_env_core(
         target,
         effective_root,
@@ -7810,6 +8013,8 @@ def analyze_env_and_runtime(
         special,
         has_agent,
         candidate_entrypoints=candidate_entrypoints,
+        exclude_subfolders=exclude_subfolders,
+        deadline=deadline,
     )
 
     return {

@@ -5742,41 +5742,70 @@ def test_nested_manage_and_setup_scripts_are_never_agents(tmp_path: Path) -> Non
     ("code", "expected"),
     [
         (
-            "def connect():\n"
-            "    try:\n"
-            "        host = os.environ['DB_HOST']\n"
-            "        return connect_db(host)\n"
-            "    except Exception:\n"
-            "        return None\n",
+            (
+                "def connect():\n"
+                "    try:\n"
+                "        host = os.environ['DB_HOST']\n"
+                "        return connect_db(host)\n"
+                "    except Exception:\n"
+                "        return None\n"
+            ),
             {"DB_HOST": "required"},
         ),
         (
-            "def load():\n"
-            "    try:\n"
-            "        val = os.environ['OPT_KEY']\n"
-            "    except KeyError:\n"
-            "        val = 'fallback'\n"
-            "    return val\n",
+            (
+                "def load():\n"
+                "    try:\n"
+                "        val = os.environ['OPT_KEY']\n"
+                "    except KeyError:\n"
+                "        val = 'fallback'\n"
+                "    return val\n"
+            ),
             {"OPT_KEY": "optional"},
         ),
         (
-            "def load():\n"
-            "    try:\n"
-            "        return os.environ['OPT_RET']\n"
-            "    except KeyError:\n"
-            "        return 'fallback'\n",
+            (
+                "def load():\n"
+                "    try:\n"
+                "        val = os.environ['OPT_EXC']\n"
+                "    except Exception:\n"
+                "        val = 'default'\n"
+                "    return val\n"
+            ),
+            {"OPT_EXC": "optional"},
+        ),
+        (
+            (
+                "def load():\n"
+                "    try:\n"
+                "        return os.environ['OPT_RET']\n"
+                "    except KeyError:\n"
+                "        return 'fallback'\n"
+            ),
             {"OPT_RET": "optional"},
         ),
         (
-            "from os import environ\n"
-            "from langchain_openai import ChatOpenAI\n"
-            "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
-            "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
-            "OPENAI_BASE_URL = environ.get('OPENAI_BASE_URL')\n"
-            "def build():\n"
-            "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
-            "def other():\n"
-            "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=OPENAI_BASE_URL)\n",
+            (
+                "def load():\n"
+                "    try:\n"
+                "        return os.environ['OPT_RET_EXC']\n"
+                "    except Exception:\n"
+                "        return 'default'\n"
+            ),
+            {"OPT_RET_EXC": "optional"},
+        ),
+        (
+            (
+                "from os import environ\n"
+                "from langchain_openai import ChatOpenAI\n"
+                "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+                "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+                "OPENAI_BASE_URL = environ.get('OPENAI_BASE_URL')\n"
+                "def build():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+                "def other():\n"
+                "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=OPENAI_BASE_URL)\n"
+            ),
             {
                 "GROQ_API_KEY": "required",
                 "GROQ_BASE_URL": "required",
@@ -5784,16 +5813,33 @@ def test_nested_manage_and_setup_scripts_are_never_agents(tmp_path: Path) -> Non
             },
         ),
         (
-            "from os import environ\n"
-            "SHOW = environ.get('SHOW_TRACEBACKS', '').lower() in {'1', 'true'}\n",
+            (
+                "def init_tracing():\n"
+                "    return Langfuse(host=os.getenv('LANGFUSE_HOST'))\n"
+                "def init_svc():\n"
+                "    return Client(url=os.getenv('SERVICE_URL'))\n"
+            ),
+            {
+                "LANGFUSE_HOST": "unclear",
+                "SERVICE_URL": "unclear",
+            },
+        ),
+        (
+            (
+                "from os import environ\n"
+                "SHOW = environ.get('SHOW_TRACEBACKS', '').lower() in {'1', 'true'}\n"
+            ),
             {"SHOW_TRACEBACKS": "optional"},
         ),
     ],
     ids=[
         "broad_try_except_exception_keeps_subscript_required",
         "keyerror_assign_fallback_is_optional",
+        "exception_assign_fallback_is_optional",
         "keyerror_simple_return_fallback_is_optional",
+        "exception_simple_return_fallback_is_optional",
         "module_level_environ_get_passed_into_client_kwargs",
+        "non_secret_host_and_url_kwargs_stay_unclear",
         "normalized_default_compare_is_optional",
     ],
 )
@@ -5805,3 +5851,62 @@ def test_try_environ_and_module_level_environ_get_classification(
     [agent] = _walk(tmp_path).agents
 
     assert _kinds(agent) == expected
+
+
+def test_standalone_ts_langgraph_agent_with_dist_main_is_not_blocked_as_library(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "my-ts-support-agent",
+                    "main": "dist/graph.js",
+                    "dependencies": {"@langchain/langgraph": "^0.2.0"},
+                }
+            ),
+            "src/graph.ts": (
+                'import { StateGraph } from "@langchain/langgraph";\n'
+                "export const graph = new StateGraph({}).compile();\n"
+            ),
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert result.is_library_like_manifest is False
+    assert _entries(result) == ["src/graph.ts"]
+    assert _agent(result, "src/graph.ts").builds == ("langgraph",)
+
+
+def test_openai_agents_and_fastmcp_hybrid_is_not_blocked_as_pure_mcp_server(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": (
+                "[project]\nname = 'hybrid'\n"
+                "dependencies = ['openai-agents', 'fastmcp']\n"
+            ),
+            "agent.py": (
+                "from agents import Agent, Runner\n"
+                "from fastmcp import FastMCP\n"
+                "mcp = FastMCP('tools')\n"
+                "@mcp.tool()\n"
+                "def ping() -> str:\n"
+                "    return 'pong'\n"
+                "agent = Agent(name='assistant', instructions='help users')\n"
+                "def main():\n"
+                "    return Runner.run_sync(agent, 'hi')\n"
+            ),
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert _entries(result) == ["agent.py"]
+    assert _agent(result, "agent.py").builds == ("openai_agents",)

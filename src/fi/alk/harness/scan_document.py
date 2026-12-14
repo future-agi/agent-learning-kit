@@ -25,12 +25,12 @@ from .scan_entry import ENTRY_OPTIONS_KEPT, ENTRY_REASONS
 from .scan_walk import (
     _GOOGLE_KEYS,
     _VERTEX_FLAGS,
-    ENV_NAMES_KEPT as ENV_NAMES_KEPT,
     _kept_by_rank,
     _read_rank,
     fits_path_rule,
     sanitize_required_env_names,
 )
+from .scan_walk import ENV_NAMES_KEPT as ENV_NAMES_KEPT
 
 if TYPE_CHECKING:
     from .job import HarnessJob
@@ -116,8 +116,10 @@ MODEL_PROVIDER_KEYS = frozenset(
 )
 _KEYLESS_GOOGLE = _VERTEX_FLAGS | {"GOOGLE_APPLICATION_CREDENTIALS"}
 MAX_ENV_CHOICES = 8
+MAX_TOOLS_KEPT = 200
 _FRAMEWORK_KEYS = ("name", "version", "label")
 _ESTIMATE_KEYS = ("tools", "prompt_files")
+_OPTIONAL_ESTIMATE_KEYS = ("tools_counted",)
 _ERROR_KEYS = ("code", "message")
 
 # Removed from names: control, format, surrogate and private-use characters. None of them shows
@@ -192,6 +194,7 @@ class Row:
     start_command: str | None = None
     framework_version: str | None = None
     secondary_frameworks: tuple[str, ...] | None = None
+    tools_counted: bool | None = None
 
 
 class ScanResultInvalid(Exception):
@@ -463,6 +466,12 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             required = (*required, *model_keys)
         elif len(choices) < MAX_ENV_CHOICES:
             choices.append(list(model_keys))
+    estimates: dict[str, Any] = {
+        "tools": candidate.tools,
+        "prompt_files": candidate.prompt_files,
+    }
+    if row.tools_counted is not None:
+        estimates["tools_counted"] = bool(row.tools_counted)
     payload: dict[str, Any] = {
         "name": name,
         "subfolder": candidate.subfolder,
@@ -473,7 +482,7 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "env_names": merged_env,
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
-        "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
+        "estimates": estimates,
         "entry_options": _entry_options(row),
     }
     if row.tools is not None:
@@ -649,15 +658,56 @@ def finish(
     problems = wire_problems(document)
     if problems:
         raise ScanResultInvalid(problems[0])
-    body = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    body = _encode_document(document)
+    if len(body) > MAX_BYTES:
+        body = _shed_optional_enrichment(document)
+        problems = wire_problems(document)
+        if problems:
+            raise ScanResultInvalid(problems[0])
     if len(body) > MAX_BYTES:
         raise ScanResultInvalid("document.too_large")
     logger.info(
         "agent scan: rows written=%d left out=%d", len(agents), len(rows) - len(agents)
     )
     return body, dropped
+
+
+def _encode_document(document: dict[str, Any]) -> bytes:
+    return json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
+def _shed_optional_enrichment(document: dict[str, Any]) -> bytes:
+    agents = document.get("agents")
+    if not isinstance(agents, list) or not agents:
+        return _encode_document(document)
+    stages: tuple[Callable[[dict[str, Any]], Any], ...] = (
+        lambda a: a.pop("tools", None),
+        lambda a: (
+            a["prompt"].__setitem__("prompt_text", "")
+            if isinstance(a.get("prompt"), dict) and a["prompt"].get("prompt_text")
+            else None
+        ),
+        lambda a: a.pop("tool_names", None),
+        lambda a: a.pop("prompt", None),
+        lambda a: a.pop("run_mode", None),
+        lambda a: (
+            a.pop("install_command", None),
+            a.pop("start_command", None),
+            a.pop("framework_version", None),
+            a.pop("secondary_frameworks", None),
+        ),
+    )
+    body = _encode_document(document)
+    for shed in stages:
+        if len(body) <= MAX_BYTES:
+            return body
+        for agent in agents:
+            if isinstance(agent, dict):
+                shed(agent)
+        body = _encode_document(document)
+    return body
 
 
 def _at(where: str, key: str) -> str:
@@ -817,23 +867,38 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
         problems += _entry_options_problems(agent, where)
     if "estimates" in agent:
         estimates = agent["estimates"]
-        problems += _keys_problems(estimates, f"{where}.estimates", _ESTIMATE_KEYS)
+        problems += _keys_problems(
+            estimates,
+            f"{where}.estimates",
+            _ESTIMATE_KEYS,
+            optional=_OPTIONAL_ESTIMATE_KEYS,
+        )
         if isinstance(estimates, dict):
             for key in _ESTIMATE_KEYS:
                 if key in estimates:
                     problems += _count_problems(
                         estimates[key], f"{where}.estimates.{key}"
                     )
-    if "tools" in agent and not isinstance(agent["tools"], list):
-        problems.append(f"{where}.tools.not_a_list")
+            if "tools_counted" in estimates:
+                counted = estimates["tools_counted"]
+                if counted is not None and not isinstance(counted, bool):
+                    problems.append(f"{where}.estimates.tools_counted.type")
+    if "tools" in agent:
+        problems += _tools_problems(agent["tools"], f"{where}.tools")
     if "tool_names" in agent:
         problems += _texts_problems(
             agent["tool_names"], f"{where}.tool_names", most=200, longest=128
         )
-    if "prompt" in agent and not isinstance(agent["prompt"], (dict, str)):
-        problems.append(f"{where}.prompt.type")
-    if "run_mode" in agent and not isinstance(agent["run_mode"], (dict, str)):
-        problems.append(f"{where}.run_mode.type")
+    if "prompt" in agent:
+        if not isinstance(agent["prompt"], (dict, str)):
+            problems.append(f"{where}.prompt.type")
+        else:
+            problems += _unsafe_text_problems(agent["prompt"], f"{where}.prompt")
+    if "run_mode" in agent:
+        if not isinstance(agent["run_mode"], (dict, str)):
+            problems.append(f"{where}.run_mode.type")
+        else:
+            problems += _unsafe_text_problems(agent["run_mode"], f"{where}.run_mode")
     if "install_command" in agent:
         problems += _text_problems(
             agent["install_command"],
@@ -864,6 +929,70 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             most=20,
             longest=64,
         )
+    return problems
+
+
+def _unsafe_text_problems(value: Any, where: str, *, depth: int = 0) -> list[str]:
+    if depth > 6:
+        return []
+    if isinstance(value, str):
+        problems: list[str] = []
+        if "\x00" in value:
+            problems.append(f"{where}.null_byte")
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            problems.append(f"{where}.surrogate")
+        return problems
+    if isinstance(value, dict):
+        problems = []
+        for k, v in value.items():
+            if isinstance(k, str):
+                problems += _unsafe_text_problems(k, where, depth=depth + 1)
+                problems += _unsafe_text_problems(v, f"{where}.{k}", depth=depth + 1)
+        return problems
+    if isinstance(value, list):
+        problems = []
+        for index, item in enumerate(value):
+            problems += _unsafe_text_problems(
+                item, f"{where}[{index}]", depth=depth + 1
+            )
+        return problems
+    return []
+
+
+def _tools_problems(tools: Any, where: str) -> list[str]:
+    if not isinstance(tools, list):
+        return [f"{where}.not_a_list"]
+    problems = [f"{where}.too_many"] if len(tools) > MAX_TOOLS_KEPT else []
+    for index, item in enumerate(tools):
+        at = f"{where}[{index}]"
+        if not isinstance(item, dict):
+            problems.append(f"{at}.not_an_object")
+            continue
+        if "name" in item:
+            problems += _text_problems(item["name"], f"{at}.name", longest=128)
+        else:
+            problems.append(f"{at}.name.missing")
+        if "file" in item:
+            problems += _text_problems(
+                item["file"], f"{at}.file", longest=512, nullable=True, blank=True
+            )
+        if "kind" in item:
+            problems += _text_problems(
+                item["kind"], f"{at}.kind", longest=64, nullable=True, blank=True
+            )
+        if "description" in item:
+            problems += _text_problems(
+                item["description"],
+                f"{at}.description",
+                longest=512,
+                nullable=True,
+                blank=True,
+            )
+        if "line" in item and item["line"] is not None:
+            problems += _count_problems(item["line"], f"{at}.line")
+        for key, val in item.items():
+            if key not in ("name", "file", "kind", "description", "line"):
+                problems += _unsafe_text_problems(val, f"{at}.{key}")
     return problems
 
 

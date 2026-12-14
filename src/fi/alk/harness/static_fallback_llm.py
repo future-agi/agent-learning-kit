@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
+import inspect
 import json
+import logging
 import os
 import posixpath
 import re
+import shlex
 import time
 from collections import deque
 from pathlib import Path
@@ -16,6 +20,7 @@ try:
 except ImportError:
     anthropic = None
 
+from .backends.files import secret_text
 from .static_env_runtime import (
     EXAMPLE_DIRS,
     LLM_PROVIDER_KEYS,
@@ -36,12 +41,9 @@ from .static_env_runtime import (
     analyze_env_and_runtime,
 )
 
-DEFAULT_MODEL = "claude-sonnet-5-5"
+logger = logging.getLogger(__name__)
 
-DEFAULT_HAIKU_CANDIDATES = (
-    "claude-haiku-5-5",
-    "claude-haiku-4-5",
-)
+DEFAULT_MODEL = "claude-sonnet-5-5"
 
 MODEL_PRICING_PER_MTOK: dict[str, tuple[float, float]] = {
     "claude-sonnet-5-5": (2.00, 10.00),
@@ -435,8 +437,25 @@ TOOL_REG_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+
 SECRET_VALUE_REDACT_RE = re.compile(
-    r"(?:sk-[a-zA-Z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|ghp_[a-zA-Z0-9]{20,}|xox[baprs]-[a-zA-Z0-9-]{16,}|AKIA[0-9A-Z]{16})"
+    r"(?:sk-(?:ant-|proj-|live_|test_)?[a-zA-Z0-9_-]{16,}|"
+    r"[rp]k_(?:live|test)_[a-zA-Z0-9]{16,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|"
+    r"gh[pousr]_[A-Za-z0-9]{20,}|"
+    r"github_pat_[A-Za-z0-9_]{20,}|"
+    r"xox[baprs]-[a-zA-Z0-9-]{16,}|"
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}|"
+    r"hf_[a-zA-Z0-9]{20,}|"
+    r"gsk_[a-zA-Z0-9]{20,}|"
+    r"pplx-[a-zA-Z0-9]{20,}|"
+    r"r8_[a-zA-Z0-9]{20,}|"
+    r"tvly-[a-zA-Z0-9_-]{16,}|"
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|"
+    r"(?<=Bearer\s)[A-Za-z0-9._-]{20,})"
 )
 
 PROMPT_WINDOW_RE = re.compile(
@@ -927,46 +946,10 @@ def _estimate_cost_usd(
     return round(cost, 8)
 
 
-def _count_code_files_capped(target_dir: Path, limit: int = 4) -> int:
-    count = 0
-    queue: deque[str] = deque([str(target_dir)])
-    visited = 0
-    while queue and count < limit and visited < 120:
-        cur = queue.popleft()
-        visited += 1
-        try:
-            entries = os.scandir(cur)
-        except OSError:
-            continue
-        with entries:
-            for ent in entries:
-                if ent.is_symlink():
-                    continue
-                name = ent.name
-                low = name.lower()
-                if ent.is_dir(follow_symlinks=False):
-                    if (
-                        name in SKIP_DIRS
-                        or low in SKIP_DIRS
-                        or low in TEST_DOC_DIRS
-                        or low in CI_META_DIRS
-                    ):
-                        continue
-                    queue.append(ent.path)
-                elif ent.is_file(follow_symlinks=False):
-                    if _is_test_filename(name):
-                        continue
-                    dot = low.rfind(".")
-                    if dot != -1 and low[dot:] in CODE_EXTS:
-                        count += 1
-                        if count >= limit:
-                            return count
-    return count
-
-
 def _should_trigger_llm(
     target_dir: Path, static_result: dict[str, Any]
 ) -> tuple[bool, list[str], str]:
+    del target_dir
     agent_found = bool(static_result.get("agent_found"))
     agent_conf = str(static_result.get("agent_confidence") or "high").lower()
     has_llm_signals = bool(static_result.get("has_llm_or_agent_signals"))
@@ -1028,16 +1011,74 @@ def _should_trigger_llm(
         reasons.append("library_like_manifest")
 
     if not reasons:
-        code_count = _count_code_files_capped(target_dir, limit=4)
-        if code_count <= 3:
-            return False, [], "simple_high_confidence_agent"
-        reasons.append("multi_file_agent")
+        return False, [], "simple_high_confidence_agent"
 
     return True, reasons, ""
 
 
 def _redact_text(text: str) -> str:
-    return SECRET_VALUE_REDACT_RE.sub("<REDACTED>", text)
+    cleaned = _PEM_PRIVATE_KEY_RE.sub("<REDACTED_PRIVATE_KEY>", text)
+    return SECRET_VALUE_REDACT_RE.sub("<REDACTED>", cleaned)
+
+
+def _strip_rel_prefix(raw: str) -> str:
+    clean = str(raw or "").strip().replace("\\", "/")
+    while clean.startswith("./"):
+        clean = clean[2:]
+    return clean.lstrip("/")
+
+
+def _is_secret_rel(rel_posix: str, path: Path | None = None) -> bool:
+    clean = _strip_rel_prefix(rel_posix)
+    if not clean:
+        return False
+    target_path = path if path is not None else Path(clean)
+    if _is_safe_env_template(target_path):
+        return False
+    return secret_text(clean, env_allowed=False)
+
+
+def _has_symlink_component(root: Path, rel_posix: str) -> bool:
+    cur = root
+    for part in rel_posix.split("/"):
+        if not part or part == ".":
+            continue
+        cur = cur / part
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _resolve_confined_file(
+    raw_rel: str,
+    target_dir: Path,
+    valid_map: dict[str, Path] | None = None,
+) -> tuple[Path, str] | None:
+    clean = _strip_rel_prefix(raw_rel)
+    if not clean or ".." in clean.split("/"):
+        return None
+    if _is_secret_rel(clean):
+        return None
+    if _has_symlink_component(target_dir, clean):
+        return None
+    cand = valid_map.get(clean) if valid_map is not None else None
+    if cand is None:
+        cand = target_dir / clean
+    try:
+        if cand.is_symlink() or not cand.is_file():
+            return None
+        resolved = cand.resolve()
+    except OSError:
+        return None
+    if not resolved.is_relative_to(target_dir):
+        return None
+    norm_rel = _norm_rel(resolved, target_dir)
+    if not norm_rel or ".." in norm_rel.split("/") or _is_secret_rel(norm_rel, cand):
+        return None
+    return cand, norm_rel
 
 
 def _is_ci_or_meta_rel(rel_posix: str) -> bool:
@@ -1077,7 +1118,8 @@ def _list_repo_files_fast(
             cur_str, rel_dir = tier2.popleft()
         visited += 1
         try:
-            entries = sorted(os.scandir(cur_str), key=lambda e: e.name)
+            with os.scandir(cur_str) as it:
+                entries = sorted(it, key=lambda e: e.name)
         except OSError:
             continue
         for ent in entries:
@@ -1094,6 +1136,8 @@ def _list_repo_files_fast(
                 ):
                     continue
                 child_rel = f"{rel_dir}/{name}" if rel_dir else name
+                if secret_text(child_rel, env_allowed=False):
+                    continue
                 if low in PRIORITY_BFS_DIRS:
                     tier0.append((ent.path, child_rel))
                 elif low in LOW_PRIORITY_BFS_DIRS:
@@ -1101,18 +1145,16 @@ def _list_repo_files_fast(
                 else:
                     tier1.append((ent.path, child_rel))
             elif ent.is_file(follow_symlinks=False):
-                if low == ".env":
-                    continue
                 dot = low.rfind(".")
                 ext = low[dot:] if dot != -1 else ""
                 if ext in BINARY_ASSET_EXTS:
                     continue
                 p = Path(ent.path)
-                if low.startswith(".env.") and not _is_safe_env_template(p):
+                rel = f"{rel_dir}/{name}" if rel_dir else name
+                if _is_secret_rel(rel, p):
                     continue
                 if _is_test_filename(name):
                     continue
-                rel = f"{rel_dir}/{name}" if rel_dir else name
                 found.append((p, rel))
                 valid_map[rel] = p
                 lower_map[rel.lower()] = rel
@@ -1437,7 +1479,7 @@ def _build_holistic_dossier(
     ]
 
     if prompt_windows:
-        pw_block = "\n".join(prompt_windows)[:5500]
+        pw_block = _redact_text("\n".join(prompt_windows))[:5500]
         chunks.append("INLINE_PROMPT_WINDOWS:\n" + pw_block)
 
     total_budget = MAX_DOSSIER_CHARS - sum(len(c) for c in chunks)
@@ -1455,6 +1497,13 @@ def _build_holistic_dossier(
         nonlocal total_budget
         if rel in added_rels or total_budget <= 240 or sub_budget <= 200:
             return 0
+        if _is_secret_rel(rel, path) or path.is_symlink():
+            return 0
+        try:
+            if not path.resolve().is_relative_to(target_dir):
+                return 0
+        except OSError:
+            return 0
         txt = _safe_read_text(path, max_bytes=131_072)
         if not txt:
             return 0
@@ -1464,9 +1513,9 @@ def _build_holistic_dossier(
         if compact_pkg:
             snippet = _redact_text(_compact_package_json(txt))[:cap]
         elif readme_mode:
-            snippet = _extract_focused_readme(txt, max_chars=cap)
+            snippet = _redact_text(_extract_focused_readme(txt, max_chars=cap))[:cap]
         else:
-            snippet = _redact_text(txt[:cap])
+            snippet = _redact_text(txt)[:cap]
         if not snippet:
             return 0
         block = f"\n--- FILE: {rel} ---\n{snippet}"
@@ -1505,14 +1554,11 @@ def _build_holistic_dossier(
     for pf in list(prompt_obj.get("prompt_files") or [])[:2] + prompt_asset_rels[:4]:
         if prompt_file_budget <= 300:
             break
-        pf_clean = str(pf).strip().replace("\\", "/").lstrip("./")
-        cand = valid_map.get(pf_clean) or (target_dir / pf_clean)
-        if (
-            pf_clean
-            and cand.is_file()
-            and not cand.is_symlink()
-            and not _is_ci_or_meta_rel(pf_clean)
-        ):
+        resolved_pf = _resolve_confined_file(str(pf), target_dir, valid_map)
+        if resolved_pf is None:
+            continue
+        cand, pf_clean = resolved_pf
+        if not _is_ci_or_meta_rel(pf_clean):
             prompt_file_budget -= _add_excerpt(cand, pf_clean, 2000, prompt_file_budget)
 
     source_budget = total_budget
@@ -1563,9 +1609,10 @@ def _build_holistic_dossier(
     for ep_clean in cand_files[:6]:
         if source_budget <= 1000:
             break
-        cand = valid_map.get(ep_clean) or (target_dir / ep_clean)
-        if cand.is_file() and not cand.is_symlink():
-            source_budget -= _add_excerpt(cand, ep_clean, 3400, source_budget)
+        resolved_ep = _resolve_confined_file(ep_clean, target_dir, valid_map)
+        if resolved_ep is not None:
+            cand, safe_ep = resolved_ep
+            source_budget -= _add_excerpt(cand, safe_ep, 3400, source_budget)
 
     launcher_names = frozenset(
         {
@@ -1644,10 +1691,10 @@ def _verify_repo_path(
     valid_map: dict[str, Path],
     lower_map: dict[str, str],
 ) -> str | None:
-    clean = str(raw_path or "").strip().replace("\\", "/").lstrip("./").lstrip("/")
+    clean = _strip_rel_prefix(raw_path)
     if not clean or ".." in clean.split("/"):
         return None
-    if _is_ci_or_meta_rel(clean):
+    if _is_ci_or_meta_rel(clean) or _is_secret_rel(clean):
         return None
     parts_low = [p.lower() for p in clean.split("/")]
     if any(
@@ -1655,29 +1702,22 @@ def _verify_repo_path(
         for p in parts_low[:-1]
     ):
         return None
-    if clean in valid_map:
-        return clean
-    if clean.lower() in lower_map:
-        return lower_map[clean.lower()]
     if target_dir != effective_root:
         sub_prefix = _norm_rel(target_dir, effective_root).strip("/")
         if sub_prefix and clean.startswith(sub_prefix + "/"):
-            stripped = clean[len(sub_prefix) + 1 :]
-            if stripped in valid_map:
-                return stripped
-            if stripped.lower() in lower_map:
-                return lower_map[stripped.lower()]
-    cand_raw = target_dir / clean
-    if not cand_raw.is_symlink() and cand_raw.is_file():
-        cand_res = cand_raw.resolve()
-        if _is_within(cand_res, target_dir):
-            return _norm_rel(cand_res, target_dir)
-    if effective_root != target_dir:
-        cand2_raw = effective_root / clean
-        if not cand2_raw.is_symlink() and cand2_raw.is_file():
-            cand2_res = cand2_raw.resolve()
-            if _is_within(cand2_res, effective_root):
-                return _norm_rel(cand2_res, effective_root)
+            clean = clean[len(sub_prefix) + 1 :]
+            if not clean or ".." in clean.split("/") or _is_secret_rel(clean):
+                return None
+    if clean in valid_map:
+        resolved_hit = _resolve_confined_file(clean, target_dir, valid_map)
+        return resolved_hit[1] if resolved_hit is not None else None
+    if clean.lower() in lower_map:
+        mapped = lower_map[clean.lower()]
+        resolved_hit = _resolve_confined_file(mapped, target_dir, valid_map)
+        return resolved_hit[1] if resolved_hit is not None else None
+    resolved_cand = _resolve_confined_file(clean, target_dir)
+    if resolved_cand is not None:
+        return resolved_cand[1]
     return None
 
 
@@ -1897,6 +1937,7 @@ def _extract_grounded_prompt(
     effective_root: Path,
     files: list[tuple[Path, str]],
 ) -> tuple[str, list[str]]:
+    del effective_root
     used_files = list(vfiles[:4])
     file_contents: dict[str, str] = {}
     file_norms: dict[str, str] = {}
@@ -1904,9 +1945,10 @@ def _extract_grounded_prompt(
     def _load_file(vf: str) -> None:
         if vf in file_contents:
             return
-        cand = target_dir / vf
-        if not cand.is_file() and effective_root != target_dir:
-            cand = effective_root / vf
+        resolved_vf = _resolve_confined_file(vf, target_dir)
+        if resolved_vf is None:
+            return
+        cand, _ = resolved_vf
         txt = _safe_read_text(cand, max_bytes=131_072)
         if txt:
             file_contents[vf] = txt
@@ -1940,9 +1982,13 @@ def _extract_grounded_prompt(
                 return True
         return False
 
+    verified_files: list[str] = []
     if len(norm_ex) >= 15:
-        combined_norm = "\n".join(file_norms.values())
-        if _matches_norm(norm_ex, combined_norm):
+        for vf in used_files:
+            fnorm = file_norms.get(vf)
+            if fnorm and _matches_norm(norm_ex, fnorm):
+                verified_files.append(vf)
+        if verified_files:
             excerpt_verified = True
         else:
             checked = set(used_files)
@@ -1950,9 +1996,20 @@ def _extract_grounded_prompt(
             for fpath, rel in files:
                 if scanned >= 200:
                     break
-                if rel in checked or _is_ci_or_meta_rel(rel):
+                if (
+                    rel in checked
+                    or _is_ci_or_meta_rel(rel)
+                    or _is_secret_rel(rel, fpath)
+                ):
                     continue
                 if fpath.suffix.lower() not in PROMPT_ALLOWED_EXTS:
+                    continue
+                if fpath.is_symlink():
+                    continue
+                try:
+                    if not fpath.resolve().is_relative_to(target_dir):
+                        continue
+                except OSError:
                     continue
                 scanned += 1
                 txt = _safe_read_text(fpath, max_bytes=98_304)
@@ -1960,22 +2017,22 @@ def _extract_grounded_prompt(
                     continue
                 fnorm = _normalize_ws(txt)
                 if _matches_norm(norm_ex, fnorm):
-                    used_files.append(rel)
+                    verified_files.append(rel)
                     file_contents[rel] = txt
                     file_norms[rel] = fnorm
                     excerpt_verified = True
                     break
 
-    if not used_files:
+    if not excerpt_verified or not verified_files:
         return "", []
 
     per_file_budget = max(
-        4500, (MAX_PROMPT_TEXT_CHARS - 1500) // max(1, len(used_files))
+        4500, (MAX_PROMPT_TEXT_CHARS - 1500) // max(1, len(verified_files))
     )
     parts: list[str] = []
-    if excerpt_verified and clean_excerpt:
+    if clean_excerpt:
         parts.append(clean_excerpt)
-    for vf in used_files:
+    for vf in verified_files:
         raw_txt = file_contents.get(vf)
         if not raw_txt:
             continue
@@ -1985,7 +2042,7 @@ def _extract_grounded_prompt(
         if extracted:
             parts.append(extracted)
     combined = "\n\n".join(parts)[:MAX_PROMPT_TEXT_CHARS]
-    return combined, used_files
+    return combined, verified_files
 
 
 def _sanitize_start_command(
@@ -2070,6 +2127,26 @@ def _is_concrete_verified_cmd(cmd: str) -> bool:
     )
 
 
+_SHELL_METACHARS_RE = re.compile(r"(?:&&|\|\||[;|`><\n\r\x00]|\$\()")
+
+
+def _is_safe_shell_command(cmd: str) -> bool:
+    s = str(cmd or "").strip()
+    if not s or _SHELL_METACHARS_RE.search(s):
+        return False
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        return False
+    if not toks:
+        return False
+    for tok in toks:
+        norm_tok = tok.replace("\\", "/")
+        if ".." in norm_tok.split("/"):
+            return False
+    return True
+
+
 def _start_cmd_path_verified(
     start_cmd: str,
     target_dir: Path,
@@ -2078,46 +2155,25 @@ def _start_cmd_path_verified(
     lower_map: dict[str, str],
 ) -> bool:
     s = start_cmd.strip()
-    if not s:
+    if not _is_safe_shell_command(s):
         return False
-    cur_sub = ""
-    segments = re.split(r"\s*(?:&&|;)\s*", s)
-    for seg in segments:
-        seg = seg.strip()
-        if not seg:
-            continue
-        toks = seg.split()
-        if len(toks) >= 2 and toks[0] == "cd":
-            cd_dir = toks[1].strip("\"'").replace("\\", "/").lstrip("./").rstrip("/")
-            if not cd_dir or ".." in cd_dir.split("/"):
-                return False
-            cand_dir = target_dir / cd_dir
-            if (
-                not cand_dir.is_dir()
-                or cand_dir.is_symlink()
-                or not _is_within(cand_dir.resolve(), target_dir)
-            ):
-                return False
-            cur_sub = cd_dir
-            continue
-        for tok in toks:
-            clean = tok.strip("\"'").lstrip("./")
-            if any(
+    try:
+        toks = shlex.split(s)
+    except ValueError:
+        return False
+    for tok in toks:
+        clean = _strip_rel_prefix(tok.strip("\"'"))
+        if (
+            any(
                 clean.endswith(ext)
                 for ext in (".py", ".ts", ".tsx", ".js", ".mjs", ".cjs")
-            ):
-                prefixed = f"{cur_sub}/{clean}" if cur_sub else clean
-                if (
-                    _verify_repo_path(
-                        prefixed, target_dir, effective_root, valid_map, lower_map
-                    )
-                    is None
-                    and _verify_repo_path(
-                        clean, target_dir, effective_root, valid_map, lower_map
-                    )
-                    is None
-                ):
-                    return False
+            )
+            and _verify_repo_path(
+                clean, target_dir, effective_root, valid_map, lower_map
+            )
+            is None
+        ):
+            return False
     return True
 
 
@@ -2231,6 +2287,35 @@ def _has_manifest_for_family(
     return True
 
 
+def _callable_supports_param(fn: Any, param: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return param in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _extract_response_payload(resp: Any) -> dict[str, Any] | str:
+    content = getattr(resp, "content", None) or []
+    for block in content:
+        if getattr(block, "type", "") == "tool_use":
+            inp = getattr(block, "input", None)
+            if isinstance(inp, dict):
+                return inp
+    text = ""
+    for block in content:
+        if getattr(block, "type", "") == "text":
+            text += str(getattr(block, "text", "") or "")
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            stripped = "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
 def _call_anthropic_model(
     api_key: str,
     dossier: str,
@@ -2239,7 +2324,10 @@ def _call_anthropic_model(
     if anthropic is None:
         return None, "", 0, 0, 0, 0, "anthropic_package_missing"
 
-    client = anthropic.Anthropic(api_key=api_key, timeout=75.0)
+    client_kwargs: dict[str, Any] = {"api_key": api_key, "timeout": 75.0}
+    if _callable_supports_param(anthropic.Anthropic, "max_retries"):
+        client_kwargs["max_retries"] = 0
+
     env_model = os.environ.get("ALK_STATIC_FALLBACK_MODEL", "").strip()
     model_id = preferred_model or env_model or DEFAULT_MODEL
     is_sonnet = "sonnet" in model_id.lower()
@@ -2248,28 +2336,6 @@ def _call_anthropic_model(
         "Independently audit this repository dossier and return accurate, grounded values for ALL 6 fields.\n\n"
         f"{dossier}"
     )
-    kwargs: dict[str, Any] = {
-        "model": model_id,
-        "max_tokens": MAX_OUTPUT_TOKENS,
-        "system": [
-            {
-                "type": "text",
-                "text": SYSTEM_PROMPT,
-                "cache_control": {"type": "ephemeral"},
-            }
-        ],
-        "messages": [{"role": "user", "content": user_msg}],
-    }
-    if is_sonnet:
-        kwargs["output_config"] = {
-            "effort": "low",
-            "format": {"type": "json_schema", "schema": HOLISTIC_JSON_SCHEMA},
-        }
-    else:
-        kwargs["thinking"] = {"type": "disabled"}
-        kwargs["output_config"] = {
-            "format": {"type": "json_schema", "schema": HOLISTIC_JSON_SCHEMA},
-        }
 
     api_error_cls = getattr(anthropic, "APIError", None)
     caught_errors: tuple[type[BaseException], ...] = (
@@ -2279,52 +2345,156 @@ def _call_anthropic_model(
     )
     last_err: str | None = None
     last_model = model_id
-    for attempt in range(2):
-        try:
-            resp = client.messages.create(**kwargs)
-            last_model = getattr(resp, "model", model_id) or model_id
-            in_tok = int(getattr(resp.usage, "input_tokens", 0) or 0)
-            out_tok = int(getattr(resp.usage, "output_tokens", 0) or 0)
-            cw_tok = int(getattr(resp.usage, "cache_creation_input_tokens", 0) or 0)
-            cr_tok = int(getattr(resp.usage, "cache_read_input_tokens", 0) or 0)
-            text = ""
-            for block in resp.content:
-                if getattr(block, "type", "") == "text":
-                    text += getattr(block, "text", "")
-            parsed = json.loads(text)
-            if not isinstance(parsed, dict):
-                return (
-                    None,
-                    last_model,
-                    in_tok,
-                    out_tok,
-                    cw_tok,
-                    cr_tok,
-                    "non_dict_json",
+    resp: Any = None
+
+    with contextlib.ExitStack() as stack:
+        client = anthropic.Anthropic(**client_kwargs)
+        if hasattr(client, "__enter__") and hasattr(client, "__exit__"):
+            client = stack.enter_context(client)
+
+        create_fn = client.messages.create
+        supports_output_config = _callable_supports_param(create_fn, "output_config")
+        supports_thinking = _callable_supports_param(create_fn, "thinking")
+        supports_tools = _callable_supports_param(create_fn, "tools")
+
+        kwargs: dict[str, Any] = {
+            "model": model_id,
+            "max_tokens": MAX_OUTPUT_TOKENS,
+            "system": [
+                {
+                    "type": "text",
+                    "text": SYSTEM_PROMPT,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": [{"role": "user", "content": user_msg}],
+        }
+        if supports_output_config:
+            if is_sonnet:
+                kwargs["output_config"] = {
+                    "effort": "low",
+                    "format": {"type": "json_schema", "schema": HOLISTIC_JSON_SCHEMA},
+                }
+            else:
+                if supports_thinking:
+                    kwargs["thinking"] = {"type": "disabled"}
+                kwargs["output_config"] = {
+                    "format": {"type": "json_schema", "schema": HOLISTIC_JSON_SCHEMA},
+                }
+        elif supports_tools:
+            kwargs["tools"] = [
+                {
+                    "name": "submit_audit",
+                    "description": "Submit the structured static repository audit result.",
+                    "input_schema": HOLISTIC_JSON_SCHEMA,
+                }
+            ]
+            kwargs["tool_choice"] = {"type": "tool", "name": "submit_audit"}
+        else:
+            kwargs["messages"] = [
+                {
+                    "role": "user",
+                    "content": (
+                        f"{user_msg}\n\n"
+                        "Return ONLY a valid JSON object matching the required audit schema."
+                    ),
+                }
+            ]
+
+        for attempt in range(2):
+            try:
+                resp = create_fn(**kwargs)
+                break
+            except caught_errors as exc:
+                last_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+                logger.warning(
+                    "Anthropic static fallback call failed (attempt %d, model=%s): %s",
+                    attempt + 1,
+                    model_id,
+                    last_err,
+                    exc_info=True,
                 )
-            return parsed, last_model, in_tok, out_tok, cw_tok, cr_tok, None
-        except caught_errors as exc:
-            last_err = f"{type(exc).__name__}: {str(exc)[:180]}"
-            status = getattr(exc, "status_code", None)
-            if attempt == 0 and (
-                status in (429, 500, 502, 503, 529) or "timeout" in last_err.lower()
-            ):
-                time.sleep(1.5)
-                continue
-            break
-    return None, last_model, 0, 0, 0, 0, last_err
+                status = getattr(exc, "status_code", None)
+                if attempt == 0 and (
+                    status in (429, 500, 502, 503, 529) or "timeout" in last_err.lower()
+                ):
+                    time.sleep(1.5)
+                    continue
+                return None, last_model, 0, 0, 0, 0, last_err
+
+    if resp is None:
+        return None, last_model, 0, 0, 0, 0, last_err
+
+    last_model = getattr(resp, "model", model_id) or model_id
+    usage = getattr(resp, "usage", None)
+    in_tok = int(getattr(usage, "input_tokens", 0) or 0)
+    out_tok = int(getattr(usage, "output_tokens", 0) or 0)
+    cw_tok = int(getattr(usage, "cache_creation_input_tokens", 0) or 0)
+    cr_tok = int(getattr(usage, "cache_read_input_tokens", 0) or 0)
+
+    payload = _extract_response_payload(resp)
+    if isinstance(payload, dict):
+        return payload, last_model, in_tok, out_tok, cw_tok, cr_tok, None
+
+    try:
+        parsed = json.loads(payload)
+    except (ValueError, TypeError) as exc:
+        parse_err = f"{type(exc).__name__}: {str(exc)[:180]}"
+        logger.warning(
+            "Anthropic static fallback returned invalid JSON (model=%s): %s",
+            last_model,
+            parse_err,
+            exc_info=True,
+        )
+        return None, last_model, in_tok, out_tok, cw_tok, cr_tok, parse_err
+
+    if not isinstance(parsed, dict):
+        return (
+            None,
+            last_model,
+            in_tok,
+            out_tok,
+            cw_tok,
+            cr_tok,
+            "non_dict_json",
+        )
+    return parsed, last_model, in_tok, out_tok, cw_tok, cr_tok, None
+
+
+def _recompute_overall_confidence(result: dict[str, Any]) -> None:
+    prompt_obj = result.get("prompt") if isinstance(result.get("prompt"), dict) else {}
+    env_obj = result.get("env_vars") if isinstance(result.get("env_vars"), dict) else {}
+    rm_obj = result.get("run_mode") if isinstance(result.get("run_mode"), dict) else {}
+    conf_levels = [
+        str(result.get("agent_confidence") or "high").lower(),
+        str(result.get("framework_confidence") or "high").lower(),
+        str(result.get("tools_confidence") or "high").lower(),
+        str(prompt_obj.get("confidence") or "high").lower(),
+        str(env_obj.get("confidence") or "high").lower(),
+        str(rm_obj.get("confidence") or "high").lower(),
+    ]
+    if "low" in conf_levels:
+        result["confidence"] = "low"
+    elif "medium" in conf_levels:
+        result["confidence"] = "medium"
+    else:
+        result["confidence"] = "high"
 
 
 def _clear_negative_result(result: dict[str, Any], confidence: str) -> None:
     result["agent_found"] = False
     result["agent_confidence"] = confidence
+    result["borderline_agent"] = confidence != "high"
     result["entrypoints"] = []
     result["framework"] = "none"
     result["framework_version"] = None
+    result["framework_label"] = None
     result["framework_confidence"] = confidence
+    result["secondary_frameworks"] = []
     if isinstance(result.get("framework_legacy"), dict):
         result["framework_legacy"]["name"] = "none"
         result["framework_legacy"]["version"] = None
+        result["framework_legacy"]["label"] = None
     result["tools"] = []
     result["tool_names"] = []
     result["tools_confidence"] = "high"
@@ -2349,6 +2519,7 @@ def _clear_negative_result(result: dict[str, Any], confidence: str) -> None:
     result["install_family"] = "none"
     result["install_command"] = ""
     result["start_command"] = ""
+    _recompute_overall_confidence(result)
 
 
 def _merge_holistic_refinement(
@@ -2437,6 +2608,8 @@ def _merge_holistic_refinement(
                 result["agent_confidence"] = "medium"
             else:
                 result["agent_confidence"] = llm_conf
+            result["borderline_agent"] = result["agent_confidence"] != "high"
+            _recompute_overall_confidence(result)
             refined_fields.append("agent_confidence")
             return refined_fields
 
@@ -2514,11 +2687,16 @@ def _merge_holistic_refinement(
             ):
                 result["agent_found"] = True
                 result["agent_confidence"] = llm_conf
+                result["borderline_agent"] = llm_conf != "high"
                 result["entrypoints"] = rescue_eps[:6]
                 result["framework"] = llm_fw if llm_fw != "none" else "custom_loop"
+                result["framework_version"] = None
+                result["framework_label"] = None
                 result["framework_confidence"] = llm_conf
                 if isinstance(result.get("framework_legacy"), dict):
                     result["framework_legacy"]["name"] = result["framework"]
+                    result["framework_legacy"]["version"] = None
+                    result["framework_legacy"]["label"] = None
                 er = analyze_env_and_runtime(
                     target_dir,
                     result["entrypoints"],
@@ -2546,19 +2724,31 @@ def _merge_holistic_refinement(
                         if isinstance(tp.get("prompt"), dict):
                             result["prompt"] = tp["prompt"]
                 except (ImportError, OSError, ValueError, RuntimeError):
-                    pass
+                    logger.warning(
+                        "static_tools_prompts rescue failed for %s",
+                        target_dir,
+                        exc_info=True,
+                    )
                 refined_fields.extend(["agent_found", "entrypoints", "framework"])
             else:
                 if has_llm_signals and not struct_neg:
                     result["agent_confidence"] = "medium"
+                    result["borderline_agent"] = True
+                    _recompute_overall_confidence(result)
                 return refined_fields
-        elif (
-            verified_eps
-            and llm_conf in ("high", "medium")
-            and verified_eps[:6] != static_eps
-        ):
-            result["entrypoints"] = verified_eps[:6]
-            refined_fields.append("entrypoints")
+        else:
+            if llm_conf in ("high", "medium") and non_agent_reason == "none":
+                result["agent_confidence"] = llm_conf
+                result["borderline_agent"] = llm_conf != "high"
+                if "agent_confidence" not in refined_fields:
+                    refined_fields.append("agent_confidence")
+            if (
+                verified_eps
+                and llm_conf in ("high", "medium")
+                and verified_eps[:6] != static_eps
+            ):
+                result["entrypoints"] = verified_eps[:6]
+                refined_fields.append("entrypoints")
 
     if not bool(result.get("agent_found")):
         return refined_fields
@@ -2574,9 +2764,11 @@ def _merge_holistic_refinement(
             result["framework"] = llm_fw
             result["framework_confidence"] = llm_conf
             result["framework_version"] = None
+            result["framework_label"] = None
             if isinstance(result.get("framework_legacy"), dict):
                 result["framework_legacy"]["name"] = llm_fw
                 result["framework_legacy"]["version"] = None
+                result["framework_legacy"]["label"] = None
             if "framework" not in refined_fields:
                 refined_fields.append("framework")
 
@@ -3151,7 +3343,7 @@ def _merge_holistic_refinement(
             )
         ):
             r_obj["install_family"] = lfam
-            if linst:
+            if linst and _is_safe_shell_command(linst):
                 r_obj["install_command"] = linst
         elif (
             lfam == "none"
@@ -3178,7 +3370,8 @@ def _merge_holistic_refinement(
         ].lower().endswith(".sh")
 
         if eff_mode == "library":
-            r_obj["start_command"] = lstart_clean
+            if not lstart_clean or _is_safe_shell_command(lstart_clean):
+                r_obj["start_command"] = lstart_clean
         elif lstart_clean and _start_cmd_path_verified(
             lstart_clean, target_dir, effective_root, valid_map, lower_map
         ):
@@ -3214,6 +3407,11 @@ def _merge_holistic_refinement(
         result["start_command"] = str(r_obj.get("start_command") or "")
         refined_fields.append("run_mode")
 
+    result["borderline_agent"] = (
+        bool(result.get("agent_found"))
+        and str(result.get("agent_confidence") or "").lower() != "high"
+    )
+    _recompute_overall_confidence(result)
     return refined_fields
 
 
@@ -3324,7 +3522,6 @@ def maybe_refine_with_llm(
 
 
 __all__ = [
-    "DEFAULT_HAIKU_CANDIDATES",
     "DEFAULT_MODEL",
     "MODEL_PRICING_PER_MTOK",
     "maybe_refine_with_llm",

@@ -79,7 +79,11 @@ def _finish(
     error: tuple[str, str] | None = None,
 ) -> tuple[dict[str, Any], bytes, bool]:
     body, dropped = finish(
-        rows=rows, root_name=root, commit_sha=commit_sha, truncated=truncated, error=error
+        rows=rows,
+        root_name=root,
+        commit_sha=commit_sha,
+        truncated=truncated,
+        error=error,
     )
     document = json.loads(body)
     assert wire_problems(document) == []
@@ -129,7 +133,9 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
                 "entry": "services/support/graph.py",
                 "framework": {"name": "langgraph", "version": None, "label": None},
                 "confidence": "high",
-                "evidence": ["Builds with LangGraph in services/support/graph.py, line 12."],
+                "evidence": [
+                    "Builds with LangGraph in services/support/graph.py, line 12."
+                ],
                 "env_names": ["OPENAI_API_KEY", "SUPPORT_DB_URL"],
                 "required_env_names": [],
                 "estimates": {"tools": 3, "prompt_files": 1},
@@ -194,16 +200,23 @@ def test_found_lists_each_agent_in_the_platform_format() -> None:
     assert (none["status"], none["agents"], none["error"]) == ("none", [], None)
     error, _, _ = _finish([], error=("scan_timed_out", "The scan ran out of time."))
     assert error["status"] == "error"
-    assert error["error"] == {"code": "scan_timed_out", "message": "The scan ran out of time."}
+    assert error["error"] == {
+        "code": "scan_timed_out",
+        "message": "The scan ran out of time.",
+    }
     assert error["truncated"] is False
 
 
 def test_confidence_rules() -> None:
     assert _confidence(_row("a.py", "a")) == ["high"]
     assert _confidence(_row("a.py", "a", builds=("langchain",))) == ["medium"]
-    assert _confidence(_row("a.py", "a", framework=_framework("other", "dspy"))) == ["medium"]
+    assert _confidence(_row("a.py", "a", framework=_framework("other", "dspy"))) == [
+        "medium"
+    ]
     assert _confidence(_row("a.py", "a", framework=_framework("unknown"))) == ["low"]
-    assert _confidence(_row("a.py", "a", framework=_framework("none"), builds=())) == ["low"]
+    assert _confidence(_row("a.py", "a", framework=_framework("none"), builds=())) == [
+        "low"
+    ]
     assert _confidence(_row("a.py", "a", found_by_ai=True)) == ["low"]
     assert _confidence(_row("a.py", "a", build_may_stop="graphs")) == ["low"]
     assert _confidence(_row("a.py", "a", build_may_stop="agent_py")) == ["low"]
@@ -235,7 +248,9 @@ def test_sharing_a_folder_is_decided_over_the_rows_written() -> None:
     shares = sd._TEMPLATES["shares_folder"]
 
     # The neighbour breaks the platform's path rule, so it isn't written and nothing is shared.
-    document, _, dropped = _finish([_row("svc/main.py", "svc"), _row("svc/../x.py", "svc")])
+    document, _, dropped = _finish(
+        [_row("svc/main.py", "svc"), _row("svc/../x.py", "svc")]
+    )
     assert dropped is True
     assert [agent["entry"] for agent in document["agents"]] == ["svc/main.py"]
     assert document["agents"][0]["confidence"] == "high"
@@ -263,9 +278,12 @@ def test_sharing_a_folder_is_decided_over_the_rows_written() -> None:
 
 def test_an_uppercase_commit_is_lowercased() -> None:
     assert _finish([_row("a.py")], commit_sha=SHA.upper())[0]["commit_sha"] == SHA
-    assert _finish([_row("a.py")], commit_sha="0123456789ABCdef" * 2 + "01234567")[0][
-        "commit_sha"
-    ] == SHA
+    assert (
+        _finish([_row("a.py")], commit_sha="0123456789ABCdef" * 2 + "01234567")[0][
+            "commit_sha"
+        ]
+        == SHA
+    )
     assert _finish([_row("a.py")], commit_sha=None)[0]["commit_sha"] is None
     assert _finish([_row("a.py")], commit_sha=SHA[:39])[0]["commit_sha"] is None
     assert _finish([_row("a.py")], commit_sha="g" * 40)[0]["commit_sha"] is None
@@ -284,7 +302,11 @@ def test_rows_and_an_error_together_keep_the_rows() -> None:
 
     # Every row given breaks a rule: nothing is left to list, and the error was already dropped.
     document, _, dropped = _finish([_row("a/../main.py", "a")], error=error)
-    assert (document["status"], document["agents"], document["error"]) == ("none", [], None)
+    assert (document["status"], document["agents"], document["error"]) == (
+        "none",
+        [],
+        None,
+    )
     assert document["truncated"] is True
     assert dropped is True
 
@@ -292,7 +314,9 @@ def test_rows_and_an_error_together_keep_the_rows() -> None:
 def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
     def job(agent_name: Any = None, repository: Any = None) -> Any:
         metadata = {} if agent_name is None else {"agent_name": agent_name}
-        return SimpleNamespace(metadata=metadata, source=SimpleNamespace(repository=repository))
+        return SimpleNamespace(
+            metadata=metadata, source=SimpleNamespace(repository=repository)
+        )
 
     assert root_name(job(" Support\u2003Bot\x00 ", "org/shop.git")) == "Support Bot"
     assert root_name(job(3, "org/shop.git")) == "shop"
@@ -320,8 +344,12 @@ def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
         "svc (app.py)",
         "svc (main.py)",
     ]
-    assert _finish([_row("main.py")], root="x" * 300)[0]["agents"][0]["name"] == "x" * 255
-    assert _finish([_row("main.py")], root="\u200b\x00")[0]["agents"][0]["name"] == "agent"
+    assert (
+        _finish([_row("main.py")], root="x" * 300)[0]["agents"][0]["name"] == "x" * 255
+    )
+    assert (
+        _finish([_row("main.py")], root="\u200b\x00")[0]["agents"][0]["name"] == "agent"
+    )
 
     long_path = "deep/" * 90 + "graph.py"
     facts = tuple(("builds langgraph", f"f{i}/graph.py", i + 1) for i in range(7))
@@ -346,27 +374,44 @@ def test_names_evidence_and_paths_always_fit_the_platform_rules() -> None:
     ]
     assert agent["env_names"] == [f"NAME_{i}" for i in range(50)]
 
-    assert sd._LONGEST_TEMPLATE == max(len(template) for template in sd._TEMPLATES.values())
+    assert sd._LONGEST_TEMPLATE == max(
+        len(template) for template in sd._TEMPLATES.values()
+    )
     assert sd._LONGEST_TEMPLATE + sd._PATH_ROOM <= sd.EVIDENCE_MAX
     assert sd._PATH_ROOM == 120
 
     aside = (("openai_agents_set_aside", "", 0),)
-    assert sd._TEMPLATES["openai_agents_set_aside"] in _finish(
-        [_row("a/main.py", "a", framework=_framework("unknown"), evidence=aside)]
-    )[0]["agents"][0]["evidence"]
-    assert _finish(
-        [_row("a/main.py", "a", framework=_framework("openai_agents"), evidence=aside)]
-    )[0]["agents"][0]["evidence"] == []
+    assert (
+        sd._TEMPLATES["openai_agents_set_aside"]
+        in _finish(
+            [_row("a/main.py", "a", framework=_framework("unknown"), evidence=aside)]
+        )[0]["agents"][0]["evidence"]
+    )
+    assert (
+        _finish(
+            [
+                _row(
+                    "a/main.py",
+                    "a",
+                    framework=_framework("openai_agents"),
+                    evidence=aside,
+                )
+            ]
+        )[0]["agents"][0]["evidence"]
+        == []
+    )
 
 
 def test_clean_name_collapses_every_kind_of_space() -> None:
     assert sd._clean_name("a\u2003\u3000b") == "a b"
     assert sd._clean_name("\u3000a \t\n b\u2028c\u00a0d\u205f ") == "a b c d"
-    assert sd._clean_name("a\u200bb\x00c\x1bd\ue000e\ud800f\u202eg\ufeffh") == "abcdefgh"
-    assert sd._clean_name("\u3000\u2003\u200b") == ""
-    assert _finish([_row("main.py")], root="Shop\u3000\u2003Bot")[0]["agents"][0]["name"] == (
-        "Shop Bot"
+    assert (
+        sd._clean_name("a\u200bb\x00c\x1bd\ue000e\ud800f\u202eg\ufeffh") == "abcdefgh"
     )
+    assert sd._clean_name("\u3000\u2003\u200b") == ""
+    assert _finish([_row("main.py")], root="Shop\u3000\u2003Bot")[0]["agents"][0][
+        "name"
+    ] == ("Shop Bot")
 
 
 def test_a_sentence_never_names_a_path_the_path_rule_refuses() -> None:
@@ -423,7 +468,9 @@ def test_the_file_is_compact_utf8_and_never_fails_on_broken_characters() -> None
 
     document, body, dropped = _finish(rows, root="Café\ud800 Bot")
 
-    assert body == json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert body == json.dumps(
+        document, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
     body.decode("utf-8")
     assert "Café Bot".encode("utf-8") in body
     assert b"\\u00e9" not in body
@@ -458,12 +505,17 @@ def test_finish_never_writes_more_than_fifty() -> None:
     assert left_out is True
     chosen, left_out = choose_rows(rows, limit=3)
     assert (len(chosen), left_out) == (3, True)
-    assert choose_rows(rows[:3]) == (sorted(rows[:3], key=lambda row: row.candidate.entry), False)
+    assert choose_rows(rows[:3]) == (
+        sorted(rows[:3], key=lambda row: row.candidate.entry),
+        False,
+    )
 
 
 def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
     graph = _row("a/graph.py", "a")
-    helpers = [_row(f"{name}/main.py", name, sign="client", builds=()) for name in ("b", "c")]
+    helpers = [
+        _row(f"{name}/main.py", name, sign="client", builds=()) for name in ("b", "c")
+    ]
     found = _row("z/agent.ts", "z", found_by_ai=True, builds=())
     in_tests = _row("tests/agent.ts", "tests", side=True, found_by_ai=True, builds=())
     rows = [graph, *helpers, found, in_tests]
@@ -473,7 +525,10 @@ def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
 
     plain, plain_left_out = choose_rows(rows, limit=3)
     first, first_left_out = choose_rows(rows, limit=3, models_first=True)
-    many = [_row(f"h{i:02}/main.py", f"h{i:02}", sign="client", builds=()) for i in range(49)]
+    many = [
+        _row(f"h{i:02}/main.py", f"h{i:02}", sign="client", builds=())
+        for i in range(49)
+    ]
     body, dropped = finish(
         rows=[graph, *many, found],
         root_name="shop",
@@ -485,18 +540,32 @@ def test_the_models_rows_are_chosen_first_only_when_asked() -> None:
     written = [agent["entry"] for agent in json.loads(body)["agents"]]
 
     assert _confidence(graph, *helpers, found) == ["high", "medium", "medium", "low"]
-    assert (entries(plain), plain_left_out) == (["a/graph.py", "b/main.py", "c/main.py"], True)
-    assert (entries(first), first_left_out) == (["a/graph.py", "z/agent.ts", "b/main.py"], True)
+    assert (entries(plain), plain_left_out) == (
+        ["a/graph.py", "b/main.py", "c/main.py"],
+        True,
+    )
+    assert (entries(first), first_left_out) == (
+        ["a/graph.py", "z/agent.ts", "b/main.py"],
+        True,
+    )
     # Which rows are kept changes; the order they are written in does not.
     assert dropped is True
-    assert written == ["a/graph.py", *(f"h{i:02}/main.py" for i in range(48)), "z/agent.ts"]
+    assert written == [
+        "a/graph.py",
+        *(f"h{i:02}/main.py" for i in range(48)),
+        "z/agent.ts",
+    ]
 
 
-def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(caplog: pytest.LogCaptureFixture) -> None:
+def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     good = _row("good/main.py", "good")
     bad = [
         _row("bad/../escape.py", "bad"),
-        _row("label/main.py", "label", framework={"name": "langgraph", "version": None}),
+        _row(
+            "label/main.py", "label", framework={"name": "langgraph", "version": None}
+        ),
         _row("env/main.py", "env", env_names=("BAD-NAME-sk-fake-123",)),
         _row("tools/main.py", "tools", tools=-1),
         _row("word/main.py", "word", framework=_framework("autogen")),
@@ -511,12 +580,18 @@ def test_a_row_the_platform_rules_reject_is_dropped_with_truncated(caplog: pytes
     assert dropped is True
     left_out = [record.getMessage() for record in caplog.records]
     assert len(left_out) == len(bad)
-    assert all(message.startswith("agent scan: row left out, problem=") for message in left_out)
+    assert all(
+        message.startswith("agent scan: row left out, problem=") for message in left_out
+    )
     assert "sk-fake-123" not in caplog.text
     assert "escape" not in caplog.text
 
     document, _, dropped = _finish(bad)
-    assert (document["status"], document["agents"], document["truncated"]) == ("none", [], True)
+    assert (document["status"], document["agents"], document["truncated"]) == (
+        "none",
+        [],
+        True,
+    )
     assert dropped is True
 
 
@@ -538,7 +613,9 @@ def test_a_bad_top_level_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     assert problem(error=("Scan-Failed", "The scan failed.")) == "error.code.pattern"
     assert problem(error=("scan_failed", "  ")) == "error.message.blank"
     assert problem(error=("scan_failed", "m" * 2001)) == "error.message.too_long"
-    assert problem(error=("scan_failed", "sk-fake-123\x00")) == "error.message.null_byte"
+    assert (
+        problem(error=("scan_failed", "sk-fake-123\x00")) == "error.message.null_byte"
+    )
     assert "sk-fake-123" not in problem(error=("sk-fake-123", "The scan failed."))
 
     monkeypatch.setattr(sd, "MAX_BYTES", 100)
@@ -569,7 +646,9 @@ def test_the_file_matches_the_platform_serializer() -> None:
         problems = wire_problems(json.loads(case["document_text"]))
         if (problems == []) != case["accepted"]:
             disagreements.append((case["name"], case["accepted"], problems))
-        assert all(PROBLEM_NAME.fullmatch(problem) for problem in problems), case["name"]
+        assert all(PROBLEM_NAME.fullmatch(problem) for problem in problems), case[
+            "name"
+        ]
     assert disagreements == []
 
 
@@ -634,7 +713,9 @@ def test_a_chat_model_row_is_low_with_its_own_sentence() -> None:
     )[0]["agents"][0]
 
     assert agent["confidence"] == "low"
-    assert agent["evidence"] == ["Calls a chat model through LangChain in app/bot.py, line 4."]
+    assert agent["evidence"] == [
+        "Calls a chat model through LangChain in app/bot.py, line 4."
+    ]
     assert sd._sentence("model no such!", "app.py", 1) == (
         "Calls a chat model through an agent framework in app.py, line 1."
     )
@@ -799,7 +880,10 @@ def test_google_keys_are_left_out_when_the_agent_can_use_vertex() -> None:
     [
         ("A_KEY", "agents[0].required_env_choices.not_a_list"),
         ([["A_KEY"]], "agents[0].required_env_choices[0].too_few"),
-        ([["A_KEY", "OTHER_KEY"]], "agents[0].required_env_choices[0].not_in_env_names"),
+        (
+            [["A_KEY", "OTHER_KEY"]],
+            "agents[0].required_env_choices[0].not_in_env_names",
+        ),
         ([["A_KEY", "B_KEY"]], "agents[0].required_env_choices[0].also_required"),
         ([["A_KEY", "B_KEY"]] * 9, "agents[0].required_env_choices.too_many"),
     ],
@@ -808,7 +892,9 @@ def test_bad_required_env_choices_are_refused(choices: Any, problem: str) -> Non
     document, _, _ = _finish([_row("main.py")])
     required = ["B_KEY"] if problem.endswith("also_required") else []
     document["agents"][0].update(
-        env_names=["A_KEY", "B_KEY"], required_env_names=required, required_env_choices=choices
+        env_names=["A_KEY", "B_KEY"],
+        required_env_names=required,
+        required_env_choices=choices,
     )
 
     assert problem in wire_problems(document)
@@ -951,3 +1037,78 @@ def test_row_required_env_choices_and_optional_wire_fields() -> None:
     assert agent["framework_version"] == "0.2.55"
     assert agent["secondary_frameworks"] == ["langchain"]
 
+
+def test_finish_sheds_optional_enrichment_for_50_large_rows_under_max_bytes() -> None:
+    heavy_tools = tuple(
+        {
+            "name": f"tool_{idx}",
+            "file": "tools.py",
+            "line": idx + 1,
+            "kind": "python_decorator:tool",
+            "description": "d" * 200,
+        }
+        for idx in range(100)
+    )
+    heavy_prompt = {
+        "has_prompt": True,
+        "prompt_text": "You are a helpful agent. " * 80,
+        "prompt_files": ["prompts/system.md"],
+        "prompt_source": "prompt_asset_file",
+        "confidence": "high",
+    }
+    rows = [
+        replace(
+            _row(
+                f"agent_{i:02d}/main.py",
+                f"agent_{i:02d}",
+                env_names=("OPENAI_API_KEY",),
+                required_env=("OPENAI_API_KEY",),
+                tools=100,
+            ),
+            tools=heavy_tools,
+            tool_names=tuple(f"tool_{idx}" for idx in range(100)),
+            prompt=heavy_prompt,
+            run_mode={"mode": "cli", "language": "python", "confidence": "high"},
+            install_command="pip install -r requirements.txt",
+            start_command="python main.py",
+            tools_counted=True,
+        )
+        for i in range(50)
+    ]
+
+    document, body, dropped = _finish(rows)
+
+    assert dropped is False
+    assert len(body) <= sd.MAX_BYTES
+    assert len(document["agents"]) == 50
+    assert all(a["estimates"]["tools"] == 100 for a in document["agents"])
+    assert all(a["estimates"]["tools_counted"] is True for a in document["agents"])
+    assert all("tools" not in a for a in document["agents"])
+
+
+def test_estimates_tools_counted_and_tools_validation_in_wire_problems() -> None:
+    row = replace(_row("main.py", tools=0), tools_counted=False)
+    document, _, _ = _finish([row])
+    agent = document["agents"][0]
+    assert agent["estimates"] == {
+        "tools": 0,
+        "prompt_files": 1,
+        "tools_counted": False,
+    }
+    assert "tools" not in agent
+
+    bad_counted = json.loads(json.dumps(document))
+    bad_counted["agents"][0]["estimates"]["tools_counted"] = "no"
+    assert "agents[0].estimates.tools_counted.type" in wire_problems(bad_counted)
+
+    too_many_tools = json.loads(json.dumps(document))
+    too_many_tools["agents"][0]["tools"] = [{"name": f"t_{i}"} for i in range(201)]
+    assert "agents[0].tools.too_many" in wire_problems(too_many_tools)
+
+    nul_tool = json.loads(json.dumps(document))
+    nul_tool["agents"][0]["tools"] = [{"name": "ok", "description": "bad\x00desc"}]
+    assert "agents[0].tools[0].description.null_byte" in wire_problems(nul_tool)
+
+    nul_prompt = json.loads(json.dumps(document))
+    nul_prompt["agents"][0]["prompt"] = {"prompt_text": "bad\x00prompt"}
+    assert "agents[0].prompt.prompt_text.null_byte" in wire_problems(nul_prompt)
