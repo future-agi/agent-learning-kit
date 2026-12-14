@@ -3863,7 +3863,9 @@ def test_extends_from_files_of_the_job_is_accepted(tmp_path, monkeypatch):
         extra={
             "shared/base.yml": "services:\n  db:\n    extends: {file: more.yml, service: db}\n",
             "shared/more.yml": _PLAIN,
-            "sub/inner.yml": _EXTENDS.replace("agent", "other").format("shared/more.yml"),
+            "sub/inner.yml": _EXTENDS.replace("agent", "other").format(
+                "shared/more.yml"
+            ),
         },
     )
     _validate_compose_security(config, source=tmp_path)
