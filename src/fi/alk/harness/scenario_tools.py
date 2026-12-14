@@ -1429,13 +1429,15 @@ def _already_in_the_suite(
     grid: dict[str, list[str]] | None = None,
     allow_same_cell: bool = False,
     allow_same_caller: bool = False,
+    holders: set[str] | None = None,
 ) -> str:
     """Why this scenario is one the suite already has, or "" when it is new. The limits scale with the suite asked
     for (`wanted`) and the plan's variety (`grid`): a cell may hold one scenario per the suite's share of each cell
     before another asserting the same sub-goals adds nothing. When `allow_same_cell` is True (targeted variations),
     cell collisions are allowed while duplicate normalized `(instruction, initial_message)` prompts and duplicate
     non-empty `initial_message` openings are refused (casefold and collapsed whitespace); full caller names remain
-    strictly unique."""
+    strictly unique, except the name of whoever holds a record this case names (`holders`, from `holders_named`):
+    every case on that record is theirs to call about."""
     per_cell = max(1, -(-wanted // _cells_in(grid))) if wanted and grid else 1
     alike = 0
     name = str(args.get("name") or "").strip()
@@ -1453,6 +1455,7 @@ def _already_in_the_suite(
     first = " ".join(str(persona_map.get("name") or "").lower().split())
     my_instruction = _norm_prompt_text(args.get("instruction"))
     my_opening = _norm_prompt_text(persona_map.get("initial_message"))
+    allow_same_caller = allow_same_caller or (bool(first) and _one_record(first) in (holders or set()))
     # Parallel writers start empty, so only the saved suite shows names a sibling already used.
     if not allow_same_caller and first and first in (elsewhere or set()):
         return (
@@ -5790,6 +5793,28 @@ def scenario_tools(
             and not _round_out()
         )
 
+    starting_rows: dict[int, Any] = {}
+
+    def _world_rows() -> Any:
+        """The world's starting rows, read once per saved snapshot, or None where there are none to read."""
+        try:
+            saved = (Path(world_root) / "manifest.json").stat().st_mtime_ns
+        except OSError:
+            saved = 0
+        if saved not in starting_rows:
+            try:
+                rows = None if native_runtime(world_root) else restore(world_root).state()
+            except Exception:  # noqa: BLE001 - a world that cannot be read refuses and allows nothing
+                rows = None
+            starting_rows.clear()
+            starting_rows[saved] = rows
+        return starting_rows[saved]
+
+    def _holders_in_the_world(args: dict[str, Any]) -> set[str]:
+        """Whoever holds a record this case names (`holders_named`)."""
+        rows = _world_rows()
+        return holders_named(args, rows) if rows else set()
+
     def _name_clash(args: dict[str, Any], same: str) -> str:
         """The case that already has this caller's full name, as a refusal, or "" when the name is free. Cheap: read
         from the suite in hand and the names saved or journalled beside it, never from a proof."""
@@ -5811,6 +5836,9 @@ def scenario_tools(
             "",
         )
         if not holder and first not in _first_names_on_disk(destination, same):
+            return ""
+        if _one_record(first) in _holders_in_the_world(args):
+            # Every case on a record is its holder's to call about: they repeat the name, never invent one.
             return ""
         return (
             f"the caller name {first.title()!r} is taken"
@@ -6032,6 +6060,7 @@ def scenario_tools(
             grid=target.get("axes"),
             allow_same_cell=variations,
             allow_same_caller=_fixed_authenticated_caller(contract),
+            holders=_holders_in_the_world(args),
         )
         if twin:
             return _refuse(twin)
@@ -6061,6 +6090,24 @@ def scenario_tools(
                 stranger = []
             if stranger:
                 return _refuse(stranger[0])
+        if isinstance(args.get("persona"), dict) and (rows := _world_rows()):
+            reference = args.get("solution") if isinstance(args.get("solution"), list) else []
+            reads = _read_tools(contract)
+            off = premise_off_the_record(
+                args.get("instruction"),
+                str((args.get("persona") or {}).get("name") or ""),
+                args.get("coverage") if isinstance(args.get("coverage"), dict) else {},
+                rows,
+                _held_values(
+                    [
+                        step.get("arguments")
+                        for step in reference
+                        if isinstance(step, dict) and str(step.get("tool")) not in reads
+                    ]
+                ),
+            )
+            if off:
+                return _refuse(off)
         if cap():
             already = any(one.name == same for one in kept)
             if not already and len(kept) >= cap():
@@ -8951,6 +8998,124 @@ def _writes_for_someone_else(
                 "record, expect the refusal: a reference that verifies and declines, with no change made."
             )
     return ""
+
+
+# One `Key: value` line of a case's `Your details:` block, with or without a bullet.
+_A_DETAIL = re.compile(r"^\s*(?:[-*]\s*)?([A-Za-z][\w ()/'-]{0,40}?)\s*:\s*(\S.*?)\s*$")
+# Counterparty levels that say the caller is the person whose record it is.
+_THE_HOLDER_CALLS = {"self", "owner", "holder", "account_holder", "record_holder"}
+
+
+def _your_details(instruction: Any) -> list[tuple[str, str]]:
+    """The `Key: value` lines of an instruction's `Your details:` block, in order."""
+    text = str(instruction or "")
+    at = text.casefold().rfind("your details")
+    if at < 0:
+        return []
+    return [
+        (match.group(1).strip(), match.group(2).strip())
+        for line in text[at:].splitlines()[1:]
+        if (match := _A_DETAIL.match(line))
+    ]
+
+
+def _held_records(values: set[str], rows: Any) -> list[tuple[str, str, dict[str, Any]]]:
+    """(table, id, row) for each world row that says whose it is and whose id field holds one of `values`."""
+    wanted = {_one_record(one) for one in values if str(one).strip()}
+    found = []
+    for table, listed in (rows or {}).items():
+        for row in listed if isinstance(listed, list) else []:
+            if not isinstance(row, dict) or not any(_A_HOLDER_FIELD.search(str(key)) for key in row):
+                continue
+            ids = [
+                str(value)
+                for key, value in row.items()
+                if value is not None and _AN_ID_ARGUMENT.search(str(key)) and _one_record(value) in wanted
+            ]
+            if ids:
+                found.append((str(table), ids[0], row))
+    return found
+
+
+def _holders(row: dict[str, Any]) -> set[str]:
+    """The full names a row gives for whose it is, in one spelling."""
+    named = {
+        _one_record(value)
+        for key, value in row.items()
+        if _A_HOLDER_FIELD.search(str(key)) and str(value or "").strip()
+    }
+    first, last = row.get("first_name"), row.get("last_name")
+    if str(first or "").strip() and str(last or "").strip():
+        named.add(_one_record(f"{first} {last}"))
+    return named
+
+
+def holders_named(args: dict[str, Any], rows: Any) -> set[str]:
+    """Whoever holds a record this case names in its `Your details`, fixture or reference, in one spelling."""
+    values = {value for _, value in _your_details(args.get("instruction"))}
+    values |= _held_values(args.get("fixture")) | _held_values(args.get("solution"))
+    return {name for _, _, row in _held_records(values, rows) for name in _holders(row)}
+
+
+def _as_held(value: str) -> Any:
+    """A written value as the world would hold it: a number where it reads as one."""
+    try:
+        return float(value)
+    except ValueError:
+        return value
+
+
+def _same_fact(said: str, held: Any) -> bool:
+    if isinstance(held, (int, float)) and not isinstance(held, bool):
+        number = re.search(r"-?\d+(?:\.\d+)?", said.replace(",", ""))
+        return number is not None and abs(float(number.group()) - float(held)) < 0.005
+    return _one_record(said) == _one_record(held)
+
+
+def premise_off_the_record(
+    instruction: Any, caller: str, coverage: dict[str, Any] | None, rows: Any, written: set[str] | None = None
+) -> str:
+    """Why this case states something about its record that the world holds differently, or "" when it does not.
+    Read from its `Your details`: a value under a field the record has, where the record's value tells it apart from
+    the table's other rows, must be the record's; a caller the coverage says is the one served must be its holder, by
+    full name. A value the reference writes (`written`) is what the case asks for, never a fact. A case naming two
+    records of one table moves between them (a self-correction), so it is left alone."""
+    details = _your_details(instruction)
+    named = _held_records({value for _, value in details}, rows)
+    if not named or len({table for table, _, _ in named}) != len(named):
+        return ""
+    asked = [_as_held(one) for one in written or set()]
+    said_wrong: list[str] = []
+    not_theirs = ""
+    for table, record, row in named:
+        others = [one for one in rows.get(table) or [] if isinstance(one, dict) and one is not row]
+        columns = {level_name(key): key for key in row if not _AN_ID_ARGUMENT.search(str(key))}
+        for key, said in details:
+            column = columns.get(level_name(key))
+            if column is None or row.get(column) is None or any(_same_fact(said, one) for one in asked):
+                continue
+            held = row[column]
+            if any(_one_record(one.get(column)) == _one_record(held) for one in others):
+                continue
+            if not _same_fact(said, held):
+                said_wrong.append(f"{key} {said!r} where {table} {record} holds {held!r}")
+        holders = _holders(row)
+        served = level_name((coverage or {}).get("counterparty")) in _THE_HOLDER_CALLS
+        if served and caller.strip() and holders and _one_record(caller) not in holders:
+            not_theirs = (
+                f"the caller {caller!r} is the one being served, but {table} {record} belongs to "
+                f"{', '.join(sorted(one.title() for one in holders))}. Make the caller its holder, by full name, or "
+                "make the case about someone acting for them or asking about another person's record."
+            )
+    said = (
+        "Your details say "
+        + "; ".join(said_wrong)
+        + ". The agent reads the record and finds something else, so the case rests on a premise nobody can "
+        "meet: state what the record holds (inspect_world shows it), or name a record that fits."
+        if said_wrong
+        else ""
+    )
+    return " ".join(one for one in (said, not_theirs) if one)
 
 
 def records_of_someone_else(scenario: Scenario, world_root: Path) -> str:

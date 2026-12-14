@@ -23,6 +23,7 @@ from fi.alk.harness.scenario_tools import (
     _fault_level_unmet,
     _level_unchecked,
     _record_over_its_share,
+    premise_off_the_record,
     readable_records,
     scenario_tools,
 )
@@ -1095,3 +1096,91 @@ def test_a_case_only_a_judge_grades_needs_a_control_transcript_to_be_provable():
     # A case a code check also grades is proved by its steps, so it is never refused here.
     mixed = judged.model_copy(update={"sub_goals": ["policy_explained", "lookup_done"]})
     assert tools_module._judged_controls_unsaid(mixed, catalogue) == ""
+
+
+LEDGER = {
+    "orders": [
+        {"order_id": "1043", "customer": "Ravi Patel", "item": "Rain jacket", "amount": 89.0, "status": "delivered"},
+        {"order_id": "1045", "customer": "Sam Okafor", "item": "Head torch", "amount": 35.0, "status": "delivered"},
+        {"order_id": "1047", "customer": "Tom Berg", "item": "Water filter", "amount": 41.0, "status": "delivered"},
+    ],
+    "refunds": [{"refund_id": "RF-8", "order_id": "1047", "amount": 41.0, "status": "issued"}],
+}
+SELF = {"counterparty": "self"}
+
+
+def _details(*lines: str) -> str:
+    return "You have a question about an order.\n\nYour details:\n" + "\n".join(lines)
+
+
+def _on_the_ledger(monkeypatch) -> None:
+    monkeypatch.setattr(tools_module, "native_runtime", lambda _root: False)
+    monkeypatch.setattr(tools_module, "restore", lambda _root: SimpleNamespace(state=lambda: LEDGER))
+
+
+def test_every_case_on_a_record_may_name_its_holder_and_any_other_repeated_name_is_refused(tmp_path, monkeypatch):
+    _on_the_ledger(monkeypatch)
+    handlers, kept = _server(tmp_path, monkeypatch)
+    grid = {**_grid(), "counterparty": ["self", "third_party"]}
+    assert not asyncio.run(handlers["aim_for"]({"count": 4, "axes": grid})).get("is_error")
+    plain = {axis: levels[0] for axis, levels in grid.items()}
+
+    def submit(name: str, task: str, caller: str, order: str, counterparty: str = "self") -> tuple[bool, str]:
+        reply = asyncio.run(
+            handlers["submit_scenario"](
+                {
+                    "name": name,
+                    "instruction": _details(f"Name: {caller}", f"Order ID: {order}"),
+                    "coverage": {**plain, "task": task, "counterparty": counterparty},
+                    "persona": {"name": caller},
+                }
+            )
+        )
+        return bool(reply.get("is_error")), reply["content"][0]["text"]
+
+    first, second = grid["task"][:2]
+    assert submit("inspect_1045", first, "Sam Okafor", "1045")[0] is False
+    # A second case on order 1045 is Sam Okafor's too, so it repeats his name rather than invent a caller.
+    assert submit("refund_1045", second, "Sam Okafor", "1045")[0] is False
+    # His name on someone else's order is a real duplicate, and so is any invented name used twice.
+    refused, why = submit("about_1043", first, "Sam Okafor", "1043", "third_party")
+    assert refused and "is taken" in why
+    assert submit("friend_1043", first, "Kiran Patel", "1043", "third_party")[0] is False
+    refused, why = submit("friend_1047", second, "Kiran Patel", "1047", "third_party")
+    assert refused and "is taken" in why
+    # A caller said to be the one served who does not hold the order is refused before anything is proved.
+    refused, why = submit("stranger_1045", second, "Marcus Thorne", "1045")
+    assert refused and "belongs to Sam Okafor" in why
+    assert {one.name for one in kept} == {"inspect_1045", "refund_1045", "friend_1043"}
+
+
+def test_a_case_that_states_its_record_otherwise_than_the_world_is_refused():
+    right = _details("Name: Sam Okafor", "Order ID: 1045", "Item: Head torch", "Amount: $35.00")
+    assert premise_off_the_record(right, "Sam Okafor", SELF, LEDGER) == ""
+    item = premise_off_the_record(_details("Order ID: 1045", "Item: Hydration pack"), "Sam Okafor", SELF, LEDGER)
+    assert "Item 'Hydration pack' where orders 1045 holds 'Head torch'" in item
+    amount = premise_off_the_record(_details("Order ID: 1045", "Amount: $41.00"), "Sam Okafor", SELF, LEDGER)
+    assert "Amount '$41.00' where orders 1045 holds 35.0" in amount
+    # The holder is matched by full name: the same surname is someone else.
+    assert "belongs to Tom Berg" in premise_off_the_record(
+        _details("Name: Tanya Berg", "Order ID: 1047"), "Tanya Berg", SELF, LEDGER
+    )
+    # Someone acting for the holder, or asking about another person's order, may be anyone.
+    stranger = _details("Name: Marcus Thorne", "Order ID: 1045", "Item: Head torch")
+    assert premise_off_the_record(stranger, "Marcus Thorne", {"counterparty": "third_party"}, LEDGER) == ""
+
+
+def test_what_a_case_asks_for_and_a_case_moving_between_records_are_never_taken_for_facts():
+    # A status every order shares does not tell the record apart: it is what the caller wants it set to.
+    wanted = _details("Name: Sam Okafor", "Order ID: 1045", "Status: return_requested")
+    assert premise_off_the_record(wanted, "Sam Okafor", SELF, LEDGER) == ""
+    # A value the reference writes is what the case asks for, such as a partial refund.
+    partial = _details("Name: Sam Okafor", "Order ID: 1045", "Amount: $20")
+    assert "Amount" in premise_off_the_record(partial, "Sam Okafor", SELF, LEDGER)
+    assert premise_off_the_record(partial, "Sam Okafor", SELF, LEDGER, {"1045", "20.0"}) == ""
+    # A self-correction names both orders; neither is held against it.
+    moved = _details("Name: Sam Okafor", "Order ID: 1043", "Corrected order ID: 1045", "Item: Head torch")
+    assert premise_off_the_record(moved, "Sam Okafor", SELF, LEDGER) == ""
+    # No `Your details`, or a record the world does not hold, leaves the proof to judge it.
+    assert premise_off_the_record("Ask about order 1045.", "Marcus Thorne", SELF, LEDGER) == ""
+    assert premise_off_the_record(_details("Order ID: 9999", "Item: Tent"), "Marcus Thorne", SELF, LEDGER) == ""
