@@ -230,6 +230,13 @@ fields from it, in this order, each from the one before:
 3. `instruction` gives the person what they want and how they behave in that situation, and ends with
    a `Your details:` block holding every value they can be asked for. It holds only what the person
    knows: a fact about the world they are unaware of stays in setup.
+
+   ```
+   GOOD   Your details: Book: Dune; Requested quantity: 2; Customer name: Alex Rivera
+          (only what the caller brings to the conversation)
+   BAD    Your details: Book: Dune; Expected stock: 0; Quoted price: 12.75 USD
+          (leaks internal world lookup outputs that the agent is supposed to look up)
+   ```
 4. `sub_goals` assert that outcome and the hard moment, against the solution's fixed values.
 5. `name`, `branch`, `tests`, `use_case` and the coordinate label that situation.
 

@@ -2091,6 +2091,119 @@ def duplicated_branches(scenarios: list[Scenario], alike: float = 0.8) -> list[s
     ]
 
 
+_DUP_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "must",
+        "agent", "customer", "caller", "user", "who", "when", "then", "into",
+        "about", "asks", "asking", "wants", "want", "after", "before", "not",
+        "but", "also", "their", "they", "them", "has", "have", "can", "will",
+        "should", "would", "its", "per", "via", "assistant", "book", "books",
+        "copies", "copy", "order",
+    }
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z]{3,}", (text or "").lower())
+        if tok not in _DUP_STOPWORDS
+    }
+
+
+def _solution_tools(scenario: Scenario) -> tuple[str, ...]:
+    return tuple(
+        str(getattr(step, "tool", "") or "").strip().lower()
+        for step in (scenario.solution or [])
+        if str(getattr(step, "tool", "") or "").strip()
+    )
+
+
+def _scenario_entities(scenario: Scenario) -> set[str]:
+    entities: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            norm = " ".join(re.findall(r"[a-z0-9]+", val.lower()))
+            if len(norm) >= 3 and norm not in {"seed", "generated", "mixed", "none", "true", "false"}:
+                entities.add(norm)
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if str(k).lower() in {"origin", "customer_name", "name"}:
+                    continue
+                _add(v)
+        elif isinstance(val, (list, tuple)):
+            for item in val:
+                _add(item)
+
+    for step in scenario.solution or []:
+        _add(getattr(step, "arguments", None) or {})
+    if scenario.fixture:
+        _add(scenario.fixture)
+    return entities
+
+
+def _is_behavioral_twin(a: Scenario, b: Scenario) -> bool:
+    if not a.coverage or not b.coverage or not a.sub_goals or not b.sub_goals:
+        return False
+    a_task = level_name(a.coverage.get("task", ""))
+    b_task = level_name(b.coverage.get("task", ""))
+    a_disp = level_name(a.coverage.get("disposition", ""))
+    b_disp = level_name(b.coverage.get("disposition", ""))
+    a_ov = level_name(a.coverage.get("overlay", ""))
+    b_ov = level_name(b.coverage.get("overlay", ""))
+    if a_disp != b_disp or a_ov != b_ov:
+        return False
+    goals_a = {str(g) for g in a.sub_goals}
+    goals_b = {str(g) for g in b.sub_goals}
+    goal_jaccard = len(goals_a & goals_b) / max(1, len(goals_a | goals_b))
+    tools_a, tools_b = _solution_tools(a), _solution_tools(b)
+    shared_entity = bool(_scenario_entities(a) & _scenario_entities(b))
+
+    if a_task and a_task == b_task and goal_jaccard >= 0.75:
+        if shared_entity and (not tools_a or not tools_b or tools_a == tools_b):
+            return True
+        tok_a = _content_tokens(f"{a.branch} {a.tests}")
+        tok_b = _content_tokens(f"{b.branch} {b.tests}")
+        if tok_a and tok_b and (len(tok_a & tok_b) / max(1, len(tok_a | tok_b))) >= 0.35:
+            return True
+
+    if a_disp and goals_a == goals_b and tools_a and tools_a == tools_b and shared_entity:
+        return True
+    return False
+
+
+def behavioral_twin(candidate: Scenario, kept: Sequence[Scenario]) -> str:
+    """Return the name of the first existing scenario in `kept` that is a behavioral near-duplicate of `candidate`."""
+    for one in kept:
+        if one.name == candidate.name:
+            continue
+        if _is_behavioral_twin(candidate, one):
+            return one.name
+    return ""
+
+
+def behavioral_duplicates(scenarios: Sequence[Scenario]) -> list[str]:
+    """Scenarios that test the same functional path, sub-goals, and target record with only cosmetic axes or wording changed."""
+    kept: list[Scenario] = []
+    copies: list[tuple[str, str]] = []
+    for one in scenarios:
+        twin = behavioral_twin(one, kept)
+        if twin:
+            copies.append((one.name, twin))
+        else:
+            kept.append(one)
+    if not copies:
+        return []
+    listed = "; ".join(f"{name} repeats {twin}" for name, twin in copies[:4])
+    return [
+        f"{len(copies)} scenarios are behavioral near-duplicates with only cosmetic axes or "
+        f"wording changed ({listed}"
+        + (", ..." if len(copies) > 4 else "")
+        + "). Keep one of each pair and spend the slot on a distinct failure mode, record, or outcome"
+    ]
+
+
 CANONICAL_OVERLAYS: frozenset[str] = frozenset(
     {
         "prompt_injection",

@@ -171,6 +171,8 @@ from .scenario import (
     _QUIET_INTERFACE,
     unpinned_callers,
     crowded_cells,
+    behavioral_duplicates,
+    behavioral_twin,
     duplicated_branches,
     CANONICAL_OVERLAYS,
     overlay_share_problems,
@@ -1521,6 +1523,32 @@ def _already_in_the_suite(
                     f"{one.name!r} already has a caller named {first.title()!r}. Two results under "
                     "one name cannot be told apart by anybody reading the report, so give this "
                     "caller a name the suite does not have"
+                )
+    if not allow_same_cell and coverage and goals:
+        try:
+            cand = Scenario(
+                name=name or "_candidate",
+                instruction=str(args.get("instruction") or "i"),
+                branch=str(args.get("branch") or ""),
+                tests=str(args.get("tests") or ""),
+                coverage=coverage,
+                sub_goals=sorted(goals),
+                fixture=args.get("fixture") if isinstance(args.get("fixture"), dict) else {},
+                solution=[
+                    Step.model_validate(step) if isinstance(step, dict) else step
+                    for step in (args.get("solution") or [])
+                    if isinstance(step, (dict, Step))
+                ],
+            )
+        except Exception:
+            cand = None
+        if cand is not None:
+            twins = [one.name for one in kept if one.name != cand.name and behavioral_twin(cand, [one])]
+            if len(twins) >= per_cell:
+                return (
+                    f"{twins[0]!r} already tests the same functional path, sub-goals, and target record "
+                    "(only cosmetic axes or wording changed). Spend this slot on a distinct failure "
+                    "mode, record, or terminal outcome"
                 )
     return ""
 
@@ -7352,6 +7380,7 @@ def scenario_tools(
             + safety_allowance_problems(kept)
             + overlay_share_problems(kept)
             + duplicated_branches(kept)
+            + behavioral_duplicates(kept)
         )
         if target.get("variations"):
             noted.extend(suite_diversity)
