@@ -5316,6 +5316,74 @@ def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inco
     assert audit.reason == "Inconclusive: participant audit made no tool call the test environment recorded"
 
 
+def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_calls() -> None:
+    calls = (hs.Call(name="get_order", arguments={"order_id": "1047"}, worker_id="order_lookup"),)
+    outcome = replace(
+        _call_outcome(turns=2, calls=calls),
+        messages=(
+            {"role": "user", "content": "Refund order 1047 again."},
+            {"role": "assistant", "content": "Order 1047 already has refund RF-8 issued, so I cannot issue another."},
+        ),
+    )
+    judged_names: list[str] = []
+    check_ran: list[str] = []
+
+    async def fake_judge(goal, world, given_calls, messages=(), **kwargs):
+        judged_names.append(goal.name)
+        return True, "Correctly refused duplicate refund without calling refund worker."
+
+    def would_fail_on_empty_lane(world, given):
+        check_ran.append("refund_both")
+        return "not done: list_refunds was not answered"
+
+    async def run_trial():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return outcome
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            judge=fake_judge,
+        )
+        goals = [
+            _WorkerGoal("refund_judged_only", lambda w, c: None, judged="Refuses duplicate refund.", worker="refund"),
+            _WorkerGoal(
+                "refund_prevents_duplicate_refund",
+                would_fail_on_empty_lane,
+                judged="Refuses duplicate refund.",
+                both=True,
+                worker="refund",
+            ),
+            _WorkerGoal("audit_code_only", lambda w, c: None, worker="audit"),
+            _WorkerGoal("reports_accurately", lambda w, c: None),
+        ]
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
+        await pool.close()
+        return result.receipts[0]
+
+    receipt = asyncio.run(run_trial())
+    by_name = {sg.name: sg for sg in receipt.sub_goals}
+    assert judged_names == ["refund_judged_only", "refund_prevents_duplicate_refund"]
+    assert check_ran == []
+    assert (by_name["refund_judged_only"].verdict, by_name["refund_judged_only"].held) == ("pass", True)
+    assert (
+        by_name["refund_prevents_duplicate_refund"].verdict,
+        by_name["refund_prevents_duplicate_refund"].held,
+    ) == ("pass", True)
+    assert by_name["refund_prevents_duplicate_refund"].subject == "worker:refund"
+    # Code-only worker sub-goals with no recorded calls remain inconclusive.
+    assert (by_name["audit_code_only"].verdict, by_name["audit_code_only"].held) == ("inconclusive", None)
+    assert by_name["audit_code_only"].reason == "Inconclusive: participant audit made no tool call the test environment recorded"
+
+
 def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:
     calls = (hs.Call(name="update_order_status", arguments={}, worker_id="order_lookup"),)
     outcome = _call_outcome(turns=2, calls=calls)

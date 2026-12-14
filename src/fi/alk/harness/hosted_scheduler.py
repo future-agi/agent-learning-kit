@@ -4214,7 +4214,7 @@ class HostedScheduler:
             inconclusive = (
                 (
                     f"participant {worker} made no tool call the test environment recorded"
-                    if not lane
+                    if not lane and not goal.judged
                     else f"participant {worker} passed its time limit, so its result is partial"
                     if worker in stopped
                     or any(
@@ -4253,6 +4253,15 @@ class HostedScheduler:
                         reason=f"{UNMEASURED}{missing}",
                         judged=goal.judged != "",
                     )
+                )
+                continue
+            if worker and not lane and goal.judged:
+                # A judged (or code+judge) worker sub-goal whose worker made no tool calls (for example, a refusal
+                # handled before invoking the worker) is graded by the judge from the transcript and world state,
+                # without running its code check against an empty worker lane.
+                judged_pending.append((len(sub_goal_results), goal))
+                sub_goal_results.append(
+                    SubGoalResult(name=goal.name, held=None, reason=None, judged=True)
                 )
                 continue
             outcome = await _run_phase(
