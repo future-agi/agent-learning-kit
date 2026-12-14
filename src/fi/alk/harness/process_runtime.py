@@ -1810,6 +1810,13 @@ def hosted_user_resolution() -> dict[str, Any]:
     }
 
 
+def world_process_username(user: ProcessUser, world_index: int | None) -> str:
+    """Return the per-world pooled OS username (`<user>-<world_index>`) when `world_index` is set."""
+    if world_index is None:
+        return user.value
+    return f"{user.value}-{world_index}"
+
+
 def _resolve_process_user(
     user: ProcessUser,
     *,
@@ -1818,6 +1825,7 @@ def _resolve_process_user(
     process_name: str,
     stage: str,
     domain: FailureDomain,
+    world_index: int | None = None,
 ) -> "pwd.struct_passwd | None":
     """F1, p5-round1-review: every build tree and every spawned process must run under its
     declared `user`, not the harness's own `svc-control` — otherwise an untrusted `agent` process
@@ -1832,7 +1840,11 @@ def _resolve_process_user(
     §2f `spawn_failed` split (managed vs source) — this function has no process-kind knowledge of
     its own, so it never guesses it.
     """
-    resolved = resolver(user.value)
+    resolved = None
+    if world_index is not None:
+        resolved = resolver(world_process_username(user, world_index))
+    if resolved is None:
+        resolved = resolver(user.value)
     if resolved is None:
         if require:
             raise ProcessRuntimeError(
@@ -2073,9 +2085,16 @@ _TRANSIENT_BUILD_NETWORK_MARKERS = (
 
 
 def _is_agent_user(user: Any) -> bool:
-    if user == ProcessUser.SVC_AGENT.value:
-        return True
+    prefix = f"{ProcessUser.SVC_AGENT.value}-"
+    if isinstance(user, str):
+        return user == ProcessUser.SVC_AGENT.value or user.startswith(prefix)
     if isinstance(user, int) and not isinstance(user, bool):
+        try:
+            name = pwd.getpwuid(user).pw_name
+            if name == ProcessUser.SVC_AGENT.value or name.startswith(prefix):
+                return True
+        except KeyError:
+            pass
         entry = default_user_resolver(ProcessUser.SVC_AGENT.value)
         return user == (entry.pw_uid if entry is not None else 2001)
     return False
@@ -3813,6 +3832,7 @@ def spawn_managed_process(
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
     require_declared_user: bool = False,
     chown: user_files.Chown = user_files.chown_no_follow,
+    world_index: int | None = None,
 ) -> SpawnedWorldProcess:
     """Spawns one managed-engine daemon. Postgres alone needs a one-time synchronous bootstrap
     (`initdb`) before the daemon can start at all — run through `sync_run`, not `runner`, since
@@ -3830,6 +3850,7 @@ def spawn_managed_process(
         process_name=process.name,
         stage="spawn",
         domain=FailureDomain.INFRASTRUCTURE,
+        world_index=world_index,
     )
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -4125,6 +4146,7 @@ def spawn_source_process(
         process_name=process.name,
         stage="spawn",
         domain=FailureDomain.AGENT,
+        world_index=world_index,
     )
     sitecustomize_hook: Path | None = None
     try:
@@ -7125,6 +7147,9 @@ def spawn_world(
                     user_resolver=context.user_resolver,
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
+                    world_index=None
+                    if context.port_plan.is_job_shared(name)
+                    else world_index,
                 )
             else:
                 agent_environment = None
@@ -8194,6 +8219,7 @@ def _seal_world_store(
             user_resolver=context.user_resolver,
             require_declared_user=context.require_declared_user,
             chown=context.chown,
+            world_index=world_index,
         )
         # B4, p6-review-r1: fresh spawn from a just-restored data directory — the next line talks
         # to it immediately.
@@ -13818,6 +13844,7 @@ __all__ = [
     "default_redis_command_runner",
     "default_sql_runner",
     "default_user_resolver",
+    "world_process_username",
     "freeze_baseline",
     "generate_engine_credentials",
     "healthy",
