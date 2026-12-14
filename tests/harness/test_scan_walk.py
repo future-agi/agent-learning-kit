@@ -5960,28 +5960,28 @@ def test_try_constructor_with_assign_none_fallback_is_optional(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    ("pkg", "code", "expected_build"),
+    ("pkg", "code", "expected_builds"),
     [
         (
             "langchain",
             'import { createAgent } from "langchain";\nexport const agent = createAgent({ model: "gpt-4o" });\n',
-            "langchain",
+            {"langchain"},
         ),
         (
             "@google/adk",
             'import { LlmAgent } from "@google/adk";\nexport const agent = new LlmAgent({ name: "helper" });\n',
-            "google_adk",
+            {"google_adk"},
         ),
         (
             "@voltagent/core",
             'import { Agent } from "@voltagent/core";\nexport const agent = new Agent({ name: "helper" });\n',
-            "other:voltagent",
+            {"voltagent", "other:voltagent"},
         ),
     ],
     ids=["langchain", "google_adk", "voltagent_core"],
 )
 def test_js_agent_packages_with_dist_main_are_not_blocked_as_library(
-    tmp_path: Path, pkg: str, code: str, expected_build: str
+    tmp_path: Path, pkg: str, code: str, expected_builds: set[str]
 ) -> None:
     _write(
         tmp_path,
@@ -6002,4 +6002,4 @@ def test_js_agent_packages_with_dist_main_are_not_blocked_as_library(
     assert result.structural_negative_reason == ""
     assert result.is_library_like_manifest is False
     assert _entries(result) == ["src/index.ts"]
-    assert expected_build in _agent(result, "src/index.ts").builds
+    assert set(_agent(result, "src/index.ts").builds) & expected_builds

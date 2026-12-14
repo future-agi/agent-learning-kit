@@ -649,7 +649,12 @@ def _merge_env_runtime_into_row(row: Row, er: Mapping[str, Any]) -> Row:
         )
         new_env_reads = reconciled["env_reads"]
         new_env_names = tuple(
-            sanitize_required_env_names(reconciled["env_names"])
+            dict.fromkeys(
+                [
+                    *candidate.env_names,
+                    *sanitize_required_env_names(reconciled["env_names"]),
+                ]
+            )
         )
         row_choices = tuple(
             cg

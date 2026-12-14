@@ -2424,3 +2424,27 @@ def test_scan_sentry_dsn_stays_optional_and_budget_expiry_uncounted(
     assert agent["estimates"]["tools_counted"] is False
     assert "tools" not in agent
     assert "tool_names" not in agent
+
+
+def test_scan_preserves_google_application_credentials_in_env_names(
+    tmp_path, ai
+) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "agent.py": (
+                "import os\n"
+                "from google import genai\n"
+                "from langgraph.graph import StateGraph\n"
+                'creds = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")\n'
+                "client = genai.Client(vertexai=True, project='p')\n"
+                "graph = StateGraph(dict)\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert "GOOGLE_APPLICATION_CREDENTIALS" in agent["env_names"]
+    assert "GOOGLE_API_KEY" not in agent["required_env_names"]
