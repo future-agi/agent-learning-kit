@@ -1073,6 +1073,28 @@ def _condition_the_call_lacks(scenario: Scenario) -> str:
             f"interface {level}, background noise on. Set background_noise to false, "
             "or place the scenario on a noisy level"
         )
+    initial_message = str(getattr(persona, "initial_message", "") or "").strip()
+    if initial_message:
+        words = len(initial_message.split())
+        if level == "wall_of_text" and words < 80:
+            return (
+                f"interface {level}, persona.initial_message is only {words} words "
+                "(a wall_of_text opening must be at least 80 words in one dense message)"
+            )
+        if level == "split_message" and words > 15:
+            return (
+                f"interface {level}, persona.initial_message is {words} words "
+                "(a split_message opening must be a short fragment of at most 15 words, "
+                "holding the rest for follow-up turns)"
+            )
+        if level == "all_caps":
+            letters = [ch for ch in initial_message if ch.isalpha()]
+            if letters and (sum(ch.isupper() for ch in letters) / len(letters)) < 0.7:
+                return f"interface {level}, persona.initial_message is not in ALL CAPS"
+    if level == "typo_heavy":
+        style = str(getattr(persona, "communication_style", "") or "").strip()
+        if not style:
+            return f"interface {level}, persona communication_style not set"
     return ""
 
 

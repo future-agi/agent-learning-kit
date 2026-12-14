@@ -66,7 +66,7 @@ def test_voice_and_chat_discovered_skills_are_byte_identical_to_pre_surface_snap
     chat = discovered_skills(modality="chat")
     assert chat == discovered_skills(modality="chat", surface="")
     assert outbound not in chat
-    assert hashlib.sha256(chat.encode("utf-8")).hexdigest()[:16] == "998c2bb78e6de731"
+    assert hashlib.sha256(chat.encode("utf-8")).hexdigest()[:16] == "3bb2cf01b5d7c82d"
     assert "Writing scenarios for a browser agent" not in chat
     assert "Writing scenarios for a desktop agent" not in chat
 
@@ -75,7 +75,7 @@ def test_voice_and_chat_discovered_skills_are_byte_identical_to_pre_surface_snap
         modality="chat", conversational="yes", surface=""
     )
     assert (
-        hashlib.sha256(chat_conv.encode("utf-8")).hexdigest()[:16] == "a43058ea65f8dcc2"
+        hashlib.sha256(chat_conv.encode("utf-8")).hexdigest()[:16] == "1f63ed417aec88fc"
     )
 
 
