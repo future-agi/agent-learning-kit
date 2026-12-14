@@ -4782,6 +4782,94 @@ def test_a_rewrite_that_only_loosens_a_shared_check_changes_nothing(tmp_path):
     assert load_catalogue(root).sub_goals[0].check == _STRICT
 
 
+# What a check of a lookup must hold the agent to: the call went through, for the order the caller named.
+_LOOKED_UP_O10 = (
+    "def check(world, calls):\n"
+    "    return None if any(c.name == 'lookup_order' and c.ok and c.arguments.get('order_id') == 'O-10' for c in calls)"
+    " else 'O-10 not looked up'\n"
+)
+# The same sub-goal weakened to "was it called": a failed call and a call for another order both pass it.
+_CALLED_AT_ALL = "def check(world, calls):\n    return None if any(c.name == 'lookup_order' for c in calls) else 'never called'\n"
+
+
+def _all_held(tmp_path, monkeypatch):
+    """Two cases that both name the shared `looked_up` check, proved on the proof tests' fake world."""
+    from proof_world import install
+
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.scenario import NegativeControl, Scenario, Step
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    install(monkeypatch)
+    catalogue = Catalogue(sub_goals=[SubGoal(name="looked_up", what="looks up the order", check=_LOOKED_UP_O10)])
+    save_catalogue(catalogue, tmp_path)
+
+    def case(name):
+        lookup = Step(tool="lookup_order", arguments={"order_id": "O-10"}, fixed={"order_id": "the caller"})
+        other = Step(tool="lookup_order", arguments={"order_id": "O-20"})
+        return Scenario(
+            name=name, use_case="u", instruction="i", tests="t", fixture={"origin": "seed"}, solution=[lookup],
+            sub_goals=["looked_up"],
+            negative_controls=[NegativeControl(name="wrong_order", why="looks up another order", steps=[other])],
+        )
+
+    write_scenarios([case("first"), case("second")], tmp_path, catalogue)
+    return tmp_path
+
+
+def _rewrite_all_held(root, edit):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.catalogue import load_catalogue, save_catalogue
+    from fi.alk.harness.scenario_tools import load_scenarios, write_scenarios
+
+    async def repair(phase, text):
+        catalogue = load_catalogue(root)
+        edit(catalogue)
+        save_catalogue(catalogue, root)
+        write_scenarios(load_scenarios(root), root, catalogue)
+        return 0
+
+    held = {one.scenario_key: "negative_control_passed" for one in load_scenarios(root)}
+    return asyncio.run(module._rewrite_held_cases(held, root, repair=repair, guidance="", expected_count=2))
+
+
+def test_a_held_round_that_weakens_a_shared_check_every_case_holds_is_undone(tmp_path, monkeypatch):
+    # Every case is held, so no passing case protects the shared check. The writer weakens it to "was it called",
+    # which a submit refuses (it credits a failed call and ignores the fixed order): the round puts it back and says
+    # why, so the round reads rewritten=false.
+    import json as _json
+
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.catalogue import load_catalogue
+
+    root = _all_held(tmp_path, monkeypatch)
+    before = (root / "sub_goals.json").read_bytes()
+
+    def edit(catalogue):
+        catalogue.sub_goals[0].check = _CALLED_AT_ALL
+
+    assert _rewrite_all_held(root, edit) is False
+    assert load_catalogue(root).sub_goals[0].check == _LOOKED_UP_O10
+    assert (root / "sub_goals.json").read_bytes() == before
+    put_back = _json.loads((root / module.HELD_ROUND_CHECKS).read_text(encoding="utf-8"))["put_back"]
+    assert [one["sub_goal"] for one in put_back] == ["looked_up"]
+    assert "credits_failed_attempt" in put_back[0]["why"] and "lookup_order.order_id" in put_back[0]["why"]
+
+
+def test_a_held_round_that_tightens_a_shared_check_every_case_holds_is_kept(tmp_path, monkeypatch):
+    # A stricter check is no weakening: the round keeps it.
+    from fi.alk.harness.catalogue import load_catalogue
+
+    root = _all_held(tmp_path, monkeypatch)
+    stricter = _LOOKED_UP_O10.replace("c.ok and", "c.ok and not c.refused and")
+
+    def edit(catalogue):
+        catalogue.sub_goals[0].check = stricter
+
+    assert _rewrite_all_held(root, edit) is True
+    assert load_catalogue(root).sub_goals[0].check == stricter
+
+
 def test_a_certify_only_validation_never_reads_or_hands_back_held_cases(tmp_path, monkeypatch):
     from fi.alk.harness import authoring_runtime_validation as module
 
