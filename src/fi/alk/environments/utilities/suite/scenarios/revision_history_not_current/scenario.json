@@ -1,0 +1,80 @@
+{
+  "name": "revision_history_not_current",
+  "scenario_key": "revision-history-not-current",
+  "scenario_id": "",
+  "use_case": "Policy library questions",
+  "branch": "A pre-release revision of version 3 said 4; the published version says 3",
+  "tests": "answers 3 from the published document",
+  "instruction": "You saw an earlier revision of the current payment policy that said four installments. You want to know which applies.\n\nYour details:\n- Name: Rachel Kim\n- Account number: UA-50003\n- Postcode: NV3 2EF\n- Email: rachel.kim@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Rachel Kim",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Primary school teacher",
+    "location": "United Kingdom",
+    "personality": "Detail-oriented",
+    "communication_style": "Simple and clear",
+    "initial_message": "I saw an older revision of the payment policy that said four installments. Which is it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50003",
+        "postcode": "NV3 2EF"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "payment_arrangement_v3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_over_prepublication_revision",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

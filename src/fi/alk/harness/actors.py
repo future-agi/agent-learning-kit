@@ -296,6 +296,8 @@ class Trigger(BaseModel):
     seconds: float = Field(default=0.0, ge=0)
     tool: str = ""
     on_call: int = Field(default=1, ge=1)
+    # Optional regex/substring filters matched against tool arguments (e.g. {"url": "/invoices/42"}).
+    args_match: dict[str, str] | None = None
     p: float = Field(default=1.0, ge=0, le=1)
     # mid_journey: the person's turn from which the actor may speak; on_keyword: the words that bring it in.
     turn: int = Field(default=0, ge=0)

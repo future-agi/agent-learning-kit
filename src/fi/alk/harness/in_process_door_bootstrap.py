@@ -39,6 +39,28 @@ DECORATOR = "__alk_world_door__"
 _TIMEOUT_SECONDS = 35.0
 # Longest a worker's run is given to end once cancelled; one still running is not stopped.
 _CANCEL_SECONDS = 5.0
+_CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+
+
+def _current_call_execution_id() -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    trace_path = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    if trace_path:
+        candidates.append(str(Path(trace_path).parent.parent / "simulation_call_execution_id"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
 
 
 class ToolTimedOut(TimeoutError):
@@ -63,12 +85,16 @@ class ToolRefused(PermissionError):
 
 
 def _post(path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    headers = {"content-type": "application/json"}
+    call_execution_id = body.get("call_execution_id")
+    if isinstance(call_execution_id, str) and call_execution_id.strip():
+        headers[_CALL_EXECUTION_ID_HEADER] = call_execution_id.strip()
     try:
         outgoing = request.Request(
             URL + path,
             data=json.dumps(body, default=str).encode(),
             method="POST",
-            headers={"content-type": "application/json"},
+            headers=headers,
         )
         with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
             answer = json.loads(response.read() or b"{}")
@@ -86,7 +112,16 @@ _UNRECORDED_LOCK = threading.Lock()
 def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
     with _UNRECORDED_LOCK:
         missed = _UNRECORDED.pop(tool, 0)
-    decision = _post("/begin", {"name": tool, "arguments": arguments, **({"unrecorded": missed} if missed else {})})
+    call_execution_id = _current_call_execution_id()
+    decision = _post(
+        "/begin",
+        {
+            "name": tool,
+            "arguments": arguments,
+            **({"unrecorded": missed} if missed else {}),
+            **({"call_execution_id": call_execution_id} if call_execution_id else {}),
+        },
+    )
     if decision is None:
         with _UNRECORDED_LOCK:
             _UNRECORDED[tool] = _UNRECORDED.get(tool, 0) + missed + 1
@@ -95,8 +130,19 @@ def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
 
 def _arguments(function: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
     try:
-        bound = inspect.signature(function).bind_partial(*args, **kwargs)
-        named = dict(bound.arguments)
+        sig = inspect.signature(function)
+        bound = sig.bind_partial(*args, **kwargs)
+        named: dict[str, Any] = {}
+        for param_name, value in bound.arguments.items():
+            param = sig.parameters.get(param_name)
+            if (
+                param is not None
+                and param.kind is inspect.Parameter.VAR_KEYWORD
+                and isinstance(value, dict)
+            ):
+                named.update(value)
+            else:
+                named[param_name] = value
     except (TypeError, ValueError):
         named = {**{f"arg{index}": value for index, value in enumerate(args)}, **kwargs}
     named.pop("self", None)
@@ -145,12 +191,16 @@ def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
     """One call on the world's MCP endpoint: whether the world answered it, and its text. A world out of reach is an
     error the agent sees, never a call of the agent's own backend, which is not in this world."""
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    call_execution_id = _current_call_execution_id()
+    if call_execution_id:
+        headers[_CALL_EXECUTION_ID_HEADER] = call_execution_id
     try:
         outgoing = request.Request(
             URL + "/mcp",
             data=json.dumps(body, default=str).encode(),
             method="POST",
-            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+            headers=headers,
         )
         with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
             raw = response.read().decode("utf-8", "replace")
@@ -246,7 +296,12 @@ def door(tool: str) -> Any:
     """The decorator that puts the world's door in front of one tool."""
 
     def wrap(function: Any) -> Any:
-        if getattr(function, "__alk_world_door__", False) or not callable(function):
+        if (
+            getattr(function, "__alk_world_door__", False)
+            or not callable(function)
+            or inspect.isclass(function)
+        ):
+            # A class keeps its identity: wrapping it breaks isinstance, subclassing and its classmethods.
             return function
         if ROUTE == "mcp":
             if inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function):
@@ -347,23 +402,43 @@ def _decorate(source: str, targets: dict[str, str]) -> tuple[ast.Module | None, 
     return ast.fix_missing_locations(tree), decorated
 
 
-def _patch_attributes(module: Any, targets: dict[str, str]) -> None:
-    """After the module ran: wrap each target found by attribute (a framework holding the original escapes)."""
+def _patch_attributes(module: Any, targets: dict[str, str]) -> set[str]:
+    """After the module ran: wrap each target found by attribute (a framework holding the original escapes).
+    Returns the target paths that were reached (already wrapped or wrapped here)."""
+    reached: set[str] = set()
     for path, tool in targets.items():
+        *parents, name = path.split(".")
         owner: Any = module
-        parts = path.split(".")
         try:
-            for part in parts[:-1]:
+            for part in parents:
                 owner = getattr(owner, part)
-            current = getattr(owner, parts[-1])
+            # On a class, read the attribute as stored so classmethod/staticmethod keep their kind once wrapped.
+            raw = inspect.getattr_static(owner, name) if inspect.isclass(owner) else getattr(owner, name)
         except AttributeError:
             continue
-        if getattr(current, "__alk_world_door__", False):
+        kind = type(raw) if isinstance(raw, (classmethod, staticmethod)) else None
+        function = raw.__func__ if kind else raw
+        if getattr(function, "__alk_world_door__", False):
+            reached.add(path)
             continue
         try:
-            setattr(owner, parts[-1], door(tool)(current))
-        except (AttributeError, TypeError):
+            wrapped = door(tool)(function)
+            if wrapped is function:  # a class, a non-callable, or a generator left as it is
+                continue
+            value = kind(wrapped) if kind else wrapped
+            try:
+                setattr(owner, name, value)
+            except (AttributeError, ValueError):
+                # Pydantic v1 builds dict()/json()/repr/== from __dict__; skip rather than leak the wrapper into fields.
+                if not hasattr(type(owner), "model_fields") and hasattr(type(owner), "__fields__"):
+                    continue
+                # Pydantic v2 models refuse non-field names and frozen models/dataclasses refuse all assignment;
+                # on an instance, store the wrapper in __dict__ like a plain object.
+                object.__setattr__(owner, name, value)
+        except (AttributeError, TypeError, ValueError):
             continue
+        reached.add(path)
+    return reached
 
 
 class _DoorLoader(importlib.abc.Loader):
@@ -783,7 +858,12 @@ def install() -> bool:
     for name, targets in modules.items():
         loaded = sys.modules.get(name)
         if loaded is not None:
-            _patch_attributes(loaded, targets)
+            missed = set(targets) - _patch_attributes(loaded, targets)
+            if ROUTE == "mcp" and missed:
+                raise ImportError(
+                    f"the world's door cannot reach {', '.join(sorted(missed))}",
+                    name=name,
+                )
     sys.meta_path.insert(0, _DoorFinder(modules, roots, above))
     stop_workers(workers())
     if ROUTE == "mcp":

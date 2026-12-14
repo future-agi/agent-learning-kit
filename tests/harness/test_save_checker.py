@@ -355,7 +355,9 @@ def test_a_save_past_its_deadline_kills_the_child_and_a_new_one_starts(
     assert isinstance(result, NotInTime) and _text(result) == SAVE_LATE
     first = _pids(folder)[0]
     assert _eventually(lambda: _gone(first))
-    assert _eventually(lambda: checker._child is not None and checker._child.ready)
+    assert _eventually(
+        lambda: (child := checker._child) is not None and child.pid != first and child.ready
+    )
     assert len(_pids(folder)) == 2
     # The trial passed and the cache is complete: the new child gets neither again.
     assert _kinds(folder, 1) == []
@@ -451,6 +453,34 @@ def test_two_failed_instrumentation_parts_then_saves_go_on_with_it_unknown(
     assert "save checker: instrumentation failed in the child: RuntimeError\n" in warnings.text
     assert "boom" not in warnings.text
     assert "the session's instrumentation failed twice" in warnings.text
+
+
+def test_a_part_failure_that_lands_while_a_call_scans_is_that_calls_to_report(
+    tmp_path: Path,
+) -> None:
+    # submit_contract scans, then checks: the session's instrumentation can fail in between, while
+    # nothing waits on it. The check, handed the count the call took as it began, still reports
+    # it rather than asking again and finding it cut by a second failure.
+    checker, folder = _checker(tmp_path, {"session": [[SCAN, FAILED_INSTRUMENTATION]]})
+
+    async def main() -> tuple[SessionChecksFailed, Any]:
+        seen = checker.failures_seen()
+        deadline = asyncio.get_running_loop().time() + WAIT
+        assert isinstance(await checker.scan(deadline=deadline, seen=seen), ScanAnswer)
+        await _until(lambda: checker._failures["instrumentation"] == 1)
+        with pytest.raises(SessionChecksFailed) as first:
+            await checker.check(
+                dict(PAYLOAD), require_setup_contract=False, asked=set(), held={},
+                deadline=deadline, seen=seen,
+            )
+        return first.value, await _save(checker)
+
+    first, second = asyncio.run(main())
+
+    assert first.part == "instrumentation"
+    assert isinstance(second, Saved)
+    assert _kinds(folder, 0) == ["trial", "session", "session", "save"]
+    assert _requests(folder, 0)[3]["instrumentation"] is None
 
 
 def test_two_calls_in_one_message_after_a_first_failure_send_one_session(tmp_path: Path) -> None:
@@ -1042,6 +1072,9 @@ def test_a_closed_checker_answers_in_this_process(
 ) -> None:
     checker, folder = _checker(tmp_path, {})
     assert asyncio.run(_scan(checker)) == FOUND
+    # The child sends the scan before the instrumentation, so the scan's answer can land first: wait for
+    # the instrumentation too, or the close races it and the in-process check is handed none.
+    assert _eventually(lambda: checker._has("instrumentation"))
     checker.close()
 
     async def main() -> tuple[Any, Any]:

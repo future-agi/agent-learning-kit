@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 import unicodedata
 from dataclasses import dataclass, field
@@ -37,6 +38,23 @@ STUCK = "[STUCK]"
 FINISHED = "finished"
 GAVE_UP = "gave-up"
 RAN_OUT = "ran-out-of-turns"
+SIMULATOR_FAILED = "simulator-failed"
+
+_SIMULATOR_ERROR_TEXT = re.compile(
+    r"^(?:API Error(?: \(\d{3}\))?:|Failed to authenticate\. API Error|Invalid API key|Credit balance is too low)"
+)
+
+
+def _spoke(turn: Any) -> str:
+    """Return the text a simulated customer turn spoke, or raise when the simulator model failed."""
+    error = str(getattr(turn, "error", "") or "").strip()
+    text = str(getattr(turn, "text", "") or "")
+    if error:
+        raise ActorModelFailed(f"simulator model did not answer: {error}")
+    stripped = text.strip()
+    if stripped and _SIMULATOR_ERROR_TEXT.match(stripped):
+        raise ActorModelFailed(f"simulator model returned provider error text: {stripped[:200]}")
+    return text
 
 
 class TargetConversationEnded(Exception):
@@ -221,6 +239,56 @@ def customer_prompt(
         "alternatives, or asks you a question, is not the end of the conversation: answer it, "
         "and end after that."
     )
+
+
+def customer_stage(
+    scenario: Scenario,
+    contract: AgentContract,
+    *,
+    world_root: Any = None,
+    model: str | None = None,
+) -> Stage:
+    """The simulated person's session, unopened. Shared by every driver that plays a customer, so
+    the hosted chat path and an external trainer's episode cannot build different people."""
+    from ..simulator import load_simulator_prompt
+
+    return Stage(
+        SessionSpec(
+            system_prompt=customer_prompt(
+                scenario,
+                contract,
+                load_simulator_prompt(world_root) if world_root else "",
+            ),
+            max_turns=1,
+            model=chosen_model(model),
+            # The customer has no tools at all, so the permission machinery has nothing to
+            # gate; leaving it off keeps this session exactly what it was before the seam.
+            gated=False,
+        ),
+        name="customer",
+    )
+
+
+async def customer_opens(customer: Any, instruction: str) -> tuple[str, bool]:
+    """The customer's first line, and whether it is one the person did not write.
+
+    The person opens, in its own words. The scenario's instruction is written *about* the caller
+    ("orders two burgers and asks for..."), so speaking it verbatim would hand the agent a stage
+    direction instead of a person.
+    """
+    said = _opening_line(_spoke(await customer.say(OPENING)), instruction)
+    for again in (_RETRY, _GREET):
+        if said:
+            break
+        said = _opening_line(_spoke(await customer.say(again)), instruction)
+    # Only when every ask came back unusable does the run open with a line the person did not
+    # write; they are told it with the agent's reply, so their session matches what was said.
+    return (said, False) if said else ("Hello.", True)
+
+
+def after_unwritten_opening(said: str, heard: str) -> str:
+    """What the person is told on the turn after a line they did not write was sent for them."""
+    return f"You opened with: {said}\nThe agent replied: {heard}"
 
 
 def _message(turn: Exchange) -> dict[str, Any]:
@@ -657,23 +725,7 @@ async def converse(
     if starts_with is not None:
         return await _started_by_event(target, starts_with, on_exchange, actors)
     transcript = Transcript()
-    from ..simulator import load_simulator_prompt
-
-    customer = Stage(
-        SessionSpec(
-            system_prompt=customer_prompt(
-                scenario,
-                contract,
-                load_simulator_prompt(world_root) if world_root else "",
-            ),
-            max_turns=1,
-            model=chosen_model(model),
-            # The customer has no tools at all, so the permission machinery has nothing to
-            # gate; leaving it off keeps this session exactly what it was before the seam.
-            gated=False,
-        ),
-        name="customer",
-    )
+    customer = customer_stage(scenario, contract, world_root=world_root, model=model)
 
     def record(speaker: str, text: str, actor: dict[str, Any] | None = None) -> None:
         exchange = Exchange(speaker, text, time.time(), actor)
@@ -687,16 +739,7 @@ async def converse(
         # The customer opens, in its own words. The scenario's instruction is written *about*
         # the caller ("orders two burgers and asks for..."), so speaking it verbatim would hand
         # the agent a stage direction instead of a person.
-        said = _opening_line((await customer.say(OPENING)).text, scenario.instruction)
-        for again in (_RETRY, _GREET):
-            if said:
-                break
-            said = _opening_line((await customer.say(again)).text, scenario.instruction)
-        # Only when every ask came back unusable does the run open with a line the person did not
-        # write; they are told it with the agent's reply, so their session matches what was said.
-        opened_for_them = not said
-        if opened_for_them:
-            said = "Hello."
+        said, opened_for_them = await customer_opens(customer, scenario.instruction)
         record("customer", said)
         for _turn in range(max(1, scenario.max_turns)):
             try:
@@ -749,10 +792,10 @@ async def converse(
                 if transcript.ended:
                     break
             if opened_for_them:
-                heard = f"You opened with: {said}\nThe agent replied: {heard}"
+                heard = after_unwritten_opening(said, heard)
                 opened_for_them = False
             turn = await customer.say(heard)
-            said = turn.text.strip()
+            said = _spoke(turn).strip()
             due_turn = actors.still_to_come() if actors is not None and DONE in said else None
             if due_turn is not None:
                 # The person is about to close, but an actor the scenario schedules has not come in yet: the close
@@ -786,11 +829,11 @@ async def converse(
                         record("customer", closing)
                     transcript.ended = FINISHED
                     break
-                said = (
+                said = _spoke(
                     await customer.say(
                         "Before you finished, someone else spoke up:\n" + "\n".join(heard_after)
                     )
-                ).text.strip()
+                ).strip()
             if DONE in said or STUCK in said:
                 transcript.ended = GAVE_UP if STUCK in said else FINISHED
                 # The closing line comes with the sentinel, and is kept. Breaking on the marker
@@ -804,6 +847,18 @@ async def converse(
             record("customer", said)
         else:
             transcript.ended = RAN_OUT
+    except ActorModelFailed as exc:
+        # The simulator provider failed (never the agent's fault). Record an unmeasured notice
+        # and return cleanly instead of raising (raising gets misclassified as target_agent_failed).
+        transcript.ended = SIMULATOR_FAILED
+        transcript.notices.append(
+            {
+                "code": "simulator_failed",
+                "message": (
+                    f"The simulated customer's model failed ({exc}), so this trial cannot be graded."
+                ),
+            }
+        )
     except (Exception, asyncio.CancelledError) as exc:
         # Preserve simulator usage already consumed before a target/provider failure.  Call
         # runners attach this partial transcript to the failed usage record instead of silently

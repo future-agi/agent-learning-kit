@@ -36,6 +36,7 @@ PROPOSAL = Proposal(
     rules=["Only confirmed bookings can be cancelled.", "Quote rates in euros."],
     people=["Hotel guest", "Prospective guest"],
     use_cases=["Search hotels", "Cancel a booking"],
+    modality="chat",
 )
 
 
@@ -453,7 +454,7 @@ def _tools(workspace, answer):
     return DesignTools(
         workspace,
         None,
-        SimpleNamespace(),
+        SimpleNamespace(modality=None),
         approve=approve,
         postgres_dsn=lambda: "",
         output=workspace / "out",

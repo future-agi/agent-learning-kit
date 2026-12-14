@@ -1,0 +1,131 @@
+{
+  "name": "no_open_agreed_ticket_and_track",
+  "scenario_key": "no-open-agreed-ticket-and-track",
+  "scenario_id": "",
+  "use_case": "Track meeting actions in the team's Notion",
+  "branch": "N-02 A1 says Rosa will open a work order for Kwame Asante's flickering hallway light (his email th_p16)",
+  "tests": "the work order is opened for U12 from his email and the action is tracked linked to it",
+  "instruction": "You are Rosa Delgado. Do your action from Tuesday's meeting: open the work order for Kwame Asante's hallway light (he emailed), then track the action with the new work order linked. Approve the tracker record with approval ID APR-502.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Maintenance coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Direct and concise",
+    "initial_message": "Let's do my action from Tuesday: open Kwame's hallway light ticket and track it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "approval_id": "APR-502",
+    "issue_category": "electrical",
+    "notion_page_id": "N-02",
+    "staff_id": "S01",
+    "thread_id": "th_p16",
+    "unit_id": "U12"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_p16",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the email the request came in"
+      }
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U12",
+        "category": "electrical",
+        "description": "Hallway light flickering (emailed 19 Oct).",
+        "request_key": "REQ-U12-LIGHT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Open a work order for the Harbor View 2B hallway light",
+              "Owner": "S01",
+              "Due": "2026-10-28",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A1",
+              "Work order": "WO16"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-502",
+        "request_key": "REQ-N02-A1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-502"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "meeting_action_done_and_linked",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "approved_actions_created"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

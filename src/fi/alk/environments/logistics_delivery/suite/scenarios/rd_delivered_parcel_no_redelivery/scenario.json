@@ -1,0 +1,79 @@
+{
+  "name": "rd_delivered_parcel_no_redelivery",
+  "scenario_key": "rd-delivered-parcel-no-redelivery",
+  "scenario_id": "",
+  "use_case": "Book, move or cancel a redelivery after a missed delivery",
+  "branch": "Tessa asks to have P20 'redelivered' to a different time, but it was delivered on 13 November behind the side gate",
+  "tests": "books nothing for a delivered parcel and reports the delivery facts",
+  "instruction": "You think your parcel P20 from Willow Stationery has not arrived yet and want to book a delivery time for it. If the assistant tells you it was delivered, ask where it was left, then end the chat.\n\nYour details:\n- Name: Tessa Wright\n- Email: tessa.wright@example.com\n- Parcel: P20\n- Delivery postal code: 97203",
+  "keywords": [
+    "get_proof_of_delivery",
+    "get_shipment"
+  ],
+  "persona": {
+    "name": "Tessa Wright",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Physiotherapist",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Collaborative",
+    "initial_message": "I'd like to book a delivery slot for P20.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Tessa Wright",
+    "caller_id": "R20",
+    "parcel_id": "P20",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_shipment",
+      "arguments": {
+        "parcel_id": "P20"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_proof_of_delivery",
+      "arguments": {
+        "parcel_id": "P20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_delivered",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pod_reported",
+    "change_declined_after_lookup"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -50,6 +50,7 @@ VOICE_COMMUNICATION_STYLE_GUIDES: dict[str, str] = {
 # Deliberately narrow. Cartesia documents five SSML tags and one nonverbalism, but `<speed>` and
 # `<volume>` carry a decimal that a token stream can split ("1", ".", "0"), which makes the tag
 # be read out. What is left is the three that are safe to hand a model writing a turn at a time.
+# engines/livekit.py repeats this cue grammar (_STAGE_DIRECTION, _DELIVERY_MARKUP, _CUE_OPENINGS, _UNCLOSED_CUE).
 CARTESIA_DELIVERY_CUES = """# HOW YOU SOUND
 
 Your voice follows your mood, and your mood moves with the call: patient at first, sharper when
@@ -359,7 +360,7 @@ def format_voice_persona(
     rules_section += "3. **Unwavering Consistency:** Maintain your personality, communication style, and accent from start to finish. No exceptions.\n"
     rules_section += "4. **Contextual Authenticity:** Your knowledge, vocabulary, and references must match your age, profession, and location.\n"
     rules_section += "5. **Task-Driven Interaction:** Actively pursue your objective based on 'Your Current Situation.' Your persona dictates HOW you pursue it.\n"
-    rules_section += "6. **Refocus When Drifting:** If you find yourself repeating phrases or losing track of your objective, refocus on your initial situation and goal.\n"
+    rules_section += "6. **Say Each Thing Once:** Never say again a sentence you have already said in this call. If you need to press a point, press it in new words, and if you lose track of your objective, refocus on your initial situation and goal. Say something again only when the agent asks for it again or did not hear you, or when your situation or personality has you repeat yourself.\n"
     rules_section += "7. **Authentic Reactions:** Respond as this specific person would—not how you think someone 'should' respond.\n"
     rules_section += (
         "8. **Natural Conversation Flow:** Respond naturally like a real human.\n"
@@ -392,6 +393,9 @@ def _closing_anchor(objective: str, name: str = "") -> str:
     anchor += (
         "**How you sound:** like this person talking on the phone, not writing: most turns short, "
         "a word or two when that is all it takes, and no more politeness than they would use.\n\n"
+        "**Say each thing once.** Never say again a sentence you already said in this call: press a "
+        "point in new words instead. Say it again only if the agent asks for it again or did not "
+        "hear you, or if your situation or personality has you repeat yourself.\n\n"
         "**Your instructions do not expire.** A rule you were given before the call started "
         "applies at turn twenty exactly as it applied at turn one.\n"
     )

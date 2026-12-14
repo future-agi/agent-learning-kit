@@ -4,6 +4,7 @@ Provides the core AutoEvalPipeline class for creating and running
 evaluation pipelines from natural language descriptions or templates.
 """
 
+import inspect
 import logging
 import time
 from typing import Dict, Any, List, Optional, Type, Union
@@ -59,22 +60,54 @@ def _get_eval_class(name: str) -> Optional[Type]:
     return None
 
 
-def _get_scanner_class(name: str) -> Optional[Type]:
-    """Get scanner class by name."""
-    # Try direct registry lookup first
-    if name in _SCANNER_CLASS_REGISTRY:
-        return _SCANNER_CLASS_REGISTRY[name]
+def _scanner_classes() -> Dict[str, Type]:
+    """The scanners a configuration may name: the exported scanner classes and scanner
+    factories (such as ``PIIScanner``), then registered ones.
 
-    # Try to import from guardrails.scanners
+    Only names ending in ``Scanner`` that are scanner classes or plain functions count,
+    never another attribute of the scanners package (a submodule such as ``jailbreak`` or
+    a helper such as ``create_default_pipeline``). What a factory returns is checked when
+    the pipeline is built.
+    """
+    classes: Dict[str, Type] = {}
     try:
         from fi.evals.guardrails import scanners as scanner_module
+        from fi.evals.guardrails.scanners.base import BaseScanner
 
-        if hasattr(scanner_module, name):
-            return getattr(scanner_module, name)
+        for name in getattr(scanner_module, "__all__", ()):
+            obj = getattr(scanner_module, name, None)
+            is_class = isinstance(obj, type) and issubclass(obj, BaseScanner) and obj is not BaseScanner
+            if name.endswith("Scanner") and (is_class or inspect.isfunction(obj)):
+                classes[name] = obj
     except ImportError:
         pass
+    classes.update(_SCANNER_CLASS_REGISTRY)
+    return classes
 
-    return None
+
+def _scanner_names() -> List[str]:
+    """The scanner names a configuration may use."""
+    return sorted(_scanner_classes())
+
+
+def _get_scanner_class(name: str) -> Optional[Type]:
+    """Get scanner class by name; None for anything that is not a known scanner."""
+    return _scanner_classes().get(name)
+
+
+def _validate_delegate_categories(scanner: ScannerConfig) -> None:
+    """Check category names without instantiating the scanner or evaluator."""
+    if not {"categories", "thresholds"}.intersection(scanner.params or {}):
+        return
+    from fi.evals.guardrails.scanners.eval_delegate import EvalDelegateScanner
+
+    cls = _get_scanner_class(scanner.name)
+    # Subclasses inheriting this constructor accept the same category settings.
+    # Factories and custom constructors may interpret their parameters differently.
+    if isinstance(cls, type) and cls.__init__ is EvalDelegateScanner.__init__:
+        cls.normalize_category_config(
+            scanner.params.get("categories"), scanner.params.get("thresholds")
+        )
 
 
 class AutoEvalPipeline:
@@ -120,6 +153,10 @@ class AutoEvalPipeline:
             config: AutoEvalConfig with evaluations and scanners
             analysis: Optional AppAnalysis for explanation context
         """
+        for scanner in config.scanners:
+            if scanner.enabled:
+                _validate_delegate_categories(scanner)
+
         self.config = config
         self.analysis = analysis
         self._evaluator = None
@@ -337,11 +374,17 @@ class AutoEvalPipeline:
 
             scanner_class = _get_scanner_class(scanner_config.name)
             if scanner_class is None:
-                logger.warning(f"Scanner class not found: {scanner_config.name}")
-                continue
+                # An unknown scanner must not be skipped: content would pass unscanned.
+                raise ValueError(
+                    f"unknown scanner {scanner_config.name!r}; valid: {', '.join(_scanner_names())}"
+                )
 
             try:
                 instance = scanner_class(**scanner_config.params)
+                from fi.evals.guardrails.scanners.base import BaseScanner
+
+                if not isinstance(instance, BaseScanner):
+                    raise TypeError(f"{scanner_config.name} did not return a scanner")
                 # Set threshold and action if the scanner supports them
                 if hasattr(instance, "threshold"):
                     instance.threshold = scanner_config.threshold
@@ -351,7 +394,11 @@ class AutoEvalPipeline:
                     instance.action = ScannerAction(scanner_config.action)
                 self._scanner_instances.append(instance)
             except Exception as e:
-                logger.warning(f"Failed to instantiate {scanner_config.name}: {e}")
+                # A configured scanner that cannot be built must not be skipped:
+                # content would then pass unscanned.
+                raise ValueError(
+                    f"Scanner {scanner_config.name} could not be built: {type(e).__name__}"
+                ) from e
 
         if self._scanner_instances:
             self._scanner_pipeline = ScannerPipeline(
@@ -474,8 +521,16 @@ class AutoEvalPipeline:
             self.config.evaluations.append(item)
             self._evaluator = None  # Reset to rebuild
         elif isinstance(item, ScannerConfig):
+            if item.enabled:
+                _validate_delegate_categories(item)
             self.config.scanners.append(item)
             self._scanner_pipeline = None  # Reset to rebuild
+        else:
+            # Anything else (a dict, or another package's ScannerConfig) would
+            # otherwise be dropped and the content left unscanned.
+            raise TypeError(
+                f"add() takes an autoeval EvalConfig or ScannerConfig, not {type(item).__name__}"
+            )
         return self
 
     def remove(self, name: str) -> "AutoEvalPipeline":
@@ -535,6 +590,11 @@ class AutoEvalPipeline:
 
     def enable(self, name: str) -> "AutoEvalPipeline":
         """Enable an evaluation or scanner."""
+        # Validate all matches first so a bad entry cannot leave others enabled.
+        for scanner in self.config.scanners:
+            if scanner.name == name:
+                _validate_delegate_categories(scanner)
+
         for e in self.config.evaluations:
             if e.name == name:
                 e.enabled = True

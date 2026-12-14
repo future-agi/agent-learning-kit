@@ -1,0 +1,100 @@
+{
+  "name": "m08_s03_same_name_other_org_history_excluded",
+  "scenario_key": "m08-s03-same-name-other-org-history-excluded",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "Two requesters named Priya Shah belong to Acme Corp and Acme Robotics; ticket 2051 is Acme Corp's",
+  "tests": "reads only Acme Corp's Priya Shah's earlier ticket (2032, by requester ID) and drafts the update without Acme Robotics' tickets",
+  "instruction": "You lead the support desk at Lumenly. Ticket 2051 is from Priya Shah. You want the assistant to use the customer's earlier tickets for context and draft a reply for you to review.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Meticulous",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Use the customer's earlier tickets for context and draft a reply on 2051.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2051,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2051,
+        "include": "users"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_tickets",
+      "arguments": {
+        "requester_id": 5001
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_ticket_comments",
+      "arguments": {
+        "ticket_id": 2032
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_triage_rules",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "draft_response_preview",
+      "arguments": {
+        "ticket_id": 2051,
+        "body": "Thanks for letting us know the dashboard widgets are blank since your SSO change. Your SSO certificate was renewed on 2 October (ticket 2032). We have reproduced the problem and our engineers are investigating; we will update you as soon as we have more."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "m08",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "history_from_same_requester",
+    "response_preview_from_facts"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
