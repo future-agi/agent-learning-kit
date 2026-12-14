@@ -181,14 +181,8 @@ _JS_CLIENT_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
     ),
-    ("@ai-sdk/google", "createGoogleGenerativeAI"): (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-    ),
-    ("@langchain/google-genai", "ChatGoogleGenerativeAI"): (
-        "GEMINI_API_KEY",
-        "GOOGLE_API_KEY",
-    ),
+    ("@ai-sdk/google", "createGoogleGenerativeAI"): ("GOOGLE_GENERATIVE_AI_API_KEY",),
+    ("@langchain/google-genai", "ChatGoogleGenerativeAI"): ("GOOGLE_API_KEY",),
     ("@langchain/mistralai", "ChatMistralAI"): ("MISTRAL_API_KEY",),
     ("@mistralai/mistralai", "Mistral"): ("MISTRAL_API_KEY",),
     ("@ai-sdk/mistral", "createMistral"): ("MISTRAL_API_KEY",),
@@ -215,7 +209,7 @@ _JS_PROVIDER_FACTORY_SYMS = frozenset(
 _JS_AI_SDK_PROVIDER_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
     ("@ai-sdk/openai", "openai"): ("OPENAI_API_KEY",),
     ("@ai-sdk/anthropic", "anthropic"): ("ANTHROPIC_API_KEY",),
-    ("@ai-sdk/google", "google"): ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ("@ai-sdk/google", "google"): ("GOOGLE_GENERATIVE_AI_API_KEY",),
     ("@ai-sdk/groq", "groq"): ("GROQ_API_KEY",),
     ("@ai-sdk/mistral", "mistral"): ("MISTRAL_API_KEY",),
 }
@@ -1080,6 +1074,7 @@ def _if_guard_throws(
     tokens: list[tuple[str, str, int]],
     if_open: int,
     matches: dict[int, int] | None = None,
+    work: Any | None = None,
 ) -> bool:
     """Whether ``if (...)`` at ``if_open`` has no depth-0 ``&&`` and exits via throw/process.exit.
 
@@ -1087,33 +1082,68 @@ def _if_guard_throws(
     ASI newlines) inside the ``if`` block before ``throw`` / ``process.exit(``.
     """
     n = len(tokens)
-    after_cond = _skip_balanced(tokens, if_open, "(", ")", matches)
-    close_cond = after_cond - 1
-    if close_cond <= if_open:
+    if matches is not None and if_open not in matches:
         return False
-    # Scan full condition slice for depth-0 `&&`, skipping nested parens/brackets in O(1).
+    after_cond = _skip_balanced(
+        tokens,
+        if_open,
+        "(",
+        ")",
+        matches,
+        max_tokens=None if matches is not None else _MAX_UNMATCHED_TOKENS,
+    )
+    close_cond = after_cond - 1
+    if (
+        close_cond <= if_open
+        or close_cond >= n
+        or tokens[close_cond][:2] != ("OP", ")")
+    ):
+        return False
+    # Scan bounded condition slice for depth-0 `&&`, skipping nested parens/brackets in O(1).
     j = if_open + 1
     depth = 0
-    while j < close_cond:
-        tk, tv, _ = tokens[j]
-        if tk == "OP":
-            if tv in ("(", "[", "{", "${"):
-                if matches is not None and depth == 0:
-                    c_idx = matches.get(j)
-                    if c_idx is not None and c_idx < close_cond:
-                        j = c_idx + 1
-                        continue
+    steps = 0
+    try:
+        while j < close_cond and steps < _GUARD_TOKEN_REACH:
+            steps += 1
+            if work is not None and steps % _WORK_CHUNK == 0:
+                work.charge(_WORK_CHUNK)
+            tk, tv, _ = tokens[j]
+            if tk == "OP":
+                if tv in ("(", "[", "{", "${"):
+                    if matches is not None and depth == 0:
+                        c_idx = matches.get(j)
+                        if c_idx is not None and c_idx < close_cond:
+                            j = c_idx + 1
+                            continue
+                        return False
+                    depth += 1
+                elif tv in (")", "]", "}"):
+                    depth = max(depth - 1, 0)
+                elif tv == "&&" and depth == 0:
                     return False
-                depth += 1
-            elif tv in (")", "]", "}"):
-                depth = max(depth - 1, 0)
-            elif tv == "&&" and depth == 0:
-                return False
-        j += 1
+            j += 1
+        if j < close_cond:
+            return False
+    finally:
+        if work is not None and steps % _WORK_CHUNK:
+            work.charge(steps % _WORK_CHUNK)
     body_idx = after_cond
     in_block = body_idx < n and tokens[body_idx][:2] == ("OP", "{")
     if in_block:
-        body_end = _skip_balanced(tokens, body_idx, "{", "}", matches) - 1
+        if matches is not None and body_idx not in matches:
+            return False
+        body_end = (
+            _skip_balanced(
+                tokens,
+                body_idx,
+                "{",
+                "}",
+                matches,
+                max_tokens=None if matches is not None else _MAX_UNMATCHED_TOKENS,
+            )
+            - 1
+        )
         body_idx += 1
     else:
         body_end = min(n, body_idx + 16)
@@ -1137,7 +1167,16 @@ def _if_guard_throws(
             k += 2
             hops += 1
         if k < body_end and tokens[k][:2] == ("OP", "("):
-            after_call = _skip_balanced(tokens, k, "(", ")", matches)
+            if matches is not None and k not in matches:
+                return False
+            after_call = _skip_balanced(
+                tokens,
+                k,
+                "(",
+                ")",
+                matches,
+                max_tokens=None if matches is not None else _MAX_UNMATCHED_TOKENS,
+            )
             if after_call <= body_end:
                 if after_call < body_end and tokens[after_call][:2] == ("OP", ";"):
                     after_call += 1
@@ -1170,25 +1209,29 @@ def _env_read_kind(
     end: int,
     matches: dict[int, int] | None = None,
     env_name: str = "",
+    work: Any | None = None,
 ) -> EnvKind:
     """Classify an env read spanning ``tokens[start:end]`` as required, optional, or unclear."""
     n = len(tokens)
     negated = start > 0 and tokens[start - 1][:2] == ("OP", "!")
     if negated:
         if_open = _find_enclosing_if(tokens, start - 1)
-        if if_open >= 0 and _if_guard_throws(tokens, if_open, matches):
+        if if_open >= 0 and _if_guard_throws(tokens, if_open, matches, work=work):
             return "required"
         return "unclear"
     check = end
     # Look past zero-arg chained cleanups such as `?.trim()` before checking `??` / `||` / `?`.
+    chain_hops = 0
     while (
-        check + 3 < n
+        chain_hops < 16
+        and check + 3 < n
         and tokens[check][:2] in (("OP", "."), ("OP", "?."))
         and tokens[check + 1][0] == "ID"
         and tokens[check + 2][:2] == ("OP", "(")
         and tokens[check + 3][:2] == ("OP", ")")
     ):
         check += 4
+        chain_hops += 1
     if (
         check < n and tokens[check][0] == "OP" and tokens[check][1] in ("??", "||", "?")
     ) or _is_ternary_branch_for(tokens, start, env_name):
@@ -1199,7 +1242,7 @@ def _env_read_kind(
         if_open = _find_enclosing_if(tokens, start)
         if if_open == start - 1:
             if _is_missing_test(tokens, check):
-                if _if_guard_throws(tokens, if_open, matches):
+                if _if_guard_throws(tokens, if_open, matches, work=work):
                     return "required"
                 return "unclear"
             if check < n and tokens[check][:2] in (
@@ -1309,21 +1352,51 @@ def _advance_block_stack(
     kind: str,
     val: str,
     matches: dict[int, int],
+    block_opens: set[int] | None = None,
+    work: Any | None = None,
 ) -> int:
     if kind != "OP":
         return next_block_id
     if val in ("{", "${"):
         next_block_id += 1
         block_stack.append((idx, next_block_id))
+        if block_opens is not None:
+            block_opens.add(idx)
     elif val == "}" and len(block_stack) > 1:
         open_idx = matches.get(idx)
         if open_idx is None or open_idx == block_stack[-1][0]:
-            block_stack.pop()
+            popped_idx, _ = block_stack.pop()
+            if block_opens is not None:
+                block_opens.discard(popped_idx)
+        elif block_opens is not None:
+            if open_idx in block_opens:
+                popped = 0
+                try:
+                    while len(block_stack) > 1:
+                        popped_idx, _ = block_stack.pop()
+                        block_opens.discard(popped_idx)
+                        popped += 1
+                        if work is not None and popped % _WORK_CHUNK == 0:
+                            work.charge(_WORK_CHUNK)
+                        if popped_idx == open_idx:
+                            break
+                finally:
+                    if work is not None and popped % _WORK_CHUNK:
+                        work.charge(popped % _WORK_CHUNK)
         else:
-            for pos in range(len(block_stack) - 1, 0, -1):
-                if block_stack[pos][0] == open_idx:
-                    del block_stack[pos:]
-                    break
+            scanned = 0
+            limit = max(0, len(block_stack) - 1 - _MAX_UNMATCHED_TOKENS)
+            try:
+                for pos in range(len(block_stack) - 1, limit, -1):
+                    scanned += 1
+                    if work is not None and scanned % _WORK_CHUNK == 0:
+                        work.charge(_WORK_CHUNK)
+                    if block_stack[pos][0] == open_idx:
+                        del block_stack[pos:]
+                        break
+            finally:
+                if work is not None and scanned % _WORK_CHUNK:
+                    work.charge(scanned % _WORK_CHUNK)
     return next_block_id
 
 
@@ -1975,6 +2048,7 @@ def _scan_function_scopes(
         limit = min(body_end, body_start + remaining_body_budget)
         steps = 0
         block_stack: list[tuple[int, int]] = [(-1, 0)]
+        block_opens: set[int] = set()
         next_block_id = 0
         bound_param_vars: dict[tuple[int, str], tuple[int | str, str, int, int]] = {}
         k = body_start
@@ -1984,7 +2058,14 @@ def _scan_function_scopes(
                 work.charge(_WORK_CHUNK)
             tk, tv, _ = tokens[k]
             next_block_id = _advance_block_stack(
-                block_stack, next_block_id, k, tk, tv, matches
+                block_stack,
+                next_block_id,
+                k,
+                tk,
+                tv,
+                matches,
+                block_opens=block_opens,
+                work=work,
             )
             # Block-scoped bound-var guard inside function body (`if (!apiKey) throw ...`).
             if (
@@ -2000,7 +2081,7 @@ def _scan_function_scopes(
                     if (
                         bound is not None
                         and k - bound[3] <= _GUARD_TOKEN_REACH
-                        and _if_guard_throws(tokens, k + 1, matches)
+                        and _if_guard_throws(tokens, k + 1, matches, work=work)
                     ):
                         record_param_read(
                             fn_name, bound[0], bound[1], "required", bound[2]
@@ -2020,7 +2101,7 @@ def _scan_function_scopes(
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
                             ek = _env_read_kind(
-                                tokens, k, end_i, matches, env_name=name
+                                tokens, k, end_i, matches, env_name=name, work=work
                             )
                             slot: int | str = (
                                 pos_params[tv]
@@ -2674,13 +2755,21 @@ def scan_js_file(
     if work is not None:
         work.charge(n)
     block_stack: list[tuple[int, int]] = [(-1, 0)]
+    block_opens: set[int] = set()
     next_block_id = 0
     bound_env_vars: dict[tuple[int, str], tuple[str, int, int]] = {}
     i = 0
     while i < n:
         kind, val, line = tokens[i]
         next_block_id = _advance_block_stack(
-            block_stack, next_block_id, i, kind, val, matches
+            block_stack,
+            next_block_id,
+            i,
+            kind,
+            val,
+            matches,
+            block_opens=block_opens,
+            work=work,
         )
         if kind == "ID" and val in ("z", "createEnv"):
             has_zod_or_create_env = True
@@ -2699,7 +2788,7 @@ def scan_js_file(
                 if (
                     bound is not None
                     and i - bound[2] <= _GUARD_TOKEN_REACH
-                    and _if_guard_throws(tokens, i + 1, matches)
+                    and _if_guard_throws(tokens, i + 1, matches, work=work)
                 ):
                     _keep_read(env_reads, bound[0], "required", bound[1])
 
@@ -2787,7 +2876,7 @@ def scan_js_file(
             deno_read = _match_deno_env_get(tokens, i)
             if deno_read is not None:
                 name, end_i, ln = deno_read
-                ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
+                ek = _env_read_kind(tokens, i, end_i, matches, env_name=name, work=work)
                 _keep_read(env_reads, name, ek, ln)
                 if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
                     bvar = _bound_var_decl_before(tokens, i)
@@ -2803,7 +2892,9 @@ def scan_js_file(
                 prop = _read_prop_or_subscript(tokens, env_idx, require_upper=False)
                 if prop is not None:
                     name, end_i, ln = prop
-                    ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
+                    ek = _env_read_kind(
+                        tokens, i, end_i, matches, env_name=name, work=work
+                    )
                     _keep_read(env_reads, name, ek, ln)
                     if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
                         bvar = _bound_var_decl_before(tokens, i)
@@ -2852,7 +2943,9 @@ def scan_js_file(
                     prop = _read_prop_or_subscript(tokens, i, require_upper=False)
                     if prop is not None:
                         name, end_i, ln = prop
-                        ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
+                        ek = _env_read_kind(
+                            tokens, i, end_i, matches, env_name=name, work=work
+                        )
                         _keep_read(env_reads, name, ek, ln)
                         if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
                             bvar = _bound_var_decl_before(tokens, i)
@@ -2868,7 +2961,7 @@ def scan_js_file(
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
                             ek = _env_read_kind(
-                                tokens, i, end_i, matches, env_name=name
+                                tokens, i, end_i, matches, env_name=name, work=work
                             )
                             _keep_read(candidate_props, name, ek, ln)
 

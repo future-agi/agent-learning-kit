@@ -212,10 +212,11 @@ _SDK_SETTINGS: frozenset[str] = frozenset(
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
         "AZURE_OPENAI_AD_TOKEN",
-        # Google GenAI (`google-genai` 2.25.0) and Google auth: installed, grepped.
+        # Google GenAI (`google-genai` 2.25.0), `@ai-sdk/google`, and Google auth.
         # `GOOGLE_GENAI_USE_ENTERPRISE` is the name google-adk prefers to `..._USE_VERTEXAI`.
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "GOOGLE_GENAI_USE_ENTERPRISE",
         "GOOGLE_GEMINI_BASE_URL",
@@ -346,7 +347,9 @@ _KEY_ARGUMENTS = (
 # Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
 # cloud's credentials and no key.
 _VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
-_GOOGLE_KEYS = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+_GOOGLE_KEYS = frozenset(
+    {"GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"}
+)
 # The key a framework's SDK reads for itself with its default model.
 _FRAMEWORK_KEYS = {
     "openai_agents": ("OPENAI_API_KEY",),

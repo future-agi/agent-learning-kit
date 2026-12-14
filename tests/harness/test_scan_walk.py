@@ -941,7 +941,7 @@ def test_describe_entry_stops_at_its_deadline_with_partial(
     assert (capped.partial, capped.env_names) == (True, ("FIRST",))
 
 
-# The 47 SDK setting names, typed here rather than taken from `_SDK_SETTINGS`, so a change to
+# The 48 SDK setting names, typed here rather than taken from `_SDK_SETTINGS`, so a change to
 # either fails `test_the_sdk_names`: the only names a template adds to a row.
 SDK_NAMES = frozenset(
     {
@@ -955,6 +955,7 @@ SDK_NAMES = frozenset(
         "AZURE_OPENAI_AD_TOKEN",
         "GOOGLE_API_KEY",
         "GEMINI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "GOOGLE_GENAI_USE_ENTERPRISE",
         "GOOGLE_GEMINI_BASE_URL",
@@ -2837,7 +2838,7 @@ def test_a_shared_module_does_not_vouch_for_a_template_name(tmp_path: Path) -> N
 
 
 def test_the_sdk_names() -> None:
-    assert len(SDK_NAMES) == 47
+    assert len(SDK_NAMES) == 48
     assert scan_walk._SDK_SETTINGS == SDK_NAMES
 
 

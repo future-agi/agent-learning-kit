@@ -953,13 +953,13 @@ def test_if_guard_throws_stays_bounded_and_charges_work() -> None:
     assert toks_nested.reads <= 40
 
     clauses = " || ".join(["a"] * 50)
-    with_guards = (
-        "const k = process.env.K;\n"
-        + f"if (!k || {clauses}) {{ throw new Error('x'); }}\n" * 20
+    with_guards = "".join(
+        f"const k{idx} = process.env.K;\nif (!k{idx} || {clauses}) {{ throw new Error('x'); }}\n"
+        for idx in range(20)
     ).encode("utf-8")
-    without_guards = (
-        "const k = process.env.K;\n"
-        + f"if ( k || {clauses}) {{ throw new Error('x'); }}\n" * 20
+    without_guards = "".join(
+        f"const k{idx} = process.env.K;\nif ( k{idx} || {clauses}) {{ throw new Error('x'); }}\n"
+        for idx in range(20)
     ).encode("utf-8")
     w_guard = framework_detection._Work(50_000_000)
     w_no_guard = framework_detection._Work(50_000_000)
@@ -983,6 +983,38 @@ def test_advance_block_stack_stays_bounded_on_mismatched_closing_braces() -> Non
     for j in range(200):
         js_scan._advance_block_stack(stack, 1_000, 2_000 + j, "OP", "}", mismatched)
     assert stack.reads <= 200 * 300
+
+    # With companion block_opens set, mismatched `}` is O(1) and deep unwind charges work.
+    opens = set(range(1_000))
+    stack_fast = CountingStack([(-1, 0), *((idx, idx + 1) for idx in range(1_000))])
+    w_stack = framework_detection._Work(50_000_000)
+    for j in range(200):
+        js_scan._advance_block_stack(
+            stack_fast,
+            1_000,
+            2_000 + j,
+            "OP",
+            "}",
+            mismatched,
+            block_opens=opens,
+            work=w_stack,
+        )
+    assert stack_fast.reads == 200
+    assert len(stack_fast) == 1_001
+    assert w_stack.spent == 0
+    js_scan._advance_block_stack(
+        stack_fast,
+        1_000,
+        3_000,
+        "OP",
+        "}",
+        {3_000: 10},
+        block_opens=opens,
+        work=w_stack,
+    )
+    assert len(stack_fast) == 11
+    assert 10 not in opens
+    assert w_stack.spent == 990
 
 
 def test_google_sdk_implied_keys_match_each_package_default_env_var() -> None:
