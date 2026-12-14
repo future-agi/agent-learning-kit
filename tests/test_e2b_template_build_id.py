@@ -69,6 +69,15 @@ def test_the_template_stamps_a_build_id_only_for_an_image_this_run_built(script)
     assert "ALK_BUILD_ID" not in script.HOSTED_RUNTIME_ENV
 
 
+def test_the_template_carries_the_images_handler_isolation(script):
+    """The image's ENV may not reach a command, so the template repeats the handler isolation the
+    image sets, as it repeats PATH and the rest of that block."""
+    image = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "ALK_HANDLER_ISOLATION=namespace" in image
+    for revision in (None, CLEAN):
+        assert script._template_envs(revision)["ALK_HANDLER_ISOLATION"] == "namespace"
+
+
 class _Published(Exception):
     pass
 
@@ -417,3 +426,14 @@ def test_build_template_reapplies_root_lock_and_setuid_strip_before_svc_control(
     assert command.startswith("passwd -l root && ")
     for path in script.SETUID_STRIPPED:
         assert path in command
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_process_isolation_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["process-isolation-marker"]
+    assert "test -f /opt/alk/process-isolation" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/process-isolation" in (ROOT / "Dockerfile.hosted").read_text()

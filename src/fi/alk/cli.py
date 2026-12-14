@@ -864,7 +864,11 @@ def _bench(args: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--submission-file",
-        help="artifact_in: JSON file mapping task_id -> candidate source.",
+        help=(
+            "artifact_in: JSON file mapping task_id -> submission: a source string "
+            "(checks-graded), a {path: content} file map (command-graded) or a "
+            "turn list (voice)."
+        ),
     )
     parser.add_argument(
         "--reference",
@@ -916,7 +920,7 @@ def _bench(args: Sequence[str]) -> int:
             print(f"agent-learn bench: --agent must be valid JSON: {exc}", file=sys.stderr)
             return 1
 
-    submission: dict[str, str] | None = None
+    submission: dict[str, Any] | None = None
     if parsed.mode == "artifact_in":
         if parsed.reference:
             try:
@@ -937,11 +941,14 @@ def _bench(args: Sequence[str]) -> int:
             if not isinstance(loaded, dict):
                 print(
                     "agent-learn bench: --submission-file must be a JSON object "
-                    "{task_id: source}",
+                    "{task_id: submission}, where a submission is a source string, "
+                    "a {path: content} file map or a turn list",
                     file=sys.stderr,
                 )
                 return 1
-            submission = {str(k): str(v) for k, v in loaded.items()}
+            # Each value goes through as JSON gave it: a command-graded task takes a
+            # file map and a voice task a turn list, which a string would break.
+            submission = {str(k): v for k, v in loaded.items()}
         else:
             print(
                 "agent-learn bench: artifact_in needs --submission-file PATH or --reference",
@@ -5747,6 +5754,7 @@ def _practice(args: Sequence[str]) -> int:
     p_replay.add_argument("--due", action="store_true")
     p_replay.add_argument("--all", action="store_true", dest="all_records")
     p_replay.add_argument("--store", default=None)
+    p_replay.add_argument("--manifest", default=None)
     p_ab = sub.add_parser("ab")
     p_ab.add_argument("manifest_dir")
     p_ab.add_argument("--output", "-o", default=None)
@@ -5836,15 +5844,83 @@ def _practice(args: Sequence[str]) -> int:
     if parsed.subcommand == "replay":
         from fi.alk.practice import _schedule
         from fi.alk.practice._store import ConsolidationStore
+        from fi.alk.tasks import make_cell_scorer
         store = ConsolidationStore(parsed.store)
         records = store.active_records()
         selected = _schedule.due_reviews(records, round_no=10 ** 9) if not parsed.all_records else records
-        rows = [{"record": r.get("record_id"), "rows_replayed": len(r.get("deck") or []),
-                 "passed": True, "new_interval": r.get("schedule", {}).get("interval_rounds")}
-                for r in selected]
+        if selected and not parsed.manifest:
+            payload = {
+                "status": "refused",
+                "exit_code": 1,
+                "replayed": [],
+                "findings": [{
+                    "type": "replay_manifest_required",
+                    "level": "error",
+                    "reason": "replay requires --manifest with a runnable practice.base_agent to re-execute saved rows",
+                    "remediation": "pass --manifest <practice_manifest.json>",
+                }],
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+            return 1
+        scorer = None
+        if selected and parsed.manifest:
+            replay_manifest = _load_structured_file(Path(parsed.manifest))
+            pblock = dict(replay_manifest.get("practice") or replay_manifest)
+            sim_inline = dict((pblock.get("simulation") or {}).get("inline") or {})
+            base_agent = pblock.get("base_agent") or replay_manifest.get("base_agent")
+            if not isinstance(base_agent, Mapping) or not str(base_agent.get("type") or "").strip():
+                payload = {
+                    "status": "refused",
+                    "exit_code": 1,
+                    "replayed": [],
+                    "findings": [{
+                        "type": "agent_invalid",
+                        "level": "error",
+                        "reason": "replay manifest must declare a runnable practice.base_agent",
+                    }],
+                }
+                print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+                return 1
+            scenario = None
+            for b in sim_inline.get("scenarios") or []:
+                if isinstance(b, Mapping) and isinstance(b.get("scenario"), Mapping):
+                    scenario = dict(b["scenario"])
+                    break
+            if scenario is None and sim_inline.get("personas"):
+                scenario = {"name": str(sim_inline.get("name") or "replay"), "dataset": list(sim_inline["personas"])}
+            scorer = make_cell_scorer(
+                agent=dict(base_agent),
+                objective=dict(sim_inline.get("objective") or {}),
+                scenario=scenario,
+                threshold=float(pblock.get("threshold", 0.5)),
+                evidence_class=str(pblock.get("evidence_class", "local_gate")),
+            )
+        rows = []
+        for r in selected:
+            cells_to_run = list(r.get("cells") or [])
+            deck_items = list(r.get("deck") or [])
+            targets = [c for c in cells_to_run if isinstance(c, Mapping)] or [
+                {"intent": str(item)} for item in deck_items
+            ]
+            if not targets:
+                targets = [{"intent": str(r.get("record_id") or "replay")}]
+            outcomes = [scorer(cell) for cell in targets]
+            executed_all = all(bool(o.get("executed", True)) and o.get("verdict") != "void" for o in outcomes)
+            passed = executed_all and all(o.get("verdict") == "pass" for o in outcomes)
+            event = "review_pass" if passed else "review_fail"
+            due_round = int((r.get("schedule") or {}).get("due_round") or 0)
+            updated = _schedule.transition(r, event, max(due_round, 1))
+            store.update_record(updated)
+            rows.append({
+                "record": r.get("record_id"),
+                "rows_replayed": len(targets),
+                "executed": executed_all,
+                "passed": passed,
+                "new_interval": (updated.get("schedule") or {}).get("interval_rounds"),
+            })
         payload = {"status": "ok", "exit_code": 0, "replayed": rows,
                    "findings": [{"type": "replay_due", "level": "info",
-                                 "reason": f"{len(rows)} spaced reviews selected"}]}
+                                 "reason": f"{len(rows)} spaced reviews replayed"}]}
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
         return 0
 
@@ -7007,7 +7083,7 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
         targets = [
             row
             for row in _runs_rows(telemetry, ledger)
-            if str(row.get("run_id")) not in synced_map
+            if synced_map.get(str(row.get("run_id"))) not in _sync.ROW_SENT_STATES
             and str(row.get("run_id")) not in forgotten
         ]
         if not targets:
@@ -7129,7 +7205,10 @@ def _runs_sync_dry_run(
             "content would be REFUSED: capture_contract_missing)"
         )
     elif parsed.content:
-        print("\nchannel: metadata+content")
+        print(
+            "\nchannel: metadata        (the sync payload is the metadata row "
+            "below — no content is sent)"
+        )
     else:
         print("\nchannel: metadata")
     payload = _sync.encode_metadata_row(row)
@@ -7189,9 +7268,9 @@ def _runs_forget(telemetry: Any, ledger: Any, parsed: Any) -> int:
     )
     print(f"  redacted_fields: {redacted_fields}")
     synced_map = ledger.read_cursor()["synced"]
-    if synced_map.get(run_id) == "metadata+content":
+    if run_id in synced_map:
         print(
-            "  this run was content-synced — queue a content-forget with "
+            "  this run was synced to your account — queue a forget with "
             "your account admin (account-side erasure is owner-keyed)."
         )
     print(

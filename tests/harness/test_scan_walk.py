@@ -313,6 +313,25 @@ def test_a_root_package_dir_is_an_import_root(tmp_path: Path) -> None:
     assert _entries(_walk(tmp_path)) == ["run.py"]
 
 
+def test_an_adk_runner_using_an_agent_fixture_is_not_an_agent(tmp_path: Path) -> None:
+    agent = "from google.adk.agents import Agent\nroot_agent = Agent(name='shop')\n"
+    runner = (
+        "from google.adk.runners import InMemoryRunner as Run\n"
+        "def test_run(root_agent):\n"
+        "    return Run(agent=root_agent)\n"
+    )
+    _write(tmp_path, {"app/agent.py": agent, "tests/test_runner.py": runner})
+    assert _entries(_walk(tmp_path)) == ["app/agent.py"]
+
+    # Real agent definitions outside test paths (including examples) remain discoverable,
+    # while test files stay excluded from runnable agent candidates.
+    _write(tmp_path, {"examples/demo.py": agent, "tests/test_agent.py": runner + agent})
+    assert sorted(_entries(_walk(tmp_path))) == [
+        "app/agent.py",
+        "examples/demo.py",
+    ]
+
+
 def test_settings_tools_and_clients_are_read(tmp_path: Path) -> None:
     source = tmp_path / "one"
     _write(
@@ -1543,7 +1562,7 @@ def test_a_reader_fault_on_every_file_logs_one_trace(
 ) -> None:
     _write(tmp_path, {f"m{index}.py": "x = 1\n" for index in range(5)})
 
-    def broken(data: bytes, shadowed: object) -> object:
+    def broken(data: bytes, shadowed: object, path: str = "") -> object:
         raise LookupError("a fault in the kit's reader")
 
     monkeypatch.setattr(scan_walk, "_python_facts", broken)
@@ -1560,7 +1579,7 @@ def test_a_reader_fault_on_every_described_file_logs_one_trace(
 ) -> None:
     _write(tmp_path, {"app/bot.py": GRAPH, **{f"app/m{index}.py": "x = 1\n" for index in range(5)}})
 
-    def broken(data: bytes, shadowed: object) -> object:
+    def broken(data: bytes, shadowed: object, path: str = "") -> object:
         raise LookupError("a fault in the kit's reader")
 
     monkeypatch.setattr(scan_walk, "_python_facts", broken)
@@ -1669,10 +1688,10 @@ def test_the_walks_summary_line_counts_reader_faults_apart_from_unread_files(
     _write(tmp_path, {"unterminated.py": "x = '''never closed\n"})
     real = scan_walk._python_facts
 
-    def broken(data: bytes, shadowed: frozenset[str]) -> object:
+    def broken(data: bytes, shadowed: frozenset[str], path: str = "") -> object:
         if data == b"x = 1\n":
             raise LookupError("a fault in the kit's reader")
-        return real(data, shadowed)
+        return real(data, shadowed, path)
 
     monkeypatch.setattr(scan_walk, "_python_facts", broken)
     with caplog.at_level("INFO", logger=scan_walk.logger.name):

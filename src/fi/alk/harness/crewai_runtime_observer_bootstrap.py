@@ -218,7 +218,13 @@ def install() -> bool:
                     call_execution_id = _current_call_execution_id(trace_env)
                     if call_execution_id:
                         record["call_execution_id"] = call_execution_id
-                    line = json.dumps(record, sort_keys=True)
+                    try:
+                        import simulation_mark_bootstrap
+
+                        sign = simulation_mark_bootstrap.sign_hook_record
+                    except Exception:
+                        sign = lambda r: r
+                    line = json.dumps(sign(record), sort_keys=True)
                     if len(line) > 65536:
                         record.update(
                             arguments="<truncated>",
@@ -226,7 +232,7 @@ def install() -> bool:
                             input_omitted=True,
                             output_omitted=True,
                         )
-                        line = json.dumps(record, sort_keys=True)
+                        line = json.dumps(sign(record), sort_keys=True)
                     path = Path(trace_env)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     with path.open("a", encoding="utf-8") as trace:

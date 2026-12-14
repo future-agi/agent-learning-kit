@@ -41,6 +41,17 @@ _PR_CAP_AMBIENT_CLEAR_ALL = 4
 
 
 class IsolationMode(str, Enum):
+    """Process UID isolation mode for customer workloads.
+
+    OS-enforced separation that prevents a running agent process from replacing
+    staged startup hooks inside its world directory applies only under
+    ``PER_USER`` isolation. Under ``FIXED_USER`` (default on hosts without
+    per-user capabilities, including single-user containers), the harness and
+    child processes share one UID; the harness therefore re-verifies hook file
+    contents on spawn/reset and authenticates hook-written trace/mark records
+    with a per-start secret key.
+    """
+
     FIXED_USER = "fixed_user"
     PER_USER = "per_user"
 

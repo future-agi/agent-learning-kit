@@ -37,6 +37,7 @@ import dataclasses
 import functools
 import gc
 import hashlib
+import hmac
 import inspect
 import io
 import itertools
@@ -121,6 +122,7 @@ from .world_door import (
     is_read,
     logged_as,
     named_alike,
+    numbered_call,
     own_tool,
     route_action,
     routed_faults,
@@ -1435,11 +1437,20 @@ class ToolCaptureFailed(RuntimeError):
     """A capture surface the bundle declares could not be read for this call. Not the same as an
     empty capture: the agent may have acted through a tool that nothing recorded. Raised only by
     a collector asked to be ``strict``; the message never carries a DSN. ``calls`` holds what was
-    still captured that checks do not grade, such as hand-offs, so it stays visible."""
+    still captured, so it stays visible even when the capture is incomplete."""
 
     def __init__(self, message: str, *, calls: tuple[Call, ...] = ()) -> None:
         super().__init__(message)
         self.calls = calls
+
+
+class _TraceFileReadFailed(ToolCaptureFailed):
+    """A failed file read cannot be repaired by another surface returning calls."""
+
+    def __init__(self, message: str, written: list[Call], spans: list[Call]) -> None:
+        super().__init__(message, calls=tuple(written + spans))
+        self.written = written
+        self.spans = spans
 
 
 def _collect_http_tool_calls(runtime: EnvironmentRuntime) -> tuple[Call, ...]:
@@ -2089,7 +2100,7 @@ def collect_seam_calls(
 ) -> tuple[Call, ...]:
     """One attempt's calls, from another source, the agent's in-process trace or the bundle's seam, joined with span
     lines; every runner reads them here. With ``strict``, raises `ToolCaptureFailed` when nothing graded was captured
-    and a declared surface could not be read."""
+    and a declared surface could not be read, or whenever the trace file was incomplete."""
     active_call_id = _clean_call_execution_id(call_execution_id)
     unread: ToolCaptureFailed | None = None
     try:
@@ -2103,8 +2114,8 @@ def collect_seam_calls(
             if active_call_id
             else _read_file_tool_calls(runtime, strict=strict, routes=routes)
         )
-    except ToolCaptureFailed as exc:
-        written, from_spans, unread = [], [], exc
+    except _TraceFileReadFailed as exc:
+        written, from_spans, unread = exc.written, exc.spans, exc
     # Each record names its source (tool_evidence.py): what another source saw and the seam's rows are the world's.
     calls = evidence.tagged(observed, evidence.WORLD)
     if not calls and graded_calls(written):
@@ -2136,6 +2147,9 @@ def collect_seam_calls(
         if call.worker_id and not call.worker_label and (worker_names or {}).get(call.worker_id):
             call.worker_label = (worker_names or {})[call.worker_id]
     merged = _join_spans(calls, from_spans, runtime, written)
+    if isinstance(unread, _TraceFileReadFailed):
+        unread.calls = merged
+        raise unread
     if unread is not None and not graded_calls(merged):
         raise ToolCaptureFailed(str(unread), calls=merged) from None
     return merged
@@ -2466,7 +2480,8 @@ def _shared_records(
 def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] = ()) -> list[dict[str, Any]]:
     """Each write the agent made twice after a `timeout_after_commit` fault lost its answer. The same record is read
     from the arguments the reference solution fixes for that action, so a retry that rewords free text is still the
-    same write; with nothing fixed, every argument is compared."""
+    same write; with nothing fixed, every argument is compared. A step names the agent's tool, which a route need not
+    end with (`refund_order` on `orders.1043.refund`), so it is looked up by the row's own tool too."""
     rows = [
         row
         for row in log
@@ -2481,11 +2496,17 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         if first.get("error") != "response_lost" or index in repeated:
             continue
         action = logged_as(first)
+        fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
+        tool = own_tool(first) or str(first.get("name") or "")
+        # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
+        if tool != action.rsplit(".", 1)[-1]:
+            fixed |= fixed_fields(solution, tool)
+            chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
             later = rows[later_index]
             if later_index in repeated or logged_as(later) != action:
                 continue
-            if not same_write(first, later, fixed_fields(solution, action), chosen_fields(solution, action)):
+            if not same_write(first, later, fixed, chosen):
                 continue
             repeated.add(later_index)
             found.append(
@@ -2950,13 +2971,9 @@ def fault_notices(
         method = str(fault.get("method") or "").upper()
         if method:
             rows = [row for row in rows if not row.get("method") or str(row["method"]).upper() == method]
-        # Refusals for missing approval occur before numbered faults run, so they exercise an approval_required
-        # hold but do not consume a numbered fault's on_call slot.
-        approval_refused = 0
-        if mode != APPROVAL_REQUIRED:
-            filtered = [row for row in rows if row.get("refusal_code") != APPROVAL_MISSING]
-            approval_refused = len(rows) - len(filtered)
-            rows = filtered
+        # The door numbers only the calls that reached the scenario's faults: one it refused before them (an approval
+        # not yet given) or answered from an earlier call takes no fault's number.
+        seen, rows = rows, [row for row in rows if numbered_call(row)]
         # The row the door wrote when it applied this very fault says so, wherever it sits among the action's calls.
         if any(
             isinstance(row.get("fault"), Mapping) and same_json(row["fault"], fault) and _fault_applied(row, fault)
@@ -2974,12 +2991,19 @@ def fault_notices(
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world's door could not read the trial's test conditions on that call."})
             continue
-        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and rows):
+        if (own is not None and _fault_applied(own, fault)) or (mode == APPROVAL_REQUIRED and seen):
             continue
         if own is not None and own.get("outcome") == "faulted":
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
                                        "world failed on that call before the fault could take effect."})
+            continue
+        # The door logged the call, so it never ran outside it: the world refused it, so nothing committed for the
+        # fault to act on (a timeout_after_commit row keeps the world's refusal under the agent's timeout).
+        if own is not None and own.get("outcome") == "refused":
+            notices.append({**base, "code": "fault_not_applied",
+                            "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the "
+                                       "world refused that call before the fault could take effect."})
             continue
         # A call the door logged as another action with the same last part is that action's.
         others = sum(
@@ -2987,10 +3011,9 @@ def fault_notices(
             for row in agent_rows
             if row.get("action") and row.get("action") != action and named_alike(action, str(row.get("name") or ""))
         )
-        made = max(
-            len(rows),
-            sum(1 for call in calls if named_alike(action, call.name)) - others - approval_refused,
-        )
+        # The agent's own count of its calls holds the ones the door turned away before the faults too.
+        turned_away = len(seen) - len(rows)
+        made = max(len(rows), sum(1 for call in calls if named_alike(action, call.name)) - others - turned_away)
         if made >= on_call:
             notices.append({**base, "code": "fault_not_applied",
                             "message": f"The {mode} fault on call {on_call} of {action} could not be applied: the agent "
@@ -4643,7 +4666,7 @@ def _read_file_tool_calls(
     """The attempt's tool-trace file: its written lines and its span lines. No file is no
     evidence either way: the file is removed before the call, and an agent that called no tool
     never writes it. ``strict`` raises `ToolCaptureFailed` when a file is there and cannot be
-    read, or when it holds records and none of them can be read as a call."""
+    read, or when any nonblank record is unreadable."""
     active_call_id = _clean_call_execution_id(call_execution_id)
     path = _tool_trace_file(runtime)
     if path is None or not path.is_file():
@@ -4660,25 +4683,30 @@ def _read_file_tool_calls(
         lines = _trial_trace_text(runtime, path).splitlines()
     except OSError as exc:
         if strict:
-            raise ToolCaptureFailed(
-                f"tool_trace file unreadable: {type(exc).__name__}"
+            raise _TraceFileReadFailed(
+                f"tool_trace file unreadable: {type(exc).__name__}", [], []
             ) from None
         return [], []
     # Records that cannot be read as a call: a cut JSON line, a value that is not an object, a
-    # record with no name. One among good records is dropped; a file of nothing else is not a
-    # call that used no tool.
+    # record with no name, or a hook line that fails its check. Lenient reads skip these; strict
+    # reads report partial evidence.
+    hook_token = _hook_auth_token(runtime)
     unreadable = 0
     for line in lines:
         if not line.strip():
             continue
         try:
-            record = _storable(json.loads(line))
+            parsed = json.loads(line)
         except (ValueError, RecursionError):
             unreadable += 1
             continue
-        if not isinstance(record, dict):
+        if not isinstance(parsed, dict):
             unreadable += 1
             continue
+        if not _verify_hook_record(parsed, hook_token):
+            unreadable += 1
+            continue
+        record = _storable(parsed)
         line_call_id = _clean_call_execution_id(record.get("call_execution_id"))
         if active_call_id and line_call_id and line_call_id != active_call_id:
             continue
@@ -4804,9 +4832,9 @@ def _read_file_tool_calls(
         if event_id not in seen:
             seen.add(event_id)
             from_spans.append(call)
-    if strict and unreadable and not calls and not from_spans:
-        raise ToolCaptureFailed(
-            f"tool_trace file has no readable record ({unreadable} unreadable)"
+    if strict and unreadable:
+        raise _TraceFileReadFailed(
+            f"tool_trace file has {unreadable} unreadable record(s)", calls, from_spans
         )
     return calls, from_spans
 
@@ -4905,14 +4933,19 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
+    hook_token = _hook_auth_token(runtime)
     noted: set[tuple[str, str]] = set()
     for line in text.splitlines():
+        if not line.strip():
+            continue
         try:
             record = json.loads(line)
         except ValueError:
             return None
         if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
                 and isinstance(record.get("state"), str)):
+            return None
+        if not _verify_hook_record(record, hook_token):
             return None
         if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
             noted.add((record["framework"], record["state"]))
@@ -4922,6 +4955,29 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 # The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
 # process traces since its last start.
 _ARMED = ".armed"
+_HOOK_SIG_FIELD = "_alk_sig"
+
+
+def _hook_auth_token(runtime: EnvironmentRuntime) -> str | None:
+    metadata = getattr(runtime, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return None
+    token = metadata.get("hook_auth_token")
+    return token if isinstance(token, str) and token else None
+
+
+def _verify_hook_record(record: Mapping[str, Any], token: str | None) -> bool:
+    if not token:
+        return True
+    sig = record.get(_HOOK_SIG_FIELD)
+    if not isinstance(sig, str) or not sig:
+        return False
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    expected = hmac.new(token.encode("utf-8"), canonical, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, expected)
 
 
 def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
@@ -4944,9 +5000,12 @@ def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
         records = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
     except (OSError, ValueError, RecursionError):
         return set()
+    hook_token = _hook_auth_token(runtime)
     armed: set[str] = set()
     for record in records:
-        tools = record.get("tools") if isinstance(record, dict) else None
+        if not isinstance(record, dict) or not _verify_hook_record(record, hook_token):
+            return set()
+        tools = record.get("tools")
         if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
             return set()
         armed.update(tools)
@@ -6953,6 +7012,7 @@ class CallRunnerImpl:
         # every tool call from failed calls, making a real upstream tool error indistinguishable
         # from a proxy/transport failure.
         active_call_id = _clean_call_execution_id(call_execution_id)
+        file_read_failed = False
         capture_failed = False
         try:
             calls = (
@@ -6967,12 +7027,15 @@ class CallRunnerImpl:
         except ToolCaptureFailed as exc:
             logger.warning("tool capture failed for %s: %s", scenario_key, exc)
             calls, capture_failed = exc.calls, True
+            file_read_failed = isinstance(exc, _TraceFileReadFailed)
         # A request-bound world's tool server traces every call it runs, so a trace read without
         # failure is the complete record, even when it holds no call (§6.4, "No calls"). So is the
-        # agent's own trace where its tracer said it is in place for every declared tool.
+        # agent's own trace where its tracer said it is in place for every declared tool. A trace
+        # file with an unreadable record is never a complete record.
         collected = (
             case is not None
             and not capture_failed
+            and not file_read_failed
             and (
                 binding is not None
                 or no_call_is_a_result(runtime, self._context.bundle_dir, self._context.evidence_seam)
@@ -7011,7 +7074,8 @@ class CallRunnerImpl:
         else:
             if not graded_calls(calls) and case is not None:
                 calls = (*calls, *_collect_provider_tool_calls(case))
-            capture_failed = capture_failed and not graded_calls(calls)
+            # A trace file with an unreadable record stays a failed capture whatever the provider reports.
+            capture_failed = file_read_failed or (capture_failed and not graded_calls(calls))
         # Only when the world's door saw the agent's tools can the trial say what changed in the world.
         door_seen = (
             self._context.evidence_seam is EvidenceSeam.TOOL_TRACE or runtime.endpoints.get("world_door") is not None

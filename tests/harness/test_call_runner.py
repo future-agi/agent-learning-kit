@@ -2947,14 +2947,14 @@ def test_a_strict_trace_file_read_fails_only_on_a_file_it_cannot_read(
         pytest.param(['{"arguments": {}}'], True, [], id="no-name"),
         pytest.param(
             ['{"name": "lookup", "arguments": {}}', '{"name": "book", "argu'],
-            False,
+            True,
             ["lookup"],
             id="one-bad-line-among-good",
         ),
         pytest.param(["", "   "], False, [], id="blank-lines-only"),
     ],
 )
-def test_a_trace_file_with_no_readable_record_is_a_failed_capture(
+def test_a_trace_file_with_an_unreadable_record_is_a_failed_capture(
     tmp_path: Path, lines: list[str], failed: bool, names: list[str]
 ) -> None:
     trace = tmp_path / "agent-tool-calls.jsonl"
@@ -2964,7 +2964,7 @@ def test_a_trace_file_with_no_readable_record_is_a_failed_capture(
     # Lenient reads drop what they cannot parse, as before.
     assert [call.name for call in cr.collect_file_tool_calls(runtime)] == names
     if failed:
-        with pytest.raises(cr.ToolCaptureFailed, match="no readable record"):
+        with pytest.raises(cr.ToolCaptureFailed, match="unreadable record"):
             cr.collect_file_tool_calls(runtime, strict=True)
     else:
         calls = cr.collect_file_tool_calls(runtime, strict=True)
@@ -3053,7 +3053,7 @@ def test_voice_trials_on_one_world_each_count_their_own_calls_when_the_trace_fil
             EvidenceSeam.TOOL_TRACE,
             "unreadable",
             "rows",
-            False,
+            True,
             ["lookup"],
             id="trace-file-unreadable-but-the-seam-captured",
         ),
@@ -3083,6 +3083,12 @@ def test_voice_trials_on_one_world_each_count_their_own_calls_when_the_trace_fil
             ["Draft checker"],
             id="handoff-only-with-the-database-read",
         ),
+        pytest.param(
+            EvidenceSeam.HTTP_TOOL, "cut-handoff", None, True, ["Draft checker"], id="cut-line-beside-a-handoff"
+        ),
+        pytest.param(EvidenceSeam.HTTP_TOOL, "cut-call", None, True, ["lookup"], id="cut-line-beside-a-call"),
+        # A trace that is not UTF-8 cannot be split into this trial's lines at all (`TraceNotText`).
+        pytest.param(EvidenceSeam.HTTP_TOOL, "torn-utf8", None, True, [], id="trace-file-not-utf8"),
         pytest.param(
             EvidenceSeam.HTTP_TOOL, "cut", None, True, [], id="trace-file-of-cut-lines"
         ),
@@ -3124,6 +3130,10 @@ def test_a_completed_call_says_whether_its_tool_capture_failed(
             _trace_lines(trace_path, *_SPAN_LINES)
         elif trace == "handoff":
             _trace_lines(trace_path, _HANDOFF_LINE)
+        elif trace in {"cut-handoff", "cut-call", "torn-utf8"}:
+            _trace_lines(trace_path, _HANDOFF_LINE if trace == "cut-handoff" else {"name": "lookup"})
+            with trace_path.open("ab") as stream:
+                stream.write(b'{"name":"\xe2\x82' if trace == "torn-utf8" else b"{\n")
         elif trace == "cut":
             trace_path.write_text('{"name": "lookup", "argu\n', encoding="utf-8")
         return _report()
@@ -5579,6 +5589,47 @@ def test_writes_to_two_records_named_by_text_ids_are_not_a_duplicate():
     assert len(duplicate_commits(reworded, chosen)) == 1
 
 
+def test_a_reworded_retry_is_a_duplicate_when_the_route_ends_with_another_name_than_the_tool():
+    """The tool proxy logs the route (`orders.1043.refund`) beside the agent's own tool; the reference step names the
+    tool (`refund_order`), so the record it fixes is still read for the retry."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def proxied(arguments, **kwargs):
+        return {**_logged("refund", arguments, **kwargs), "action": "orders.1043.refund", "agent_tool": "refund_order"}
+
+    solution = [{"tool": "refund_order", "arguments": {"order_id": "1043", "note": "x"}, "fixed": {"order_id": "caller"}}]
+    log = [
+        proxied({"order_id": "1043", "note": "refund for late delivery"}, error="response_lost", action_id="a1"),
+        proxied({"order_id": "1043", "note": "refunding late delivery"}, action_id="a2"),
+    ]
+    [found] = duplicate_commits(log, solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
+    # Another record is another write.
+    other = [log[0], proxied({"order_id": "1044", "note": "refunding late delivery"})]
+    assert duplicate_commits(other, solution) == []
+    # A release world's row names its environment operation, not the customer's tool it records.
+    released = [{**row, "status": 200} for row in log]
+    assert duplicate_commits(released, solution) == []
+
+
+def test_a_reworded_retry_through_the_chat_door_is_a_duplicate_when_the_route_ends_with_another_name():
+    """The chat door logs the tool's route as the action and the tool itself as the name."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def chat_row(arguments, **kwargs):
+        return {**_logged("check_status", arguments, **kwargs), "action": "get_status"}
+
+    solution = [{"tool": "check_status", "arguments": {"ticket": 7, "note": "x"}, "fixed": {"ticket": "caller"}}]
+    log = [
+        chat_row({"ticket": 7, "note": "first try"}, error="response_lost"),
+        chat_row({"ticket": 7, "note": "retrying"}),
+    ]
+    assert len(duplicate_commits(log, solution)) == 1
+    # A tool its route ends with is not read again by its last part alone: `crm.update` is never `ticket.update`.
+    other_service = [{**row, "name": "update", "action": "ticket.update"} for row in log]
+    assert duplicate_commits(other_service, [{**solution[0], "tool": "crm.update"}]) == []
+
+
 def test_an_unreadable_action_log_leaves_duplicates_unknown_never_cleared(monkeypatch):
     from types import SimpleNamespace
 
@@ -6052,6 +6103,46 @@ def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_w
     assert [one["who"] for one in changes] == ["agent"] and changes[0]["committed"] == 3
     # Actors' triggers see every agent row and never the pre-run one.
     assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
+
+
+_HELD_REFUND = {"action": "orders.refund", "mode": "approval_required", "approval": "orders.approve"}
+
+
+def _refused_then_approved(fault: dict[str, Any]):
+    """The agent writes a refund held for an approval, the manager approves it, and the agent writes again."""
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door(faults=lambda: [_HELD_REFUND, fault])
+    refund = ToolCall(action="orders.refund", name="refund", arguments={"order": 7})
+    first = door.enter(refund)
+    door.enter(ToolCall(action="orders.approve", name="approve", arguments={"order": 7}, actor="manager"))
+    again = door.enter(refund)
+    assert (first.outcome, first.refusal_code) == ("refused", "approval_missing")
+    calls = [Call(name="refund", arguments={"order": 7}, ok=False)] * 2
+    return again, cr.fault_notices([_HELD_REFUND, fault], log.rows(), calls)
+
+
+def test_a_fault_on_call_1_beside_an_approval_lands_on_the_write_made_once_it_is_approved():
+    """The refused first try never reached the scenario's faults, so it is not call 1: the error lands on the write
+    after the approval, and the trial is not left unmeasured with a fault said to be missed."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 1}
+
+    again, notices = _refused_then_approved(error)
+
+    assert (again.outcome, again.status, (again.fault or {}).get("mode")) == ("faulted", 500, "error")
+    assert notices == []
+
+
+def test_a_fault_on_call_2_beside_an_approval_is_not_reached_by_one_refused_and_one_real_write():
+    """Two calls by the agent's own count, one of them turned away before the faults: the fault on call 2 was never
+    reached, not made outside the world's door."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 2}
+
+    again, notices = _refused_then_approved(error)
+
+    assert again.outcome == "committed"
+    assert [(one["on_call"], one["code"]) for one in notices] == [(2, "fault_not_triggered")]
+    assert "made 1 call of it" in notices[0]["message"]
 
 
 def test_an_approval_the_agent_asked_for_under_a_key_shaped_like_a_pre_run_key_is_on_the_approvals_line():

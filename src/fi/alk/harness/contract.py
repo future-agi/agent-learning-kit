@@ -925,7 +925,8 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command only for a noninteractive "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
@@ -1547,8 +1548,9 @@ class Runtime(BaseModel):
     interface: RuntimeInterface | None = None
     tool_service: RuntimeToolService | None = Field(
         default=None,
-        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
-        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+        description="The separate HTTP server the source ships for the agent's tools, when the agent's command "
+        "does not start it. Not available with Compose: a Compose selection starts its own services instead. "
+        "It needs neither execution native nor a runtime.command (auto with an empty command is fine).",
     )
 
     # The folder of the repository this agent lives in. The harness records it when the
@@ -1775,7 +1777,8 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "
         "({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"

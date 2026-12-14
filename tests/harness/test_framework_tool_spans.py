@@ -6,6 +6,7 @@ framework's instrumentation shapes them, so no framework has to be installed her
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import dataclasses
 import itertools
@@ -16,6 +17,8 @@ import subprocess
 import sys
 import textwrap
 import time
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -1610,6 +1613,124 @@ def test_the_hook_turns_on_every_instrumentor_the_build_installs() -> None:
     sdks = {module for module, _cls in simulation_measure.SDK_INSTRUMENTORS.values()}
     assert not frameworks & sdks
     assert built == frameworks | sdks
+
+
+@pytest.fixture
+def raw_requests(monkeypatch: pytest.MonkeyPatch):
+    """The measuring module registered as the hook registers it, with the platform's model
+    gateway named and a partial call counted, not sent. What register sets is put back."""
+    for name, value in {
+        "FI_SIMULATION_INSTRUMENT": "traceai",
+        "FI_SIMULATION_TRACES_ENDPOINT": "http://127.0.0.1:9/v1/traces",
+        "FI_SIMULATION_INGEST_API_KEY": "ingest-api-key",
+        "FI_SIMULATION_INGEST_SECRET_KEY": "ingest-secret-key",
+        "FI_SIMULATION_MODEL_HOSTS": "gateway.internal,127.0.0.1",
+    }.items():
+        monkeypatch.setenv(name, value)
+    marked: list[str] = []
+    monkeypatch.setattr(
+        simulation_measure, "_mark_partial", lambda: marked.append("partial")
+    )
+    monkeypatch.setattr(simulation_measure, "_flush_on_sigterm", lambda: None)
+    monkeypatch.setattr(simulation_measure, "_write", None)
+    for key in ("resource", "model_hosts", "export"):
+        monkeypatch.setitem(
+            simulation_measure._state, key, simulation_measure._state[key]
+        )
+    patches: dict = {}
+    mark = {"project_name": "hidden-simulation"}
+    assert simulation_measure.register(patches, lambda _line: None, mark) is True
+    return patches, marked
+
+
+def test_an_aiohttp_request_to_a_model_api_marks_partial(raw_requests) -> None:
+    """aiohttp has an HTTP stack of its own, so a raw model call through it was never seen: a
+    call that mixed it with an SDK call read as costing too little, and one that made only such
+    calls as making no model call. Stand-in classes, so this runs where aiohttp is not
+    installed; the real aiohttp is checked below."""
+    patches, marked = raw_requests
+
+    class ClientSession:
+        def __init__(self, base_url=None):
+            self._base_url = base_url
+
+        async def _request(self, method, str_or_url, **_options):
+            return "sent"
+
+    patches["aiohttp"](types.SimpleNamespace(ClientSession=ClientSession))
+
+    def send(session, *args, **kwargs):
+        return asyncio.run(session._request(*args, **kwargs))
+
+    # Our own export, and a host that is no model's, are never a model call.
+    assert send(ClientSession(), "POST", "http://127.0.0.1:9/v1/traces") == "sent"
+    assert send(ClientSession(), "POST", "https://tools.internal/v1/chat") == "sent"
+    assert send(ClientSession("https://tools.internal"), "POST", "/v1/chat") == "sent"
+    assert marked == []
+    together = "https://api.together.xyz/v1/chat/completions"
+    assert send(ClientSession(), "POST", together) == "sent"
+    groq = "https://api.groq.com/openai/v1/chat/completions"
+    assert send(ClientSession(), "POST", str_or_url=groq) == "sent"
+    # A relative URL goes to the session's base URL: here, the platform's model gateway.
+    gateway = ClientSession("https://gateway.internal")
+    assert send(gateway, "POST", "/v1/messages") == "sent"
+    # aiohttp opens a WebSocket through the same request.
+    realtime = "wss://api.openai.com/v1/realtime?model=gpt-realtime"
+    assert send(ClientSession(), "GET", realtime) == "sent"
+    assert marked == ["partial"] * 4
+
+
+def test_a_request_through_the_real_aiohttp_marks_partial(
+    raw_requests, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same on the real aiohttp, to a local stand-in for the model gateway. aiohttp comes
+    with the livekit extra, which kit-tests installs in its minimum-livekit row."""
+    import threading
+
+    aiohttp = pytest.importorskip("aiohttp")
+    patches, marked = raw_requests
+    # Put the real _request back after the test.
+    monkeypatch.setattr(
+        aiohttp.ClientSession, "_request", aiohttp.ClientSession._request
+    )
+    patches["aiohttp"](aiohttp)
+
+    class Answer(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Answer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+
+    async def send(path: str, base_url=None) -> int:
+        async with aiohttp.ClientSession(base_url=base_url) as session:
+            target = path if base_url else url + path
+            async with session.post(target, json={}) as response:
+                return response.status
+
+    async def open_socket() -> None:
+        async with aiohttp.ClientSession() as session:
+            await session.ws_connect(url.replace("http", "ws", 1) + "/v1/realtime")
+
+    try:
+        assert asyncio.run(send("/v1/traces")) == 200
+        assert marked == []
+        assert asyncio.run(send("/v1/chat/completions")) == 200
+        assert asyncio.run(send("/v1/messages", base_url=url)) == 200
+        # The stand-in answers no WebSocket, but the request that opens one was seen.
+        with pytest.raises(aiohttp.ClientError):
+            asyncio.run(open_socket())
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert marked == ["partial"] * 3
 
 
 def test_a_framework_whose_instrumentor_is_missing_is_reported_unobserved(

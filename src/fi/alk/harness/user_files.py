@@ -56,20 +56,8 @@ def open_log(path: Path) -> BinaryIO:
     return os.fdopen(fd, "wb")
 
 
-def place_file(path: Path, content: bytes, mode: int) -> None:
-    """Write ``content`` to ``path`` as a fresh file of ``mode``, never through a link.
-
-    A regular file of its own already at ``path`` is kept as it is: one job's harness files never
-    change, and a reset may run when the folder is no longer writable. Anything else there, a link
-    above all, is refused with ``OSError`` and left untouched.
-    """
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_LINK, 0o600)
-    except FileExistsError:
-        info = os.lstat(path)
-        if stat.S_ISREG(info.st_mode) and _not_linked_elsewhere(info):
-            return
-        raise OSError(errno.EPERM, "not a regular file of its own", str(path)) from None
+def _write_exclusive(path: Path, content: bytes, mode: int) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NO_LINK, 0o600)
     try:
         os.set_blocking(fd, True)
         view = memoryview(content)
@@ -78,6 +66,50 @@ def place_file(path: Path, content: bytes, mode: int) -> None:
         os.fchmod(fd, mode)
     finally:
         os.close(fd)
+
+
+def place_file(
+    path: Path, content: bytes, mode: int, *, verify_content: bool = False
+) -> None:
+    """Write ``content`` to ``path`` as a fresh file of ``mode``, never through a link.
+
+    A regular file of its own already at ``path`` is kept as it is when ``verify_content``
+    is false, or when ``verify_content`` is true and both its exact bytes and permission bits
+    match ``content`` and ``mode``. When ``verify_content`` is true and an existing regular
+    file's content or permissions differ, the harness replaces it with a fresh verified file
+    (or raises ``OSError`` if replacement is not possible). Anything else there, a link above
+    all, is refused with ``OSError`` and left untouched.
+    """
+    try:
+        _write_exclusive(path, content, mode)
+        return
+    except FileExistsError:
+        pass
+    try:
+        existing_fd = os.open(path, os.O_RDONLY | _NO_LINK)
+    except OSError:
+        raise OSError(errno.EPERM, "not a regular file of its own", str(path)) from None
+    try:
+        info = os.fstat(existing_fd)
+        if not (stat.S_ISREG(info.st_mode) and _not_linked_elsewhere(info)):
+            raise OSError(errno.EPERM, "not a regular file of its own", str(path))
+        if not verify_content:
+            return
+        chunks: list[bytes] = []
+        remaining = len(content) + 1
+        while remaining > 0:
+            chunk = os.read(existing_fd, min(remaining, 65536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        existing_bytes = b"".join(chunks)
+        if existing_bytes == content and (stat.S_IMODE(info.st_mode) & 0o777) == (mode & 0o777):
+            return
+    finally:
+        os.close(existing_fd)
+    path.unlink()
+    _write_exclusive(path, content, mode)
 
 
 def copy_tree(source: Path, destination: Path, *, ignore: frozenset[str]) -> None:

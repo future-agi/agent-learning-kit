@@ -55,7 +55,8 @@ pip install -U agent-learning-kit
   continue to work without rewriting call sites.
 - **Optional extras**: replace `pip install "ai-evaluation[nli]"` or
   `pip install "ai-evaluation[feedback]"` with
-  `pip install "agent-learning-kit[evals]"` / `pip install "futureagi[evals]"`.
+  `pip install "agent-learning-kit[nli]"` or
+  `pip install "agent-learning-kit[feedback]"` respectively.
 - **Environment variables**: set `FI_API_KEY` (and `FI_SECRET_KEY` when using
   hosted evaluation endpoints) or `AGENT_LEARNING_API_KEY`.
 

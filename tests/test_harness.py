@@ -2189,14 +2189,17 @@ def _published(server):
     return asyncio.run(ask())
 
 
-def test_every_stage_publishes_exactly_the_tools_it_claims(tmp_path):
+def test_every_stage_publishes_exactly_the_tools_it_claims(tmp_path, monkeypatch):
     """A tool listed in TOOL_NAMES but left out of the server is granted, named in error
     messages, and does not exist. The model then hunts for it and works around the gate."""
     from fi.alk.harness.run import tools as runs
     from fi.alk.harness.world import tools as world
+    from fi.alk.harness.world import workspace
 
     from fi.alk.harness import scenario_tools as scenarios
 
+    # run_env_command is listed only where containers can run.
+    monkeypatch.setattr(workspace, "available", lambda: "")
     root, contract = _saved_world(tmp_path)
     for wanted in (1, 20):
         server, _kept = scenarios.scenario_tools(contract, root, root, wanted=wanted)
@@ -2555,13 +2558,16 @@ def test_a_read_only_handler_does_not_poison_every_later_probe():
     assert report.score == 1.0, report.summary()
 
 
-def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path):
+def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path, monkeypatch):
     """Seeding only inserts. Without a way to remove a row, the only way left to make a check
     pass is to change the contract, which repairs the wrong thing."""
     import asyncio
 
     from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world import workspace
 
+    # run_env_command is listed only where containers can run.
+    monkeypatch.setattr(workspace, "available", lambda: "")
     _root, contract = _saved_world(tmp_path)
     server, world = world_tools.world_tools(contract, tmp_path)
     assert "change_data" in world_tools.TOOL_NAMES
@@ -2590,6 +2596,37 @@ def test_a_row_put_in_wrong_can_be_taken_out_again(tmp_path):
     assert "UPDATE or DELETE" in refused
 
 
+def test_world_preview_handles_blobs_and_lists_only_user_tables(tmp_path, monkeypatch):
+    import importlib
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from fi.alk.harness import sessions
+
+    with closing(sqlite3.connect(tmp_path / "world.sqlite")) as db, db:
+        db.execute("CREATE TABLE sqlitesales (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+        db.execute("INSERT INTO sqlitesales DEFAULT VALUES")
+        db.execute('CREATE TABLE "file""store" (image BLOB, caption TEXT)')
+        db.execute('INSERT INTO "file""store" VALUES (?, ?)', (b"\xff\xd8", "photo"))
+
+    # Importing the local UI sets its source path and its sessions directory.
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    monkeypatch.setattr(sessions, "SESSIONS", tmp_path)
+    server = importlib.import_module("harness-ui.server")
+    monkeypatch.setattr(server, "current", SimpleNamespace(path=tmp_path))
+    response = TestClient(server.app).get("/api/world")
+    assert response.status_code == 200
+    tables = {table["name"]: table for table in response.json()["tables"]}
+    assert set(tables) == {"sqlitesales", 'file"store'}
+    assert tables["sqlitesales"]["rows"] == [{"id": 1}]
+    assert tables['file"store']["rows"] == [
+        {"image": "<blob 2 bytes>", "caption": "photo"}
+    ]
+
+
 def test_sqlite_world_seed_encodes_structured_values_as_json():
     """World authoring may seed JSON-shaped fields into SQLite TEXT columns."""
     from fi.alk.harness.world.stores.sqlite import SqliteStore
@@ -2612,6 +2649,57 @@ def test_sqlite_world_seed_encodes_structured_values_as_json():
             "pricing": '{"base":4.5,"currency":"USD"}',
         }
     ]
+
+
+@pytest.mark.parametrize("audit_first", [False, True])
+def test_resetting_a_sqlite_world_does_not_run_the_agents_own_triggers(audit_first):
+    """An agent's store that audits every order in a trigger. Restoring with the trigger
+    live either collides with the audit rows the snapshot holds or doubles them, and a
+    restore that fails halfway must not leave a half-emptied world for the next commit.
+    """
+    import sqlite3
+
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.stores import Snapshot
+
+    orders = "CREATE TABLE orders (id INTEGER PRIMARY KEY);"
+    audit = "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, order_id INTEGER);"
+    world = GeneratedWorld()
+    world.store.apply(
+        (audit + orders if audit_first else orders + audit)
+        + "CREATE TRIGGER t AFTER INSERT ON orders BEGIN"
+        " INSERT INTO audit_log (order_id) VALUES (NEW.id); END;"
+        "INSERT INTO orders (id) VALUES (1), (2), (3);"
+    )
+    connection = world.store.connection
+
+    def foreign_keys():
+        return connection.execute("PRAGMA foreign_keys").fetchone()[0]
+
+    def triggers():
+        return connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+
+    mark = world.checkpoint()
+    rows = mark["store"].rows
+    assert len(rows["orders"]) == 3 and len(rows["audit_log"]) == 3
+    world.revert(mark)
+    assert world.state() == rows
+    assert foreign_keys() == 1
+    # The trigger is the agent's: it is still there afterwards, and still fires.
+    assert triggers() == [("t",)]
+    world.store.add("orders", {"id": 4})
+    assert len(world.state()["audit_log"]) == 4
+
+    before = world.state()
+    broken = Snapshot(rows={**rows, "orders": [*rows["orders"], {"missing": 1}]})
+    with pytest.raises(sqlite3.Error):
+        world.store.restore(broken)
+    connection.commit()
+    assert world.state() == before
+    assert foreign_keys() == 1
+    assert triggers() == [("t",)]
 
 
 # --- the environment step: world, simulator prompt, sub-goal catalogue ---------------
@@ -4355,6 +4443,81 @@ def test_semantic_worker_trace_preserves_agent_facing_arguments(tmp_path):
     assert calls[0].task_label == "Process request"
 
 
+def test_spoken_grading_keeps_only_matching_world_refusals(tmp_path, monkeypatch):
+    import asyncio
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from fi.alk.harness import catalogue
+    from fi.alk.harness.run import call, evidence, live, simulation, tools
+    from fi.alk.harness.world.handler_child import answered
+    from fi.alk.harness.world.runtime import Call
+
+    args = {"order_id": "X9"}
+    goal = catalogue.SubGoal(
+        name="looked_up",
+        check=(
+            "def check(world, calls):\n"
+            "    return None if answered(calls, 'lookup_order') else 'not answered'"
+        ),
+    )
+    goals = catalogue.Catalogue(sub_goals=[goal], suite_evals=[])
+    scenario = Scenario(name="unknown-order", sub_goals=[goal.name])
+    world = SimpleNamespace(calls=[], observe=lambda: SimpleNamespace(state={}))
+    webhook = SimpleNamespace(stop=lambda: None)
+    monkeypatch.setattr(tools, "configure_source_voice", lambda *_: None)
+    monkeypatch.setattr(tools, "missing_prerequisites", lambda *_: [])
+    wired = (world, "", webhook, None, "", {})
+    monkeypatch.setattr(live, "wire", lambda *a, **kw: wired)
+    monkeypatch.setattr(evidence, "newest_report", lambda *a, **kw: {})
+    monkeypatch.setattr(catalogue, "load_catalogue", lambda _: goals)
+
+    def place(*_, **__):
+        # The same lookup first crashed, then was refused by rule. A different order
+        # also crashed locally and never reached the world.
+        for code in ("", "world_rule"):
+            world.calls.append(
+                Call(
+                    "lookup_order",
+                    args,
+                    ok=False,
+                    refused=bool(code),
+                    refusal_code=code,
+                )
+            )
+        outcomes = [(args, "crash"), ({"order_id": "Y1"}, "crash"), (args, "not found")]
+        trace = [
+            {
+                "name": "lookup_order",
+                "arguments": given,
+                "output": text,
+                "is_error": True,
+            }
+            for given, text in outcomes
+        ]
+        (tmp_path / "agent-tool-calls.jsonl").write_text(
+            "\n".join(map(json.dumps, trace)), encoding="utf-8"
+        )
+        return 0
+
+    monkeypatch.setattr(call, "place_the_call", place)
+    with patch.dict(os.environ):
+        result = asyncio.run(
+            simulation._spoken_to(
+                scenario,
+                AgentContract(modality="voice"),
+                world,
+                tmp_path,
+                tmp_path,
+                roles={"judge": "unused"},
+            )
+        )
+    assert [(c.name, c.passed) for c in result.checkpoints] == [(goal.name, True)]
+    assert [c.refusal_code for c in world.calls] == ["", "", "world_rule"]
+    assert [c.result for c in answered(world.calls, "lookup_order")] == ["not found"]
+
+
 def test_transcript_actions_identify_the_worker_and_task() -> None:
     from fi.alk.harness.run.conversation import Transcript
     from fi.alk.harness.run.simulation import _calls_of
@@ -5030,7 +5193,7 @@ def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
     from fi.alk.harness.world.snapshot import save
 
     # The child is never started here: the probe would send the real handlers to it.
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world, contract = _cart_world()
     menu = (
         "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
@@ -16647,3 +16810,83 @@ def test_on_the_python310_branch_an_ingress_pyproject_without_a_toml_reader_is_n
     root, runtime, evidence = _ingress_evidence(tmp_path)
     with pytest.raises(ValueError, match="Install tomli on Python 3.10"):
         runtime_repair._validate_ingress_command(root, runtime, evidence)
+
+
+# --- built-in saas_subscriptions: the billing case a reference pins ----------------------
+
+
+def _saas_subscriptions() -> Path:
+    from fi.alk import environments
+
+    return Path(environments.__file__).parent / "saas_subscriptions"
+
+
+def test_every_built_in_billing_case_scenario_fixes_the_case_its_check_compares():
+    """billing_case_created compares tenant, category and invoice only with what the reference
+    fixes: a scenario whose create_billing_case steps fix none of them passes a case on any
+    invoice the tenant owns, of any category, or with no invoice at all."""
+    found = []
+    for path in sorted((_saas_subscriptions() / "suite" / "scenarios").glob("*/scenario.json")):
+        scenario = json.loads(path.read_text(encoding="utf-8"))
+        if "billing_case_created" not in scenario.get("sub_goals", []):
+            continue
+        found.append(path.parent.name)
+        steps = [step for step in scenario["solution"] if step["tool"] == "create_billing_case"]
+        assert any(
+            {"tenant_id", "category", "invoice_id"} & set(step["arguments"])
+            <= set(step.get("fixed") or {})
+            for step in steps
+        ), f"{path.parent.name}: no create_billing_case step fixes the case it opens"
+    assert "duplicate_billing_case_idempotent_creation" in found
+    assert "slack_waiver_claim_converted_to_billing_case" in found
+
+
+def test_a_built_in_billing_case_scenario_fails_a_case_on_another_invoice_or_category(tmp_path):
+    """The case the caller asked for is the only one that passes: the same tenant's other invoice,
+    another category or no invoice at all is done wrong."""
+    import copy
+    import shutil
+
+    from fi.alk.environments import designed
+    from fi.alk.harness.catalogue import load_catalogue
+    from fi.alk.harness.checks import reference_of, run_check
+    from fi.alk.harness.folder import read_folder
+    from fi.alk.harness.prove import run_steps
+    from fi.alk.harness.releases import WORLD
+
+    here = _saas_subscriptions()
+    designed.build_environment(here, tmp_path / "environment")
+    shutil.copytree(tmp_path / "environment" / WORLD, tmp_path / WORLD)
+    check = load_catalogue(here / "suite").named("billing_case_created").check
+
+    def outcome(scenario, steps=None):
+        world, calls, _refused, _ = run_steps(
+            scenario, tmp_path / WORLD, with_solution=True, steps=steps
+        )
+        try:
+            return run_check(
+                check,
+                world,
+                calls,
+                name="billing_case_created",
+                reference=reference_of(scenario.solution),
+            )
+        finally:
+            world.close()
+
+    for key, other_invoice in (
+        ("duplicate_billing_case_idempotent_creation", "inv_07_prev"),
+        ("slack_waiver_claim_converted_to_billing_case", "inv_06_prev"),
+    ):
+        scenario = read_folder(here / "suite", key)
+        assert scenario is not None, key
+        assert outcome(scenario).held, key
+        for change in ({"invoice_id": other_invoice}, {"category": "dispute"}, {"invoice_id": None}):
+            steps = [copy.deepcopy(step) for step in scenario.solution]
+            for step in steps:
+                if step.tool == "create_billing_case":
+                    step.arguments.update(change)
+                    if step.arguments["invoice_id"] is None:
+                        del step.arguments["invoice_id"]
+            said = outcome(scenario, steps)
+            assert not said.held and said.said.startswith("done wrong"), (key, change, said)

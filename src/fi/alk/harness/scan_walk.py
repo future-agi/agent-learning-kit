@@ -2727,12 +2727,18 @@ def _file_env_reads(
     return reads
 
 
-def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
+def _python_facts(data: bytes, shadowed: frozenset[str], path: str = "") -> _Facts:
     """Raises for a file that has to count as unread."""
     if _has_long_line(data):
         raise _Unread()
     work = _Work(_FILE_WORK)
     scan = _FileScan(shadowed, frozenset(), work)
+    parts = path.split("/")
+    if _is_test_file(parts[-1]) or not {"test", "tests"}.isdisjoint(parts[:-1]):
+        # A test can define an agent, but running a fixture does not define one.
+        scan.ignored_builders = frozenset(
+            {"Runner", "InMemoryRunner", "RealtimeRunner"}
+        )
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
     own = _OwnReader(work)
@@ -3668,9 +3674,9 @@ class _Walk:
                 return
             if name.endswith(".py"):
                 shadowed = self.shadowed.for_folder(folder)
-                facts = _python_facts(data, shadowed)
+                facts = _python_facts(data, shadowed, path)
                 if facts.bare_workflows and not self._declares_llama_index(folder):
-                    facts = _python_facts(data, shadowed | {"workflows"})
+                    facts = _python_facts(data, shadowed | {"workflows"}, path)
                 self._keep_facts(path, facts)
             elif is_script:
                 facts = _script_facts(data)
@@ -4832,9 +4838,9 @@ class _Description:
         try:
             if name.endswith(".py"):
                 shadowed = self.shadowed.for_folder(folder)
-                facts = _python_facts(data, shadowed)
+                facts = _python_facts(data, shadowed, path)
                 if facts.bare_workflows and not self._declares_llama_index(folder):
-                    facts = _python_facts(data, shadowed | {"workflows"})
+                    facts = _python_facts(data, shadowed | {"workflows"}, path)
                 self.facts[path] = facts
             else:
                 script = _script_facts(data)

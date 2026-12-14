@@ -444,15 +444,16 @@ def test_a_chat_trial_says_its_workers_were_held_on_their_channels_only_behind_a
 
 
 @pytest.mark.parametrize(
-    "written,readable,failed",
+    "written,readable,http_call,failed",
     [
-        pytest.param(False, True, False, id="agent-wrote-no-trace"),
-        pytest.param(True, True, False, id="trace-read"),
-        pytest.param(True, False, True, id="trace-unreadable"),
+        pytest.param(False, True, False, False, id="agent-wrote-no-trace"),
+        pytest.param(True, False, True, True, id="unreadable-trace-with-http-call"),
+        pytest.param(True, True, False, False, id="trace-read"),
+        pytest.param(True, False, False, True, id="trace-unreadable"),
     ],
 )
 def test_hosted_chat_says_when_the_agent_s_tool_trace_could_not_be_read(
-    tmp_path: Path, monkeypatch: Any, written: bool, readable: bool, failed: bool
+    tmp_path: Path, monkeypatch: Any, written: bool, readable: bool, http_call: bool, failed: bool
 ) -> None:
     monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
     monkeypatch.setattr(chat, "_drive_conversation", _single_exchange)
@@ -460,7 +461,7 @@ def test_hosted_chat_says_when_the_agent_s_tool_trace_could_not_be_read(
 
     class Wrapper:
         def __init__(self, **_kwargs: Any) -> None:
-            pass
+            self.called = False
 
         async def call(self, _request: Any) -> AgentResponse:
             # The agent runs its tools in its own process and writes them to the trace file.
@@ -469,6 +470,11 @@ def test_hosted_chat_says_when_the_agent_s_tool_trace_could_not_be_read(
                     json.dumps({"name": "lookup_account", "arguments": {}}) + "\n",
                     encoding="utf-8",
                 )
+            if http_call and not self.called:
+                self.called = True
+                return AgentResponse(content="", tool_calls=[{
+                    "id": "tool-1", "function": {"name": "lookup_account", "arguments": '{"account_id":"ACC-2048"}'}
+                }])
             return AgentResponse(content="I can't share that account.")
 
     monkeypatch.setattr(chat, "HTTPAgentWrapper", Wrapper)
@@ -502,7 +508,7 @@ def test_hosted_chat_says_when_the_agent_s_tool_trace_could_not_be_read(
     )
 
     assert [call.name for call in outcome.calls] == (
-        ["lookup_account"] if written and readable else []
+        ["lookup_account"] if http_call or (written and readable) else []
     )
     assert outcome.tool_capture_failed is failed
 
@@ -2791,6 +2797,103 @@ def test_failed_history_stops_trial_before_agent(tmp_path, monkeypatch) -> None:
     assert caught.value.code == "setup_crashed"
     assert "priya" in str(caught.value) and "refused" in str(caught.value)
     assert driven == []
+
+
+class _Billed(Exception):
+    """Raised once the trial's text usage is recorded, so a test stops there."""
+
+
+def _billed_trial(tmp_path, monkeypatch, *, replay_fails: bool = False, close_cast: bool = False) -> dict[str, Any]:
+    """A hosted chat trial whose actors act through the world (or, with `close_cast`, as a speaking cast would close
+    the conversation): a pre-run write and a turn after the conversation are metered (100/50 each), the simulator
+    reports 10/10. Returns the text_call record."""
+    from fi.alk.harness import actor_dispatch
+    from fi.alk.harness.run.conversation import _close_actors
+
+    turn = SimpleNamespace(tokens_in=100, tokens_out=50, cost_usd=0.0)
+    seen: dict[str, Any] = {}
+
+    class _Dispatcher:
+        briefs: dict[str, str] = {}
+        pre_run: list[Any] = []
+
+        def __init__(self, meter) -> None:
+            self.meter = meter
+
+        async def replay(self) -> None:
+            self.meter.add("writer", "flash", turn)
+            if replay_fails:
+                raise RuntimeError("replay failed")
+
+        async def run(self) -> None:
+            await asyncio.sleep(60)
+
+        async def settle(self, *_args) -> None:
+            self.meter.add("manager", "flash", turn)
+
+        def record(self) -> list[dict[str, Any]]:
+            return []
+
+    def build(*_args, meter, **_kwargs):
+        seen["meter"] = meter
+        return _Dispatcher(meter)
+
+    async def drive(*_args, **_kwargs):
+        transcript = _a_full_exchange()
+        transcript.simulator_input_tokens, transcript.simulator_output_tokens = 10, 10
+        if close_cast:
+            # As a speaking cast closes the conversation: what the meter held then is counted in the transcript.
+            _close_actors(transcript, SimpleNamespace(meter=seen["meter"], end=lambda: None))
+        return transcript
+
+    class _Reporter:
+        def __init__(self) -> None:
+            self.recorded: list[dict[str, Any]] = []
+
+        def check(self, _action: str) -> None:
+            return None
+
+        def record(self, **facts: Any) -> None:
+            self.recorded.append(facts)
+
+    real_record = chat._record_text_usage
+
+    async def record_then_stop(*args, **kwargs):
+        await real_record(*args, **kwargs)
+        raise _Billed
+
+    reporter = _Reporter()
+    monkeypatch.setattr(chat, "tool_world", lambda *_args: _ToolWorld())
+    monkeypatch.setattr(chat, "_drive_conversation", drive)
+    monkeypatch.setattr(chat, "_record_text_usage", record_then_stop)
+    monkeypatch.setattr(actor_dispatch, "build_dispatcher", build)
+    context = replace(_context(tmp_path), usage_reporter=reporter, stop_requested=lambda: False)
+    runner = chat.HostedChatCallRunner(_Adapter(), context)
+    with pytest.raises(_Billed):
+        asyncio.run(runner.run(SimpleNamespace(scenario_key="one", scenario_id="scenario-1"), _stop_runtime()))
+    [recorded] = reporter.recorded
+    assert recorded["action"] == "text_call"
+    return recorded
+
+
+def test_a_trial_without_a_speaking_cast_bills_its_actors_model_calls(tmp_path, monkeypatch) -> None:
+    recorded = _billed_trial(tmp_path, monkeypatch)
+    assert recorded["amount"] == 20 + 150 * 2
+    assert recorded["outcome"] == "completed"
+
+
+def test_a_trial_whose_replay_fails_still_bills_its_pre_run_writes(tmp_path, monkeypatch) -> None:
+    recorded = _billed_trial(tmp_path, monkeypatch, replay_fails=True)
+    assert recorded["amount"] == 150
+    assert recorded["outcome"] == "failed"
+
+
+def test_a_speaking_cast_s_actor_calls_are_billed_once_with_the_turns_after_the_conversation(
+    tmp_path, monkeypatch
+) -> None:
+    recorded = _billed_trial(tmp_path, monkeypatch, close_cast=True)
+    assert recorded["amount"] == 20 + 150 * 2
+
 
 
 def test_a_trial_without_actors_still_seals_world_changes() -> None:

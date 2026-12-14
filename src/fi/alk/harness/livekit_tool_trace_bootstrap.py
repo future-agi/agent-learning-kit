@@ -62,6 +62,16 @@ _MAX_RECORD_CHARS = 10000
 _MAX_VALUE_CHARS = 2000
 
 
+def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        import simulation_mark_bootstrap
+
+        normalized = json.loads(json.dumps(record, default=_text, sort_keys=True))
+        return simulation_mark_bootstrap.sign_hook_record(normalized)
+    except Exception:
+        return record
+
+
 def _text(value: Any) -> str:
     """A value's text for a trace line; one that cannot be printed gets a placeholder.
 
@@ -184,7 +194,10 @@ def _record(event: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as trace:
             for record in records:
-                trace.write(json.dumps(record, default=_text, sort_keys=True) + "\n")
+                trace.write(
+                    json.dumps(_sign_hook_record(record), default=_text, sort_keys=True)
+                    + "\n"
+                )
     except OSError:
         return
 
@@ -776,9 +789,11 @@ def _install_declared_python_tools() -> None:
                     name: _cut_text(item) for name, item in arguments.items()
                 }
                 record["output"] = _cut_text(value)
-                line = json.dumps(record, default=_text, sort_keys=True)
+            signed_line = json.dumps(
+                _sign_hook_record(record), default=_text, sort_keys=True
+            )
             with path.open("a", encoding="utf-8") as trace:
-                trace.write(line + "\n")
+                trace.write(signed_line + "\n")
         except Exception:  # noqa: BLE001 - observation must never reach the agent's call
             # A value json cannot encode (a very deep one, tuple keys, mixed key types) still
             # leaves the call on record, with its values replaced by text.
@@ -794,7 +809,9 @@ def _install_declared_python_tools() -> None:
                 if call_execution_id:
                     minimal["call_execution_id"] = call_execution_id
                 with Path(os.environ["HARNESS_TOOL_TRACE"]).open("a", encoding="utf-8") as trace:
-                    trace.write(json.dumps(minimal, sort_keys=True) + "\n")
+                    trace.write(
+                        json.dumps(_sign_hook_record(minimal), sort_keys=True) + "\n"
+                    )
             except Exception:  # noqa: BLE001 - observation must never reach the agent's call
                 pass
 
@@ -1269,7 +1286,7 @@ def _note_armed(tools: Any) -> None:
             return
         record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
         with open(destination + _ARMED, "a", encoding="utf-8") as note:
-            note.write(json.dumps(record) + "\n")
+            note.write(json.dumps(_sign_hook_record(record), sort_keys=True) + "\n")
     except Exception:  # noqa: BLE001 - observation must never reach the agent's start
         pass
 
