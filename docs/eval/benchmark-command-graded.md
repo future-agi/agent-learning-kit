@@ -113,7 +113,7 @@ The artifact records the suite name and version, the aggregate (`count`, `scored
 `by_world_kind` / `by_execution_class` rollups and the `honesty` block), and one
 row per task. Each command-graded row carries the unified `result` whose `scalar`
 and `pass_fail` come from the grader (`grader_exit_ok` in `components`, the
-grader's per-case `checks` in `pass_fail`), the honesty fields
+grader's per-case `checks` plus a `grader` exit-code entry in `pass_fail`), the honesty fields
 (`execution_class`, `evidence_class`, `overclaim`, `sandbox`), and a `raw` block
 proving the grading path: `raw.grading == "command"` and `raw.grader_exit == 0`.
 
