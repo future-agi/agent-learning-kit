@@ -75,6 +75,7 @@ HOSTED_RUNTIME_ENV = {
     "PIP_CERT": "/etc/ssl/certs/ca-certificates.crt",
     "PYTHONDONTWRITEBYTECODE": "1",
     "XDG_RUNTIME_DIR": "/run/user/2000",
+    "ALK_HANDLER_ISOLATION": "namespace",
 }
 
 
@@ -425,6 +426,17 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             (
                 "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
                 "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
+            ),
+        ),
+        (
+            # The marker that tells the platform this image runs each customer process as its own
+            # OS user (Dockerfile.hosted). A template without it would be started without that
+            # isolation, so its absence fails certification instead of passing silently.
+            "process-isolation-marker",
+            (
+                "test -f /opt/alk/process-isolation && "
+                "test ! -L /opt/alk/process-isolation && "
+                "test \"$(stat -c '%a:%U' /opt/alk/process-isolation)\" = 444:root"
             ),
         ),
         (

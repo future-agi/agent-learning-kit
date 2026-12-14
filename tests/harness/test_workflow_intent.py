@@ -466,3 +466,52 @@ def test_unrouted_target_model_gets_no_openai_prefix_briefing(tmp_path, target_m
     else:
         job.agent.config["target_model"] = target_model
     assert "OpenAI Agents SDK" not in "\n".join(job.authoring_guidance())
+
+
+@pytest.mark.parametrize(
+    ("entry", "kept"),
+    [
+        ("src/server.ts", "src/server.ts"),
+        (" src/server.ts ", "src/server.ts"),
+        ("/srv/app/server.ts", None),
+        ("../server.ts", None),
+        ("src/../server.ts", None),
+        ("./server.ts", None),
+        ("src\\server.ts", None),
+        ("", None),
+        (7, None),
+    ],
+)
+def test_a_job_keeps_only_a_relative_entry_inside_its_source(tmp_path, entry, kept):
+    data = _job(tmp_path).model_dump(mode="json")
+    data["source"]["entry"] = entry
+
+    assert HarnessJob.model_validate(data).source.entry == kept
+
+
+@pytest.mark.parametrize(
+    ("entry", "kept"),
+    [("agents/a/server.py", "agents/a/server.py"), ("agents/b/server.py", None)],
+)
+def test_a_jobs_entry_must_sit_in_its_folder(tmp_path, entry, kept):
+    data = _job(tmp_path).model_dump(mode="json")
+    data["source"] = {
+        "kind": "github",
+        "repository": "acme/agents",
+        "visibility": "public",
+        "subfolder": "agents/a",
+        "entry": entry,
+    }
+
+    assert HarnessJob.model_validate(data).source.entry == kept
+
+
+def test_the_jobs_entry_is_named_to_the_reading_and_the_build(tmp_path):
+    assert "picked" not in "\n".join(_job(tmp_path).authoring_guidance())
+    data = _job(tmp_path).model_dump(mode="json")
+    data["source"]["entry"] = "src/server.ts"
+
+    briefing = "\n".join(HarnessJob.model_validate(data).authoring_guidance())
+
+    assert "The person picked src/server.ts" in briefing
+    assert "must start this file" in briefing

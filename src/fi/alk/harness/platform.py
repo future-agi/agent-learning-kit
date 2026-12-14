@@ -19,16 +19,19 @@ the one the rest of the platform is measured by. This reports only what the run 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from ._links import run_link, safe_dashboard_path
 from .secrets import is_hosted_or_sandbox_process
@@ -83,6 +86,10 @@ def _open(request: urllib.request.Request, timeout: float = TIMEOUT_SECONDS):
 
 class PlatformError(RuntimeError):
     """The platform refused or could not be reached, with enough detail to act on."""
+
+    def __init__(self, *args: object, idempotency_key: str = "") -> None:
+        super().__init__(*args)
+        self.idempotency_key = idempotency_key
 
 
 @dataclass
@@ -183,7 +190,12 @@ class Platform:
         return with_alk_user_agent(headers)
 
     def _call(
-        self, path: str, payload: dict[str, Any], method: str = "POST"
+        self,
+        path: str,
+        payload: dict[str, Any],
+        method: str = "POST",
+        *,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base}{INGESTION}{path}",
@@ -191,23 +203,35 @@ class Platform:
             headers={"Content-Type": "application/json", **self._headers()},
             method=method,
         )
+        if idempotency_key:
+            request.add_header("Idempotency-Key", idempotency_key)
         try:
             with _open(request) as answer:
                 body = json.loads(answer.read().decode() or "{}")
         except urllib.error.HTTPError as refused:
-            detail = refused.read().decode(errors="replace")[:400]
+            try:
+                detail = refused.read().decode(errors="replace")[:400]
+            except Exception:  # noqa: BLE001 - the status alone is still reported
+                detail = ""
             raise PlatformError(
-                f"{method} {path} failed ({refused.code}): {detail}"
+                f"{method} {path} failed ({refused.code}): {detail}",
+                idempotency_key=idempotency_key,
             ) from refused
         except Exception as unreachable:  # noqa: BLE001 - reported, not handled
             raise PlatformError(
-                f"{method} {path} could not be sent: {unreachable}"
+                f"{method} {path} could not be sent: {unreachable}",
+                idempotency_key=idempotency_key,
             ) from unreachable
         # The platform wraps every answer; unwrap it here so callers read the payload itself.
         return body.get("result", body) if isinstance(body, dict) else {}
 
     def provision(
-        self, name: str, personas: list[dict[str, Any]], modality: str = "text"
+        self,
+        name: str,
+        personas: list[dict[str, Any]],
+        modality: str = "text",
+        *,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         agent_name = name.split(" · ", 1)[0].strip() or "ALK agent"
         return self._call(
@@ -218,6 +242,7 @@ class Platform:
                 "personas": personas,
                 "modality": modality,
             },
+            idempotency_key=idempotency_key.strip() or uuid4().hex,
         )
 
     def start(
@@ -227,13 +252,18 @@ class Platform:
         *,
         harness_job_id: str = "",
         scenario_selectors: list[dict[str, str]] | None = None,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         payload = {"scenario_ids": scenario_ids} if scenario_ids else {}
         if harness_job_id:
             payload["harness_job_id"] = harness_job_id
         if scenario_selectors:
             payload["scenario_selectors"] = scenario_selectors
-        return self._call(f"/run-tests/{run_test_id}/test-executions/", payload)
+        return self._call(
+            f"/run-tests/{run_test_id}/test-executions/",
+            payload,
+            idempotency_key=idempotency_key.strip() or uuid4().hex,
+        )
 
     def batch(self, test_execution_id: str, count: int) -> dict[str, Any]:
         return self._call(
@@ -575,6 +605,31 @@ def report(
     return reported
 
 
+def _takes_idempotency_key(send: Callable[..., Any]) -> bool:
+    """Whether a platform method accepts ``idempotency_key`` as a keyword argument."""
+    try:
+        parameters = inspect.signature(send).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        one.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            one.name == "idempotency_key"
+            and one.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for one in parameters
+    )
+
+
+def _created_id(answer: Any, name: str) -> str:
+    """The id a create answered with, or "" when the answer holds no usable one."""
+    value = answer.get(name) if isinstance(answer, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return str(value) if str(value).strip() else ""
+
+
 def begin(
     scenarios: list[Any],
     *,
@@ -583,22 +638,67 @@ def begin(
     modality: str = "text",
     platform: Platform | None = None,
     agent_definition_id: str = "",
+    idempotency_key: str = "",
 ) -> tuple[Reported, list[str]]:
     """Create the platform rows before a suite starts, so the run is visible while it runs.
 
     ``agent_definition_id`` is the connected agent a reused session already reported to; a new
     test takes it from the provision answer instead.
+
+    Retry a provision or start timeout with identical inputs and the same key
+    (also available as PlatformError.idempotency_key). Omit it for a new run.
+    The subsequent batch allocation is not replayable. An empty
+    PlatformError.idempotency_key means the attempt cannot be replayed, and a
+    key is refused before anything is created when a create this call makes
+    does not accept one.
     """
     api = platform or Platform()
+    explicit = idempotency_key.strip()
+    key = explicit
+    if not key and isinstance(api, Platform):
+        key = uuid4().hex
+    if key:
+        creates = [api.start] if run_test_id else [api.provision, api.start]
+        if not all(_takes_idempotency_key(one) for one in creates):
+            if explicit:
+                raise PlatformError(
+                    "this platform does not accept a retry key for every create, "
+                    "so it cannot replay a run; omit idempotency_key to start a new one"
+                )
+            # Keyed only when every create here takes the key; else each keeps its call shape.
+            key = ""
+
+    def create(
+        operation: str, send: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        try:
+            if not key:  # Preserve the call shape of third-party platform implementations.
+                return send(*args, **kwargs)
+            return send(*args, idempotency_key=f"{key}:{operation}", **kwargs)
+        except PlatformError as failed:
+            # Only begin's own key is handed back, and only when begin replays it: a lost
+            # start response needs the provision key too on re-entry.
+            failed.idempotency_key = key
+            raise
+
     reported = Reported(
         run_test_id=run_test_id, agent_definition_id=str(agent_definition_id or "")
     )
     provisioned_scenario_ids: list[str] = []
     if not reported.run_test_id:
-        provisioned = api.provision(
-            name, [persona_of(one) for one in scenarios], modality=modality
+        provisioned = create(
+            "provision",
+            api.provision,
+            name,
+            [persona_of(one) for one in scenarios],
+            modality=modality,
         )
-        reported.run_test_id = str(provisioned.get("run_test_id", ""))
+        reported.run_test_id = _created_id(provisioned, "run_test_id")
+        if not reported.run_test_id:
+            raise PlatformError(
+                "the platform returned no run test to report against",
+                idempotency_key=key,
+            )
         reported.agent_definition_id = str(
             provisioned.get("agent_definition_id") or reported.agent_definition_id
         )
@@ -610,8 +710,6 @@ def begin(
         provisioned_scenario_ids = [
             str(one) for one in provisioned.get("scenario_ids", [])
         ]
-    if not reported.run_test_id:
-        raise PlatformError("the platform returned no run test to report against")
 
     harness_job_id = os.getenv("ALK_HARNESS_JOB_ID", "").strip()
     selectors = [
@@ -621,26 +719,23 @@ def begin(
         }
         for one in scenarios
     ]
-    selector_kwargs = {"scenario_selectors": selectors} if selectors else {}
+    start_kwargs: dict[str, Any] = {}
+    if selectors:
+        start_kwargs["scenario_selectors"] = selectors
     if harness_job_id:
-        started = api.start(
-            reported.run_test_id,
-            provisioned_scenario_ids,
-            harness_job_id=harness_job_id,
-            **selector_kwargs,
-        )
-    else:
-        # Keep the long-standing Platform-compatible call shape for local SDK and
-        # third-party implementations. The hosted ownership reference is additive
-        # and only exists inside a sandbox worker.
-        started = api.start(
-            reported.run_test_id,
-            provisioned_scenario_ids,
-            **selector_kwargs,
-        )
-    reported.test_execution_id = str(started.get("test_execution_id", ""))
+        start_kwargs["harness_job_id"] = harness_job_id
+    started = create(
+        "start",
+        api.start,
+        reported.run_test_id,
+        provisioned_scenario_ids,
+        **start_kwargs,
+    )
+    reported.test_execution_id = _created_id(started, "test_execution_id")
     if not reported.test_execution_id:
-        raise PlatformError("the platform returned no test execution for this run")
+        raise PlatformError(
+            "the platform returned no test execution for this run", idempotency_key=key
+        )
     # A link the platform gives for this execution is more specific than the provision one;
     # one that is not a plain dashboard path is ignored rather than replacing a good one.
     reported.ui_url = safe_dashboard_path(started.get("ui_url")) or reported.ui_url

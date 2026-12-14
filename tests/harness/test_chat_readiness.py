@@ -1948,6 +1948,221 @@ def test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_
     assert all("secret123" not in path.read_text() for path in receipt_path.parent.iterdir())
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import builtins
+
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    @staticmethod
+    def ensure_future(awaitable):
+        if asyncio.iscoroutine(awaitable):
+            return _Python310Task(awaitable, loop=asyncio.get_running_loop())
+        return asyncio.ensure_future(awaitable)
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+class _Python310Task(asyncio.Task):
+    """A task whose result() is 3.10's: on a cancelled task it raises a new CancelledError, with the one the coroutine
+    ended with as its __context__, where 3.11+ raises that one itself."""
+
+    def result(self):
+        try:
+            return super().result()
+        except asyncio.CancelledError as ended:
+            if not self.cancelled():
+                raise
+            fresh = asyncio.CancelledError()
+            fresh.__context__ = ended
+        raise fresh
+
+
+def _force_python310(monkeypatch, *modules):
+    """Run each module's Python 3.10 branches on this interpreter, against `asyncio` as 3.10 has it.
+
+    The 3.10 deadline helper sees the same `asyncio`. A module without a version gate of its own still gets 3.10's
+    `asyncio`, so the tasks it starts give results as 3.10's do."""
+    from fi.alk.harness import _deadline
+
+    python310 = _Python310Asyncio()
+    for module in modules:
+        monkeypatch.setattr(module, "sys", _Python310Sys(), raising=False)
+        monkeypatch.setattr(module, "asyncio", python310)
+    monkeypatch.setattr(_deadline, "asyncio", python310)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_on_the_python310_branch_deadline_and_cancellation_keep_completed_evidence(
+    tmp_path, profile_app, monkeypatch, cancel
+):
+    """The same deadline and cancellation, through the Python 3.10 deadline the readiness check uses there.
+
+    The deadline raises 3.10's own asyncio.TimeoutError, so the check's catch must name it. On 3.10 a cancelled task's
+    result() raises a new CancelledError: the chat call must pass on the one its conversation ended with, which carries
+    the partial transcript, and the check must keep that one, as neither the timeout's cause nor the caller's cancel is
+    it."""
+    from fi.alk.harness import chat_call_runner, chat_readiness
+
+    _force_python310(monkeypatch, chat_readiness, chat_call_runner)
+    test_private_workflow_deadline_and_cancellation_keep_completed_evidence(tmp_path, profile_app, monkeypatch, cancel)
+
+
+def test_on_the_python310_branch_a_tool_request_stays_within_its_deadline(tmp_path, monkeypatch):
+    """A readiness tool request through the Python 3.10 deadline: each agent call is slow and returns another tool
+    call, so `say()` would call the agent eight times; the 3.10 deadline must end the request inside its bound, after
+    the agent was asked."""
+    from fi.alk.harness import call_runner, chat_call_runner, tool_routing
+    from fi.alk.harness.tool_routing import TOOL_ROUTING, record_tool_routing
+    from fi.alk.harness.world.runtime import Call
+
+    _force_python310(monkeypatch, tool_routing)
+    contract = AgentContract.model_validate(
+        {
+            "agent": "shop",
+            "tools": [
+                {"name": "lookup_order", "args": ["order_id"], "arg_values": {"order_id": ["A-1"]}},
+                {"name": "get_hours"},
+            ],
+            "tool_entrypoints": [
+                {"tool": "lookup_order", "mode": "service", "service": "tools-api", "endpoint": "/orders/lookup"},
+                {"tool": "get_hours", "mode": "import", "module": "m", "callable": "f"},
+            ],
+        }
+    )
+    proxied = SimpleNamespace(endpoints={"tool_proxy": object()})
+    calls = []
+
+    class Slow:
+        async def call(self, agent_input):
+            calls.append(1)
+            await asyncio.sleep(0.2)
+            return SimpleNamespace(
+                content="",
+                tool_calls=[{"id": f"c{len(calls)}", "name": "get_hours", "arguments": {}}],
+                tool_responses=[],
+                metadata={},
+            )
+
+    class World:
+        def __init__(self):
+            self.calls = []
+
+        def handle_tool_call(self, call):
+            self.calls.append(Call(name=call["name"], arguments={}, ok=True, refused=False, at=10.0))
+            return SimpleNamespace(content="{}")
+
+    monkeypatch.setattr(tool_routing, "create_chat_wrapper", lambda *a, **k: Slow())
+    monkeypatch.setattr(chat_call_runner, "tool_world", lambda *a, **k: World())
+    monkeypatch.setattr(call_runner, "collect_file_tool_calls", lambda runtime: ())
+    monkeypatch.setattr(call_runner, "collect_tool_trace_calls", lambda runtime: ())
+    record_tool_routing(tmp_path, "s-1", contract, proxied, received=[], reported=[])
+    started = time.monotonic()
+    asyncio.run(
+        tool_routing.request_uncovered_tools(
+            interface=None,
+            endpoint="http://agent",
+            runtime=proxied,
+            contract=contract,
+            authoring=tmp_path,
+            bundle=tmp_path,
+            source=None,
+            secret_values={},
+            candidate_hash="sha256:one",
+            budget=0.5,
+            timeout=0.5,
+        )
+    )
+
+    assert time.monotonic() - started < 1.0
+    # Asked, then stopped: a deadline that failed before the request was sent would leave no call.
+    assert 1 <= len(calls) < 8
+    body = json.loads((tmp_path / "generic-harness" / TOOL_ROUTING).read_text())
+    assert {"tool": "lookup_order", "reason": "request_failed"} in body["unobserved"]
+
+
+def test_the_python310_deadline_keeps_a_cancel_that_lands_as_the_child_finishes():
+    """On 3.10 `asyncio.wait_for` would hand back the child's answer here, and a stopped check would write `passed`."""
+    from fi.alk.harness._deadline import within_py310
+
+    async def run():
+        caller = None
+
+        async def child():
+            # The caller is cancelled in the same turn of the loop as the child finishes.
+            caller.cancel()
+            return "answer"
+
+        async def call():
+            return await within_py310(child(), 5)
+
+        caller = asyncio.create_task(call())
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["deadline", "cancelled-from-outside"])
+def test_the_python310_deadline_cancels_the_child_and_waits_for_its_cleanup(outside_cancel):
+    from fi.alk.harness._deadline import within_py310
+
+    cleaned = []
+
+    async def child():
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.01)  # Cleanup that itself waits.
+            cleaned.append(True)
+            raise
+
+    async def run():
+        if outside_cancel:
+            task = asyncio.create_task(within_py310(child(), 30))
+            await asyncio.sleep(0.01)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            with pytest.raises(asyncio.TimeoutError) as caught:
+                await within_py310(child(), 0.05)
+            assert isinstance(caught.value.__cause__, asyncio.CancelledError)
+        assert cleaned == [True]
+
+    asyncio.run(run())
+    assert asyncio.run(within_py310(asyncio.sleep(0, "answer"), 1)) == "answer"
+
+
 def test_native_http_200_failure_rule_unlocks_existing_setup_repair(tmp_path, profile_app):
     from fi.alk.harness.contract import RuntimeConfigFile, RuntimeHttpFailureRule
     from fi.alk.harness.runtime_repair import validate_runtime_plan_patch
@@ -2009,6 +2224,8 @@ def test_native_http_200_failure_rule_unlocks_existing_setup_repair(tmp_path, pr
         # Every call stopped before the world: an unknown tool, and a tool that broke on our side.
         ([dict(ok=False, refused=True, refusal_code="unknown_tool"),
           dict(ok=False, error="TypeError: handle() missing 1 required positional argument")], False),
+        # Bare failed call with no error or refusal code must not degrade to bare "failed".
+        ([dict(ok=False)], False),
         # Refused by the door because the agent may not take that action: nothing ran either.
         ([dict(ok=False, refused=True, refusal_code="not_permitted")], False),
         # The world's own rule said no: the tool ran, so the binding works.
@@ -2059,9 +2276,266 @@ def test_private_workflow_fails_when_no_tool_call_reached_the_world(
             asyncio.run(probe)
         assert failure.value.diagnostics[0].code == "chat_tool_evidence_unverified"
         assert failure.value.retryable_probe_candidate is False
+        assert failure.value.cause is None
         assert "stopped before the world ran it" in str(failure.value)
+        if calls == [dict(ok=False)]:
+            assert "lookup_account: no error given" in str(failure.value)
+            assert ": failed" not in str(failure.value)
     _, receipt = workflow_receipt(tmp_path)
     assert receipt["status"] == ("passed" if passed else "failed")
+
+
+def test_private_workflow_names_factory_created_tool_and_sets_typed_reason(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import ReasonCode, reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.tool_binding import Binding, ToolBinding
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "src" / "tools.ts"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", handler: async () => ({ ok: false }) }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "I could not verify your identity"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Check my leave balance")
+        return Transcript(
+            exchanges=[
+                Exchange("customer", "Check my leave balance"),
+                Exchange("agent", answer),
+            ],
+            calls=[
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+                Call(name="verify_requester", arguments={"employee_id": "E-1"}, ok=False),
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="verify_requester")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="import",
+                module="src/tools.ts",
+                callable="createTools",
+            )
+        ],
+        runtime=Runtime(
+            language="node",
+            command=["node", "dist/index.js"],
+            interface=interface(),
+        ),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is FailureCause.TOOL_NOT_BOUND
+    assert err.diagnostics[0].code == "chat_tool_evidence_unverified"
+    assert "stopped before the world ran it" in str(err)
+    assert "verify_requester: factory-created" in str(err)
+    assert "src/tools.ts:3" in str(err)
+    assert "Node/TypeScript" in str(err)
+
+    typed = reason_of(err)
+    assert typed is not None
+    assert typed.code is ReasonCode.TOOL_NOT_BOUND
+    assert typed.tools == (
+        ToolBinding(
+            tool="verify_requester",
+            code=Binding.FACTORY_CREATED,
+            path="src/tools.ts",
+            line=3,
+        ),
+    )
+    assert typed.candidates == ("src/tools.ts",)
+
+
+def test_private_workflow_bound_tool_failure_keeps_cause_none_and_surfaces_error(
+    tmp_path, profile_app, monkeypatch
+):
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import reason_of
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    tools_file = source / "agent" / "tools.py"
+    tools_file.parent.mkdir(parents=True, exist_ok=True)
+    tools_file.write_text("def lookup_account(account_id: str):\n    return {}\n", encoding="utf-8")
+
+    url, state = profile_app
+    state.update(profile=True, body={"content": "Sorry, failed"})
+
+    async def conversation(target, *_args):
+        answer = await target.say("Look up A-1")
+        return Transcript(
+            exchanges=[Exchange("customer", "Look up A-1"), Exchange("agent", answer)],
+            calls=[
+                Call(
+                    name="lookup_account",
+                    arguments={"account_id": "A-1"},
+                    ok=False,
+                    error="connection refused by backend",
+                )
+            ],
+            ended="finished",
+        )
+
+    monkeypatch.setattr(chat_call_runner, "_drive_conversation", conversation)
+    contract = AgentContract(
+        tools=[ToolSpec(name="lookup_account")],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="lookup_account",
+                mode="import",
+                module="agent.tools",
+                callable="lookup_account",
+            )
+        ],
+        runtime=Runtime(language="python", command=["python", "app.py"], interface=interface()),
+    )
+
+    with pytest.raises(RuntimeValidationError) as exc_info:
+        asyncio.run(
+            workflow_probe(
+                tmp_path,
+                url,
+                contract=contract,
+                source=source,
+                job=SimpleNamespace(metadata={}, require_tool_workflow=False),
+            )
+        )
+
+    err = exc_info.value
+    assert err.cause is None
+    assert "lookup_account: connection refused by backend" in str(err)
+    assert reason_of(err) is None
+
+
+def test_tool_not_bound_failure_strips_platform_unsafe_monorepo_and_long_paths(
+    tmp_path,
+):
+    import re
+
+    from fi.alk.harness.chat_readiness import _tool_not_bound_failure
+    from fi.alk.harness.contract import ToolEntry, ToolSpec
+    from fi.alk.harness.failure_reasons import (
+        Binding,
+        ReasonCode,
+        ToolBinding,
+        build_failure_cause_payload,
+    )
+    from fi.alk.harness.world.runtime import Call
+
+    source = tmp_path / "source"
+    scoped_rel = "packages/@acme/hr/src/tools.ts"
+    paren_rel = "src/app/(agents)/tools.ts"
+    long_rel = f"packages/{'a' * 126}/tools.ts"  # 144 chars
+    assert len(long_rel) == 144
+
+    for rel, tool_name in (
+        (scoped_rel, "verify_requester"),
+        (paren_rel, "get_leave_balance"),
+        (long_rel, "submit_payroll"),
+    ):
+        target = source / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
+            f'export function createTools(ctx) {{ return [defineTool({{ name: "{tool_name}" }})]; }}\n',
+            encoding="utf-8",
+        )
+
+    contract = AgentContract(
+        runtime=Runtime(language="node", command=["node", "dist/index.js"]),
+        tools=[
+            ToolSpec(name="verify_requester"),
+            ToolSpec(name="get_leave_balance"),
+            ToolSpec(name="submit_payroll"),
+        ],
+        tool_entrypoints=[
+            ToolEntry(
+                tool="verify_requester",
+                mode="unreachable",
+                module=scoped_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="get_leave_balance",
+                mode="unreachable",
+                module=paren_rel,
+                callable="createTools",
+            ),
+            ToolEntry(
+                tool="submit_payroll",
+                mode="unreachable",
+                module=long_rel,
+                callable="createTools",
+            ),
+        ],
+    )
+    calls = [
+        Call(name="verify_requester", arguments={}, ok=False),
+        Call(name="get_leave_balance", arguments={}, ok=False),
+        Call(name="submit_payroll", arguments={}, ok=False),
+    ]
+
+    _message, reason = _tool_not_bound_failure(contract, calls, source)
+
+    assert reason.code is ReasonCode.TOOL_NOT_BOUND
+    assert reason.candidates == ()
+    assert reason.evidence == ()
+    assert reason.tools == (
+        ToolBinding(tool="verify_requester", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="get_leave_balance", code=Binding.FACTORY_CREATED),
+        ToolBinding(tool="submit_payroll", code=Binding.FACTORY_CREATED),
+    )
+
+    payload = build_failure_cause_payload(
+        FailureCause.TOOL_NOT_BOUND.value, reason, kit_version="0.1.0"
+    )
+    platform_safe_path = re.compile(r"^[A-Za-z0-9_./:-]{1,128}$")
+    assert payload["reason"]["code"] == "tool_not_bound"
+    assert payload["tools"] == [
+        {"name": "verify_requester", "binding": "factory_created"},
+        {"name": "get_leave_balance", "binding": "factory_created"},
+        {"name": "submit_payroll", "binding": "factory_created"},
+    ]
+    for cand in payload["reason"]["candidates"]:
+        assert platform_safe_path.fullmatch(cand)
+    for ev in payload["evidence"]:
+        assert platform_safe_path.fullmatch(ev["path"])
+    for item in payload["tools"]:
+        if "path" in item:
+            assert platform_safe_path.fullmatch(item["path"])
 
 
 def test_an_aborted_readiness_call_counts_its_tool_calls_not_its_hand_offs(

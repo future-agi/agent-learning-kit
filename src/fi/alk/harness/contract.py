@@ -408,7 +408,19 @@ class ToolEntry(BaseModel):
     # Set at seal time when the world's door is bound to this tool but cannot stand in front of it (why, in words);
     # empty when it can. The platform reads it so a fault or acting actor on the tool is held back, not run.
     door_unreached: str = ""
+    # Set by the world builder when it adopts an `import` tool for a stdio MCP server the sandbox can't start: that
+    # server's name. The stdio plan keeps the tool on it, served by this function in the agent's process.
+    stdio_server: str = ""
     notes: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # An entry without `stdio_server` writes the same bytes as before the field existed, so no contract's
+        # fingerprint changes for it.
+        data = handler(self)
+        if not data.get("stdio_server"):
+            data.pop("stdio_server", None)
+        return data
 
 
 # What a separate worker's id may hold: it names the worker's channel placeholder (`WORKER_CHANNEL_<id>`).
@@ -2503,6 +2515,8 @@ KEPT_AS_WRITTEN = (
     # Set by the seal from the kit's own constant text, not written by a reader; the platform
     # tests it for emptiness and quotes it as set.
     "ToolEntry.door_unreached",
+    # Set by the world builder from a server name in the agent's `.mcp.json`, compared as written.
+    "ToolEntry.stdio_server",
     "Dependency.name",
     "Dependency.kind",
     "Dependency.used_by",

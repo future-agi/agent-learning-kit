@@ -18,6 +18,8 @@ on:
       - scripts/e2b-template.py
       - scripts/bump_deployment_values.py
       - scripts/check_split_parity.py
+      - scripts/check_fi_namespace_coinstall.py
+      - tests/test_fi_namespace_coinstall.py
       - Dockerfile.hosted
       - .dockerignore
       - hosted-snapshot/**
@@ -106,6 +108,8 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
       - run: uv build
+      - name: Verify fi/ namespace disjointness and two-order co-install with futureagi
+        run: python3 scripts/check_fi_namespace_coinstall.py --alk-wheel dist/agent_learning_kit-*.whl
       - run: |
           set -euo pipefail
           uv venv .smoke --python 3.12
@@ -476,6 +480,9 @@ jobs:
         if: matrix.leg == 'sealing'
         env:
           ALK_RELEASE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+          # The isolation the release's seal uses: a child process. The user namespace is what
+          # the hosted image sets up, and this runner is not that image.
+          ALK_HANDLER_ISOLATION: process
           READY_SPLIT_BASE: ${{ github.event.pull_request.base.sha }}
         shell: bash
         run: |
@@ -550,6 +557,9 @@ jobs:
       - name: Seal every ready environment
         env:
           ALK_RELEASE_POSTGRES_DSN: postgresql://postgres:postgres@localhost:5432/postgres
+          # The isolation the pull request's check seals with: a child process. The user
+          # namespace is what the hosted image sets up, and this runner is not that image.
+          ALK_HANDLER_ISOLATION: process
         shell: bash
         run: |
           set -euo pipefail

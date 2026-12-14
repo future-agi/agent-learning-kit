@@ -215,10 +215,25 @@ def _exporter() -> Any:
 
     # Build OTLPSpanExporter directly so fi's HTTPSpanExporter cannot overwrite auth from ambient FI_*.
     api_key, secret_key, base_url = _credentials()
-    return OTLPSpanExporter(
+    exporter = OTLPSpanExporter(
         endpoint=_traces_endpoint(base_url),
         headers={"X-Api-Key": api_key, "X-Secret-Key": secret_key},
     )
+    _refuse_redirects(exporter)
+    return exporter
+
+
+def _refuse_redirects(exporter: Any) -> None:
+    """Make this exporter's own session follow no redirect.
+
+    This exporter's session follows no redirects. Keep it that way; see the redirect
+    tests. This instance only: the class and every other session keep their defaults.
+    Without the session it raises, and begin() then turns tracing off.
+    """
+    session = getattr(exporter, "_session", None)
+    if session is None or not hasattr(session, "max_redirects"):
+        raise RuntimeError("span exporter has no session to bound")
+    session.max_redirects = 0
 
 
 def _swap(provider: Any, processor: Any) -> None:

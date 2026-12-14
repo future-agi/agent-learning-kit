@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -51,6 +53,9 @@ class BuilderClient:
         self.published: list[str] = []
         self.queries: list[dict] = []
         self.applied = applied
+
+    async def commands(self):
+        return []
 
     async def emit(self, kind, **kwargs):
         self.events.append({"kind": kind, **kwargs})
@@ -197,6 +202,108 @@ def test_a_change_to_the_cast_alone_is_saved(tmp_path, monkeypatch):
 
     assert result.get("unchanged") is not True
     assert len(client.published) == 1
+
+
+def _routed_composition(root: Path):
+    """Two of the clinic's scenarios as a tool_routed composition's suite, with its working copy."""
+    import shutil
+    from types import SimpleNamespace
+
+    from fi.alk.environments import clinic_scheduling
+    from fi.alk.harness.composition_edit import Composition
+    from fi.alk.harness.folder import read_folder
+    from fi.alk.harness.releases import BindingMode, SuiteScenario
+
+    source = Path(clinic_scheduling.__file__).parent / "suite"
+    suite_root, workspace = root / "suite", root / "workspace"
+    folders = sorted(path.name for path in (source / "scenarios").iterdir() if path.is_dir())[:2]
+    for target in (suite_root, workspace):
+        for name in folders:
+            shutil.copytree(source / "scenarios" / name, target / "scenarios" / name)
+        for name in ("sub_goals.json", "simulator_prompt.md"):
+            shutil.copyfile(source / name, target / name)
+    (workspace / "trajectories.json").write_text("{}\n", encoding="utf-8")
+    entries = [
+        SuiteScenario(key=read_folder(suite_root, name).scenario_key, path=f"scenarios/{name}", origin="base")
+        for name in folders
+    ]
+    return Composition(
+        workspace=workspace,
+        document={},
+        environments=[],
+        environment_root=Path(),
+        suite_root=suite_root,
+        suite=SimpleNamespace(scenarios=entries),
+        binding=SimpleNamespace(mode=BindingMode.TOOL_ROUTED, agent_tools=[SimpleNamespace(name="book_visit")]),
+        policy=None,
+    )
+
+
+def test_a_trajectory_written_for_an_unedited_scenario_is_a_change_to_save(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+    from fi.alk.harness.releases import ScenarioOrigin
+
+    composition = _routed_composition(tmp_path)
+    assert plan_change(composition) is None
+    key = composition.suite.scenarios[0].key
+
+    ok, said = composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}])
+
+    assert ok, said
+    plan = plan_change(composition)
+    # No scenario changed: the child suite carries them all, and the binding is proved again.
+    assert plan is not None
+    assert (plan.added, plan.changed, plan.removed) == ([], [], [])
+    assert all(entry.origin is ScenarioOrigin.BASE for entry in plan.entries)
+
+
+def test_a_replaced_trajectory_is_a_change_and_the_same_one_is_not(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+
+    published = [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": True}}]
+    composition = _routed_composition(tmp_path)
+    key = composition.suite.scenarios[0].key
+    # The platform delivered a proved trajectory for the scenario.
+    (composition.workspace / "trajectories.json").write_text(json.dumps({key: published}), encoding="utf-8")
+
+    assert composition.write_trajectory(key, published)[0]
+    assert plan_change(composition) is None
+
+    # The agent's argument format changed: 1 is not true.
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": 1}}])[0]
+    assert plan_change(composition) is not None
+
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "10:30"}}])[0]
+    assert plan_change(composition) is not None
+
+
+def test_a_composition_save_with_only_a_new_trajectory_is_sealed_not_unchanged(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path / "chat", client, monkeypatch)
+    composition = _routed_composition(tmp_path / "composition")
+    runtime.composition = composition
+    assert composition.write_trajectory(
+        composition.suite.scenarios[0].key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}]
+    )[0]
+    sealed: list = []
+
+    @contextmanager
+    def cluster():
+        yield "postgresql://scratch"
+
+    monkeypatch.setattr("fi.alk.harness.adaptation.scratch_postgres.scratch_cluster", cluster)
+    monkeypatch.setattr(
+        "fi.alk.harness.composition_edit.seal_change",
+        lambda plan, *, postgres_dsn: sealed.append(plan) or {"suite": "sha256:child"},
+    )
+
+    result = asyncio.run(runtime._seal_composition())
+
+    # None: the change is ready to publish. Before, it reported the suite unchanged and sealed nothing.
+    assert result is None
+    assert len(sealed) == 1
 
 
 def test_the_closing_status_line_says_what_is_saved_and_never_guesses(tmp_path, monkeypatch):
@@ -528,6 +635,42 @@ def test_write_variations_skill_is_indexed_and_loads_without_write_scenarios(tmp
     assert "reuse" in text.lower()
     assert "## Before you submit" not in text
     assert "What a scenario is" not in text
+
+
+def test_the_brief_gives_each_recent_run_its_reason_code_from_failure_else_public_failure(tmp_path):
+    from fi.alk.harness.contract import AgentContract
+
+    def recent_runs_line(*runs: dict) -> str:
+        overview = {"scenario_count": 1, "recent_runs": list(runs)}
+        brief = builder.environment_brief(AgentContract(agent="demo", modality="chat"), tmp_path, overview)
+        return next(line for line in brief.splitlines() if line.startswith("- Recent runs: "))
+
+    def run(run_id: str, **reasons) -> dict:
+        return {"run_id": run_id, "state": "failed", "completed": 1, "failed": 2, "calls": 3, **reasons}
+
+    counts = "failed (1 done, 2 failed of 3 calls)"
+
+    # The run's own failure names the code, ahead of the one the audience is shown.
+    assert recent_runs_line(
+        run("run00001", failure={"code": "agent_unreachable"}, public_failure={"code": "setup_failed"})
+    ) == f"- Recent runs: run00001 {counts}, agent_unreachable"
+    # A run served to a customer audience has no failure; its public failure names the code.
+    assert recent_runs_line(
+        run("run00002", failure=None, public_failure={"code": "setup_failed", "message": "The run could not start."})
+    ) == f"- Recent runs: run00002 {counts}, setup_failed"
+    # No reason, or one that is not an object or has no code, adds nothing to the run.
+    bare = [
+        run("run00003"),
+        run("run00004", failure=None, public_failure=None),
+        run("run00005", public_failure="setup_failed"),
+        run("run00006", public_failure=["setup_failed"]),
+        run("run00007", public_failure={}),
+        run("run00008", public_failure={"code": None}),
+        run("run00009", failure="the agent could not be reached"),
+        run("run00010", failure={"detail": "the agent could not be reached"}),
+        run("run00011", failure={"code": ""}, public_failure={"code": ""}),
+    ]
+    assert recent_runs_line(*bare) == "- Recent runs: " + "; ".join(f"{one['run_id']} {counts}" for one in bare)
 
 
 def test_the_secret_guard_refuses_env_reads_and_scrubs_the_shell():
@@ -2657,8 +2800,11 @@ def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
         assert runtime._failed_turns == 1
 
 
-def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch):
+@pytest.mark.parametrize("turn_delay", [0, 0.6])
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch, turn_delay):
     async def act(stage):
+        # Slow turns also poll the client's command queue before completing.
+        await asyncio.sleep(turn_delay)
         await _tool(stage, "nudge", "report_update").handler(
             {"changed": False, "notes": "ok"}
         )
@@ -4280,51 +4426,275 @@ def test_a_question_the_model_asks_masks_a_named_value(tmp_path, monkeypatch):
     }
 
 
-def _seconds(deltas: list[str]) -> float:
-    import time
+class _CountedPattern:
+    """A compiled pattern of the cleaning code that adds the characters each call looks over to
+    a tally: from `pos` to `endpos` for a search, what it matched for an anchored match."""
 
-    best = 9.0
-    for _ in range(3):
-        start = time.perf_counter()
-        _events_of(deltas)
-        best = min(best, time.perf_counter() - start)
-    return best
+    def __init__(self, pattern: re.Pattern[str], tally: list[int]) -> None:
+        self._pattern, self._tally = pattern, tally
+
+    def _over(self, string: str, pos: int, endpos: int | None) -> tuple[int, int]:
+        end = len(string) if endpos is None else min(endpos, len(string))
+        self._tally[1] += max(end - max(pos, 0), 0)
+        return pos, end
+
+    def search(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.search(string, *self._over(string, pos, endpos))
+
+    def finditer(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.finditer(string, *self._over(string, pos, endpos))
+
+    def findall(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.findall(string, *self._over(string, pos, endpos))
+
+    def match(self, string: str, pos: int = 0, endpos: int | None = None):
+        found = self._pattern.match(string, pos, len(string) if endpos is None else endpos)
+        self._tally[1] += found.end() - pos + 1 if found else 1
+        return found
+
+    def fullmatch(self, string: str, pos: int = 0, endpos: int | None = None):
+        found = self._pattern.fullmatch(string, pos, len(string) if endpos is None else endpos)
+        self._tally[1] += found.end() - pos + 1 if found else 1
+        return found
+
+    def sub(self, repl, string: str, count: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.sub(repl, string, count)
+
+    def subn(self, repl, string: str, count: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.subn(repl, string, count)
+
+    def split(self, string: str, maxsplit: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.split(string, maxsplit)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._pattern, name)
+
+
+_SCANS = frozenset({"find", "rfind", "index", "rindex", "count"})
+
+
+class _Scans(ast.NodeTransformer):
+    """Rewrites `text.find(...)` and its kin, and `part in text`, into calls that count the
+    characters they look over: a search back to the held text's start is a str method, never
+    a line or a pattern."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _SCANS:
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="_alk_counted_scan", ctx=ast.Load()),
+                    args=[node.func.value, ast.Constant(node.func.attr), *node.args],
+                    keywords=node.keywords,
+                ),
+                node,
+            )
+        return node
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            counted = ast.Call(
+                func=ast.Name(id="_alk_counted_in", ctx=ast.Load()),
+                args=[node.left, node.comparators[0]],
+                keywords=[],
+            )
+            if isinstance(node.ops[0], ast.NotIn):
+                counted = ast.UnaryOp(op=ast.Not(), operand=counted)
+            return ast.copy_location(counted, node)
+        return node
+
+
+@functools.cache
+def _counted_code(module) -> dict[tuple[str, int], object]:
+    """Every function's code in `module`, compiled again with its string searches counted, by
+    (name, first line)."""
+    import inspect
+
+    tree = _Scans().visit(ast.parse(inspect.getsource(module)))
+    found = {}
+    pending = [compile(ast.fix_missing_locations(tree), module.__file__, "exec")]
+    while pending:
+        code = pending.pop()
+        found[(code.co_name, code.co_firstlineno)] = code
+        pending += [const for const in code.co_consts if hasattr(const, "co_code")]
+    return found
+
+
+def _module_functions(module):
+    """The functions `module` defines, its classes' methods among them, nested ones aside (they
+    are made from their parent's code)."""
+    import types
+
+    def functions_of(namespace):
+        for value in list(vars(namespace).values()):
+            value = getattr(value, "__func__", value)
+            if isinstance(value, property):
+                yield from (one for one in (value.fget, value.fset) if one is not None)
+            elif isinstance(value, types.FunctionType) and value.__module__ == module.__name__:
+                yield value
+            elif isinstance(value, type) and value.__module__ == module.__name__:
+                yield from functions_of(value)
+
+    yield from functions_of(module)
+
+
+def _work(run) -> tuple[int, int]:
+    """What `run()` costs the stream cleaner, counted rather than timed (a wall-clock budget
+    fails on a loaded machine): (lines of the cleaning code run, characters its compiled
+    patterns and its string searches looked over). The same input gives the same counts on any
+    machine, so a test compares counts: the same text at two lengths, or a text against a
+    control. A walk that goes over the held text again on every delta, in Python, in a pattern
+    or in a str method, shows in one of the two."""
+    import sys
+
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.providers import agent, secret_shapes
+
+    tally = [0, 0]
+    modules = (hosted_chat_entrypoint, secret_shapes, agent)
+    files = {module.__file__ for module in modules}
+    owners = (*modules, hosted_chat_entrypoint._DeltaCleaner, secret_shapes.ChatHold)
+    swapped = [
+        (owner, name, value)
+        for owner in owners
+        for name, value in list(vars(owner).items())
+        if isinstance(value, re.Pattern)
+    ]
+
+    def counted_scan(text, name, *args, **kwargs):
+        answer = getattr(text, name)(*args, **kwargs)
+        if isinstance(text, str) and not kwargs:
+            # What the search looked over: up to where it found the part, else its whole span.
+            start, end, _ = slice(*(*args[1:3], None, None)[:2]).indices(len(text))
+            at = answer if name in ("find", "index") else -1
+            back = answer if name in ("rfind", "rindex") else -1
+            if at >= 0:
+                end = min(end, at + len(args[0]))
+            elif back >= 0:
+                start = max(start, back)
+            tally[1] += max(end - start, 0)
+        return answer
+
+    def counted_in(part, whole) -> bool:
+        if isinstance(whole, str):
+            at = whole.find(part)
+            tally[1] += len(whole) if at < 0 else at + len(part)
+            return at >= 0
+        return part in whole
+
+    recompiled = []
+    for module in modules:
+        counted = _counted_code(module)
+        module._alk_counted_scan, module._alk_counted_in = counted_scan, counted_in
+        for function in _module_functions(module):
+            code = function.__code__
+            again = counted.get((code.co_name, code.co_firstlineno))
+            if again is not None and again.co_freevars == code.co_freevars:
+                recompiled.append((function, code))
+                function.__code__ = again
+
+    def line(frame, event, arg):
+        if event == "line":
+            tally[0] += 1
+        return line
+
+    def call(frame, event, arg):
+        return line if frame.f_code.co_filename in files else None
+
+    before = sys.gettrace()
+    for owner, name, value in swapped:
+        setattr(owner, name, _CountedPattern(value, tally))
+    sys.settrace(call)
+    try:
+        run()
+    finally:
+        sys.settrace(before)
+        for owner, name, value in swapped:
+            setattr(owner, name, value)
+        for function, code in recompiled:
+            function.__code__ = code
+        for module in modules:
+            del module._alk_counted_scan, module._alk_counted_in
+    return tally[0], tally[1]
+
+
+def _feeding(text: str, size: int):
+    """`text` fed to a new cleaner in `size`-character deltas, then flushed."""
+    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+
+    def run() -> None:
+        cleaner = _DeltaCleaner()
+        for at in range(0, len(text), size):
+            cleaner.feed(text[at : at + size])
+        cleaner.flush()
+
+    return run
+
+
+def _grows_linearly(make, small: int, size: int) -> dict[str, tuple[int, int]]:
+    """The work of `make(n)` fed in `size`-character deltas, at `small` and four times
+    `small`; empty when both counts grow at most 5 times (linear work grows 4 times, work that
+    grows with what is held about 16)."""
+    lines_small, looked_small = _work(_feeding(make(small), size))
+    lines_big, looked_big = _work(_feeding(make(4 * small), size))
+    if lines_big <= 5 * lines_small and looked_big <= 5 * max(looked_small, 1):
+        return {}
+    return {"small": (lines_small, looked_small), "4x": (lines_big, looked_big)}
+
+
+def _at_most_twice(work: tuple[int, int], control: tuple[int, int]) -> bool:
+    return work[0] <= 2 * control[0] and work[1] <= 2 * max(control[1], 1)
 
 
 def test_the_seams_work_per_delta_is_bounded_by_the_delta() -> None:
-    """C3 (r4 H2, r1 M7): each under 0.5 s, best of 3."""
+    """C3 (r4 H2, r1 M7): each shape at a length and four times it costs at most five times
+    the work (counted, `_work`): a build that looks over the whole held text on every delta
+    costs about sixteen."""
     words = "The quick brown fox jumps over the lazy dog while the build runs. "
-    refuse = (
-        "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
-        + (words * 700)[: 40 * 1024]
-    )
-    # 10,000 pairs, so a build that looks over the whole held text on every delta shows.
-    no_space = "Here: " + "a/" * 10_000 + _GH + " done"
-    saml = (
-        "Sign in at https://idp.example.com/sso?SAMLRequest="
-        + ("fZJNT8MwDIbvSPyHKPeuWwdbDEFAKE" * 160)[:4200]
-        + "&tok="
-        + _GH
-        + "&RelayState=Sunshine then come back"
-    )
-    quoted = 'cfg "password": "' + "a b c " * 500 + '" ok'
-    named_lines = ("token: Zq8wYv3Lp9 and password = abc\n" * 1200)[: 40 * 1024]
 
-    times = {
-        "honest BEGIN + 40 KiB, 4-char deltas": _seconds(
-            [refuse[i : i + 4] for i in range(0, len(refuse), 4)]
+    shapes = {
+        # An honest BEGIN, then 10 KiB and 40 KiB of prose, 4-char deltas.
+        "honest BEGIN + prose, 4-char deltas": (
+            lambda n: "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
+            + (words * (n // len(words) + 1))[:n],
+            10 * 1024,
+            4,
         ),
-        "20,000 with no space + ghp_, 1-char deltas": _seconds(list(no_space)),
-        "4 KB SAML query past N, 1-char deltas": _seconds(list(saml)),
-        "3 KB quoted value, 4-char deltas": _seconds(
-            [quoted[i : i + 4] for i in range(0, len(quoted), 4)]
+        # 5,000 and 20,000 characters with no space, so the held text grows on every delta.
+        "no space + ghp_, 1-char deltas": (
+            lambda n: "Here: " + ("a/" * n)[:n] + _GH + " done",
+            5_000,
+            1,
         ),
-        "a name on every line, 40 KiB, 4-char deltas": _seconds(
-            [named_lines[i : i + 4] for i in range(0, len(named_lines), 4)]
+        # A SAML query past N, then on to four times it.
+        "SAML query past N, 1-char deltas": (
+            lambda n: "Sign in at https://idp.example.com/sso?SAMLRequest="
+            + ("fZJNT8MwDIbvSPyHKPeuWwdbDEFAKE" * (n // 30 + 1))[:n]
+            + "&tok="
+            + _GH
+            + "&RelayState=Sunshine then come back",
+            4_200,
+            1,
+        ),
+        "quoted value, 4-char deltas": (
+            lambda n: 'cfg "password": "' + ("a b c " * n)[:n] + '" ok',
+            3_000,
+            4,
+        ),
+        "a name on every line, 4-char deltas": (
+            lambda n: ("token: Zq8wYv3Lp9 and password = abc\n" * (n // 36 + 1))[:n],
+            10 * 1024,
+            4,
         ),
     }
 
-    assert {name: seconds for name, seconds in times.items() if seconds >= 0.5} == {}
+    grown = {name: _grows_linearly(make, small, size) for name, (make, small, size) in shapes.items()}
+
+    assert {name: work for name, work in grown.items() if work} == {}
 
 
 def test_a_lone_webhook_broken_by_a_line_break_before_prose_is_cleaned_as_one_url() -> (
@@ -4432,18 +4802,60 @@ def test_a_key_straddling_the_soft_bound_in_a_run_with_no_space_never_streams(
     assert not any(_GH[:12] in event or _GH[-20:] in event for event in events)
 
 
-def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose() -> None:
-    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB, best of
-    3, under 1.5 s. Searched from the block's header on every delta, it took 3.5 s."""
+def _end_search_work(text: str, size: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    """Feeds `text` in `size`-character deltas and returns (characters the open block's END
+    search looked over, deltas). Counted, not timed, so the answer is the same on a loaded
+    machine as on an idle one."""
+    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+    from fi.alk.providers import secret_shapes
+    from fi.alk.providers.agent import _redact
+
+    pem_end = secret_shapes._PEM_END
+    looked = [0]
+
+    class _CountedEnd:
+        # The search `_block_end` runs on every delta while a block is open. The later-header
+        # find beside it looks over the same span or less (it starts there and stops at END).
+        def search(self, string: str, pos: int = 0, *args: int) -> re.Match[str] | None:
+            looked[0] += len(string) - max(pos, 0)
+            return pem_end.search(string, pos, *args)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(pem_end, name)
+
+    deltas = [text[i : i + size] for i in range(0, len(text), size)]
+    cleaner = _DeltaCleaner()
+    with monkeypatch.context() as patched:
+        patched.setattr(secret_shapes, "_PEM_END", _CountedEnd())
+        streamed = "".join(cleaner.feed(delta) for delta in deltas)
+    assert streamed + cleaner.flush() == _redact(text)
+    return looked[0], len(deltas)
+
+
+def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB in 4-char
+    deltas. Searched from the block's header on every delta, it looked over the whole held
+    text each time: about n^2 / 8 characters, 8.6e9 here, where a search bounded by the delta
+    looks over at most the delta and END's longest form, 4.9e6. Counted rather than timed: a
+    wall-clock budget failed on a loaded machine with the bounded search in place."""
+    from fi.alk.providers.secret_shapes import _LONGEST_END
+
     words = "The quick brown fox jumps over the lazy dog while the build runs. "
-    refuse = (
-        "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
-        + (words * 4100)[: 256 * 1024]
-    )
+    opening = "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
 
-    seconds = _seconds([refuse[i : i + 4] for i in range(0, len(refuse), 4)])
+    work = {}
+    for kib in (64, 256):
+        refuse = opening + (words * 4100)[: kib * 1024]
+        looked, deltas = _end_search_work(refuse, 4, monkeypatch)
+        # Each delta's search starts at most END's longest form before the delta's own text.
+        assert looked <= len(refuse) + deltas * _LONGEST_END, (kib, looked)
+        work[kib] = looked
 
-    assert seconds < 1.5, f"{seconds:.3f} s"
+    # Four times the text is about four times the work: a search that grows with what is held
+    # would be about sixteen times.
+    assert work[256] <= 4.2 * work[64], work
 
 
 def test_text_after_an_end_split_across_two_deltas_streams_before_the_flush() -> None:
@@ -4760,31 +5172,19 @@ def test_an_open_quoted_value_longer_than_the_hard_bound_still_streams() -> None
 
 
 def test_one_large_delta_of_passwords_broken_by_spaces_stays_linear() -> None:
-    """cr3 M1: `_address` finds its piece by bisection. One 256 KiB delta of rule 1 matches
-    that cross a space takes at most twice the same text with no broken password, best of 3,
-    interleaved (cr4 L1: an absolute time failed on a loaded machine)."""
-    import time
-
-    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+    """cr3 M1: `_address` finds its piece by bisection. One 32 KiB delta of rule 1 matches
+    that cross a space costs at most twice the work of the same text with no broken password
+    (counted, `_work`; cr4 L1: an absolute time, and then a timed ratio, failed on a loaded
+    machine). Counted, 32 KiB shows a walk back over the pieces as plainly as 256 KiB did."""
+    size = 32 * 1024
 
     def text(unit: str) -> str:
-        return (unit * (256 * 1024 // len(unit) + 1))[: 256 * 1024]
+        return (unit * (size // len(unit) + 1))[:size]
 
-    broken, control = (
-        text("See redis://:pa ss@h x y z "),
-        text("See redis://h:6379 x y z now "),
-    )
-    best = {broken: 99.0, control: 99.0}
-    for _ in range(3):
-        for each in (broken, control):
-            cleaner = _DeltaCleaner()
-            start = time.perf_counter()
-            cleaner.feed(each)
-            best[each] = min(best[each], time.perf_counter() - start)
+    broken = _work(_feeding(text("See redis://:pa ss@h x y z "), size))
+    control = _work(_feeding(text("See redis://h:6379 x y z now "), size))
 
-    assert best[broken] <= 2 * best[control], (
-        f"{best[broken]:.3f} s, {best[control]:.3f} s"
-    )
+    assert _at_most_twice(broken, control), (broken, control)
 
 
 # -- TH-9500 change review r4 (cr4) -----------------------------------------------------------------
@@ -4850,25 +5250,6 @@ def test_an_honest_url_list_streams_before_its_end(name: str, size: int) -> None
     assert len(streamed) > len(text) // 2
 
 
-def _best_interleaved(texts: dict[str, str], size: int = 4) -> dict[str, float]:
-    """Each text fed in `size`-character deltas, best of 3, the texts taking turns so that a
-    loaded machine slows them alike."""
-    import time
-
-    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
-
-    best = dict.fromkeys(texts, 99.0)
-    for _ in range(3):
-        for name, text in texts.items():
-            cleaner = _DeltaCleaner()
-            start = time.perf_counter()
-            for i in range(0, len(text), size):
-                cleaner.feed(text[i : i + size])
-            cleaner.flush()
-            best[name] = min(best[name], time.perf_counter() - start)
-    return best
-
-
 # 16 KiB held in 4-character deltas costs the same for any text it holds, a cut that is walked
 # once or one that is walked again on every delta aside; one URL with no breaks is the control.
 _HELD_16K = 16 * 1024
@@ -4878,15 +5259,15 @@ _HELD_CONTROL = ("https://a.example/" + "x" * _HELD_16K)[:_HELD_16K]
 def test_a_held_cut_is_not_walked_again_on_every_delta() -> None:
     """cr4 M2: while a cut holds, the held text grows by lines it can't cut at; they are walked
     once, not on every delta. R's shape at 16 KiB in 4-character deltas takes at most twice a
-    control (walked on every delta, about a minute)."""
+    control, counted (`_work`; walked on every delta, about a minute)."""
     held = ("https://hostA\nhttps://hostB" + "\nx" * _HELD_16K)[:_HELD_16K]
     # The cut held at a line that is only a URL's own `://` keeps its place too.
     at_scheme = ("https://hostA/a\nhttps\n://hostB/p\nhttps://c/" + "\nx" * _HELD_16K)[:_HELD_16K]
 
-    best = _best_interleaved({"held": held, "at_scheme": at_scheme, "control": _HELD_CONTROL})
+    work = {name: _work(_feeding(text, 4)) for name, text in (("held", held), ("at_scheme", at_scheme), ("control", _HELD_CONTROL))}
 
-    assert best["held"] <= 2 * best["control"], best
-    assert best["at_scheme"] <= 2 * best["control"], best
+    assert _at_most_twice(work["held"], work["control"]), work
+    assert _at_most_twice(work["at_scheme"], work["control"]), work
 
 
 def test_a_cut_the_userinfo_guard_holds_is_not_walked_again_on_every_delta() -> None:
@@ -4896,9 +5277,9 @@ def test_a_cut_the_userinfo_guard_holds_is_not_walked_again_on_every_delta() -> 
         "https://a.example/\nalice@example.com\nhttps://b.example/" + "\nx" * _HELD_16K
     )[:_HELD_16K]
 
-    best = _best_interleaved({"held": held, "control": _HELD_CONTROL})
+    work = {"held": _work(_feeding(held, 4)), "control": _work(_feeding(_HELD_CONTROL, 4))}
 
-    assert best["held"] <= 2 * best["control"], best
+    assert _at_most_twice(work["held"], work["control"]), work
 
 
 @pytest.mark.parametrize("size", [7, 512, 0])
@@ -4924,50 +5305,46 @@ def test_a_cut_held_by_an_at_line_is_released_by_the_url_lines_after_it(
 
 
 def test_tab_split_lines_are_cut_without_one_call_blocking() -> None:
-    """cr4b H3: a URL whose lines are split by tabs, 1 MiB of them, then a :// that moves the
-    cut. No call takes a second (a search back to the held text's start for every line took
-    2 s at 1 MiB, 9 s at 2), and the held text, breaks counted, stays within the hard bound."""
-    import time
-
+    """cr4b H3: a URL whose lines are split by tabs, then a :// that moves the cut, at 256 KiB
+    and 1 MiB in 4 KiB deltas. No call costs more at 1 MiB than at 256 KiB (counted, `_work`:
+    a search back to the held text's start for every line took 2 s at 1 MiB, 9 s at 2), and
+    the held text, breaks counted, stays within the hard bound."""
     from fi.alk.harness.hosted_chat_entrypoint import _HOLD_HARD, _DeltaCleaner
 
     run = 128
-    text = (
-        "https://a.example/@x"
-        + ("\t" * run + "x") * (1024 * 1024 // (run + 1))
-        + "://b"
-    )
-    cleaner = _DeltaCleaner()
-    slowest = most = 0
-    for i in range(0, len(text), 4096):
-        start = time.perf_counter()
-        cleaner.feed(text[i : i + 4096])
-        slowest = max(slowest, time.perf_counter() - start)
-        most = max(most, len(cleaner.held))
-    cleaner.flush()
 
-    assert slowest < 1.0, f"{slowest:.2f} s"
-    assert most <= _HOLD_HARD + 4096
+    def costliest(size: int) -> tuple[int, int]:
+        text = "https://a.example/@x" + ("\t" * run + "x") * (size // (run + 1)) + "://b"
+        cleaner = _DeltaCleaner()
+        most = 0
+        calls = []
+        for i in range(0, len(text), 4096):
+            calls.append(_work(lambda at=i: cleaner.feed(text[at : at + 4096])))
+            most = max(most, len(cleaner.held))
+        cleaner.flush()
+        assert most <= _HOLD_HARD + 4096
+        return max(one[0] for one in calls), max(one[1] for one in calls)
+
+    small, big = costliest(256 * 1024), costliest(1024 * 1024)
+
+    assert big[0] <= small[0] + small[0] // 4 and big[1] <= small[1] + small[1] // 4, (small, big)
 
 
 def test_the_walk_over_tab_split_lines_costs_each_line_its_own_length() -> None:
-    """cr4b H3: `_line_cut` on 1 MiB of tab-split lines, with the cut on the first, takes at
-    most twice the same on newline-split lines (searching back for every line took 2 s)."""
-    import time
-
+    """cr4b H3: `_line_cut` on 1 MiB of tab-split lines, with the cut on the first, costs at
+    most twice the same on newline-split lines (counted, `_work`; searching back for every
+    line took 2 s)."""
     from fi.alk.harness.hosted_chat_entrypoint import _URL_BREAKS, _DeltaCleaner
 
     run = 128
-    unit = ("\t" * run + "x", "\n" * run + "x")
-    best = [99.0, 99.0]
-    for _ in range(3):
-        for n, each in enumerate(unit):
-            raw = "https://a.example/@x" + each * (1024 * 1024 // (run + 1)) + "://b"
-            start = time.perf_counter()
-            _DeltaCleaner()._line_cut(raw, raw.translate(_URL_BREAKS), 0)
-            best[n] = min(best[n], time.perf_counter() - start)
 
-    assert best[0] <= 2 * best[1] + 0.05, best
+    def cost(unit: str) -> tuple[int, int]:
+        raw = "https://a.example/@x" + unit * (1024 * 1024 // (run + 1)) + "://b"
+        return _work(lambda: _DeltaCleaner()._line_cut(raw, raw.translate(_URL_BREAKS), 0))
+
+    tabs, lines = cost("\t" * run + "x"), cost("\n" * run + "x")
+
+    assert _at_most_twice(tabs, lines), (tabs, lines)
 
 
 def test_a_name_its_equals_and_its_value_on_three_lines_past_n_is_a_named_limit() -> (
@@ -5371,16 +5748,17 @@ _R5_STREAM_SHAPES = {
 }
 
 
-@pytest.mark.parametrize("size", [64 * 1024, 1024 * 1024], ids=["64KiB", "1MiB"])
 @pytest.mark.parametrize("shape", list(_R5_STREAM_SHAPES))
-def test_the_round_five_seams_stay_linear_over_many_deltas(shape: str, size: int) -> None:
-    """The candidates the stream holds for a bare //, bearer and basic, in 1 KiB deltas: under
-    0.5 s at 64 KiB and under 6 s at 1 MiB, best of 3 (a quadratic hold took minutes)."""
+def test_the_round_five_seams_stay_linear_over_many_deltas(shape: str) -> None:
+    """The candidates the stream holds for a bare //, bearer and basic, in 1 KiB deltas: 256 KiB
+    costs at most five times the work of 64 KiB (counted, `_work`; a quadratic hold took
+    minutes at 1 MiB)."""
     unit = _R5_STREAM_SHAPES[shape]
-    text = (unit * (size // len(unit) + 1))[:size]
-    deltas = [text[at : at + 1024] for at in range(0, size, 1024)]
 
-    assert _seconds(deltas) < (0.5 if size < 1024 * 1024 else 6.0)
+    def text(size: int) -> str:
+        return (unit * (size // len(unit) + 1))[:size]
+
+    assert _grows_linearly(text, 64 * 1024, 1024) == {}
 
 
 def test_a_question_nobody_answers_reaches_the_claude_cli_as_a_permission_result(
@@ -5540,6 +5918,57 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     asyncio.run(runtime._save_changes())
 
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
+
+
+@pytest.mark.parametrize("model_answers", [False, True], ids=["model_fails", "model_answers"])
+def test_save_does_not_seal_failed_pre_run_history(tmp_path, monkeypatch, model_answers):
+    """A pre-run session its actors' model could not write keeps its last thread: the save is refused, never sealed."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, PreRunSession, save_actors
+    from fi.alk.harness.job import ACTORS_SWITCH_ENV, ActorsSwitch
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+    # This environment's job has actors on, so its cast and their pre-run conversations are saved.
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, ActorsSwitch(enabled=True, share=[0.0, 1.0]).model_dump_json())
+    save_actors(
+        runtime.workspace,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["slack.post"])]),
+    )
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    folder = runtime.workspace / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    stored = json.dumps({"name": "acme", "pre_run": [session.model_dump(mode="json")]})
+    (folder / "scenario.json").write_text(stored)
+    lines = []
+
+    async def write(brief, actor):
+        lines.append(actor.id)
+        if not model_answers:
+            raise ActorModelFailed("model route answered 429")
+        return '{"text": "20% for Acme?"}' if len(lines) == 1 else '{"text": null}'
+
+    monkeypatch.setattr("fi.alk.harness.pre_run._model_writer", lambda model: write)
+    sealed = []
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: sealed.append(root))
+
+    result = asyncio.run(runtime._save_changes())
+
+    if model_answers:
+        assert result["applied"] is True
+        assert sealed == [runtime.workspace]
+        thread = json.loads((folder / "scenario.json").read_text())["pre_run"][0]["thread"]
+        assert [one["arguments"]["text"] for one in thread] == ["20% for Acme?"]
+    else:
+        assert result["applied"] is False and result["code"] == "reseal_failed"
+        assert sealed == []
+        assert client.published == []
+        assert (folder / "scenario.json").read_text() == stored
 
 
 def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):
@@ -8033,3 +8462,28 @@ def test_failed_adaptation_ends_before_automatic_continuation(tmp_path, monkeypa
     bench.done = False
     bench._restore()
     assert bench.done
+
+
+def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, capsys):
+    """TH-14896: the SDK's CLIJSONDecodeError reaches the person as a reason, not a class name or
+    the CLI's raw line; the detail stays in the sandbox log."""
+    from claude_agent_sdk import CLIJSONDecodeError
+
+    async def act(stage):
+        raise CLIJSONDecodeError(
+            '{"type":"user","message":{"content":"' + "x" * 200,
+            ValueError("Buffer size 1048577 exceeds limit 1048576"),
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+
+    reply = next(
+        e for e in client.events if e["kind"] == "assistant_message" and e["payload"].get("error")
+    )
+    assert reply["payload"]["text"] == (
+        "I couldn't complete that turn: the builder's reply couldn't be read."
+    )
+    assert reply["payload"]["error"] == "CLIJSONDecodeError"
+    ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
+    assert "Failed to decode JSON" not in ending["message"]
+    assert "Failed to decode JSON" in capsys.readouterr().err

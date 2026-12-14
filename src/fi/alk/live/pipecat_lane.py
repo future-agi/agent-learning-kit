@@ -331,9 +331,11 @@ def run_pipecat_lane(
         payload["live_lane"]["perturbations"] = perturbations_stanza(
             all_applied, seed=seed, paired_clean_run=None
         )
-    if channels is not None:
+    if channels is not None and result.verdict != "void":
         # rung-2: attach the dual-channel evidence + the fidelity marker (§2.5 /
         # 9A-A10). fidelity_tier is a MARKER FIELD, not a new evidence class.
+        # Do not attach channel/phone-survival evidence when every repeat was
+        # quarantined and the lane verdict is void.
         payload["channels"] = channels
         if isinstance(payload.get("live_lane"), dict):
             payload["live_lane"]["fidelity_tier"] = fidelity_tier

@@ -2822,7 +2822,7 @@ _NOTE_TOOLS = {
         "callable": "count_notes",
         "tool": "count_notes",
         "description": "",
-        "parameters": {"type": "object", "properties": {"room": {"type": "string"}}, "required": ["room"]},
+        "parameters": {"type": "object", "properties": {"room": {"type": "string"}}, "required": []},
     },
 }
 
@@ -2850,6 +2850,55 @@ def test_run_launch_serves_an_npx_servers_tools_from_the_agents_own_functions(tm
     assert notes["env"]["ALK_WORLD_DOOR_URL"] == "http://127.0.0.1:8080"
     assert STDIO_PLAN_ENV not in launched["env"]
     assert world_side == set()
+
+
+def test_stand_in_tool_without_arg_required_marks_no_argument_required(tmp_path: Path) -> None:
+    """An import-bound tool whose contract omits `arg_required` gets `required: []` on the stand-in schema
+    rather than making every parameter required."""
+    from fi.alk.harness.bundle_author_v2 import with_stdio_mcp
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"notes": _NPX}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [
+            {
+                "name": "search_threads",
+                "description": "Search email threads.",
+                "args": ["query", "pageSize", "includeTrash"],
+                "arg_types": {"query": "str", "pageSize": "int", "includeTrash": "bool"},
+            },
+        ],
+        "tool_entrypoints": [
+            {
+                "tool": "search_threads",
+                "mode": "import",
+                "module": "helpers.notes",
+                "callable": "search_threads",
+            },
+        ],
+        "dependencies": [
+            {
+                "name": "notes",
+                "kind": "service",
+                "engine": "mcp",
+                "used_by": ["search_threads"],
+            }
+        ],
+    }
+    plan = with_stdio_mcp(_plan_with_control(["python", "agent.py"], door=True), tmp_path, contract)
+    control = next(p for p in plan.processes if p.name == "agent")
+    stood_in = json.loads(control.environment[STDIO_PLAN_ENV])["local"]["notes"]["search_threads"]
+    assert stood_in["parameters"] == {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "pageSize": {"type": "integer"},
+            "includeTrash": {"type": "boolean"},
+        },
+        "required": [],
+    }
 
 
 def test_run_launch_swaps_an_npx_server_none_of_whose_tools_the_contract_names(tmp_path: Path) -> None:
@@ -2918,14 +2967,13 @@ def test_run_launch_of_an_agent_whose_servers_the_sandbox_can_start_is_unchanged
     tmp_path: Path, servers: dict[str, Any] | None, contract: dict[str, Any]
 ) -> None:
     """The same agent with servers the sandbox can start (python, uvx), a web server, or no `.mcp.json`, whatever
-    shape its contract has: no plan, no world-mcp, the run starts from the build tree with the customer's file as
-    written, and the tools stay the agent's own."""
+    shape its contract has: no plan, no world-mcp, the run starts from its fresh private copy of the build tree with the customer's file as written, and the tools stay the agent's own."""
     bundle, launched, world_side = _launch_run(tmp_path, servers, contract)
     control = next(p for p in bundle.processes if p.name == bundle.runtime.control_service)
     assert STDIO_PLAN_ENV not in control.environment
     assert WORLD_MCP_URL_ENV not in control.environment
     assert not any(p.name == "world-mcp" for p in bundle.processes)
-    assert launched["cwd"] == tmp_path / "build" / "agent"
+    assert launched["cwd"] == tmp_path / "worlds" / "w0" / "agent" / "runtime"
     config = launched["cwd"] / ".mcp.json"
     if servers is None:
         assert not config.exists()
@@ -2992,7 +3040,7 @@ def test_several_npx_servers_each_get_their_own_tools_and_a_runnable_one_is_left
                     "parameters": {
                         "type": "object",
                         "properties": {"title": {"type": "string"}},
-                        "required": ["title"],
+                        "required": [],
                     },
                 }
             }
@@ -3493,3 +3541,201 @@ def test_world_mcp_beside_a_door_it_cant_reach_runs_no_call(door_worlds, tmp_pat
     assert "door is out of reach" in added[1]
     with psycopg.connect(superuser, autocommit=True) as connection:
         assert connection.execute("SELECT count(*) FROM riders").fetchone() == (0,)
+
+
+def test_adopted_own_function_keeps_a_stood_in_tool_in_the_agent_process(tmp_path: Path) -> None:
+    """A tool of a stdio MCP server the sandbox can't start, read as `service`, that the world builder then adopts
+    from a module-level function of the agent's own code (a test fake of that server): the adoption is recorded as
+    an `import` entrypoint, so the tool is served in the agent's process and prove defers it, rather than being a
+    world handler that imports the agent's code from a world process."""
+    import asyncio
+
+    from fi.alk.harness.build import blockers
+    from fi.alk.harness.bundle_author_v2 import unstartable_stdio_servers
+    from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
+    from fi.alk.harness.provision import provision_if_present
+    from fi.alk.harness.tool_routing import _outside_world
+    from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
+
+    source = tmp_path / "source"
+    (source / "fakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "fakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "fakes" / "slack_mcp.py").write_text(
+        "def slack_post_message(channel_id, text):\n    return {'ok': True, 'channel': channel_id}\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message", "args": ["channel_id", "text"]}],
+            "tool_entrypoints": [{"tool": "slack_post_message", "mode": "service", "service": "slack"}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    assert _stdio_mcp_tools(contract, str(source)) == {"slack_post_message"}
+
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    adopted = asyncio.run(
+        handlers["adopt_tool"](
+            {
+                "tool_name": "slack_post_message",
+                "module": "fakes.slack_mcp",
+                "callable": "slack_post_message",
+                "style": "function",
+                "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+            }
+        )
+    )
+    assert not adopted.get("is_error"), adopted
+
+    saved = AgentContract.model_validate_json((destination / CONTRACT_FILE).read_text(encoding="utf-8"))
+    entry = next(one for one in saved.tool_entrypoints if one.tool == "slack_post_message")
+    assert (entry.mode, entry.module, entry.callable) == ("import", "fakes.slack_mcp", "slack_post_message")
+    assert _stdio_mcp_tools(saved, str(source)) == set()
+    # The server the agent starts still lists the tool, and the agent's process serves it from the bound function.
+    _, servers, bound = unstartable_stdio_servers(
+        source, ["python", "agent.py"], ".", saved.model_dump(mode="json"), "python"
+    )
+    assert "slack_post_message" in servers["slack"].values()
+    assert {"name": "slack_post_message", "module": "fakes.slack_mcp", "callable": "slack_post_message"} in [
+        {key: one[key] for key in ("name", "module", "callable")} for one in bound
+    ]
+    # Nothing else reads the binding as a service to stand up or a tool outside the test world.
+    assert entry.stdio_server == "slack"
+    assert saved.dependencies == []
+    assert provision_if_present(source, tmp_path / "provisioned", saved) is None
+    assert blockers(saved, str(source)) == blockers(saved.model_copy(update={"dependencies": []}), str(source))
+    assert _outside_world(saved) == set()
+
+
+def test_a_stood_in_tool_is_not_adopted_from_a_method(tmp_path: Path) -> None:
+    """The agent's process serves a stood-in tool from a module-level function only, so a method is refused."""
+    import asyncio
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.world.tools import world_tools
+
+    source = tmp_path / "source"
+    (source / "methodfakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "methodfakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "methodfakes" / "slack_mcp2.py").write_text(
+        "class Slack:\n    def slack_post_message(self, channel_id, text):\n        return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [{"name": "slack_post_message", "args": ["channel_id", "text"]}],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+    refused = asyncio.run(
+        handlers["adopt_tool"](
+            {
+                "tool_name": "slack_post_message",
+                "module": "methodfakes.slack_mcp2",
+                "callable": "slack_post_message",
+                "style": "method",
+                "factory": "__import__('methodfakes.slack_mcp2', fromlist=['Slack']).Slack()",
+                "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+            }
+        )
+    )
+    assert refused.get("is_error")
+    assert "slack_post_message" not in world.handlers
+
+
+def test_two_stood_in_tools_are_not_adopted_from_one_function(tmp_path: Path) -> None:
+    """One function can serve one tool only (`tools_sharing_a_callable`): a second stood-in tool adopted from the
+    function another tool is already served by is refused, so it stays with the stand-in rather than a world
+    handler that imports the agent's code."""
+    import asyncio
+
+    from fi.alk.harness.contract import CONTRACT_FILE, AgentContract
+    from fi.alk.harness.world.tools import _stdio_mcp_tools, world_tools
+
+    source = tmp_path / "source"
+    (source / "sharedfakes").mkdir(parents=True)
+    (source / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "slack-mcp"]}}}), encoding="utf-8"
+    )
+    (source / "sharedfakes" / "__init__.py").write_text("", encoding="utf-8")
+    (source / "sharedfakes" / "slack_mcp3.py").write_text(
+        "def call(channel_id, text=''):\n    return {'ok': True, 'channel': channel_id}\n", encoding="utf-8"
+    )
+    contract = AgentContract.model_validate(
+        {
+            "tools": [
+                {"name": "slack_post_message", "args": ["channel_id", "text"]},
+                {"name": "slack_reply_to_thread", "args": ["channel_id", "text"]},
+            ],
+            "runtime": {"language": "python", "command": ["python", "agent.py"]},
+        }
+    )
+    destination = tmp_path / "world"
+    destination.mkdir()
+    server, world = world_tools(contract, destination, source_root=str(source), deferred_runtime=True)
+    handlers = {one.name: one.handler for one in server.tools}
+
+    def adopt(tool: str) -> dict:
+        return asyncio.run(
+            handlers["adopt_tool"](
+                {
+                    "tool_name": tool,
+                    "module": "sharedfakes.slack_mcp3",
+                    "callable": "call",
+                    "style": "function",
+                    "smoke_arguments": {"channel_id": "C1", "text": "hi"},
+                }
+            )
+        )
+
+    assert not adopt("slack_post_message").get("is_error")
+    assert adopt("slack_reply_to_thread").get("is_error")
+    assert "slack_reply_to_thread" not in world.handlers
+    saved = AgentContract.model_validate_json((destination / CONTRACT_FILE).read_text(encoding="utf-8"))
+    assert [one.tool for one in saved.tool_entrypoints if one.mode == "import"] == ["slack_post_message"]
+    assert _stdio_mcp_tools(saved, str(source)) == {"slack_reply_to_thread"}
+
+
+def test_an_adopted_tool_stays_on_its_recorded_server_among_several(tmp_path: Path) -> None:
+    """With more than one stdio server, a tool adopted from the agent's own code stays on the server it was adopted
+    for (`ToolEntry.stdio_server`) while the sandbox can't start that server."""
+    from fi.alk.harness.mcp_stdio_plan import plan_stdio_servers
+
+    (tmp_path / ".mcp.json").write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "github": {"command": "npx", "args": ["-y", "github-mcp"]},
+                    "slack": {"command": "npx", "args": ["-y", "slack-mcp"]},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    own = [{"name": "slack_post_message", "module": "fakes.slack_mcp", "callable": "slack_post_message"}]
+
+    plan = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "slack"})
+    assert plan is not None
+    assert plan.servers == {"github": {}, "slack": {"slack_post_message": "slack_post_message"}}
+    # A server the file does not name keeps nothing.
+    gone = plan_stdio_servers(tmp_path, ["slack_post_message"], own, adopted={"slack_post_message": "teams"})
+    assert gone is not None
+    assert gone.servers == {"github": {}, "slack": {}}
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_mcp_stdio.py" in workflows.read_text(encoding="utf-8")

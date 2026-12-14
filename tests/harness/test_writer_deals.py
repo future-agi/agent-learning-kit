@@ -624,7 +624,8 @@ def test_with_no_number_named_a_round_is_dealt_in_the_default_shares(tmp_path, m
     assert all(len(cells) <= cases_per_writer() for cells in deals.values())
 
 
-def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_path, monkeypatch):
+@pytest.mark.parametrize("fixed_caller", [False, True])
+def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_path, monkeypatch, fixed_caller):
     """What every writer needs goes into one file with the summary and every deal's cells; a writer's whole brief
     is a line naming that file and its deal, so a round of any size is briefed in one message."""
     monkeypatch.setenv("ALK_HARNESS_CASES_PER_CELL", "1000")
@@ -632,12 +633,14 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     handlers, kept = _server(authoring, monkeypatch, 1000, _grid(), can_grow=True)
+    monkeypatch.setattr(tools_module, "_fixed_authenticated_caller", lambda contract: fixed_caller)
     shared = "Records live in the agent's own process: leave setup_code empty.\nhurried: the person has two minutes."
 
     said = _text(asyncio.run(handlers["suite_progress"]({"writers": 48, "for_writers": shared})))
 
     where = tools_module.round_file(authoring)
     written = where.read_text(encoding="utf-8")
+    assert ("one fixed caller" in written) is fixed_caller
     deals = _deals_in(said)
     assert len(deals) == 48 and str(where) in said
     # Outside the authoring tree, which is sealed and shipped; nothing of the round is left inside it.
@@ -656,6 +659,7 @@ def test_a_round_is_written_once_to_a_file_so_each_of_48_briefs_is_one_line(tmp_
     left = _deals_in(_text(asyncio.run(handlers["suite_progress"]({"for_writers": learned}))))
     written = where.read_text(encoding="utf-8")
     assert learned in written and shared not in written
+    assert ("one fixed caller" in written) is fixed_caller
     assert _deals_in(written) == left and len(left[first]) == len(deals[first]) - 3
 
 
@@ -911,6 +915,55 @@ def test_a_taken_name_is_refused_before_anything_costly_and_names_who_has_it(tmp
     assert "kept" in _text(asyncio.run(handlers["submit_scenario"]({**first, "instruction": "Keep a note, please."})))
     checked = _text(asyncio.run(handlers["names_taken"]({"names": ["Priya Raman", "Tomas Herrera"]})))
     assert "Priya Raman: taken by 'first'" in checked and "Tomas Herrera: free" in checked
+
+
+def test_a_pre_run_conversation_its_model_could_not_write_is_refused_and_kept_on_retry(tmp_path, monkeypatch):
+    from fi.alk.harness import pre_run
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, save_actors
+
+    handlers, kept = _server(tmp_path, monkeypatch, 12, _grid(), can_grow=True)
+    save_actors(
+        tmp_path,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["notes.put"])]),
+    )
+    accepted: list[dict[str, Any]] = []
+
+    def accept(args: dict[str, Any], *, kept: list[Scenario], **more: Any) -> dict[str, Any]:
+        accepted.append(args)
+        return _kept_as_given(args, kept=kept, **more)
+
+    monkeypatch.setattr(tools_module, "accept_scenario", accept)
+    model = {"answers": False, "lines": 0}
+
+    async def write(brief, actor):
+        if not model["answers"]:
+            raise ActorModelFailed("model route answered 429")
+        model["lines"] += 1
+        return '{"text": "Acme wants 20%"}' if model["lines"] == 1 else '{"text": null}'
+
+    monkeypatch.setattr(pre_run, "_model_writer", lambda default_model: write)
+    case = _case(
+        "acme",
+        ("t1", "hurried"),
+        pre_run=[
+            {
+                "actors": ["priya"],
+                "where": {"action": "notes.put", "arguments": {}},
+                "about": "Acme asked for 20% off",
+            }
+        ],
+    )
+
+    refused = asyncio.run(handlers["submit_scenario"](case))
+    assert refused.get("is_error") is True
+    assert "again" in _text(refused)
+    assert kept == [] and accepted == []
+
+    model["answers"] = True
+    assert "kept" in _text(asyncio.run(handlers["submit_scenario"](case)))
+    (thread,) = [one["thread"] for one in accepted[-1]["pre_run"]]
+    assert [one["arguments"]["text"] for one in thread] == ["Acme wants 20%"]
 
 
 def test_one_session_deals_a_round_and_writes_a_deal_itself(tmp_path, monkeypatch):

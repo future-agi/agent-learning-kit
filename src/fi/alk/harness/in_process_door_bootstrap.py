@@ -39,6 +39,28 @@ DECORATOR = "__alk_world_door__"
 _TIMEOUT_SECONDS = 35.0
 # Longest a worker's run is given to end once cancelled; one still running is not stopped.
 _CANCEL_SECONDS = 5.0
+_CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+
+
+def _current_call_execution_id() -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    trace_path = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    if trace_path:
+        candidates.append(str(Path(trace_path).parent.parent / "simulation_call_execution_id"))
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
 
 
 class ToolTimedOut(TimeoutError):
@@ -63,12 +85,16 @@ class ToolRefused(PermissionError):
 
 
 def _post(path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    headers = {"content-type": "application/json"}
+    call_execution_id = body.get("call_execution_id")
+    if isinstance(call_execution_id, str) and call_execution_id.strip():
+        headers[_CALL_EXECUTION_ID_HEADER] = call_execution_id.strip()
     try:
         outgoing = request.Request(
             URL + path,
             data=json.dumps(body, default=str).encode(),
             method="POST",
-            headers={"content-type": "application/json"},
+            headers=headers,
         )
         with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
             answer = json.loads(response.read() or b"{}")
@@ -86,7 +112,16 @@ _UNRECORDED_LOCK = threading.Lock()
 def _begin(tool: str, arguments: dict[str, Any]) -> dict[str, Any] | None:
     with _UNRECORDED_LOCK:
         missed = _UNRECORDED.pop(tool, 0)
-    decision = _post("/begin", {"name": tool, "arguments": arguments, **({"unrecorded": missed} if missed else {})})
+    call_execution_id = _current_call_execution_id()
+    decision = _post(
+        "/begin",
+        {
+            "name": tool,
+            "arguments": arguments,
+            **({"unrecorded": missed} if missed else {}),
+            **({"call_execution_id": call_execution_id} if call_execution_id else {}),
+        },
+    )
     if decision is None:
         with _UNRECORDED_LOCK:
             _UNRECORDED[tool] = _UNRECORDED.get(tool, 0) + missed + 1
@@ -156,12 +191,16 @@ def _world_call(tool: str, arguments: dict[str, Any]) -> tuple[bool, str]:
     """One call on the world's MCP endpoint: whether the world answered it, and its text. A world out of reach is an
     error the agent sees, never a call of the agent's own backend, which is not in this world."""
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}}
+    headers = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+    call_execution_id = _current_call_execution_id()
+    if call_execution_id:
+        headers[_CALL_EXECUTION_ID_HEADER] = call_execution_id
     try:
         outgoing = request.Request(
             URL + "/mcp",
             data=json.dumps(body, default=str).encode(),
             method="POST",
-            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+            headers=headers,
         )
         with request.urlopen(outgoing, timeout=_TIMEOUT_SECONDS) as response:
             raw = response.read().decode("utf-8", "replace")

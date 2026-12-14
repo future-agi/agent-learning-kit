@@ -30,14 +30,25 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Literal, Sequence
 
+from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
+from .credentials import (
+    _CONNECTOR_REQUIREMENTS,
+    _LIVEKIT_PROVIDER_CREDENTIALS,
+    _OS_ENVIRONMENT,
+)
 from .framework_detection import (
     _ALWAYS_SKIPPED,
+    _DECLARES_LLAMA_INDEX,
+    _JS_SDK_SELF_PACKAGES,
+    _LLAMA_INDEX_MANIFESTS,
     _TOP_ONLY_SKIPS,
+    _bare_workflows,
     _FileScan,
     _has_long_line,
     _is_side_file,
     _is_side_part,
     _is_test_file,
+    _local_agents_shadows_sdk,
     _OverBudget,
     _own_modules,
     _read_file,
@@ -45,20 +56,25 @@ from .framework_detection import (
     _visible_tokens,
     _Work,
 )
-from .bundle_author_v2 import _IGNORED_ARTIFACT_PARTS as _BUILD_IGNORED
-from .credentials import (
-    _CONNECTOR_REQUIREMENTS,
-    _LIVEKIT_PROVIDER_CREDENTIALS,
-    _OS_ENVIRONMENT,
-)
 from .js_scan import (
+    _JS_FRAMEWORK_ROWS,
+    _collect_imports,
+    _tokenize_js,
     is_js_test_path,
-    parse_package_json_entries,
+    parse_package_json_entries_bytes,
     scan_js_file,
 )
 from .reading_entry import MaskSecrets
 from .secrets import agent_value_name_reserved, runner_name_reserved
 from .source_folder import _FOLDER_FORM, _FOLDER_MAX
+
+try:
+    import tomllib as _tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as _tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        _tomllib = None  # type: ignore[assignment]
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -84,6 +100,8 @@ _MAX_JOINED = 40_000
 # Cap non-candidate JS/TS files that carry relative imports so huge frontend trees never
 # starve Python agent discovery.
 _MAX_JS_JOINED = 20_000
+_CONFIG_DEPTH = 3
+_CONFIG_FILES = 256
 _MAX_BYTES = 268_435_456
 _NAMES_PER_FILE = 200
 _IMPORT_DEPTH = 10
@@ -141,6 +159,9 @@ _RAW_LLM_ENDPOINT_BYTES = (
     b"bedrock-runtime",
 )
 _PYPROJECT = "pyproject.toml"
+_PYPROJECT_NAME = re.compile(
+    r"(?ms)^\[(?:project|tool\.poetry)\][^\[]*?^[ \t]*name[ \t]*=[ \t]*[\"']([^\"'\r\n]{1,214})[\"']"
+)
 _PROJECT_FILES = (_PYPROJECT, "requirements.txt", "setup.py")
 # The largest pyproject.toml inspected to tell a project manifest from a tool-only config
 # (for example `[tool.pyright]` or `[tool.ruff]` at a monorepo root), and the most bytes of
@@ -273,10 +294,55 @@ _CLIENTS: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {
 }
 _MODEL_KEYS: dict[tuple[str, ...], tuple[str, ...]] = {
     ("ChatOpenAI",): ("OPENAI_API_KEY",),
+    ("AzureChatOpenAI",): ("AZURE_OPENAI_API_KEY",),
+    ("OpenAIChat",): ("OPENAI_API_KEY",),
+    ("OpenAIServerModel",): ("OPENAI_API_KEY",),
     ("ChatAnthropic",): ("ANTHROPIC_API_KEY",),
+    ("ChatGoogleGenerativeAI",): ("GOOGLE_API_KEY",),
+    ("GoogleGenerativeAI",): ("GOOGLE_API_KEY",),
+    ("ChatGroq",): ("GROQ_API_KEY",),
+    ("ChatMistralAI",): ("MISTRAL_API_KEY",),
+    ("ChatCohere",): ("CO_API_KEY",),
 }
+_PY_SDK_SELF_PACKAGES = frozenset(
+    {
+        "openai",
+        "anthropic",
+        "google-genai",
+        "google-generativeai",
+        "mistralai",
+        "groq",
+        "cohere",
+        "tiktoken",
+        "instructor",
+        "outlines",
+        "litellm",
+    }
+)
+_DATA_MODEL_FOLDERS = frozenset(
+    {
+        "models",
+        "model",
+        "schemas",
+        "schema",
+        "types",
+        "dto",
+        "entities",
+        "generated",
+        "pb",
+    }
+)
 # A client given its key, or put in Vertex AI mode, in its call reads no key for itself.
-_KEY_ARGUMENTS = (["api_key"], ["vertexai"])
+_KEY_ARGUMENTS = (
+    ["api_key"],
+    ["vertexai"],
+    ["openai_api_key"],
+    ["anthropic_api_key"],
+    ["google_api_key"],
+    ["groq_api_key"],
+    ["mistral_api_key"],
+    ["cohere_api_key"],
+)
 # Either flag, in a template or the code, puts google-genai in Vertex AI mode, where it uses the
 # cloud's credentials and no key.
 _VERTEX_FLAGS = frozenset({"GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_ENTERPRISE"})
@@ -289,6 +355,7 @@ _FRAMEWORK_KEYS = {
 }
 EnvKind = Literal["required", "optional", "unclear"]
 _KIND_RANK: dict[str, int] = {"optional": 0, "unclear": 1, "required": 2}
+_SIMPLE_STATEMENTS = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Return)
 _SECRET_ARGUMENTS = frozenset(
     {
         "api_key",
@@ -322,7 +389,7 @@ _TOOL_LISTS = (["tools"], ["TOOLS"])
 _TOOLS_COUNTED = 1_000
 _OPENERS = frozenset("([{")
 _CLOSERS = frozenset(")]}")
-_SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"])
+_SETTING_CALLS = (["os", "getenv"], ["os", "environ", "get"], ["os", "environ", "pop"])
 # Test files, and every file in a test folder: read for what they import, never an agent.
 _TEST_FOLDERS = frozenset(
     {
@@ -608,6 +675,24 @@ _KEY_BEGIN = "-----BEGIN"
 _KEY_END = "-----END"
 _DOUBLE_QUOTE_CLOSE = re.compile(r'(?<!\\)"')
 _BACKTICK_CLOSE = re.compile(r"(?<!\\)`")
+_SCRIPT_STRING = r"\"(?:[^\"\\\n]|\\.)*\"?|'(?:[^'\\\n]|\\.)*'?|`(?:[^`\\]|\\.)*`?"
+_SCRIPT_CODE_SPANS = re.compile(
+    "(" + _SCRIPT_STRING + r")|//[^\n]*|/\*(?:[^*]|\*(?!/))*(?:\*/)?"
+)
+_SCRIPT_TYPE_IMPORT = re.compile(
+    r"\b(?:import|export)\s+type\b[^;'\"`]{0,400}[\"'][^\"'\n]{0,200}[\"']"
+)
+_SCRIPT_NOT_NEWLINE = re.compile(r"[^\n]")
+_JS_AGENT_RULES: tuple[tuple[str, tuple[str, ...], re.Pattern[str]], ...] = tuple(
+    (
+        row.framework,
+        tuple(sorted(row.exact_packages)),
+        re.compile(
+            r"\b(?:" + "|".join(re.escape(b) for b in sorted(row.builders)) + r")\b"
+        ),
+    )
+    for row in _JS_FRAMEWORK_ROWS
+)
 
 
 @dataclass(frozen=True)
@@ -699,7 +784,7 @@ class _JsFacts:
 
 @dataclass(frozen=True)
 class _Facts:
-    """What one source file showed: small tuples, never its tokens."""
+    """What one Python or script file showed: small tuples, never its tokens."""
 
     builds: tuple[tuple[str, int], ...]
     # A chat model on its own, which the framework check already counts as its framework.
@@ -724,6 +809,7 @@ class _Facts:
     env_reads: tuple[tuple[str, EnvKind, int], ...] = ()
     key_line: int = 0
     js: _JsFacts | None = None
+    bare_workflows: bool = False
 
 
 @dataclass(frozen=True)
@@ -813,8 +899,10 @@ def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ..
 
 
 def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
-    import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:  # Python 3.10 without tomli: the caller skips the file
+        raise ImportError("tomllib")
     document = tomllib.loads(data.decode("utf-8-sig"))
     tool = document.get("tool")
     setuptools = tool.get("setuptools") if isinstance(tool, dict) else None
@@ -830,6 +918,31 @@ def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
             continue
         found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
     return tuple(sorted(found, key=lambda pair: -len(pair[0])))
+
+
+def _pyproject_name(data: bytes) -> str | None:
+    text = data.decode("utf-8-sig")
+    if _tomllib is None:
+        found = _PYPROJECT_NAME.search(text)
+        name = found.group(1) if found else None
+    else:
+        document = _tomllib.loads(text)
+        tool = document.get("tool")
+        name = None
+        for table in (
+            document.get("project"),
+            tool.get("poetry") if isinstance(tool, dict) else None,
+        ):
+            if isinstance(table, dict) and isinstance(table.get("name"), str):
+                name = table["name"]
+                break
+    return re.sub(r"[-_.]+", "-", name.strip()).lower() if name else None
+
+
+def _package_name(data: bytes) -> str:
+    document = json.loads(data.decode("utf-8-sig"))
+    name = document.get("name") if isinstance(document, dict) else None
+    return name.strip().lower() if isinstance(name, str) else ""
 
 
 def _joined(path: str, facts: _Facts) -> bool:
@@ -912,7 +1025,7 @@ def _held_facts(path: str, facts: _Facts) -> int:
     for names in (facts.env, facts.tools, facts.keys, facts.graph_refs):
         size += _tuple(len(names)) + sum(_text(name) for name in names)
     size += _tuple(len(facts.env_reads))
-    if facts.js is not None:
+    if path.endswith(_SCRIPT_SUFFIXES):
         # JS `env_reads` shares the exact `str` objects already charged in `facts.env`
         # alongside interned `EnvKind` literals, so charge only the tuple and large line ints.
         for _name, _kind, line in facts.env_reads:
@@ -1044,6 +1157,13 @@ def _is_reserved_env(name: str) -> bool:
 
 def _empty_default(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and node.value in ("", None)
+
+
+def _empty_fallback(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
+    return any(isinstance(value, ast.Constant) and value.value == "" for value in given)
 
 
 def _keep_read(
@@ -1305,6 +1425,13 @@ class _OwnReader:
             elif token.type == tokenize.DEDENT:
                 self._indent = max(self._indent - 1, 0)
             else:
+                if (
+                    text == "**"
+                    and prev in ("(", ",")
+                    and self._calls
+                    and self._calls[-1][0] == self._depth
+                ):
+                    self._keyed.add(self._depth)
                 self._signature_mark(text)
                 self._bracket(text)
                 prev, at_start = text, text == ";"
@@ -1864,6 +1991,59 @@ def _dotted(node: ast.AST) -> str:
     return ".".join(reversed(parts))
 
 
+def _leaves(statement: ast.AST) -> bool:
+    return any(
+        isinstance(part, (ast.Return, ast.Break, ast.Continue))
+        for part in ast.walk(statement)
+    )
+
+
+def _tests_name(statement: ast.AST, name: str) -> bool:
+    for part in ast.walk(statement):
+        tested: list[ast.AST] = []
+        if isinstance(part, (ast.If, ast.IfExp, ast.While)):
+            tested = [part.test]
+        elif isinstance(part, ast.BoolOp):
+            tested = part.values[:-1]
+        if any(
+            isinstance(found, ast.Name) and found.id == name
+            for test in tested
+            for found in ast.walk(test)
+        ):
+            return True
+    return False
+
+
+def _is_field(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Call) and _call_name(node) == "Field"
+
+
+def _is_class_var(annotation: ast.AST) -> bool:
+    head = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    return (isinstance(head, ast.Name) and head.id == "ClassVar") or (
+        isinstance(head, ast.Attribute) and head.attr == "ClassVar"
+    )
+
+
+def _annotated_field(annotation: ast.AST) -> ast.AST | None:
+    if not isinstance(annotation, ast.Subscript):
+        return None
+    head = annotation.value
+    if not (
+        (isinstance(head, ast.Name) and head.id == "Annotated")
+        or (isinstance(head, ast.Attribute) and head.attr == "Annotated")
+    ):
+        return None
+    parts = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else []
+    return next((part for part in parts[1:] if _is_field(part)), None)
+
+
+def _call_name(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    return node.func.attr if isinstance(node.func, ast.Attribute) else ""
+
+
 def _literal(node: ast.AST) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -1938,6 +2118,8 @@ class _EnvReads:
         self.literals: dict[ast.AST, frozenset[str]] = {}
         self.first_mention: dict[ast.AST, dict[str, int]] = {}
         self.found: dict[str, tuple[EnvKind, int]] = {}
+        self.settings_prefixes: dict[str, str | None] = {}
+        self.local_classes: set[str] = set()
         for node in ast.walk(tree):
             work.charge(1)
             for _, value in ast.iter_fields(node):
@@ -1952,6 +2134,8 @@ class _EnvReads:
                 for alias in node.names:
                     if alias.name in ("environ", "getenv"):
                         self.from_os[alias.asname or alias.name] = alias.name
+            if isinstance(node, ast.ClassDef):
+                self.local_classes.add(node.name)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 self._bind_parameters(node)
@@ -1961,6 +2145,8 @@ class _EnvReads:
             elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
                 self._bind(node.target, node.value)
         for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef):
+                self._collect_base_settings(node)
             read = self._read(node)
             if read is None:
                 continue
@@ -1977,6 +2163,158 @@ class _EnvReads:
                 continue
             kind = self._kind(node, name, subscript=subscript, default=default)
             _keep_read(self.found, name, kind, getattr(node, "lineno", 0))
+
+    def _collect_base_settings(self, cls: ast.ClassDef) -> None:
+        """Extract env variable reads declared on pydantic_settings.BaseSettings subclasses."""
+        base_names = []
+        for base in cls.bases:
+            if isinstance(base, ast.Name):
+                base_names.append(base.id)
+            elif isinstance(base, ast.Attribute):
+                base_names.append(base.attr)
+        parent = next((b for b in base_names if b in self.settings_prefixes), None)
+        if parent is None and not (
+            "BaseSettings" in base_names
+            or (
+                "Settings" in cls.name
+                and any(
+                    b.endswith("Settings") and b not in self.local_classes
+                    for b in base_names
+                )
+            )
+        ):
+            return
+        env_prefix = "" if parent is None else self.settings_prefixes[parent]
+        for stmt in cls.body:
+            config: ast.AST | None = None
+            if (
+                isinstance(stmt, ast.Assign)
+                and any(
+                    isinstance(target, ast.Name) and target.id == "model_config"
+                    for target in stmt.targets
+                )
+            ) or (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == "model_config"
+            ):
+                config = stmt.value
+            elif isinstance(stmt, ast.ClassDef) and stmt.name == "Config":
+                for cstmt in stmt.body:
+                    if isinstance(cstmt, ast.Assign):
+                        for target in cstmt.targets:
+                            if (
+                                isinstance(target, ast.Name)
+                                and target.id == "env_prefix"
+                            ):
+                                env_prefix = _literal(cstmt.value)
+            if config is not None:
+                given, found = self._extract_env_prefix(config)
+                if given:
+                    env_prefix = found
+        self.settings_prefixes.setdefault(cls.name, env_prefix)
+        for stmt in cls.body:
+            if not isinstance(stmt, ast.AnnAssign) or not isinstance(
+                stmt.target, ast.Name
+            ):
+                continue
+            field_name = stmt.target.id
+            if (
+                field_name.startswith("_")
+                or field_name == "model_config"
+                or _is_class_var(stmt.annotation)
+            ):
+                continue
+            field = stmt.value
+            described = field if _is_field(field) else _annotated_field(stmt.annotation)
+            skip, alias_name = self._field_alias(described)
+            if skip or (alias_name is None and env_prefix is None):
+                continue
+            env_name = (alias_name or (env_prefix or "") + field_name).upper()
+            if (
+                not _good_env_name(env_name)
+                or env_name in _OS_ENVIRONMENT
+                or _is_reserved_env(env_name)
+            ):
+                continue
+            held = self.found.get(env_name)
+            if held is None and len(self.found) >= _NAMES_PER_FILE:
+                continue
+            is_optional_ann = self._annotation_allows_none(stmt.annotation)
+            required_field = (
+                self._field_is_required(field if field is not None else described)
+                and not is_optional_ann
+            )
+            kind: EnvKind = "required" if required_field else "optional"
+            _keep_read(self.found, env_name, kind, getattr(stmt, "lineno", 0))
+
+    @staticmethod
+    def _extract_env_prefix(node: ast.AST) -> tuple[bool, str | None]:
+        if isinstance(node, ast.Call):
+            for kw in node.keywords:
+                if kw.arg == "env_prefix":
+                    return True, _literal(kw.value)
+        elif isinstance(node, ast.Dict):
+            for k, v in zip(node.keys, node.values):
+                if k is not None and _literal(k) == "env_prefix":
+                    return True, _literal(v)
+        return False, None
+
+    @staticmethod
+    def _field_alias(value: ast.AST | None) -> tuple[bool, str | None]:
+        if not isinstance(value, ast.Call) or not _is_field(value):
+            return False, None
+        named = {
+            kw.arg: kw.value
+            for kw in value.keywords
+            if kw.arg in ("env", "validation_alias", "alias")
+        }
+        alias = next(
+            (
+                named[arg]
+                for arg in ("env", "validation_alias", "alias")
+                if arg in named
+            ),
+            None,
+        )
+        if alias is None:
+            return False, None
+        if isinstance(alias, (ast.List, ast.Tuple, ast.Set)) or (
+            isinstance(alias, ast.Call) and _call_name(alias) == "AliasChoices"
+        ):
+            return True, None
+        return False, _literal(alias)
+
+    @staticmethod
+    def _annotation_allows_none(ann: ast.AST) -> bool:
+        for part in ast.walk(ann):
+            if isinstance(part, ast.Constant) and part.value is None:
+                return True
+            if isinstance(part, ast.Name) and part.id in ("Optional", "None"):
+                return True
+        return False
+
+    @staticmethod
+    def _field_is_required(value: ast.AST | None) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, ast.Constant) and value.value is Ellipsis:
+            return True
+        if isinstance(value, ast.Call) and _is_field(value):
+            if value.args:
+                return (
+                    isinstance(value.args[0], ast.Constant)
+                    and value.args[0].value is Ellipsis
+                )
+            for kw in value.keywords:
+                if kw.arg in ("default", "default_factory"):
+                    return (
+                        kw.arg == "default"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is Ellipsis
+                    )
+            return True
+        return False
 
     def _scope(self, node: ast.AST) -> ast.AST | None:
         current = self.parents.get(node)
@@ -2057,14 +2395,19 @@ class _EnvReads:
             isinstance(func, ast.Name) and self.from_os.get(func.id) == "getenv"
         )
         if getenv or (
-            isinstance(func, ast.Attribute) and func.attr == "get" and self._aliased(func.value)
+            isinstance(func, ast.Attribute)
+            and func.attr in ("get", "pop")
+            and self._aliased(func.value)
         ):
             given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
             default = any(not _empty_default(value) for value in given)
             direct = _dotted(func) == "os.getenv" or (
                 isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
             )
-            return name, False, default, direct
+            is_pop_required = (
+                isinstance(func, ast.Attribute) and func.attr == "pop" and not given
+            )
+            return name, is_pop_required, default, direct
         return None
 
     def _kind(self, node: ast.AST, name: str, *, subscript: bool, default: bool) -> EnvKind:
@@ -2108,12 +2451,12 @@ class _EnvReads:
             return "optional"
         if isinstance(parent, ast.keyword) and parent.arg in _SECRET_ARGUMENTS:
             return self._when_reached(parent)
-        if (
-            isinstance(parent, (ast.Assign, ast.AnnAssign))
-            and parent.value is node
-            and self._checked_next(parent)
-        ):
-            return self._when_reached(parent)
+        if isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node:
+            checked = self._checked_next(parent)
+            if checked == "passed" and _empty_fallback(node):
+                return "optional"
+            if checked:
+                return self._when_reached(parent)
         return "unclear"
 
     @staticmethod
@@ -2129,30 +2472,56 @@ class _EnvReads:
             and parent.comparators[0].value in (None, "")
         )
 
-    def _checked_next(self, statement: ast.Assign | ast.AnnAssign) -> bool:
+    def _checked_next(
+        self, statement: ast.Assign | ast.AnnAssign
+    ) -> Literal["", "guarded", "passed"]:
         if isinstance(statement, ast.Assign):
             if len(statement.targets) != 1:
-                return False
+                return ""
             target = statement.targets[0]
         else:
             target = statement.target
         if not isinstance(target, ast.Name):
-            return False
-        following = self._next_statement(statement)
-        if isinstance(following, ast.Assert):
-            return _present_test(following.test, target.id)
-        return (
-            isinstance(following, ast.If)
-            and _stops(following.body)
-            and _missing_test(following.test, target.id)
-        )
-
-    def _next_statement(self, statement: ast.stmt) -> ast.AST | None:
+            return ""
         place = self.blocks.get(statement)
         if place is None:
-            return None
+            return ""
         block, at = place
-        return block[at + 1] if at + 1 < len(block) else None
+        var_name = target.id
+        for following in block[at + 1 : at + 9]:
+            if isinstance(following, ast.Assert) and _present_test(
+                following.test, var_name
+            ):
+                return "guarded"
+            if (
+                isinstance(following, ast.If)
+                and _stops(following.body)
+                and _missing_test(following.test, var_name)
+            ):
+                return "guarded"
+            if _tests_name(following, var_name) or (
+                not isinstance(following, _SIMPLE_STATEMENTS) and _leaves(following)
+            ):
+                break
+            if isinstance(following, _SIMPLE_STATEMENTS) and any(
+                isinstance(part, ast.keyword)
+                and part.arg in _SECRET_ARGUMENTS
+                and isinstance(part.value, ast.Name)
+                and part.value.id == var_name
+                for part in ast.walk(following)
+            ):
+                return "passed"
+            if isinstance(following, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == var_name for t in following.targets
+            ):
+                break
+            if (
+                isinstance(following, ast.AnnAssign)
+                and isinstance(following.target, ast.Name)
+                and following.target.id == var_name
+            ):
+                break
+        return ""
 
     def _literals_in(self, node: ast.AST) -> frozenset[str]:
         cached = self.literals.get(node)
@@ -2239,7 +2608,7 @@ def _python_env_reads(
     data: bytes, taken: Iterable[str] = (), work: _Work | None = None
 ) -> dict[str, tuple[EnvKind, int]] | None:
     """None when the file isn't parsed, so the token pass's reads stand."""
-    if b"environ" not in data and b"getenv" not in data:
+    if b"environ" not in data and b"getenv" not in data and b"Settings" not in data:
         return {}
     if len(data) > _MAX_AST_BYTES:
         return None
@@ -2266,12 +2635,18 @@ def _file_env_reads(
     return reads
 
 
-def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
+def _python_facts(data: bytes, shadowed: frozenset[str], path: str = "") -> _Facts:
     """Raises for a file that has to count as unread."""
     if _has_long_line(data):
         raise _Unread()
     work = _Work(_FILE_WORK)
     scan = _FileScan(shadowed, frozenset(), work)
+    parts = path.split("/")
+    if _is_test_file(parts[-1]) or not {"test", "tests"}.isdisjoint(parts[:-1]):
+        # A test can define an agent, but running a fixture does not define one.
+        scan.ignored_builders = frozenset(
+            {"Runner", "InMemoryRunner", "RealtimeRunner"}
+        )
     if _scan_file(data, scan, read_uses=True):
         raise _Unread()
     own = _OwnReader(work)
@@ -2324,7 +2699,7 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         if needs_ast
         else _NO_AST
     )
-    keys = own.keys if (own.provider or models) else set()
+    keys = own.keys if (own.provider or scan.found) else set()
     framework_keys = any(_FRAMEWORK_KEYS.get(framework) for framework, _ in builds)
     only_openai_agents = bool(scan.found) and all(
         framework == "openai_agents" for framework, _ in scan.found
@@ -2354,6 +2729,7 @@ def _python_facts(data: bytes, shadowed: frozenset[str]) -> _Facts:
         ast=ast_signals,
         raw_llm_hint=raw_llm_hint,
         only_openai_agents=only_openai_agents,
+        bare_workflows=_bare_workflows(scan.llama_roots),
     )
 
 
@@ -2476,8 +2852,35 @@ def _keep_js_env(name: str) -> bool:
     )
 
 
-def _script_facts(data: bytes, path: str = "") -> _Facts | None:
-    """Lexical agent, tool, import, and env facts for one JS/TS file, or None when empty."""
+_NO_SCRIPT_FACTS = _Facts(
+    builds=(),
+    models=(),
+    found_any=False,
+    openai_agents=0,
+    provider=False,
+    clients=(),
+    env=(),
+    tools=(),
+    keys=(),
+    imports=(),
+)
+
+
+def _has_kept_script_facts(facts: _Facts) -> bool:
+    return bool(
+        facts.builds
+        or facts.invokes
+        or facts.tools
+        or facts.keys
+        or facts.env
+        or facts.js is not None
+    )
+
+
+def _script_facts(data: bytes, path: str = "") -> _Facts:
+    """Single-pass lexical agent, tool, import, env, and implied-key facts for one JS/TS file."""
+    if _has_long_line(data):
+        raise _Unread()
     parsed = scan_js_file(data, path, work=_Work(_FILE_WORK))
     env_reads = tuple(
         (name, kind, line)
@@ -2494,26 +2897,40 @@ def _script_facts(data: bytes, path: str = "") -> _Facts | None:
         for name, kind, line in parsed.candidate_prop_reads
         if _keep_js_env(name)
     )
+    js_facts = (
+        _JsFacts(
+            local_imports=parsed.local_imports,
+            fallback_tools=parsed.fallback_tools,
+            env_call_sites=parsed.env_call_sites,
+            env_param_reads=param_reads,
+            candidate_prop_reads=candidate_props,
+        )
+        if (
+            parsed.local_imports
+            or parsed.fallback_tools
+            or parsed.env_call_sites
+            or param_reads
+            or candidate_props
+        )
+        else None
+    )
     if not (
         parsed.builds
         or parsed.invokes
         or parsed.tools
-        or parsed.fallback_tools
         or parsed.keys
         or env_reads
-        or parsed.local_imports
-        or parsed.env_call_sites
-        or param_reads
-        or candidate_props
+        or js_facts is not None
     ):
-        return None
+        return _NO_SCRIPT_FACTS
+    key_line = parsed.key_line or (parsed.builds[0][1] if parsed.builds else 0)
     return _Facts(
         builds=parsed.builds,
         models=(),
         found_any=bool(parsed.builds or parsed.invokes or parsed.imports_found),
         # Scoped npm `@openai/agents` is never shadowed by a local Python `agents/` folder.
         openai_agents=0,
-        provider=False,
+        provider=bool(parsed.keys),
         clients=(),
         env=tuple(name for name, _, _ in env_reads),
         tools=parsed.tools,
@@ -2521,22 +2938,44 @@ def _script_facts(data: bytes, path: str = "") -> _Facts | None:
         imports=(),
         invokes=parsed.invokes,
         env_reads=env_reads,
-        key_line=parsed.key_line,
-        js=_JsFacts(
-            local_imports=parsed.local_imports,
-            fallback_tools=parsed.fallback_tools,
-            env_call_sites=parsed.env_call_sites,
-            env_param_reads=param_reads,
-            candidate_prop_reads=candidate_props,
-        ),
+        key_line=key_line,
+        js=js_facts,
     )
 
 
 def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
     facts = _script_facts(data)
-    if facts is None:
-        return {}
     return {name: (kind, line) for name, kind, line in facts.env_reads}
+
+
+def _script_code(text: str) -> str:
+    def blank(span: re.Match[str]) -> str:
+        if span.group(1) is not None:
+            return span.group()
+        return _SCRIPT_NOT_NEWLINE.sub(" ", span.group())
+
+    code = _SCRIPT_CODE_SPANS.sub(blank, text)
+    return _SCRIPT_TYPE_IMPORT.sub(
+        lambda span: _SCRIPT_NOT_NEWLINE.sub(" ", span.group()), code
+    )
+
+
+def _script_imports(text: str) -> set[str]:
+    work = _Work(_FILE_WORK)
+    tokens = _tokenize_js(text, work)
+    _, _, _, package_imports, local_imports = _collect_imports(tokens, work=work)
+    return {spec for spec, _ in package_imports} | set(local_imports)
+
+
+def _script_implied_keys(text: str, imports: set[str]) -> tuple[set[str], int]:
+    """SDK model keys a JS/TS file reads implicitly."""
+    del imports
+    res = scan_js_file(
+        text.encode("utf-8", errors="ignore"),
+        work=_Work(_FILE_WORK),
+        include_env_scopes=False,
+    )
+    return set(res.keys), res.key_line
 
 
 def _resolve_js_import(
@@ -2699,11 +3138,13 @@ def _is_project_pyproject(data: bytes) -> bool:
     as projects so a broken or stub manifest never drops a project's folder."""
     if not data.strip():
         return True
-    try:
-        import tomllib
+    from ._toml import tomllib
 
+    if tomllib is None:
+        return True
+    try:
         document = tomllib.loads(data.decode("utf-8-sig"))
-    except (ImportError, ValueError, RecursionError):
+    except (ValueError, RecursionError):
         return True
     if not isinstance(document, dict) or not document:
         return True
@@ -2797,11 +3238,7 @@ def _local_agents_package(top: str, project: str, folder: str) -> bool:
         bases.append(os.path.join(top, project, "src"))
     if folder and folder != project:
         bases.append(os.path.join(top, folder))
-    return any(
-        os.path.lexists(os.path.join(base, "agents", "__init__.py"))
-        or os.path.lexists(os.path.join(base, "agents.py"))
-        for base in bases
-    )
+    return any(_local_agents_shadows_sdk(Path(base)) for base in bases)
 
 
 def _sign(
@@ -2834,7 +3271,10 @@ def _sign(
             or ast_sig.has_server_or_chat_ui
         )
     )
-    named_agent_py = posixpath.basename(path) == "agent.py"
+    named_agent_py = posixpath.basename(path) == "agent.py" and not (
+        any(part.lower() in _DATA_MODEL_FOLDERS for part in path.split("/")[:-1])
+        and not ast_sig.has_chat_call
+    )
     if not named_agent_py and (
         is_one_shot_chat or (not facts.models and ast_sig.only_factory_client)
     ):
@@ -3068,6 +3508,9 @@ class _Walk:
         self.projects = _Projects(self.top, _PROJECT_FILES, self.reader.charge)
         self.js_projects = _Projects(self.top, (_PACKAGE_FILE,), self.reader.charge)
         self.js_entries: dict[str, tuple[str, ...]] = {}
+        self._sdk_self_packages: dict[str, bool] = {}
+        self._py_sdk_self_projects: set[str] = set()
+        self._llama_index_declared: dict[str, bool] = {}
         self.shadowed = _ShadowedNames(self.top, self.projects, self.reader.charge)
         # Cached per project folder: whether a local `agents/` or `agents.py` shadows openai-agents.
         self._openai_shadowed: dict[str, bool] = {}
@@ -3116,14 +3559,18 @@ class _Walk:
             self._keep_package_dirs(folder, full)
             return
         if name == _PACKAGE_FILE:
-            self._keep_package_entries(folder, full)
+            try:
+                self._load_package_json(folder)
+            except _CapReached:
+                self.stopped = "limit"
             return
-        is_script = (
-            name.endswith(_SCRIPT_SUFFIXES)
-            and _is_written_script(path)
-            and not is_js_test_path(path)
-        )
-        if not (name.endswith(".py") or is_script or name == _LANGGRAPH or name in _TEMPLATES):
+        is_script = _is_written_script(path) and not is_js_test_path(path)
+        if not (
+            name.endswith(".py")
+            or is_script
+            or name == _LANGGRAPH
+            or name in _TEMPLATES
+        ):
             return
         # Every read of one file sits in this one `try`: a file the tokenizer, the JSON
         # reader or the decoder rejects is that file's problem, never the walk's. What is kept
@@ -3133,16 +3580,19 @@ class _Walk:
             if name.startswith("._") and data.startswith(_APPLEDOUBLE_MAGIC):
                 return
             if name.endswith(".py"):
-                self._keep_facts(
-                    path,
-                    _python_facts(data, self.shadowed.for_folder(folder)),
-                )
+                shadowed = self.shadowed.for_folder(folder)
+                facts = _python_facts(data, shadowed, path)
+                if facts.bare_workflows and not self._declares_llama_index(folder):
+                    facts = _python_facts(data, shadowed | {"workflows"}, path)
+                self._keep_facts(path, facts)
             elif is_script:
-                if _has_long_line(data):
-                    return
-                js_facts = _script_facts(data, path)
-                if js_facts is not None:
-                    self._keep_facts(path, js_facts)
+                facts = _script_facts(data, path)
+                if (facts.builds or facts.invokes) and self._is_js_sdk_self_folder(
+                    folder
+                ):
+                    facts = replace(facts, builds=(), invokes=(), found_any=False)
+                if _has_kept_script_facts(facts) or path in self.graphs:
+                    self._keep_facts(path, facts)
             elif name == _LANGGRAPH:
                 self._keep_graphs(path, self._graph_targets(folder, data))
             else:
@@ -3169,10 +3619,72 @@ class _Walk:
             else:
                 self.unread += 1
 
+    def _manifest(self, path: str) -> bytes | None:
+        if not os.path.isfile(path) or os.path.islink(path):
+            return None
+        try:
+            return self.reader.read(path)
+        except _FILE_ERRORS:
+            return None
+
+    def _declares_llama_index(self, folder: str) -> bool:
+        declared = self._llama_index_declared.get(folder)
+        if declared is None:
+            self.reader.charge(_ENTRY + _text(folder))
+            project = self.projects.nearest(folder) or ""
+            declared = any(
+                data is not None and _DECLARES_LLAMA_INDEX.search(data) is not None
+                for base in dict.fromkeys(("", project, folder))
+                for data in (
+                    self._manifest(os.path.join(self.top, base, name))
+                    for name in _LLAMA_INDEX_MANIFESTS
+                )
+            )
+            self._llama_index_declared[folder] = declared
+        return declared
+
+    def _is_py_sdk_self_project(self, entry: str) -> bool:
+        if entry.endswith(_SCRIPT_SUFFIXES):
+            return False
+        project = self.projects.nearest(posixpath.dirname(entry)) or ""
+        return project in self._py_sdk_self_projects
+
+    def _load_package_json(self, project: str) -> bool:
+        cached = self._sdk_self_packages.get(project)
+        if cached is not None:
+            return cached
+        self.reader.charge(_ENTRY + _text(project))
+        data = self._manifest(os.path.join(self.top, project, _PACKAGE_FILE))
+        is_sdk = False
+        if data is not None:
+            try:
+                is_sdk = _package_name(data) in _JS_SDK_SELF_PACKAGES
+            except _FILE_ERRORS:
+                is_sdk = False
+            entries = parse_package_json_entries_bytes(data, project)
+            if entries:
+                self.reader.charge(
+                    _ENTRY
+                    + _text(project)
+                    + _tuple(len(entries))
+                    + sum(_text(p) for p in entries)
+                )
+                self.js_entries[project] = entries
+        self._sdk_self_packages[project] = is_sdk
+        return is_sdk
+
+    def _is_js_sdk_self_folder(self, folder: str) -> bool:
+        project = self.js_projects.nearest(folder) or ""
+        return self._load_package_json(project)
+
     def _keep_facts(self, path: str, facts: _Facts) -> None:
-        if facts.js is not None:
+        if path.endswith(_SCRIPT_SUFFIXES):
             has_own_sign = _sign(path, facts, {}) is not None
-            if facts.js.local_imports and not has_own_sign:
+            if (
+                facts.js is not None
+                and facts.js.local_imports
+                and not has_own_sign
+            ):
                 if self.js_joined >= _MAX_JS_JOINED:
                     self.js_imports_capped = True
                     facts = replace(facts, js=replace(facts.js, local_imports=()))
@@ -3222,7 +3734,11 @@ class _Walk:
 
     def _keep_package_dirs(self, folder: str, full: str) -> None:
         try:
-            found = _package_dirs(self.reader.read(full))
+            data = self.reader.read(full)
+            if _pyproject_name(data) in _PY_SDK_SELF_PACKAGES:
+                self.reader.charge(_ENTRY + _text(folder))
+                self._py_sdk_self_projects.add(folder)
+            found = _package_dirs(data)
             if found:
                 self.reader.charge(_held_package_dirs(folder, found))
                 self.package_dirs[folder] = found
@@ -3230,19 +3746,6 @@ class _Walk:
             self.stopped = "limit"
         except (*_FILE_ERRORS, ImportError) as error:
             logger.info("agent walk: package-dir not read, error=%s", type(error).__name__)
-
-    def _keep_package_entries(self, folder: str, full: str) -> None:
-        try:
-            found = parse_package_json_entries(full, folder)
-            if found:
-                self.reader.charge(
-                    _ENTRY + _text(folder) + _tuple(len(found)) + sum(_text(p) for p in found)
-                )
-                self.js_entries[folder] = found
-        except _CapReached:
-            self.stopped = "limit"
-        except Exception as error:
-            logger.info("agent walk: package-json not read, error=%s", type(error).__name__)
 
     def _keep_template(self, folder: str, name: str, names: set[str]) -> None:
         size = _held_names(names)
@@ -3344,6 +3847,10 @@ class _Walk:
     def _in_time(self) -> None:
         if self.clock() > self.result_deadline:
             raise _ResultOutOfTime()
+
+    def _serves(self, path: str) -> bool:
+        facts = self.facts.get(path)
+        return facts is not None and facts.ast.has_server_or_chat_ui
 
     def _reached(self, start: str, candidates: dict[str, Sign]) -> list[str]:
         """The candidates ``start`` imports, through files that aren't candidates."""
@@ -3622,6 +4129,7 @@ class _Walk:
                 key=lambda path: (
                     path not in coordinators,
                     -_STRENGTH[work_signs[path]],
+                    not self._serves(path),
                     len(path),
                     path,
                 ),
@@ -3629,23 +4137,26 @@ class _Walk:
             for number, members in enumerate(components)
             if number not in taken
         ]
-        stronger_any: set[str] = set()
-        stronger_own: set[str] = set()
+        def lane(path: str) -> tuple[bool, str]:
+            return path.endswith(_SCRIPT_SUFFIXES), project_of(path)
+
+        stronger_any: set[tuple[bool, str]] = set()
+        stronger_own: set[tuple[bool, str]] = set()
         for path, sign in work_signs.items():
             if sign not in _WEAKEST:
-                project = project_of(path)
+                project = lane(path)
                 stronger_any.add(project)
                 if not is_side(path):
                     stronger_own.add(project)
-        outside_projects = {
-            project_of(path) for path in signs if not is_side(path)
-        }
+        outside_projects = {lane(path) for path in signs if not is_side(path)}
         kept = []
         for entry in sorted(entries):
             self._in_time()
             side = is_side(entry)
+            if self._is_py_sdk_self_project(entry):
+                continue
             if work_signs[entry] in _WEAKEST and entry not in coordinators:
-                project = project_of(entry)
+                project = lane(entry)
                 if side and project in outside_projects:
                     continue
                 if project in (stronger_any if side else stronger_own):
@@ -3758,6 +4269,26 @@ class _Walk:
                 has_explicit_tools = True
             for key in _file_keys(facts, shadowed_openai=shadowed_openai):
                 keys.setdefault(key, (agent.entry, facts.key_line))
+        if subfolder and agent.entry in self.facts:
+            for dep in self._config_modules(agent.entry, subfolder):
+                dep_facts = self.facts[dep]
+                if dep_facts.js is not None:
+                    if dep not in js_paths:
+                        js_paths.append(dep)
+                    if (
+                        dep_facts.js.fallback_tools
+                        and len(fallback_tools) < _TOOLS_COUNTED
+                    ):
+                        fallback_tools.update(dep_facts.js.fallback_tools)
+                if dep_facts.env:
+                    names = _first_names(
+                        (names, dep_facts.env), _file_rank(reads, dep_facts)
+                    )
+                    _keep_file_reads(reads, dep, dep_facts, names)
+                for key in _file_keys(
+                    dep_facts, shadowed_openai=self._shadows_openai(dep, dep_facts)
+                ):
+                    keys.setdefault(key, (dep, dep_facts.key_line))
         templates: dict[str, str] = {}
         for folder in dict.fromkeys((subfolder, "")):
             for name in sorted(self.templates.get(folder, ())):
@@ -3819,6 +4350,35 @@ class _Walk:
             ),
         )
 
+    def _config_modules(self, entry: str, subfolder: str) -> list[str]:
+        project = self._project_of(entry)
+        is_js = entry.endswith(_SCRIPT_SUFFIXES)
+        seen = {entry}
+        level = [entry]
+        found: list[str] = []
+        for _ in range(_CONFIG_DEPTH):
+            following: list[str] = []
+            for path in level:
+                self._in_time()
+                for dep in self._imported(path):
+                    if (
+                        dep in seen
+                        or dep not in self.facts
+                        or dep.endswith(_SCRIPT_SUFFIXES) != is_js
+                        or _is_never_agent_path(dep)
+                        or _is_side_path(dep)
+                        or self._project_of(dep) != project
+                    ):
+                        continue
+                    if len(seen) >= _CONFIG_FILES:
+                        return found
+                    seen.add(dep)
+                    following.append(dep)
+                    if not _under(dep, subfolder):
+                        found.append(dep)
+            level = following
+        return found
+
     def _owned(self, subfolder: str, deeper: list[str], *, is_js: bool) -> _Owned:
         """The first setting names, the distinct tool names' count and the keys clients read for
         themselves, of the kept files a row at ``subfolder`` owns: under it, under none of the
@@ -3850,7 +4410,7 @@ class _Walk:
                 below = _below(path, subfolder)
                 if not _is_side_path(below) and not is_js_test_path(below):
                     facts = self.facts[path]
-                    if (facts.js is not None) != is_js:
+                    if path.endswith(_SCRIPT_SUFFIXES) != is_js:
                         continue
                     if facts.js is not None:
                         js_paths.append(path)
@@ -3905,6 +4465,17 @@ class _Walk:
         return frozenset(imported)
 
     def result(self, *, upload: bool) -> WalkResult:
+        for graph_path in list(self.graphs):
+            if (
+                graph_path in self.facts
+                or not _is_written_script(graph_path)
+                or _has_link(self.top, posixpath.dirname(graph_path))
+            ):
+                continue
+            full = os.path.join(self.top, graph_path)
+            if os.path.isfile(full) and not os.path.islink(full):
+                self.facts[graph_path] = _NO_SCRIPT_FACTS
+                self._keys[graph_path] = graph_path
         signs: dict[str, Sign] = {}
         imported = self._imported_in_project()
         for path, facts in self.facts.items():
@@ -4278,8 +4849,10 @@ class _Description:
         self.deadline = deadline
         self.clock = clock
         self.is_js = is_js
+        self.is_py = entry.endswith(".py")
         self.projects = _Projects(top, _PROJECT_FILES)
         self.facts: dict[str, _Facts] = {}
+        self.llama_index_declared: dict[str, bool] = {}
         self.templates: dict[str, str] = {}
         self.prompt_files = 0
         self.reader = _CappedReader(files=_DESCRIBE_FILES, total_bytes=_DESCRIBE_BYTES)
@@ -4354,21 +4927,27 @@ class _Description:
                 return
             if path != self.entry and not _is_written_script(path):
                 return
-        elif not name.endswith(".py"):
+        elif self.is_py:
+            if not name.endswith(".py"):
+                return
+        elif not name.endswith(".py") and not (
+            name.endswith(_SCRIPT_SUFFIXES)
+            and (path == self.entry or _is_written_script(path))
+        ):
             return
         data = self._read(full)
         if data is None:
             return
         try:
             if name.endswith(".py"):
-                self.facts[path] = _python_facts(
-                    data, self.shadowed.for_folder(folder)
-                )
+                shadowed = self.shadowed.for_folder(folder)
+                facts = _python_facts(data, shadowed, path)
+                if facts.bare_workflows and not self._declares_llama_index(folder):
+                    facts = _python_facts(data, shadowed | {"workflows"}, path)
+                self.facts[path] = facts
             else:
-                if _has_long_line(data):
-                    return
                 js_facts = _script_facts(data, path)
-                if js_facts is not None:
+                if _has_kept_script_facts(js_facts):
                     self.facts[path] = js_facts
         except _FILE_ERRORS:
             # Its facts are missing, so the row's counts are short.
@@ -4377,6 +4956,25 @@ class _Description:
             raise
         except Exception:
             self._fault("a file's reader failed")
+
+    def _declares_llama_index(self, folder: str) -> bool:
+        declared = self.llama_index_declared.get(folder)
+        if declared is None:
+            project = self.projects.nearest(folder) or ""
+            declared = False
+            for base in dict.fromkeys(("", project, folder)):
+                for name in _LLAMA_INDEX_MANIFESTS:
+                    path = os.path.join(self.top, base, name)
+                    if not os.path.isfile(path) or os.path.islink(path):
+                        continue
+                    data = self._read(path)
+                    if data is not None and _DECLARES_LLAMA_INDEX.search(data):
+                        declared = True
+                        break
+                if declared or self.partial:
+                    break
+            self.llama_index_declared[folder] = declared
+        return declared
 
     def _read(self, path: str) -> bytes | None:
         """The file's bytes, or None for a file that can't or mustn't be read. Both read sites

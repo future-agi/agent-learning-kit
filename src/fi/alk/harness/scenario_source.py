@@ -24,6 +24,7 @@ import ast
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -41,6 +42,12 @@ from .framework_detection import (
 )
 from .job import FailureDomain, SourceKind
 from .scenario import SurfaceTask
+from .scenario_dates import (
+    StaleDateWarning,
+    find_stale_dates,
+    resolve_relative_dates,
+    warn_stale_dates,
+)
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ScenariosClient
@@ -342,6 +349,8 @@ class _CompiledScenario:
     speaking_actors: tuple[str, ...] = ()
     # Optional Browser/Desktop CUA surface_task declaration (None on voice/chat scenarios).
     surface_task: SurfaceTask | None = None
+    # Hardcoded calendar dates already in the past as of the run date (empty when none).
+    stale_dates: tuple[StaleDateWarning, ...] = ()
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -576,6 +585,8 @@ def load_one(
     claims: dict[str, dict[str, str]] | None = None,
     defer_execution: bool = False,
     speaking: frozenset[str] = frozenset(),
+    reference_date: date | None = None,
+    world_has_clock: bool = False,
 ) -> _CompiledScenario:
     """One scenario folder -> a `Scenario`-protocol object. Mirrors `folder.py`'s documented
     layout (`scenario.json` + `setup.py` + `ready.py` + `checks/<goal>.py`) but reads
@@ -603,6 +614,7 @@ def load_one(
         raise ScenarioDocumentInvalid(
             f"{folder.name}: {_SCENARIO_JSON} is not a JSON object"
         )
+    body = resolve_relative_dates(body, reference_date=reference_date)
 
     scenario_key = body.get("scenario_key", "")
     if not isinstance(scenario_key, str):
@@ -733,6 +745,12 @@ def load_one(
             if str((one or {}).get("id") or "") in speaking
         ),
         surface_task=surface_task,
+        stale_dates=find_stale_dates(
+            body,
+            scenario_key=scenario_key or folder.name,
+            reference_date=reference_date,
+            world_has_clock=world_has_clock,
+        ),
     )
 
 
@@ -777,8 +795,24 @@ def _with_claims(
     return replace(scenario, sub_goals=restored)
 
 
+def _bundle_has_world_clock(bundle_dir: Path) -> bool:
+    for rel in ("world.py", "world_ir.json", "contract.json"):
+        candidate = bundle_dir / rel
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if '"clock"' in text or "'clock'" in text or "world_clock" in text:
+                return True
+    return False
+
+
 def load_scenarios(
-    bundle_dir: Path, *, defer_execution: bool = False
+    bundle_dir: Path,
+    *,
+    defer_execution: bool = False,
+    reference_date: date | None = None,
 ) -> list[_CompiledScenario]:
     """Every scenario document under `<bundle_dir>/scenarios/`, compiled and wrapped, in the same
     sorted-by-folder-name order `folder.py`'s `read_all` uses. Raises `ScenarioDocumentInvalid` on
@@ -802,6 +836,7 @@ def load_scenarios(
     declared_tools = declared_tool_names(bundle_dir)
     claims = _load_catalogue_claims(bundle_dir)
     speaking = _speaking_actor_ids(bundle_dir)
+    world_has_clock = _bundle_has_world_clock(bundle_dir)
     scenarios: list[_CompiledScenario] = []
     for folder in entries:
         if not folder.is_dir():
@@ -815,12 +850,17 @@ def load_scenarios(
                     claims=claims,
                     defer_execution=defer_execution,
                     speaking=speaking,
+                    reference_date=reference_date,
+                    world_has_clock=world_has_clock,
                 ),
                 claims,
             )
         )
     if not scenarios:
         raise ScenarioDocumentInvalid(f"{root} contains no scenario folders")
+    all_stale = [w for scenario in scenarios for w in scenario.stale_dates]
+    if all_stale:
+        warn_stale_dates(all_stale, reference_date=reference_date)
     return scenarios
 
 
@@ -837,16 +877,17 @@ def authored_agent_document(
     reads the contract, so what it checked is what is used. With ``source``, the agent's files
     the kit's Python can't parse are named in the document (``unparsed_note``), inside its hash.
     """
-    contract = AgentContract.model_validate(json.loads(contract_text)).model_dump(
-        mode="json"
-    )
+    validated = AgentContract.model_validate(json.loads(contract_text))
+    contract = validated.model_dump(mode="json")
     # The echo proves which folder was built, so it comes from the contract.
     built_from = str((contract.get("runtime") or {}).get("source_subfolder") or "")
     if built_from != (subfolder or ""):
         raise AgentBuildError("agent_invalid", "subfolder_mismatch")
     note: dict[str, Any] = {}
+    binding_part: dict[str, Any] | None = None
     if source is not None:
         from .python_source import unparsed_note
+        from .tool_binding import document_part, tool_bindings
 
         note = unparsed_note(
             source,
@@ -857,6 +898,9 @@ def authored_agent_document(
                 if isinstance(entry, dict) and isinstance(entry.get("module"), str)
             ],
         )
+        bindings = tool_bindings(validated, source)
+        if bindings:
+            binding_part = document_part(bindings)
     return {
         "sdk_version": _sdk_version,
         "agent": build_authored_agent(
@@ -864,6 +908,7 @@ def authored_agent_document(
             subfolder=built_from or None,
             framework=framework,
             source_note=note,
+            tool_binding=binding_part,
         ),
     }
 
