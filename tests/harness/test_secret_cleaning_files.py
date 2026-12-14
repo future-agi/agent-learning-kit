@@ -616,6 +616,60 @@ def test_an_honest_where_with_a_credential_word_first_or_a_yes_no_is_kept():
     ]
 
 
+_WHERE_FIELDS = [
+    "actors[0].trigger.where",
+    "actors[0].actions[0].trigger.where",
+    "pre_run[0].where",
+]
+
+
+def _with_where(field: str, where: dict, fixture: dict) -> Scenario:
+    trigger = {"kind": "conditional", "collection": "accounts", "where": where}
+    actor: dict = {"id": "it_desk"}
+    extra: dict = {}
+    if field == "actors[0].trigger.where":
+        actor["trigger"] = trigger
+    elif field == "actors[0].actions[0].trigger.where":
+        actor["actions"] = [{"action": "rotate", "trigger": trigger}]
+    else:
+        extra["pre_run"] = [{"actors": ["it_desk"], "where": where}]
+    return _replayed(actors=[actor], fixture=fixture, **extra)
+
+
+@pytest.mark.parametrize("field", _WHERE_FIELDS)
+@pytest.mark.parametrize(
+    "where,fixture",
+    [
+        ({"token": "TOK-7"}, {"token": "TOK-7"}),
+        ({"token": ["TOK-7"]}, {"issued": ["TOK-7"]}),
+        ({"reset_token": "RT4821X"}, {}),  # the solution holds it
+        ({"token": "FAKE-API-KEY-FOR-TESTING-ONLY"}, {}),
+        ({"token": ["ETH", "BTC"]}, {"coin": "ETH"}),
+    ],
+)
+def test_a_made_up_value_in_where_is_not_refused(field, where, fixture):
+    scenario = _with_where(field, where, fixture)
+    assert not [
+        one
+        for one in validate_scenario(scenario, _catalogue(), {})
+        if "holds a credential" in one
+    ]
+
+
+@pytest.mark.parametrize("field", _WHERE_FIELDS)
+def test_a_value_beside_a_made_up_one_in_where_is_still_refused(field):
+    scenario = _with_where(field, {"token": ["TOK-7", "hunter2"]}, {"token": "TOK-7"})
+
+    problems = [
+        one
+        for one in validate_scenario(scenario, _catalogue(), {})
+        if "holds a credential" in one
+    ]
+
+    assert len(problems) == 1 and problems[0].startswith(field)
+    assert "hunter2" not in problems[0]
+
+
 @pytest.mark.parametrize("start,fields", PROSE, ids=[one[0].strip() for one in PROSE])
 def test_replayed_prose_the_cleaner_would_change_is_refused(start, fields):
     problems = _cleaning_problems(_replayed(**fields))

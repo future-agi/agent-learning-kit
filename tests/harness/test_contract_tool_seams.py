@@ -1074,7 +1074,9 @@ def test_declare_tool_restores_tool_entrypoints_when_contract_validation_fails(
         )
     )
     declare = _declare_tool_from_suite(contract, out, repo, require_tool_entrypoints=True)
-    monkeypatch.setattr(contract_mod, "validate_contract", lambda _c: ["synthetic-invalid"])
+    monkeypatch.setattr(
+        contract_mod, "validate_contract", lambda _c, saved=None: ["synthetic-invalid"]
+    )
 
     result = asyncio.run(
         declare.handler(
