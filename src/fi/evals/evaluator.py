@@ -526,6 +526,8 @@ class Evaluator(APIKeyAuth):
                 timeout=self._default_timeout,
             ),
         )
+        if getattr(response, "status_code", 200) >= 400:
+            EvalInfoResponseHandler._handle_error(response)
 
         return response.json()
 
@@ -649,6 +651,8 @@ class Evaluator(APIKeyAuth):
                 timeout=self._default_timeout,
             ),
         )
+        if getattr(response, "status_code", 200) >= 400:
+            EvalInfoResponseHandler._handle_error(response)
         body = response.json() if hasattr(response, "json") else {}
         # Envelope: {"status": true, "result": {"eval_status": ..., "result": <body|str>}}
         payload = body.get("result") or {}
@@ -670,6 +674,8 @@ class Evaluator(APIKeyAuth):
                 model=raw_result.get("model"),
                 error_localizer_enabled=raw_result.get("error_localizer_enabled"),
                 error_localizer=raw_result.get("error_localizer"),
+                skipped_step=raw_result.get("skipped_step"),
+                refusal_code=raw_result.get("error_code") or raw_result.get("refusal_code"),
             )
             error_localizer = raw_result.get("error_localizer")
             error_message = raw_result.get("error_message") or error_message

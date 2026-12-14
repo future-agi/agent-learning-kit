@@ -63,8 +63,13 @@ export abstract class ResponseHandler<T = any, U = any> {
             case 502:
             case 504:
                 throw new ServerError(message);
-            default:
-                throw new Error(`HTTP ${status}: ${message}`);
+            default: {
+                const err = new Error(`HTTP ${status}: ${message}`);
+                if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+                    Object.defineProperty(err, "__nonRetryable", { value: true });
+                }
+                throw err;
+            }
         }
     }
 }
@@ -182,6 +187,7 @@ export class HttpClient {
                     if (
                         error instanceof DatasetNotFoundError ||
                         error instanceof InvalidAuthError ||
+                        Boolean((error as any)?.__nonRetryable) ||
                         (error instanceof AxiosError && error.response?.status === 401)
                     ) {
                         throw error;
