@@ -876,3 +876,24 @@ def test_parse_package_json_entries_bytes_and_guarded_reads_linear_scaling() -> 
     assert w1.spent <= 40 * len(p1)
     assert w2.spent / w1.spent < 2.5
     assert r1.env_reads == r2.env_reads
+
+
+def test_env_alias_method_calls_and_object_prototype_props_are_not_env_reads() -> None:
+    src = """
+    export function apply(env = process.env) {
+      const a = env.AGENTCC_API_KEY?.trim();
+      const b = env.custom_lower_key;
+      const c = env['PORT'] ?? '8080';
+      const d = env.hasOwnProperty('X');
+      const e = env.toString();
+      const f = env.constructor;
+      return [a, b, c, d, e, f];
+    }
+    """
+    res = js_scan.scan_js_file(src.encode("utf-8"), "src/alias_methods.ts")
+    kinds = {name: kind for name, kind, _ in res.env_reads}
+    assert kinds == {
+        "AGENTCC_API_KEY": "unclear",
+        "custom_lower_key": "unclear",
+        "PORT": "optional",
+    }

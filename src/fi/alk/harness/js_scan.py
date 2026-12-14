@@ -1439,6 +1439,21 @@ def _parse_destructure_keys(
     return items
 
 
+_JS_OBJECT_PROTO_PROPS = frozenset(
+    {
+        "hasOwnProperty",
+        "toString",
+        "valueOf",
+        "constructor",
+        "__proto__",
+        "prototype",
+        "isPrototypeOf",
+        "propertyIsEnumerable",
+        "toLocaleString",
+    }
+)
+
+
 def _read_prop_or_subscript(
     tokens: list[tuple[str, str, int]], idx: int, *, require_upper: bool
 ) -> tuple[str, int, int] | None:
@@ -1453,6 +1468,17 @@ def _read_prop_or_subscript(
     if op[:2] in (("OP", "."), ("OP", "?.")):
         prop = tokens[idx + 2]
         if prop[0] == "ID":
+            if idx + 3 < n and (
+                tokens[idx + 3][:2] == ("OP", "(")
+                or (
+                    tokens[idx + 3][:2] == ("OP", "?.")
+                    and idx + 4 < n
+                    and tokens[idx + 4][:2] == ("OP", "(")
+                )
+            ):
+                return None
+            if prop[1] in _JS_OBJECT_PROTO_PROPS:
+                return None
             if not require_upper or _UPPER_ENV_RE.fullmatch(prop[1]):
                 return prop[1], idx + 3, prop[2]
         if (
