@@ -1,0 +1,47 @@
+{
+  "gmail_inbox_triage": {
+    "server": "Google Gmail MCP server (Developer Preview)",
+    "recorded": "2026-11-04",
+    "tools": [
+      "search_threads",
+      "get_thread",
+      "get_message",
+      "list_labels",
+      "label_thread",
+      "unlabel_thread",
+      "list_drafts",
+      "create_draft"
+    ],
+    "tables": [
+      "gmail_drafts",
+      "gmail_labels",
+      "gmail_messages",
+      "gmail_thread_labels",
+      "gmail_threads"
+    ]
+  },
+  "notion_action_tracker": {
+    "server": "Notion MCP server (official, hosted)",
+    "recorded": "2026-12-03",
+    "tools": [
+      "notion-search",
+      "notion-fetch",
+      "notion-query-data-sources",
+      "notion-get-users",
+      "notion-get-self",
+      "notion-create-pages",
+      "notion-update-page",
+      "notion-get-async-task"
+    ],
+    "tables": [
+      "current_actor",
+      "notion_users",
+      "notion_data_sources",
+      "notion_pages",
+      "notion_approvals",
+      "notion_async_tasks",
+      "notion_write_ledger",
+      "notion_fault_injections"
+    ]
+  }
+}

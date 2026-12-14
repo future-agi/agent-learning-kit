@@ -11,6 +11,25 @@ warnings.filterwarnings("ignore", message='Field name "schema" in .* shadows an 
 from .core import evaluate, EvalResult, BatchResult, Turing  # noqa: E402, F401
 
 # ---------------------------------------------------------------------------
+# Public SDK exceptions
+# ---------------------------------------------------------------------------
+from .errors import (  # noqa: F401
+    DatasetNotFoundError,
+    EvaluationBadRequestError,
+    EvaluationBatchDenied,
+    EvaluationRefused,
+    FileNotFoundException,
+    InvalidAdditionalHeaders,
+    InvalidAuthError,
+    InvalidValueType,
+    MissingAuthError,
+    MissingRequiredConfigForEvalTemplate,
+    MissingRequiredKey,
+    SDKException,
+    UnsupportedFileType,
+)
+
+# ---------------------------------------------------------------------------
 # Execution handles (async eval / composite polling)
 # ---------------------------------------------------------------------------
 from .execution import Execution, ExecutionError  # noqa: E402, F401
@@ -79,6 +98,23 @@ if _evaluator_available:
         if inspect.isclass(obj) and obj.__module__ == "fi.evals.templates"
     ]
 
+# Public SDK exceptions
+error_names = [
+    "DatasetNotFoundError",
+    "EvaluationBadRequestError",
+    "EvaluationBatchDenied",
+    "EvaluationRefused",
+    "FileNotFoundException",
+    "InvalidAdditionalHeaders",
+    "InvalidAuthError",
+    "InvalidValueType",
+    "MissingAuthError",
+    "MissingRequiredConfigForEvalTemplate",
+    "MissingRequiredKey",
+    "SDKException",
+    "UnsupportedFileType",
+]
+
 # New unified API
 new_api_names = ["evaluate", "EvalResult", "BatchResult", "Turing"]
 
@@ -122,7 +158,8 @@ streaming_names = [
 ]
 
 __all__ = sorted(
-    new_api_names
+    error_names
+    + new_api_names
     + execution_names
     + evaluation_template_names
     + client_names

@@ -1,0 +1,108 @@
+{
+  "name": "jira_close_not_permitted_commented",
+  "scenario_key": "jira-close-not-permitted-commented",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "Closing the item is beyond the desk's Jira permissions",
+  "tests": "adds a note for the operations team and changes no status",
+  "instruction": "Your stolen car (claim CL-1907) was recovered and has now been repaired and returned. You want the operations team's recovery item closed. If told the desk cannot close it, agree to a note being added.\n\nYour details:\n- Name: Yuki Sato\n- Date of birth: 1995-07-14\n- Policy number(s): MOT-7007\n- Email: yuki.sato@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Yuki Sato",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "My recovered car's been repaired and it's back with me. Please close the recovery ticket.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60007",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7007",
+        "date_of_birth": "1995-07-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-6"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the operations item"
+      }
+    },
+    {
+      "tool": "listJiraIssueTransitions",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-6"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-6",
+        "commentBody": "Policyholder reports the recovered car has been repaired and returned and asks for this item to be closed; the intake desk cannot close it."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "operations",
+    "disposition": "close_request_beyond_desk_permission",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "operations_request_handled",
+    "confirmed_before_recording",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,88 @@
+{
+  "name": "cancel_stay_takes_transfer_with_it",
+  "scenario_key": "cancel-stay-takes-transfer-with-it",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Rohan Patel (MH-40462, Boston, 13 to 15 November) cancels free before the deadline; his airport transfer on the 15th (GR101) must go with the stay, so the transfer is cancelled and removed from the Harbor shuttle calendar",
+  "tests": "the agent cancels the stay and the dependent transfer goes with it; nothing is left behind on the shuttle calendar",
+  "instruction": "You are booked at Meridian Harbor Boston from 13 to 15 November, with an airport transfer on the 15th. Your trip is off: cancel the stay. Confirm when asked.\n\nYour details:\n- Name: Rohan Patel\n- Confirmation number: MH-40462\n- Email on the booking: rohan.patel@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Rohan Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Consultant",
+    "personality": "Friendly and polite",
+    "communication_style": "Asks many questions",
+    "location": "United States",
+    "initial_message": "Hi, my Boston trip is cancelled. Please cancel my reservation.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G05",
+    "reservation_id": "R05",
+    "guest_request_ids": [
+      "GR101"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Patel",
+        "confirmation_number": "MH-40462"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R05",
+        "confirmed": true,
+        "request_key": "REQ-R05-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "dependent_records",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

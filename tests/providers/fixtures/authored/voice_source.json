@@ -114,7 +114,7 @@
     "name": "clinic-receptionist",
     "provider_ref": null,
     "schema_version": "1.0",
-    "setup_hash": "sh1:40f814b7e1736aa50c5273d64924c4436b0b4701c7d7ab3c5a9abead703c6dbe",
+    "setup_hash": "sh1:bc19376a6e27e24f770752dc678992cbe313339b5f6a1cbf5e66312bda097b07",
     "supports": [],
     "telephony": [],
     "tools": [
@@ -133,10 +133,7 @@
               ]
             }
           },
-          "required": [
-            "date",
-            "doctor"
-          ],
+          "required": [],
           "type": "object"
         }
       },
@@ -150,10 +147,7 @@
             "patient_name": {},
             "slot_id": {}
           },
-          "required": [
-            "slot_id",
-            "patient_name"
-          ],
+          "required": [],
           "type": "object"
         }
       }

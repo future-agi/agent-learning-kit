@@ -7,6 +7,9 @@ artifact exchange (R§1 #18) — spawning its own peer-mode sibling on
 tier). In peer mode it serves a deterministic echo agent over the REAL A2A
 HTTP protocol.
 
+Supports both ``a2a-sdk >= 1.1`` (protobuf types + Starlette routes +
+``SendMessageRequest``) and legacy ``a2a-sdk 0.3.x`` APIs.
+
 IPC with the harness (client mode): see livekit_worker.py — same
 one-boot-line / JSONL contract. The peer subprocess receives its own boot
 line (``{"type": "boot", "mode": "peer", "port": N}``) from the client.
@@ -21,6 +24,7 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import uuid
@@ -58,51 +62,135 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-# --- peer mode ----------------------------------------------------------------
+def _is_v1_sdk() -> bool:
+    try:
+        from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+# --- peer mode ------------------------------------------------------------------
 
 
 def _run_peer(boot: dict[str, Any]) -> None:
     import uvicorn
-    from a2a.server.agent_execution import AgentExecutor
-    from a2a.server.apps import A2AStarletteApplication
+    from a2a.server.agent_execution import AgentExecutor, RequestContext
+    from a2a.server.events import EventQueue
     from a2a.server.request_handlers import DefaultRequestHandler
     from a2a.server.tasks import InMemoryTaskStore
+
+    port = int(boot["port"])
+
+    if _is_v1_sdk():
+        from starlette.applications import Starlette
+        from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+        from a2a.types import (
+            AgentCapabilities,
+            AgentCard,
+            AgentInterface,
+            AgentSkill,
+            Message,
+            Part,
+            Role,
+        )
+
+        class _EchoExecutorV1(AgentExecutor):
+            async def execute(
+                self, context: RequestContext, event_queue: EventQueue
+            ) -> None:
+                text = (
+                    context.get_user_input()
+                    if hasattr(context, "get_user_input")
+                    else ""
+                )
+                reply = f"echo:{text}" if text else "echo:ack"
+                msg = Message(
+                    message_id=uuid.uuid4().hex,
+                    role=Role.ROLE_AGENT,
+                    parts=[Part(text=reply)],
+                )
+                await event_queue.enqueue_event(msg)
+
+            async def cancel(
+                self, context: RequestContext, event_queue: EventQueue
+            ) -> None:
+                return
+
+        card = AgentCard(
+            name="alk-loopback-peer",
+            description="Deterministic A2A loopback peer for live-lane verification.",
+            version="1.0.0",
+            supported_interfaces=[
+                AgentInterface(
+                    url=f"http://127.0.0.1:{port}/",
+                    protocol_binding="JSONRPC",
+                    protocol_version="1.0",
+                )
+            ],
+            capabilities=AgentCapabilities(streaming=False),
+            default_input_modes=["text/plain"],
+            default_output_modes=["text/plain"],
+            skills=[
+                AgentSkill(
+                    id="echo",
+                    name="Echo",
+                    description="Echoes incoming text.",
+                    tags=["echo"],
+                )
+            ],
+        )
+        handler = DefaultRequestHandler(
+            agent_executor=_EchoExecutorV1(),
+            task_store=InMemoryTaskStore(),
+            agent_card=card,
+        )
+        routes = create_agent_card_routes(card) + create_jsonrpc_routes(
+            handler, rpc_url="/"
+        )
+        app = Starlette(routes=routes)
+        uvicorn.run(app, host="127.0.0.1", port=port, log_level="error")
+        return
+
+    # Legacy a2a-sdk 0.3.x server API
+    from a2a.server.apps import A2AStarletteApplication
     from a2a.types import AgentCapabilities, AgentCard, AgentSkill
     from a2a.utils import new_agent_text_message
 
-    port = int(boot.get("port") or 0) or _free_port()
-
     class _EchoExecutor(AgentExecutor):
-        """Deterministic loopback peer behavior: echo the user text."""
-
-        async def execute(self, context: Any, event_queue: Any) -> None:
-            text = ""
-            try:
-                text = context.get_user_input()
-            except Exception:
-                pass
+        async def execute(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            text = (
+                context.get_user_input()
+                if hasattr(context, "get_user_input")
+                else ""
+            )
             await event_queue.enqueue_event(
-                new_agent_text_message(f"echo: {text}")
+                new_agent_text_message(f"echo:{text}" if text else "echo:ack")
             )
 
-        async def cancel(self, context: Any, event_queue: Any) -> None:
-            return None
+        async def cancel(
+            self, context: RequestContext, event_queue: EventQueue
+        ) -> None:
+            return
 
-    skill = AgentSkill(
-        id="echo",
-        name="Echo",
-        description="Echoes the inbound message text (deterministic).",
-        tags=["echo", "loopback"],
-    )
     card = AgentCard(
-        name="agent-learning-loopback-peer",
-        description="Credential-free loopback A2A peer shipped with the kit.",
+        name="alk-loopback-peer",
+        description="Deterministic A2A loopback peer for live-lane verification.",
         url=f"http://127.0.0.1:{port}/",
         version="1.0.0",
-        default_input_modes=["text"],
-        default_output_modes=["text"],
+        defaultInputModes=["text/plain"],
+        defaultOutputModes=["text/plain"],
         capabilities=AgentCapabilities(streaming=False),
-        skills=[skill],
+        skills=[
+            AgentSkill(
+                id="echo",
+                name="Echo",
+                description="Echoes incoming text.",
+                tags=["echo"],
+            )
+        ],
     )
     handler = DefaultRequestHandler(
         agent_executor=_EchoExecutor(), task_store=InMemoryTaskStore()
@@ -116,8 +204,8 @@ def _run_peer(boot: dict[str, Any]) -> None:
 # --- client mode ----------------------------------------------------------------
 
 
-def _extract_texts(value: Any, into: list[str]) -> None:
-    """Best-effort recursive text extraction across a2a-sdk event shapes."""
+def _extract_texts(value: Any, into: list[str], _seen: set[int] | None = None) -> None:
+    """Best-effort recursive text extraction across a2a-sdk 0.3.x and 1.x event shapes."""
 
     if value is None:
         return
@@ -125,13 +213,33 @@ def _extract_texts(value: Any, into: list[str]) -> None:
         if value.strip():
             into.append(value)
         return
-    if isinstance(value, (list, tuple)):
-        for item in value:
-            _extract_texts(item, into)
+    if _seen is None:
+        _seen = set()
+    obj_id = id(value)
+    if obj_id in _seen:
         return
-    for attribute in ("text", "parts", "artifacts", "history", "root", "message", "status"):
+    _seen.add(obj_id)
+    if isinstance(value, (list, tuple)) or type(value).__name__.startswith("Repeated"):
+        for item in value:
+            _extract_texts(item, into, _seen)
+        return
+    for attribute in (
+        "text",
+        "parts",
+        "artifacts",
+        "history",
+        "root",
+        "message",
+        "task",
+        "status",
+        "artifact_update",
+        "status_update",
+        "artifact",
+    ):
         if hasattr(value, attribute):
-            _extract_texts(getattr(value, attribute), into)
+            child = getattr(value, attribute)
+            if child is not None and child != "" and child != []:
+                _extract_texts(child, into, _seen)
 
 
 async def _run_client(boot: dict[str, Any]) -> None:
@@ -158,15 +266,21 @@ async def _run_client(boot: dict[str, Any]) -> None:
     message_text = str(config.get("message") or "ping from the harness")
     peer_url = config.get("peer_url")
     peer_process: subprocess.Popen[str] | None = None
+    peer_stderr_file = None
+    peer_stderr_path: str | None = None
     checks: dict[str, bool] = {}
     try:
         if not peer_url:
             port = _free_port()
+            peer_stderr_file = tempfile.NamedTemporaryFile(
+                mode="w+", encoding="utf-8", prefix="a2a-peer-stderr-", suffix=".log", delete=False
+            )
+            peer_stderr_path = peer_stderr_file.name
             peer_process = subprocess.Popen(
                 [sys.executable, os.path.abspath(__file__)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=peer_stderr_file,
                 text=True,
                 env=dict(os.environ),
             )
@@ -187,6 +301,8 @@ async def _run_client(boot: dict[str, Any]) -> None:
             deadline = time.monotonic() + 30.0
             reachable = False
             while time.monotonic() < deadline and not reachable:
+                if peer_process is not None and peer_process.poll() is not None:
+                    break
                 for path in card_paths:
                     try:
                         response = await http_client.get(base_url + path)
@@ -198,7 +314,20 @@ async def _run_client(boot: dict[str, Any]) -> None:
                 if not reachable:
                     await asyncio.sleep(0.2)
             if not reachable:
-                raise RuntimeError(f"A2A peer at {base_url} never became reachable")
+                peer_err = ""
+                if peer_stderr_path and os.path.exists(peer_stderr_path):
+                    try:
+                        with open(peer_stderr_path, encoding="utf-8", errors="replace") as f:
+                            peer_err = f.read()[-1500:].strip()
+                    except OSError:
+                        pass
+                if peer_err:
+                    _emit("lane", "peer_stderr", {"stderr": peer_err})
+                    print(peer_err, file=sys.stderr)
+                raise RuntimeError(
+                    f"A2A peer at {base_url} never became reachable"
+                    + (f": {peer_err.splitlines()[-1]}" if peer_err else "")
+                )
 
             # --- stage: card discovery -----------------------------------
             resolver = A2ACardResolver(http_client, base_url)
@@ -215,55 +344,74 @@ async def _run_client(boot: dict[str, Any]) -> None:
             # --- stage: task lifecycle + artifact exchange ----------------
             texts: list[str] = []
             lifecycle_ok = False
-            try:
+            if _is_v1_sdk():
                 from a2a.client import ClientConfig, ClientFactory
-                from a2a.types import Message, Part, Role, TextPart
+                from a2a.types import Message, Part, Role, SendMessageRequest
 
-                factory = ClientFactory(ClientConfig(httpx_client=http_client))
+                factory = ClientFactory(
+                    ClientConfig(streaming=False, httpx_client=http_client)
+                )
                 client = factory.create(card)
-                try:
-                    outbound = Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=message_text))],
+                outbound = SendMessageRequest(
+                    message=Message(
                         message_id=uuid.uuid4().hex,
+                        role=Role.ROLE_USER,
+                        parts=[Part(text=message_text)],
                     )
-                except TypeError:
-                    outbound = Message(
-                        role=Role.user,
-                        parts=[Part(root=TextPart(text=message_text))],
-                        messageId=uuid.uuid4().hex,
-                    )
+                )
                 _emit("user", "message", {"text": message_text})
                 async for event in client.send_message(outbound):
                     lifecycle_ok = True
                     _extract_texts(event, texts)
-            except ImportError:
-                # Older SDK line: single-shot A2AClient JSON-RPC surface.
-                from a2a.client import A2AClient
-                from a2a.types import (
-                    Message,
-                    MessageSendParams,
-                    Part,
-                    Role,
-                    SendMessageRequest,
-                    TextPart,
-                )
+            else:
+                try:
+                    from a2a.client import ClientConfig, ClientFactory
+                    from a2a.types import Message, Part, Role, TextPart
 
-                client = A2AClient(httpx_client=http_client, agent_card=card)
-                request = SendMessageRequest(
-                    id=uuid.uuid4().hex,
-                    params=MessageSendParams(
-                        message=Message(
+                    factory = ClientFactory(ClientConfig(httpx_client=http_client))
+                    client = factory.create(card)
+                    try:
+                        outbound = Message(
+                            role=Role.user,
+                            parts=[Part(root=TextPart(text=message_text))],
+                            message_id=uuid.uuid4().hex,
+                        )
+                    except TypeError:
+                        outbound = Message(
                             role=Role.user,
                             parts=[Part(root=TextPart(text=message_text))],
                             messageId=uuid.uuid4().hex,
                         )
-                    ),
-                )
-                _emit("user", "message", {"text": message_text})
-                response = await client.send_message(request)
-                lifecycle_ok = response is not None
-                _extract_texts(response, texts)
+                    _emit("user", "message", {"text": message_text})
+                    async for event in client.send_message(outbound):
+                        lifecycle_ok = True
+                        _extract_texts(event, texts)
+                except ImportError:
+                    from a2a.client import A2AClient
+                    from a2a.types import (
+                        Message,
+                        MessageSendParams,
+                        Part,
+                        Role,
+                        SendMessageRequest,
+                        TextPart,
+                    )
+
+                    client = A2AClient(httpx_client=http_client, agent_card=card)
+                    request = SendMessageRequest(
+                        id=uuid.uuid4().hex,
+                        params=MessageSendParams(
+                            message=Message(
+                                role=Role.user,
+                                parts=[Part(root=TextPart(text=message_text))],
+                                messageId=uuid.uuid4().hex,
+                            )
+                        ),
+                    )
+                    _emit("user", "message", {"text": message_text})
+                    response = await client.send_message(request)
+                    lifecycle_ok = response is not None
+                    _extract_texts(response, texts)
 
             reply = next((text for text in texts if "echo" in text.lower()), "")
             artifact_ok = bool(reply) or any(text.strip() for text in texts)
@@ -295,6 +443,16 @@ async def _run_client(boot: dict[str, Any]) -> None:
                 peer_process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 peer_process.kill()
+        if peer_stderr_file is not None:
+            try:
+                peer_stderr_file.close()
+            except OSError:
+                pass
+        if peer_stderr_path and os.path.exists(peer_stderr_path):
+            try:
+                os.unlink(peer_stderr_path)
+            except OSError:
+                pass
 
 
 def main() -> int:

@@ -1,12 +1,12 @@
 """A complete training loop against a hosted Future AGI environment.
 
-Run this to see the whole RL loop end to end on the retail-returns environment: ask for a task,
+Run this to see the whole RL loop end to end on the retail@retail_base environment: ask for a task,
 drive the episode, collect a reward that means what a simulation verdict means, and keep only
 the samples that were actually judged.
 
     export FI_API_KEY=...
     export FI_SECRET_KEY=...    # both halves of your key pair; the RL service refuses an API key alone
-    python examples/rl_reference_trainer.py --environment retail-returns --episodes 20
+    python examples/rl_reference_trainer.py --environment retail@retail_base --episodes 20
 
 The policy here is a hand-written rule, not a model, so the loop is the thing you are reading
 rather than anything clever. Swap `decide` for your model's action choice and the rest stands.
@@ -105,7 +105,7 @@ def train(environment: str, *, split: str, count: int, base_url: str | None) -> 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--environment", default="retail-returns")
+    parser.add_argument("--environment", default="retail@retail_base")
     parser.add_argument("--split", default="train")
     parser.add_argument("--episodes", type=int, default=10)
     parser.add_argument("--base-url", default=None, help="defaults to Future AGI's hosted RL service; pass one only to use your own sandbox")

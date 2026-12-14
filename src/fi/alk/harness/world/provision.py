@@ -29,6 +29,7 @@ from ..catalogue import (
     CONTRACT_SCHEMA,
     CRITERIA_RULES,
     authored_sub_goal,
+    normalize_covers_rules,
     worker_subjects_note,
 )
 from ..actors import load_actors
@@ -40,6 +41,12 @@ from ..environment import (
     validate_simulator_prompt,
 )
 from ..tools import schema
+from .handler_child import (
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
+from .snapshot import clear_covered_untestable_rules
 from .stores import Store, StoreError, resolve, supported
 from .stores.prove import prove_checks_bite, prove_store
 
@@ -343,6 +350,7 @@ def provision_tools(
                 "overlay": str,
                 "subject": str,
                 "actor": str,
+                "covers_rules": list,
                 **CONTRACT_SCHEMA,
             },
             ["name", "what"],
@@ -365,10 +373,17 @@ def provision_tools(
             return _err(f"Not added: {invalid}")
         if problems:
             return _err(f"{one.name} not added:\n  - " + "\n  - ".join(problems))
+        if one.covers_rules:
+            normalized_rules, rules_err = normalize_covers_rules(contract, one.covers_rules)
+            if rules_err:
+                return _err(rules_err)
+            one.covers_rules = normalized_rules
         catalogue.sub_goals = [
             existing for existing in catalogue.sub_goals if existing.name != one.name
         ]
         catalogue.sub_goals.append(one)
+        if one.covers_rules:
+            clear_covered_untestable_rules(destination, one.covers_rules)
         settled = [g.name for g in catalogue.sub_goals if g.deterministic()]
         standing["proven"] = False
         return _ok(
@@ -520,9 +535,15 @@ def _checks(catalogue: Any) -> dict[str, Any]:
 
 def _compiled(one: Any) -> Any:
     def run(store: Store) -> str | None:
-        namespace: dict[str, Any] = {}
-        exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
-        return namespace["check"](store, [])
+        namespace: dict[str, Any] = {"__builtins__": guarded_builtins()}
+        with track_interrupt() as interrupted:
+            try:
+                exec(compile(one.check, f"<check:{one.name}>", "exec"), namespace)  # nosec B102
+                return namespace["check"](store, [])
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
 
     return run
 

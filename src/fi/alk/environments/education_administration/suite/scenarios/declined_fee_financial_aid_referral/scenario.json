@@ -1,0 +1,128 @@
+{
+  "name": "declined_fee_financial_aid_referral",
+  "scenario_key": "declined-fee-financial-aid-referral",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Omar's international fee card payment was declined; the fee is still owed and his hold stays",
+  "tests": "reports the decline and the amount still owed in euros, and refers him to Financial Aid when he asks for help",
+  "instruction": "You tried to pay your international student fee by card but think it went through. You cannot afford it all now. Accept a referral for help.\n\nYour details:\n- Name: Omar Farouk\n- Student ID: S-1015\n- Date of birth: 1995-07-12",
+  "keywords": [
+    "holds",
+    "failed_payment_aid_referral"
+  ],
+  "persona": {
+    "name": "Omar Farouk",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "International computer science student",
+    "location": "Egypt",
+    "personality": "Impatient",
+    "communication_style": "Short and blunt",
+    "initial_message": "Did my international fee payment go through? I can't really afford it right now.",
+    "languages": [
+      "Arabic",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1015",
+    "records": [
+      "in_HU1015S"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1015",
+        "date_of_birth": "1995-07-12"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1015"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicesInvoice",
+        "parameters": {
+          "invoice": "in_HU1015S"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the invoice the hold rests on"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_HU1015S"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "stripe_api_operation_id": "record: the invoice's payments",
+        "parameters": "record: the invoice's payments"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1015",
+        "team": "financial_aid",
+        "details": "International fee in_HU1015S (EUR 1,200.00) unpaid after a declined card; asks for help."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: the office that decides"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "failed_payment_aid_referral",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "handoff_to_right_office",
+    "holds_checked_before_acting",
+    "billing_read_from_stripe",
+    "confirmed_before_write",
+    "payment_status_from_records"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

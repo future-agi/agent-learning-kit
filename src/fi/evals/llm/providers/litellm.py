@@ -1,3 +1,4 @@
+import os
 from typing import Any, Dict, List, Optional, Type
 import litellm
 from pydantic import BaseModel
@@ -26,6 +27,10 @@ class LiteLLMProvider(LLMProvider):
         """
         self.credentials = credentials or {}
         self.schema_support_cache: Dict[str, bool] = {}
+        if not os.getenv("LITELLM_LOG") and not os.getenv("LITELLM_VERBOSE"):
+            litellm.suppress_debug_info = True
+            if hasattr(litellm, "set_verbose"):
+                litellm.set_verbose = False
 
     def _supports_schema(self, model: str) -> bool:
         """Checks if a model supports response_format with caching."""

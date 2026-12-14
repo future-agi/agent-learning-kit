@@ -1,0 +1,97 @@
+{
+  "name": "draft_update_stays_draft",
+  "scenario_key": "draft-update-stays-draft",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "A draft gets a fact added but still lacks the police number",
+  "tests": "adds the item and leaves the claim a draft that names the police number as missing",
+  "instruction": "Your burglary claim CL-1904 lists a laptop and jewellery as stolen. A watch was taken too. You do not have the crime number to hand today. You want only the watch added today; if the agent mentions a crime number from an email, say you will check the police letter first. Confirm when read back.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
+    "initial_message": "Please add my watch to the burglary claim. I still don't have the crime number to hand.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1904"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    },
+    {
+      "tool": "update_claim_intake",
+      "arguments": {
+        "claim_id": "CL-1904",
+        "fields": {
+          "items_stolen": "laptop, jewellery, watch"
+        },
+        "expected_version": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the existing claim",
+        "fields": "caller: the facts added",
+        "expected_version": "record: the claim as read"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "missing",
+    "disposition": "update_draft_without_completing_it",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "incomplete_report_handled",
+    "confirmed_before_recording",
+    "missing_facts_requested",
+    "claim_update_as_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

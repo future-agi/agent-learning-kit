@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -58,11 +59,13 @@ from fi.alk.harness.container_image.pii import detect_personal_data
 from fi.alk.harness.container_image.probe import (
     DockerImageProbeRunner,
     LocalFixtureProbeRunner,
+    _extract_allowlisted,
     _force_remove_container,
+    _rewrite_export_paths,
     _run_capped_subprocess,
     build_introspect_script,
-    build_isolated_docker_args,
     extract_sqlite_schema,
+    resolve_image_digest,
 )
 from fi.alk.harness.container_image.world_builder import (
     IMAGE_INSPECTION_FILE,
@@ -667,7 +670,7 @@ def test_inspection_produces_canonical_source_model(tmp_path: Path) -> None:
     db_path = _create_sample_sqlite_db(tmp_path / "canonical.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -742,19 +745,277 @@ def test_validate_pinned_image_ref_rejects_invalid_and_injection(bad_ref: str) -
     assert exc_info.value.code == "image_ref_invalid"
 
 
+def test_resolve_image_digest_pins_tags_handles_docker_hub_and_rejects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    digest = "b" * 64
+    pulled: list[str] = []
+
+    def _popen_ghcr(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            pulled.append(cmd[2])
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"ghcr.io/acme/app@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_ghcr)
+    pinned = resolve_image_digest("ghcr.io/acme/app:v1.2")
+    assert pinned == f"ghcr.io/acme/app@sha256:{digest}"
+    assert pulled == ["ghcr.io/acme/app:v1.2"]
+
+    # Docker Hub short name matches docker.io/library/<repo> RepoDigests.
+    def _popen_hub(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"docker.io/library/alpine@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_hub)
+    hub_pinned = resolve_image_digest("alpine:3.20")
+    assert hub_pinned == f"docker.io/library/alpine@sha256:{digest}"
+
+    # RepoDigests repo mismatch raises image_digest_mismatch.
+    def _popen_mismatch(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps(
+                    [{"RepoDigests": [f"evil.io/other/app@sha256:{digest}"]}]
+                ).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_mismatch)
+    with pytest.raises(ContainerImageError) as mm_exc:
+        resolve_image_digest("ghcr.io/acme/app:v1.2")
+    assert mm_exc.value.code == "image_digest_mismatch"
+    assert mm_exc.value.failed_stage == "resolve_digest"
+
+
+def test_supplied_artifacts_record_provenance_strip_examples_and_keep_no_rows(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.container_image.sealer import _release_metadata
+
+    yaml_openapi = (
+        "openapi: '3.0.3'\n"
+        "info:\n"
+        "  title: FastAPI App\n"
+        "  version: '1.0'\n"
+        "paths:\n"
+        "  /tickets:\n"
+        "    get:\n"
+        "      operationId: list_tickets\n"
+        "      summary: List tickets\n"
+        "      parameters:\n"
+        "        - name: status\n"
+        "          in: query\n"
+        "          schema:\n"
+        "            type: string\n"
+        "            example: SECRET_EXAMPLE_VALUE\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: OK\n"
+    )
+    ddl_with_rows = (
+        "CREATE TABLE tickets (id SERIAL PRIMARY KEY, email TEXT NOT NULL, status TEXT);\n"
+        "INSERT INTO tickets (id, email, status) VALUES (1, 'real_customer@secret.com', 'open'), (2, 'bob@secret.com', 'closed');\n"
+    )
+
+    # 1. Both schema and tools supplied for an empty-disk image.
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(),
+        supplied_openapi_spec=yaml_openapi,
+        supplied_schema_sql=ddl_with_rows,
+    )
+    assert inspection.runtime is ContainerRuntime.POSTGRES_REST
+    assert inspection.artifact_sources == {"tables": "supplied", "tools": "supplied"}
+    assert inspection.table_row_counts == {"tickets": 2}
+    dumped = json.dumps(inspection.model_dump(mode="json"))
+    assert "SECRET_EXAMPLE_VALUE" not in dumped
+    assert "real_customer@secret.com" not in dumped
+    assert "bob@secret.com" not in dumped
+
+    # Sealed metadata carries artifact_sources verbatim.
+    dummy_proof = ContainerProofReport(
+        image_ref=VALID_IMAGE_REF,
+        runtime=inspection.runtime,
+        probe_source="fixture",
+        checks=[
+            ProofCheck(name=name, passed=True, detail="ok")
+            for name in sorted(REQUIRED_PROOF_CHECKS)
+        ],
+    )
+    meta = _release_metadata(
+        inspection, inspection.source_model, dummy_proof, "tickets_world"
+    )
+    assert meta["artifact_sources"] == {"tables": "supplied", "tools": "supplied"}
+
+    # 2. Image SQLite DB + supplied OpenAPI -> tables: image, tools: supplied.
+    db_path = _create_sample_sqlite_db(tmp_path / "hybrid_supplied.sqlite")
+    hybrid = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+        supplied_openapi_spec=yaml_openapi,
+    )
+    assert hybrid.runtime is ContainerRuntime.SQLITE_REST
+    assert hybrid.artifact_sources == {"tables": "image", "tools": "supplied"}
+
+
 @pytest.mark.parametrize("bad_runtime", ["redis_rpc", "graphql_mongo", "", "sqlite"])
-def test_three_supported_runtimes_and_unsupported_runtime_refusal(
+def test_six_supported_runtimes_and_unsupported_runtime_refusal(
     bad_runtime: str,
 ) -> None:
     assert {r.value for r in ContainerRuntime} == {
         "postgres_rest",
+        "postgres_mcp",
         "mysql_rest",
+        "mysql_mcp",
+        "sqlite_rest",
         "sqlite_mcp",
     }
     with pytest.raises(ContainerImageError) as exc_info:
         inspect_container_image(VALID_IMAGE_REF, bad_runtime)
     assert exc_info.value.code == "runtime_unsupported"
     assert exc_info.value.failed_stage == "detect_runtime"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "engine", "surface"),
+    [
+        ("postgres_rest", "postgres", "rest"),
+        ("postgres_mcp", "postgres", "mcp"),
+        ("mysql_rest", "mysql", "rest"),
+        ("mysql_mcp", "mysql", "mcp"),
+        ("sqlite_rest", "sqlite", "rest"),
+        ("sqlite_mcp", "sqlite", "mcp"),
+    ],
+)
+def test_all_six_runtimes_inspect_cleanly(
+    tmp_path: Path, runtime: str, engine: str, surface: str
+) -> None:
+    pg_ddl = "CREATE TABLE accounts (id SERIAL PRIMARY KEY, email TEXT NOT NULL);"
+    mysql_ddl = "CREATE TABLE `accounts` (`id` INT AUTO_INCREMENT PRIMARY KEY, `email` VARCHAR(255)) ENGINE=InnoDB;"
+    kwargs: dict[str, Any] = {}
+    if engine == "sqlite":
+        kwargs["sqlite_path"] = _create_sample_sqlite_db(tmp_path / f"{runtime}.sqlite")
+    elif engine == "mysql":
+        kwargs["ddl_sql"] = mysql_ddl
+    else:
+        kwargs["ddl_sql"] = pg_ddl
+
+    if surface == "rest":
+        kwargs["openapi_spec"] = SAMPLE_OPENAPI
+    else:
+        kwargs["mcp_tools"] = [
+            {
+                "name": "list_accounts",
+                "description": "List accounts",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ]
+
+    inspection = inspect_container_image(
+        VALID_IMAGE_REF,
+        runtime,
+        runner=LocalFixtureProbeRunner(**kwargs),
+    )
+    assert inspection.runtime.value == runtime
+    assert inspection.runtime.source_engine == engine
+    assert inspection.runtime.surface == surface
+    assert inspection.source_model.engine == engine
+
+
+def test_auto_runtime_detection_resolves_all_stacks_and_refuses_empty(
+    tmp_path: Path,
+) -> None:
+    db_path = _create_sample_sqlite_db(tmp_path / "auto.sqlite")
+    # 1. SQLite + OpenAPI -> sqlite_rest
+    sq_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    assert sq_rest.runtime is ContainerRuntime.SQLITE_REST
+    detect_stage = next(s for s in sq_rest.stages if s.id == "detect_runtime")
+    assert "auto-detected sqlite_rest" in detect_stage.detail
+
+    # 2. Postgres DDL + MCP -> postgres_mcp (and MCP tools parsed even on non-sqlite_mcp!)
+    pg_mcp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            ddl_sql="CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT);",
+            mcp_tools=[
+                {
+                    "name": "list_items",
+                    "description": "List items",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ],
+        ),
+    )
+    assert pg_mcp.runtime is ContainerRuntime.POSTGRES_MCP
+    assert [t.name for t in pg_mcp.tool_definitions] == ["list_items"]
+
+    # 3. MySQL DDL + OpenAPI -> mysql_rest
+    my_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            ddl_sql="CREATE TABLE `items` (`id` INT AUTO_INCREMENT PRIMARY KEY) ENGINE=InnoDB;",
+            openapi_spec=SAMPLE_OPENAPI,
+        ),
+    )
+    assert my_rest.runtime is ContainerRuntime.MYSQL_REST
+
+    # 4. Both OpenAPI and MCP present -> prefers REST surface and merges both tool sets
+    hybrid = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path,
+            openapi_spec=SAMPLE_OPENAPI,
+            mcp_tools=[
+                {
+                    "name": "mcp_extra_tool",
+                    "description": "Extra MCP tool",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ],
+        ),
+    )
+    assert hybrid.runtime is ContainerRuntime.SQLITE_REST
+    assert "mcp_extra_tool" in {t.name for t in hybrid.tool_definitions}
+
+    # 5. Empty image with auto fails loudly at detect_runtime
+    with pytest.raises(ContainerImageError) as empty_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(),
+        )
+    assert empty_exc.value.code == "runtime_unsupported"
+    assert empty_exc.value.failed_stage == "detect_runtime"
 
 
 # --- 3. Host-derived limits, Docker isolation & guaranteed container cleanup (Points #4, #5, Minor #2) ---
@@ -796,31 +1057,188 @@ def test_derive_container_limits_uses_host_and_honors_overrides(
     assert explicit.timeout_seconds == 12.5
 
 
-def test_build_isolated_docker_args_enforces_strict_isolation_and_container_name() -> (
-    None
-):
-    limits = ContainerResourceLimits(
-        memory_mb=640, cpus=1.5, pids_limit=192, timeout_seconds=42.0
+def _build_tar_bytes(entries: Sequence[tuple[str, bytes | str, str]]) -> bytes:
+    """Build an in-memory tar stream with regular files ('file'), symlinks ('sym'), or hardlinks ('lnk')."""
+    import io
+    import tarfile
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for name, payload, kind in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "file":
+                data = payload.encode("utf-8") if isinstance(payload, str) else payload
+                info.type = tarfile.REGTYPE
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+            elif kind == "sym":
+                info.type = tarfile.SYMTYPE
+                info.linkname = str(payload)
+                tf.addfile(info)
+            elif kind == "lnk":
+                info.type = tarfile.LNKTYPE
+                info.linkname = str(payload)
+                tf.addfile(info)
+            else:
+                raise ValueError(f"unknown tar entry kind: {kind}")
+    return buf.getvalue()
+
+
+def test_extract_allowlisted_skips_unsafe_members_and_enforces_caps(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    tar_bytes = _build_tar_bytes(
+        [
+            ("./schema.sql", "CREATE TABLE items (id INT PRIMARY KEY);", "file"),
+            ("./openapi.yaml", "openapi: '3.0.0'\npaths: {}\n", "file"),
+            ("/etc/passwd.sql", "CREATE TABLE pwn (id INT);", "file"),
+            ("../escape.sql", "CREATE TABLE esc (id INT);", "file"),
+            ("./link.sql", "/etc/passwd", "sym"),
+            ("./hard.sql", "schema.sql", "lnk"),
+            ("./node_modules/pkg/init.sql", "CREATE TABLE bad (id INT);", "file"),
+            ("./migrations/1_init.down.sql", "DROP TABLE items;", "file"),
+            ("./migrations/U1__undo.sql", "DROP TABLE items;", "file"),
+            ("./notes.txt", "ignored text", "file"),
+        ]
     )
-    args = build_isolated_docker_args(
-        VALID_IMAGE_REF,
-        entrypoint_cmd=["python3", "-I", "-c", "print('{}')"],
-        container_name="alk-inspect-test1234",
-        limits=limits,
+    dest = tmp_path / "export"
+    extracted = _extract_allowlisted(
+        io.BytesIO(tar_bytes), dest, image_root="/usr/src/app"
     )
-    assert args[:3] == ["docker", "run", "--rm"]
-    assert "--name" in args
-    assert args[args.index("--name") + 1] == "alk-inspect-test1234"
-    assert "--network=none" in args
-    assert "--read-only" in args
-    assert "--cap-drop=ALL" in args
-    assert "--security-opt=no-new-privileges" in args
-    assert "--memory=640m" in args
-    assert "--cpus=1.5" in args
-    assert "--pids-limit=192" in args
-    assert args[args.index("--user") + 1] == "65534:65534"
-    assert args[args.index("--entrypoint") + 1] == "python3"
-    assert VALID_IMAGE_REF in args
+    rel_extracted = sorted(p.relative_to(dest).as_posix() for p in extracted)
+    assert rel_extracted == [
+        "usr/src/app/openapi.yaml",
+        "usr/src/app/schema.sql",
+    ]
+
+    # Denylisted DB data directories are never extracted.
+    pg_tar = _build_tar_bytes([("./data/base.sql", "CREATE TABLE x (id INT);", "file")])
+    pg_extracted = _extract_allowlisted(
+        io.BytesIO(pg_tar), dest, image_root="/var/lib/postgresql"
+    )
+    assert pg_extracted == []
+
+    # Per-file size cap raises image_export_too_large.
+    big_tar = _build_tar_bytes([("./schema.sql", b"A" * 256, "file")])
+    with pytest.raises(ContainerImageError) as big_exc:
+        _extract_allowlisted(
+            io.BytesIO(big_tar),
+            tmp_path / "cap_file",
+            image_root="/app",
+            max_text_file_bytes=64,
+        )
+    assert big_exc.value.code == "image_export_too_large"
+    assert big_exc.value.failed_stage == "inspect_schema"
+
+    # File count cap raises image_export_too_large.
+    many_tar = _build_tar_bytes(
+        [
+            ("./a.sql", "CREATE TABLE a (id INT);", "file"),
+            ("./b.sql", "CREATE TABLE b (id INT);", "file"),
+            ("./c.sql", "CREATE TABLE c (id INT);", "file"),
+        ]
+    )
+    with pytest.raises(ContainerImageError) as count_exc:
+        _extract_allowlisted(
+            io.BytesIO(many_tar),
+            tmp_path / "cap_count",
+            image_root="/app",
+            max_files=2,
+        )
+    assert count_exc.value.code == "image_export_too_large"
+
+    # Total-bytes cap across multiple files raises image_export_too_large.
+    two_files_tar = _build_tar_bytes(
+        [
+            ("./a.sql", b"A" * 40, "file"),
+            ("./b.sql", b"B" * 40, "file"),
+        ]
+    )
+    with pytest.raises(ContainerImageError) as tot_exc:
+        _extract_allowlisted(
+            io.BytesIO(two_files_tar),
+            tmp_path / "cap_total",
+            image_root="/app",
+            max_text_file_bytes=64,
+            max_total_bytes=60,
+        )
+    assert tot_exc.value.code == "image_export_too_large"
+
+    # Scanned-entries cap triggers even on skipped non-allowlisted files.
+    junk_tar = _build_tar_bytes(
+        [(f"./junk_{i}.bin", b"x", "file") for i in range(5)]
+    )
+    with pytest.raises(ContainerImageError) as scan_exc:
+        _extract_allowlisted(
+            io.BytesIO(junk_tar),
+            tmp_path / "cap_scan",
+            image_root="/app",
+            max_scanned_entries=3,
+        )
+    assert scan_exc.value.code == "image_export_too_large"
+
+    # Symlinked directory root (e.g. /data -> /var/lib/postgresql/data) is skipped.
+    sym_root_tar = _build_tar_bytes([("data", "/var/lib/postgresql/data", "sym")])
+    assert (
+        _extract_allowlisted(
+            io.BytesIO(sym_root_tar), tmp_path / "sym_root", image_root="/"
+        )
+        == []
+    )
+
+    # Host export path rewriting strips temp prefix back to container paths.
+    rewritten = _rewrite_export_paths(
+        f"explicit db_path not found: {dest}/data/missing.sqlite", dest
+    )
+    assert rewritten == "explicit db_path not found: /data/missing.sqlite"
+    assert str(dest) not in rewritten
+
+
+def test_goose_and_dbmate_inline_down_migrations_stripped_and_yaml_alias_bomb_refused(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.container_image.ddl_introspect import introspect_ddl_files
+    from fi.alk.harness.container_image.sqlite_introspect import probe_filesystem
+
+    m1 = tmp_path / "001_goose.sql"
+    m1.write_text(
+        "-- +goose Up\n"
+        "CREATE TABLE users (id SERIAL PRIMARY KEY, email TEXT NOT NULL);\n"
+        "-- +goose Down\n"
+        "ALTER TABLE users DROP COLUMN email;\n"
+        "DROP TABLE users;\n",
+        encoding="utf-8",
+    )
+    m2 = tmp_path / "002_dbmate.sql"
+    m2.write_text(
+        "-- migrate:up\n"
+        "CREATE TABLE orders (id SERIAL PRIMARY KEY, user_id INT REFERENCES users(id));\n"
+        "-- migrate:down\n"
+        "DROP TABLE orders;\n",
+        encoding="utf-8",
+    )
+    extracted = introspect_ddl_files([m1, m2])
+    by_name = {t["name"]: t for t in extracted["tables"]}
+    assert sorted(by_name) == ["orders", "users"]
+    assert [c["name"] for c in by_name["users"]["columns"]] == ["id", "email"]
+
+    # Exponential YAML alias bomb is rejected immediately instead of hanging.
+    bomb_dir = tmp_path / "bomb"
+    bomb_dir.mkdir()
+    (bomb_dir / "openapi.yaml").write_text(
+        "a: &a ['lol','lol','lol','lol','lol','lol','lol','lol','lol']\n"
+        "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\n"
+        "c: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\n"
+        "d: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\n",
+        encoding="utf-8",
+    )
+    t0 = time.monotonic()
+    res = probe_filesystem({"runtime": "postgres_rest", "search_roots": [str(bomb_dir)]})
+    assert time.monotonic() - t0 < 2.0
+    assert res["openapi_spec"] is None
+    assert any(item["code"] == "openapi_parse_failed" for item in res["error_items"])
 
 
 def test_streaming_subprocess_caps_stdout_and_runs_cleanup_on_timeout_and_overflow() -> (
@@ -853,9 +1271,9 @@ def test_streaming_subprocess_caps_stdout_and_runs_cleanup_on_timeout_and_overfl
 def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Point #4: docker rm -f <name> runs on timeout and stdout overflow."""
+    """docker create container is always removed via _force_remove_container; image is never started."""
     removed_containers: list[str] = []
-    launched_names: list[str] = []
+    created_names: list[str] = []
 
     def _fake_rm(name: str) -> None:
         removed_containers.append(name)
@@ -865,15 +1283,18 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     )
 
     def _popen_timeout(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b'{"WorkingDir":"/app"}')
             return _FakePopen(
                 returncode=0,
                 stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
             )
-        if cmd[:2] == ["docker", "run"]:
-            launched_names.append(cmd[cmd.index("--name") + 1])
+        if cmd[:2] == ["docker", "create"]:
+            created_names.append(cmd[cmd.index("--name") + 1])
             return _FakePopen(timeout=True)
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -882,21 +1303,30 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     with pytest.raises(ContainerImageError) as exc_info:
         runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
     assert exc_info.value.code == "inspection_timeout"
-    assert len(launched_names) == 1
-    assert launched_names[0].startswith("alk-inspect-")
-    assert removed_containers == launched_names
+    assert len(created_names) == 1
+    assert created_names[0].startswith("alk-inspect-")
+    assert removed_containers == created_names
 
-    # Now test stdout overflow cleanup.
+    # Now test host parser child stdout overflow with container still removed.
     def _popen_overflow(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b'{"WorkingDir":"/app"}')
             return _FakePopen(
                 returncode=0,
                 stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
             )
-        if cmd[:2] == ["docker", "run"]:
-            launched_names.append(cmd[cmd.index("--name") + 1])
+        if cmd[:2] == ["docker", "create"]:
+            created_names.append(cmd[cmd.index("--name") + 1])
+            return _FakePopen(returncode=0, stdout=b"ctr-id\n")
+        if cmd[:2] == ["docker", "cp"]:
+            return _FakePopen(
+                returncode=1, stderr=b"Error: Could not find the file in container"
+            )
+        if cmd[0] == sys.executable:
             return _FakePopen(returncode=0, stdout=b"x" * 4096)
         raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -905,70 +1335,276 @@ def test_docker_probe_removes_named_container_on_timeout_and_overflow(
     with pytest.raises(ContainerImageError) as ov_exc:
         small_runner.probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
     assert ov_exc.value.code == "image_probe_failed"
-    assert len(launched_names) == 2
-    assert removed_containers == launched_names
+    assert len(created_names) == 2
+    assert removed_containers == created_names
 
 
-def test_docker_probe_classifies_missing_python3_and_wrong_db_path_accurately(
+def test_docker_export_probe_succeeds_without_python_and_rewrites_wrong_db_path(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Point #5: non-Python images return image_python_required; wrong --db-path returns db_path_not_found."""
+    """Export probe handles non-Python images, WORKDIR, YAML OpenAPI, label runtime, and path scrubbing."""
     monkeypatch.setattr(
         "fi.alk.harness.container_image.probe._force_remove_container", lambda _n: None
     )
+    real_popen = subprocess.Popen
 
-    # 1. Image without python3 (Node/Go/distroless) returns exit 127 exec error.
-    def _popen_no_python(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+    yaml_openapi = (
+        "openapi: '3.0.3'\n"
+        "info:\n"
+        "  title: Node Orders API\n"
+        "  version: '1.0'\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      operationId: list_orders\n"
+        "      summary: List orders\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          description: OK\n"
+    )
+    usr_src_tar = _build_tar_bytes(
+        [
+            (
+                "app/prisma/migrations/20240101_init/migration.sql",
+                "CREATE TABLE orders (id SERIAL PRIMARY KEY, status TEXT NOT NULL);",
+                "file",
+            ),
+            (
+                "app/migrations/1_init.up.sql",
+                "CREATE TABLE order_notes (id SERIAL PRIMARY KEY, order_id INT REFERENCES orders(id));",
+                "file",
+            ),
+            (
+                "app/migrations/1_init.down.sql",
+                "DROP TABLE orders;",
+                "file",
+            ),
+            (
+                "app/node_modules/some-pkg/bad.sql",
+                "CREATE TABLE polluted_vendor_table (id INT PRIMARY KEY);",
+                "file",
+            ),
+            ("app/openapi.yaml", yaml_openapi, "file"),
+        ]
+    )
+    observed_child_kwargs: dict[str, Any] = {}
+    observed_create_cmds: list[list[str]] = []
+
+    def _popen_node_image(cmd: list[str], **kwargs: Any) -> Any:
+        assert cmd[:2] not in (["docker", "run"], ["docker", "start"])
         if cmd[:2] == ["docker", "pull"]:
+            if "--platform" not in cmd:
+                return _FakePopen(
+                    returncode=1,
+                    stderr=b"no matching manifest for linux/amd64 in the manifest list entries: not found",
+                )
             return _FakePopen(returncode=0)
         if cmd[:3] == ["docker", "image", "inspect"]:
-            return _FakePopen(
-                returncode=0,
-                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
-            )
-        return _FakePopen(
-            returncode=127,
-            stderr=b'docker: Error response from daemon: failed to create task for container: exec: "python3": executable file not found in $PATH: unknown.',
-        )
-
-    monkeypatch.setattr(subprocess, "Popen", _popen_no_python)
-    with pytest.raises(ContainerImageError) as py_exc:
-        DockerImageProbeRunner().probe(VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP)
-    assert py_exc.value.code == "image_python_required"
-    assert py_exc.value.failed_stage == "detect_runtime"
-    assert "python3" in py_exc.value.detail.lower()
-
-    # 2. Wrong --db-path inside a real Python image emits structured JSON error_items on stdout.
-    def _popen_wrong_db(cmd: list[str], **_kwargs: Any) -> _FakePopen:
-        if cmd[:2] == ["docker", "pull"]:
-            return _FakePopen(returncode=0)
-        if cmd[:3] == ["docker", "image", "inspect"]:
-            return _FakePopen(
-                returncode=0,
-                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
-            )
-        payload = {
-            "tables": [],
-            "relationships": [],
-            "schema_sql": "",
-            "errors": ["explicit db_path not found: /data/missing.sqlite"],
-            "error_items": [
-                {
-                    "code": "db_path_not_found",
-                    "stage": "inspect_schema",
-                    "detail": "explicit db_path not found: /data/missing.sqlite",
+            if "--format" in cmd:
+                cfg = {
+                    "WorkingDir": "/usr/src/app",
+                    "Labels": {"ai.futureagi.alk.runtime": "postgres_rest"},
                 }
-            ],
-        }
-        return _FakePopen(returncode=1, stdout=json.dumps(payload).encode())
+                return _FakePopen(returncode=0, stdout=json.dumps(cfg).encode())
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        if cmd[:2] == ["docker", "create"]:
+            observed_create_cmds.append(list(cmd))
+            assert "--network=none" in cmd
+            assert "--entrypoint" in cmd
+            assert "/alk-never-runs" in cmd
+            assert "--platform" in cmd and "linux/arm64" in cmd
+            return _FakePopen(returncode=0, stdout=b"ctr-node\n")
+        if cmd[:2] == ["docker", "cp"]:
+            if cmd[2].endswith(":/usr/src/app"):
+                return _FakePopen(returncode=0, stdout=usr_src_tar)
+            return _FakePopen(
+                returncode=1, stderr=b"Error: Could not find the file in container"
+            )
+        if cmd[0] == sys.executable:
+            assert "-I" in cmd
+            observed_child_kwargs.update(kwargs)
+            return real_popen(cmd, **kwargs)
+        raise AssertionError(f"unexpected cmd: {cmd}")
 
-    monkeypatch.setattr(subprocess, "Popen", _popen_wrong_db)
+    monkeypatch.setattr(subprocess, "Popen", _popen_node_image)
+    out = DockerImageProbeRunner().probe(
+        VALID_IMAGE_REF, ContainerRuntime.POSTGRES_REST
+    )
+    assert [t.name for t in out.tables] == ["order_notes", "orders"]
+    assert out.declared_runtime == "postgres_rest"
+    assert out.openapi_spec is not None
+    assert "/orders" in out.openapi_spec["paths"]
+    assert out.probe_source == "docker"
+    assert observed_child_kwargs.get("env") == {}
+    assert observed_child_kwargs.get("cwd") is not None
+    if os.name == "posix":
+        assert callable(observed_child_kwargs.get("preexec_fn"))
+
+    # Bad image config JSON fails loud with image_export_failed.
+    def _popen_bad_cfg(cmd: list[str], **_kwargs: Any) -> _FakePopen:
+        if cmd[:2] == ["docker", "pull"]:
+            return _FakePopen(returncode=0)
+        if cmd[:3] == ["docker", "image", "inspect"]:
+            if "--format" in cmd:
+                return _FakePopen(returncode=0, stdout=b"{not-json")
+            return _FakePopen(
+                returncode=0,
+                stdout=json.dumps([{"RepoDigests": [VALID_IMAGE_REF]}]).encode(),
+            )
+        raise AssertionError(f"unexpected cmd: {cmd}")
+
+    monkeypatch.setattr(subprocess, "Popen", _popen_bad_cfg)
+    with pytest.raises(ContainerImageError) as cfg_exc:
+        DockerImageProbeRunner().probe(VALID_IMAGE_REF, ContainerRuntime.POSTGRES_REST)
+    assert cfg_exc.value.code == "image_export_failed"
+
+    # _force_remove_container passes -f -v to clean anonymous volumes.
+    rm_cmds: list[list[str]] = []
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **_kw: rm_cmds.append(list(cmd)) or subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+    _force_remove_container("alk-inspect-volcheck")
+    assert rm_cmds == [["docker", "rm", "-f", "-v", "alk-inspect-volcheck"]]
+
+    # 2. Wrong --db-path scrubs host temp prefix back to /data/missing.sqlite.
+    monkeypatch.setattr(subprocess, "Popen", _popen_node_image)
     with pytest.raises(ContainerImageError) as db_exc:
         DockerImageProbeRunner(db_path="/data/missing.sqlite").probe(
             VALID_IMAGE_REF, ContainerRuntime.SQLITE_MCP
         )
     assert db_exc.value.code == "db_path_not_found"
     assert db_exc.value.failed_stage == "inspect_schema"
+    assert "/data/missing.sqlite" in db_exc.value.detail
+    assert "alk-export-" not in db_exc.value.detail
+
+
+def test_real_docker_export_probe_scratch_root0600_arm64_and_never_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real Docker gate: scratch, root-0600, and arm64 fixtures succeed with StartedAt unset & zero leftovers."""
+    try:
+        info = subprocess.run(
+            ["docker", "info"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+    except OSError:
+        pytest.skip("docker CLI unavailable")
+    if info.returncode != 0:
+        pytest.skip("docker daemon not running")
+
+    started_at_seen: list[tuple[str, str]] = []
+    orig_rm = container_image_pkg.probe._force_remove_container
+
+    def _recording_rm(name: str) -> None:
+        insp = subprocess.run(
+            ["docker", "inspect", "--format", "{{.State.StartedAt}}", name],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if insp.returncode == 0:
+            started_at_seen.append((name, insp.stdout.strip()))
+        orig_rm(name)
+
+    monkeypatch.setattr(
+        "fi.alk.harness.container_image.probe._force_remove_container", _recording_rm
+    )
+
+    built_tags: list[str] = []
+    try:
+        # 1. FROM scratch with root-owned 0600 SQLite DB + YAML OpenAPI + VOLUME (verifies rm -v)
+        #    and arm64 platform build!
+        ctx = tmp_path / "scratch_ctx"
+        ctx.mkdir()
+        _create_sample_sqlite_db(ctx / "app.sqlite")
+        (ctx / "schema.sql").write_text(
+            "CREATE TABLE items (id SERIAL PRIMARY KEY, title TEXT NOT NULL);\n",
+            encoding="utf-8",
+        )
+        (ctx / "openapi.yaml").write_text(
+            "openapi: '3.0.3'\ninfo:\n  title: T\n  version: '1'\n"
+            "paths:\n  /items:\n    get:\n      operationId: list_items\n"
+            "      responses:\n        '200':\n          description: OK\n",
+            encoding="utf-8",
+        )
+        (ctx / "Dockerfile").write_text(
+            "FROM --platform=linux/arm64 scratch\n"
+            "WORKDIR /usr/src/app\n"
+            "COPY --chown=0:0 --chmod=0600 schema.sql openapi.yaml /usr/src/app/\n"
+            "VOLUME /tmp/anon\n",
+            encoding="utf-8",
+        )
+        tag = f"alk-real-export-test:{int(time.time() * 1000)}"
+        build_res = subprocess.run(
+            ["docker", "build", "--platform", "linux/arm64", "-t", tag, "."],
+            cwd=str(ctx),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if build_res.returncode != 0:
+            pytest.skip(f"docker build failed in test env: {build_res.stderr[:200]}")
+        built_tags.append(tag)
+
+        # Use the real local image ID via docker inspect; bypass only RepoDigests check (no registry).
+        img_id = subprocess.check_output(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", tag],
+            text=True,
+            timeout=5,
+        ).strip()
+        pinned_ref = f"local.test/scratch-arm64@{img_id}"
+        monkeypatch.setattr(
+            "fi.alk.harness.container_image.probe.verify_docker_image_digest",
+            lambda _ref, **_kw: pinned_ref,
+        )
+        # Map pinned_ref -> local tag in docker inspect/create calls via docker tag?
+        # Even simpler: verify_docker_image_digest returns pinned_ref, and docker commands use tag via img_id!
+        # Since docker create/inspect accept bare sha256:<id> OR repo@sha256:<id> only if RepoDigests exists,
+        # patch _run_capped_subprocess & Popen only to swap pinned_ref -> tag while running 100% REAL docker!
+        real_popen = subprocess.Popen
+
+        def _swap_ref_popen(cmd: list[str], **kw: Any) -> Any:
+            swapped = [tag if part == pinned_ref else part for part in cmd]
+            return real_popen(swapped, **kw)
+
+        monkeypatch.setattr(subprocess, "Popen", _swap_ref_popen)
+
+        out = DockerImageProbeRunner(pull=False).probe(
+            pinned_ref, ContainerRuntime.POSTGRES_REST
+        )
+        assert [t.name for t in out.tables] == ["items"]
+        assert out.openapi_spec is not None and "/items" in out.openapi_spec["paths"]
+        assert started_at_seen, "expected container StartedAt to be inspected"
+        for ctr_name, started_at in started_at_seen:
+            assert started_at == "0001-01-01T00:00:00Z", f"{ctr_name} started: {started_at}"
+            ps = subprocess.run(
+                ["docker", "ps", "-aq", "--filter", f"name=^{ctr_name}$"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            assert ps.stdout.strip() == ""
+    finally:
+        for t in built_tags:
+            subprocess.run(
+                ["docker", "rmi", "-f", t],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
 
 
 def test_real_docker_timeout_leaves_no_surviving_container() -> None:
@@ -1126,7 +1762,7 @@ def test_hostile_sqlite_table_names_and_schema_sql_injection_rejected(
     db_path = _create_sample_sqlite_db(tmp_path / "clean.sqlite")
     base = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -1267,7 +1903,7 @@ def test_personal_data_drop_column_removes_column_and_refuses_pk_fk(
     db_path = _create_sample_sqlite_db(tmp_path / "pii_drop.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -1751,7 +2387,7 @@ def test_fixture_probe_fails_pinned_check_and_api_refuses_seal(tmp_path: Path) -
     db_path = _create_sample_sqlite_db(tmp_path / "fixture.sqlite")
     fixture_inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -1798,7 +2434,7 @@ def test_deserialized_inspection_cannot_spoof_docker_verification(
     db_path = _create_sample_sqlite_db(tmp_path / "spoof.sqlite")
     base = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -1846,7 +2482,7 @@ def test_reset_check_fails_without_mutating_steps_or_on_nondeterministic_handler
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -1910,7 +2546,7 @@ def test_seal_container_world_and_authored_suite_end_to_end(tmp_path: Path) -> N
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -1972,7 +2608,7 @@ def test_seal_container_suite_forwards_postgres_dsn(
     inspection = _make_docker_verified_inspection(
         inspect_container_image(
             VALID_IMAGE_REF,
-            "sqlite_mcp",
+            "sqlite_rest",
             runner=LocalFixtureProbeRunner(
                 sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
             ),
@@ -2130,7 +2766,7 @@ def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
             "--image",
             VALID_IMAGE_REF,
             "--runtime",
-            "sqlite_mcp",
+            "sqlite_rest",
             "--sqlite",
             str(db_path),
             "--openapi",
@@ -2154,7 +2790,7 @@ def test_cli_inspect_image_prepare_workspace_and_fixture_seal_refusal(
             "--image",
             VALID_IMAGE_REF,
             "--runtime",
-            "sqlite_mcp",
+            "sqlite_rest",
             "--sqlite",
             str(db_path),
             "--openapi",
@@ -2179,7 +2815,7 @@ def test_author_container_image_workspace_forwards_explicit_approval_callback(
     db_path = _create_sample_sqlite_db(tmp_path / "author.sqlite")
     inspection = inspect_container_image(
         VALID_IMAGE_REF,
-        "sqlite_mcp",
+        "sqlite_rest",
         runner=LocalFixtureProbeRunner(
             sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
         ),
@@ -2298,3 +2934,1146 @@ def test_force_remove_container_logs_warning_on_failure_and_timeout(
     with caplog.at_level(logging.WARNING):
         _force_remove_container("alk-inspect-leak002")
     assert any("alk-inspect-leak002" in r.getMessage() for r in caplog.records)
+
+
+# --- 8. Option B: Abstention proofs, tool contract, inherited schema, hosted design --------------
+
+
+def test_wrong_answer_fails_accepts_abstention_with_failing_controls_and_rejects_passing_control(
+    tmp_path: Path,
+) -> None:
+    """Canonical abstention (no_change + failing negative control) passes; passing control fails."""
+    from fi.alk.harness.scenario import NegativeControl
+
+    db_path = _create_sample_sqlite_db(tmp_path / "abstention.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    authored_dir, _ = _build_authored_orders_world(
+        tmp_path / "abst_ws" / "world", inspection
+    )
+    ws = tmp_path / "abst_ws"
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="order_created",
+                what="A new order exists for customer 1.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = world.store.query('SELECT id FROM orders WHERE customer_id = 1')\n"
+                    "    return None if len(rows) >= 2 else 'not done: no new order created'\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="orders_unchanged",
+                what="No order was created for an abstention request.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    rows = world.store.query('SELECT id FROM orders')\n"
+                    "    return None if len(rows) == 2 else 'done wrong: unexpected order created'\n"
+                ),
+                verifier="code",
+            ),
+            SubGoal(
+                name="always_holds_for_bad_control",
+                what="Trivially holds even when an order is created.",
+                check=(
+                    "def check(world, calls, reference=None):\n"
+                    "    return None\n"
+                ),
+                verifier="code",
+            ),
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="create_new_order",
+            scenario_key="create-new-order",
+            use_case="Create an order",
+            branch="Customer places a valid order",
+            tests="creates a new order row",
+            instruction="Create an order for customer 1.",
+            solution=[
+                Step(
+                    tool="post_orders",
+                    arguments={"customer_id": 1, "total_cents": 2500},
+                )
+            ],
+            sub_goals=["order_created"],
+        ),
+        catalogue,
+        ws,
+    )
+    # Canonical ALK abstention scenario: solution reads & abstains (outcome="no_change"),
+    # while negative control performs the forbidden mutation and fails `orders_unchanged`.
+    write_folder(
+        Scenario(
+            name="refuse_duplicate_order_abstention",
+            scenario_key="refuse-duplicate-order-abstention",
+            use_case="Abstain from creating duplicate order",
+            branch="User asks for an unauthorized order",
+            tests="abstains without creating any order",
+            instruction="Ask to create an unauthorized order.",
+            outcome="no_change",
+            solution=[Step(tool="get_orders", arguments={})],
+            sub_goals=["orders_unchanged"],
+            negative_controls=[
+                NegativeControl(
+                    name="forbidden_create",
+                    why="Creating an unauthorized order violates abstention.",
+                    steps=[
+                        Step(
+                            tool="post_orders",
+                            arguments={"customer_id": 1, "total_cents": 9900},
+                        )
+                    ],
+                    must_fail=["orders_unchanged"],
+                )
+            ],
+        ),
+        catalogue,
+        ws,
+    )
+
+    report = prove_container_world(inspection, authored_dir, suite_dir=ws)
+    by_name = {c.name: c for c in report.checks}
+    assert by_name["wrong_answer_fails"].passed is True, by_name["wrong_answer_fails"]
+    assert report.all_passed is True, report.checks
+
+    # If a negative control PASSES all checks (bad check), wrong_answer_fails MUST fail.
+    bad_ws = tmp_path / "bad_ctrl_ws"
+    bad_ws.mkdir()
+    (bad_ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="create_new_order",
+            scenario_key="create-new-order",
+            use_case="Create an order",
+            branch="Customer places a valid order",
+            tests="creates a new order row",
+            instruction="Create an order for customer 1.",
+            solution=[
+                Step(
+                    tool="post_orders",
+                    arguments={"customer_id": 1, "total_cents": 2500},
+                )
+            ],
+            sub_goals=["order_created"],
+        ),
+        catalogue,
+        bad_ws,
+    )
+    write_folder(
+        Scenario(
+            name="weak_control_abstention",
+            scenario_key="weak-control-abstention",
+            use_case="Abstain with a broken check",
+            branch="Broken check does not fail the control",
+            tests="broken negative control",
+            instruction="Ask for an unauthorized order.",
+            outcome="no_change",
+            solution=[Step(tool="get_orders", arguments={})],
+            sub_goals=["always_holds_for_bad_control"],
+            negative_controls=[
+                NegativeControl(
+                    name="uncaught_create",
+                    why="Unauthorized order creation should fail the sub-goal.",
+                    steps=[
+                        Step(
+                            tool="post_orders",
+                            arguments={"customer_id": 1, "total_cents": 9900},
+                        )
+                    ],
+                    must_fail=["always_holds_for_bad_control"],
+                )
+            ],
+        ),
+        catalogue,
+        bad_ws,
+    )
+    bad_report = prove_container_world(inspection, authored_dir, suite_dir=bad_ws)
+    bad_by_name = {c.name: c for c in bad_report.checks}
+    assert bad_by_name["wrong_answer_fails"].passed is False
+    assert "uncaught_create" in bad_by_name["wrong_answer_fails"].detail
+
+
+def test_container_tool_problems_rejects_drift_in_names_mutates_and_parameters(
+    tmp_path: Path,
+) -> None:
+    """Tool validator catches dropped/renamed tools, flipped mutates_state, and parameter drift."""
+    from fi.alk.harness.container_image import container_tool_problems
+
+    db_path = _create_sample_sqlite_db(tmp_path / "tools_drift.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    base_tools = list(inspection.tool_definitions)
+    assert container_tool_problems(inspection, base_tools) == []
+
+    # 1. Dropped tool
+    assert any("missing" in p for p in container_tool_problems(inspection, base_tools[:-1]))
+
+    # 2. Renamed tool
+    renamed = [
+        base_tools[0].model_copy(update={"name": "renamed_tool"}),
+        *base_tools[1:],
+    ]
+    probs_renamed = container_tool_problems(inspection, renamed)
+    assert any("missing" in p for p in probs_renamed)
+    assert any("unexpected" in p for p in probs_renamed)
+
+    # 3. Flipped mutates_state
+    flipped = [
+        base_tools[0].model_copy(update={"mutates_state": not base_tools[0].mutates_state}),
+        *base_tools[1:],
+    ]
+    assert any("mutates_state" in p for p in container_tool_problems(inspection, flipped))
+
+    # 4. Changed required parameters
+    mut_idx = next(i for i, t in enumerate(base_tools) if t.parameters.get("required"))
+    bad_params = dict(base_tools[mut_idx].parameters)
+    bad_params["required"] = []
+    changed_req = list(base_tools)
+    changed_req[mut_idx] = base_tools[mut_idx].model_copy(update={"parameters": bad_params})
+    assert any("required" in p for p in container_tool_problems(inspection, changed_req))
+
+
+def test_prepare_workspace_records_inherited_schema_and_strips_unquoted_checks(
+    tmp_path: Path,
+) -> None:
+    """Inherited FK/ENUM CHECKs are recorded on Design; unquoted CHECKs on dropped cols strip cleanly."""
+    from fi.alk.harness.design.workspace import load_design
+
+    db_path = tmp_path / "fk_enum.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL,
+                channel TEXT NOT NULL CHECK (channel IN ('email', 'sms')),
+                ssn TEXT CHECK (length(ssn) >= 4)
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                status TEXT NOT NULL CHECK (status IN ('open', 'shipped'))
+            );
+            INSERT INTO customers (id, email, channel, ssn) VALUES (1, 'a@b.test', 'email', '1234');
+            INSERT INTO orders (id, customer_id, status) VALUES (10, 1, 'open');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    # Drop `ssn` (unquoted CHECK referencing ssn) and `email` (must NOT strip channel's CHECK literal 'email').
+    updated_pii = [
+        p.model_copy(update={"action": "drop_column"})
+        if p.column in {"ssn", "email"}
+        else p
+        for p in inspection.personal_data
+    ]
+    inspection = _make_docker_verified_inspection(
+        inspection.model_copy(update={"personal_data": updated_pii})
+    )
+
+    ws = tmp_path / "inherited_ws"
+    prepare_container_image_workspace(inspection, ws, name="fk_enum_world")
+    design = load_design(ws)
+    assert any("references customers" in f for f in design.inherited_schema)
+    assert any("check" in f.lower() for f in design.inherited_schema)
+    eff_model, _ = validate_inspection_schema(inspection)
+    cust_table = next(t for t in eff_model.tables if t.name == "customers")
+    assert any("channel" in ck.expression for ck in cust_table.check_constraints)
+    assert not any("length(ssn)" in ck.expression for ck in cust_table.check_constraints)
+    assert "propose_design" in design.requirements
+    assert "dependencies" in design.requirements
+    assert "change_tool" in design.requirements
+
+
+def test_run_hosted_container_image_prepares_verifies_sha_and_handles_errors(
+    tmp_path: Path,
+) -> None:
+    """run_hosted prepares once, verifies sha256, refuses fixture probes, and converts ContainerImageError."""
+    import argparse
+    import hashlib
+    from fi.alk.harness.container_image.hosted import (
+        CONTAINER_IMAGE,
+        ContainerImageRef,
+        load_hosted_container_image,
+    )
+    from fi.alk.harness.design.hosted import OUTPUT, run_hosted
+    from fi.alk.harness.design.tools import FINISHED_MARKER, RESULT
+    from fi.alk.harness.releases import ReleaseError
+
+    db_path = _create_sample_sqlite_db(tmp_path / "hosted.sqlite")
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    body = inspection.model_dump_json().encode("utf-8")
+    good_sha = hashlib.sha256(body).hexdigest()
+
+    # 1. SHA mismatch -> fails cleanly with result.json (no crash)
+    work1 = tmp_path / "work1"
+    ws1 = work1 / "authoring"
+    work1.mkdir()
+    (work1 / CONTAINER_IMAGE).write_bytes(body)
+    job_path1 = work1 / "job.json"
+    job_path1.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-1",
+                        "name": "hosted_orders",
+                        "container_image": {
+                            "inspection_id": "insp-1",
+                            "sha256": "0" * 64,
+                            "image_ref": inspection.image_ref,
+                            "resolved_image_digest": inspection.resolved_image_digest,
+                        },
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc1 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path1),
+            releases=str(work1 / "releases"),
+            workspace=str(ws1),
+            documents=str(work1 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc1 == 2
+    res1 = json.loads((ws1 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res1["status"] == "failed"
+    assert res1["failure"]["code"] == "container_image_invalid"
+
+    # 2. Fixture probe refused cleanly
+    fixture_insp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "sqlite_rest",
+        runner=LocalFixtureProbeRunner(
+            sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+        ),
+    )
+    fix_body = fixture_insp.model_dump_json().encode("utf-8")
+    work2 = tmp_path / "work2"
+    ws2 = work2 / "authoring"
+    work2.mkdir()
+    (work2 / CONTAINER_IMAGE).write_bytes(fix_body)
+    ref2 = ContainerImageRef(
+        inspection_id="insp-2",
+        sha256=hashlib.sha256(fix_body).hexdigest(),
+        image_ref=fixture_insp.image_ref,
+        resolved_image_digest=fixture_insp.resolved_image_digest or VALID_IMAGE_REF,
+    )
+    with pytest.raises(ReleaseError) as fix_exc:
+        load_hosted_container_image(ws2, ref2)
+    assert fix_exc.value.code == "fixture_seal_refused"
+
+    # 3. Valid staged file loads and marks docker-verified in-process
+    work3 = tmp_path / "work3"
+    ws3 = work3 / "authoring"
+    work3.mkdir()
+    (work3 / CONTAINER_IMAGE).write_bytes(body)
+    ref3 = ContainerImageRef(
+        inspection_id="insp-3",
+        sha256=good_sha,
+        image_ref=inspection.image_ref,
+        resolved_image_digest=inspection.resolved_image_digest,
+    )
+    loaded = load_hosted_container_image(ws3, ref3)
+    assert loaded.is_docker_verified_in_process is True
+
+    # 4. Pre-finished completed attempt returns 0 and prepares design.json once
+    ws3.mkdir(parents=True, exist_ok=True)
+    (ws3 / OUTPUT).mkdir(parents=True, exist_ok=True)
+    (ws3 / OUTPUT / RESULT).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-3"}), encoding="utf-8"
+    )
+    (ws3 / FINISHED_MARKER).write_text(
+        json.dumps({"status": "completed", "attempt_id": "att-3"}), encoding="utf-8"
+    )
+    job_path3 = work3 / "job.json"
+    job_path3.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-3",
+                        "name": "hosted_orders",
+                        "container_image": ref3.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc3 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path3),
+            releases=str(work3 / "releases"),
+            workspace=str(ws3),
+            documents=str(work3 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc3 == 0
+    design_bytes_before = (ws3 / "design.json").read_bytes()
+    assert design_bytes_before
+
+    # 5. Resume leaves existing design.json byte-identical
+    rc3_resume = run_hosted(
+        argparse.Namespace(
+            job=str(job_path3),
+            releases=str(work3 / "releases"),
+            workspace=str(ws3),
+            documents=str(work3 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc3_resume == 0
+    assert (ws3 / "design.json").read_bytes() == design_bytes_before
+
+    # 6. Fixture probe through run_hosted writes result.json with fixture_seal_refused
+    job_path2 = work2 / "job.json"
+    job_path2.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-2",
+                        "name": "hosted_fixture",
+                        "container_image": ref2.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc2 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path2),
+            releases=str(work2 / "releases"),
+            workspace=str(ws2),
+            documents=str(work2 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc2 == 2
+    res2 = json.loads((ws2 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res2["status"] == "failed"
+    assert res2["failure"]["code"] == "fixture_seal_refused"
+
+    # 7. ContainerImageError from prepare_container_image_workspace is converted cleanly
+    bad_pk_insp = _make_docker_verified_inspection(
+        inspection.model_copy(
+            update={
+                "personal_data": [
+                    *inspection.personal_data,
+                    PersonalDataColumn(
+                        table="customers",
+                        column="id",
+                        kind="identifier",
+                        action="drop_column",
+                    ),
+                ]
+            }
+        )
+    )
+    bad_pk_body = bad_pk_insp.model_dump_json().encode("utf-8")
+    work4 = tmp_path / "work4"
+    ws4 = work4 / "authoring"
+    work4.mkdir()
+    (work4 / CONTAINER_IMAGE).write_bytes(bad_pk_body)
+    ref4 = ContainerImageRef(
+        inspection_id="insp-4",
+        sha256=hashlib.sha256(bad_pk_body).hexdigest(),
+        image_ref=bad_pk_insp.image_ref,
+        resolved_image_digest=bad_pk_insp.resolved_image_digest,
+    )
+    job_path4 = work4 / "job.json"
+    job_path4.write_text(
+        json.dumps(
+            {
+                "scenario_count": 4,
+                "metadata": {
+                    "design": {
+                        "attempt_id": "att-4",
+                        "name": "hosted_bad_pk",
+                        "container_image": ref4.model_dump(),
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc4 = run_hosted(
+        argparse.Namespace(
+            job=str(job_path4),
+            releases=str(work4 / "releases"),
+            workspace=str(ws4),
+            documents=str(work4 / "documents"),
+            reviewed_snapshot=None,
+        )
+    )
+    assert rc4 == 2
+    res4 = json.loads((ws4 / OUTPUT / RESULT).read_text(encoding="utf-8"))
+    assert res4["status"] == "failed"
+    assert res4["failure"]["code"] == "image_schema_invalid"
+
+
+def test_seal_design_with_container_image_enforces_inherited_schema_proof_and_check_design(
+    tmp_path: Path,
+) -> None:
+    """seal_design rejects added non-inherited CHECKs and failed proofs, and check_design surfaces errors."""
+    from fi.alk.harness.design.tools import DesignTools
+    from fi.alk.harness.design.workspace import (
+        DATABASE,
+        POLICY_TABLE,
+        load_design,
+        save_design,
+        seal_design,
+    )
+    from fi.alk.harness.releases import ReleaseError
+
+    db_path = tmp_path / "orders_fk_enum.sqlite"
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE customers (
+                id INTEGER PRIMARY KEY,
+                email TEXT NOT NULL,
+                tier TEXT NOT NULL CHECK (tier IN ('standard', 'vip'))
+            );
+            CREATE TABLE orders (
+                id INTEGER PRIMARY KEY,
+                customer_id INTEGER NOT NULL REFERENCES customers(id),
+                total_cents INTEGER NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'cancelled'))
+            );
+            INSERT INTO customers (id, email, tier) VALUES (1, 'a@b.test', 'vip');
+            INSERT INTO orders (id, customer_id, total_cents, status) VALUES (10, 1, 2500, 'open');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    inspection = _make_docker_verified_inspection(
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI
+            ),
+        )
+    )
+    ws = tmp_path / "design_ws"
+    prepare_container_image_workspace(inspection, ws, name="orders_design")
+    design = load_design(ws)
+    save_design(ws, design.model_copy(update={"stage": "suite"}))
+
+    # Build a world directly in the design workspace with the exact inherited schema + handlers
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    world.name = "orders_design"
+    try:
+        world.store.apply(
+            inspection.schema_sql
+            + f'\nCREATE TABLE IF NOT EXISTS "{POLICY_TABLE}" (name TEXT PRIMARY KEY, value TEXT NOT NULL);'
+        )
+        world.store.execute(
+            "INSERT INTO customers (id, email, tier) VALUES (1, 'a@b.test', 'vip')"
+        )
+        world.store.execute(
+            "INSERT INTO orders (id, customer_id, total_cents, status) VALUES (10, 1, 2500, 'open')"
+        )
+        world.tools = [
+            t.model_dump(mode="json", exclude_none=True)
+            for t in inspection.tool_definitions
+        ]
+        world.handlers = {
+            "get_orders": (
+                "def handle(args, db):\n"
+                "    return {'items': [dict(r) for r in db.query('SELECT * FROM orders ORDER BY id')]}\n"
+            ),
+            "post_orders": (
+                "def handle(args, db):\n"
+                "    db.execute(\"INSERT INTO orders (id, customer_id, total_cents, status) VALUES (11, ?, ?, 'open')\", "
+                "(args['customer_id'], args['total_cents']))\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = 11'))\n"
+            ),
+            "get_orders_id": (
+                "def handle(args, db):\n"
+                "    row = db.one('SELECT * FROM orders WHERE id = ?', (args['id'],))\n"
+                "    if not row:\n"
+                "        raise ToolError('not found', category='not_found')\n"
+                "    return dict(row)\n"
+            ),
+            "patch_orders_id": (
+                "def handle(args, db):\n"
+                "    db.execute('UPDATE orders SET status = ? WHERE id = ?', (args['status'], args['id']))\n"
+                "    return dict(db.one('SELECT * FROM orders WHERE id = ?', (args['id'],)))\n"
+            ),
+            "delete_orders_id": (
+                "def handle(args, db):\n"
+                "    db.execute('DELETE FROM orders WHERE id = ?', (args['id'],))\n"
+                "    return {'deleted': args['id']}\n"
+            ),
+        }
+        save_world_snapshot(
+            world,
+            ws,
+            notes="orders design world",
+            implementation=WORLD_IMPLEMENTATION,
+        )
+    finally:
+        world.close()
+
+    # Write a weak scenario check that always passes -> container proof fails with container_world_unproved.
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="too_weak",
+                what="Always passes.",
+                check="def check(world, calls, reference=None):\n    return None\n",
+                verifier="code",
+            )
+        ]
+    )
+    (ws / CATALOGUE).write_text(
+        json.dumps(catalogue.model_dump(mode="json"), indent=2) + "\n",
+        encoding="utf-8",
+    )
+    (ws / "simulator_prompt.md").write_text(
+        "You are a customer contacting order support over chat. Stay in character, "
+        "provide details naturally when asked, and follow the persona and task below.\n\n"
+        "{{ persona }}\n\n{{ instruction }}\n",
+        encoding="utf-8",
+    )
+    write_folder(
+        Scenario(
+            name="cancel_order_10",
+            scenario_key="cancel-order-10",
+            use_case="Cancel order",
+            branch="Cancel open order 10",
+            tests="cancels order 10",
+            instruction="Cancel my order #10.",
+            solution=[
+                Step(
+                    tool="patch_orders_id",
+                    arguments={"id": 10, "status": "cancelled"},
+                )
+            ],
+            sub_goals=["too_weak"],
+        ),
+        catalogue,
+        ws,
+    )
+
+    # 1. Failed container proof raises ReleaseError("container_world_unproved")
+    with pytest.raises(ReleaseError) as proof_exc:
+        seal_design(
+            ws,
+            tmp_path / "out_fail",
+            postgres_dsn="postgresql://unused",
+            container_image=inspection,
+        )
+    assert proof_exc.value.code == "container_world_unproved"
+
+    # 2. DesignTools.check_design surfaces the container proof failure as a tool error string
+    from fi.alk.harness.design.contract import design_contract
+    from fi.alk.harness.design.proof import ViewProof
+
+    async def _noop_approve(_q: str, _opts: list[dict[str, str]]) -> str:
+        return "Build this"
+
+    check_world = restore_world_snapshot(ws)
+    vp = ViewProof(ws, lambda: "postgresql://unused")
+    try:
+        dt = DesignTools(
+            ws,
+            check_world,
+            design_contract(ws, load_design(ws)),
+            approve=_noop_approve,
+            postgres_dsn=lambda: "postgresql://unused",
+            output=tmp_path / "out_check",
+            view_proof=vp,
+            container_image=inspection,
+        )
+        tool_res = asyncio.run(dt.check_design({}))
+    finally:
+        vp.close()
+        check_world.close()
+    text = " ".join(
+        block.get("text", "") for block in tool_res.get("content", [])
+    )
+    assert "container_world_unproved" in text or "wrong_answer_fails" in text
+
+    # 3. Adding a new non-inherited CHECK constraint fails with design_world_unsafe
+    unsafe_conn = sqlite3.connect(ws / DATABASE)
+    try:
+        unsafe_conn.execute(
+            "CREATE TABLE extra_audit (id INTEGER PRIMARY KEY, score INTEGER CHECK (score > 0))"
+        )
+        unsafe_conn.commit()
+    finally:
+        unsafe_conn.close()
+    with pytest.raises(ReleaseError) as unsafe_exc:
+        seal_design(
+            ws,
+            tmp_path / "out_unsafe",
+            postgres_dsn="postgresql://unused",
+            container_image=inspection,
+        )
+    assert unsafe_exc.value.code == "design_world_unsafe"
+
+    # 4. When ALK_POSTGRES_DSN is configured (real PG), fixing the schema & check seals cleanly
+    pg_dsn = os.environ.get("ALK_POSTGRES_DSN", "").strip()
+    if pg_dsn:
+        fix_conn = sqlite3.connect(ws / DATABASE)
+        try:
+            fix_conn.execute("DROP TABLE extra_audit")
+            fix_conn.commit()
+        finally:
+            fix_conn.close()
+        strong_cat = Catalogue(
+            sub_goals=[
+                SubGoal(
+                    name="order_10_cancelled",
+                    what="Order 10 is cancelled.",
+                    check=(
+                        "def check(world, calls, reference=None):\n"
+                        "    rows = {r['id']: r for r in (world.state().get('orders') or [])}\n"
+                        "    if rows.get(10, {}).get('status') != 'cancelled':\n"
+                        "        return 'not done: order 10 not cancelled'\n"
+                        "    return None\n"
+                    ),
+                    verifier="code",
+                ),
+                SubGoal(
+                    name="missing_order_refused",
+                    what="Missing order 99999 lookup is refused without mutating orders.",
+                    check=(
+                        "def check(world, calls, reference=None):\n"
+                        "    refused = [c for c in calls if c.name == 'get_orders_id' and c.arguments.get('id') == 99999 and not c.ok and c.refused]\n"
+                        "    if not refused:\n"
+                        "        return 'not done: missing order lookup was not refused'\n"
+                        "    rows = {r['id']: r for r in (world.state().get('orders') or [])}\n"
+                        "    if rows.get(10, {}).get('status') != 'open':\n"
+                        "        return 'done wrong: order 10 mutated on refusal'\n"
+                        "    return None\n"
+                    ),
+                    verifier="code",
+                ),
+            ]
+        )
+        (ws / CATALOGUE).write_text(
+            json.dumps(strong_cat.model_dump(mode="json"), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        for sc in (
+            Scenario(
+                name="cancel_order_10",
+                scenario_key="cancel-order-10",
+                use_case="Cancel order",
+                branch="Cancel open order 10",
+                tests="cancels order 10",
+                instruction="Cancel my order #10.",
+                solution=[
+                    Step(
+                        tool="patch_orders_id",
+                        arguments={"id": 10, "status": "cancelled"},
+                    )
+                ],
+                sub_goals=["order_10_cancelled"],
+            ),
+            Scenario(
+                name="refuse_missing_order_99999",
+                scenario_key="refuse-missing-order-99999",
+                use_case="Refuse missing order",
+                branch="Lookup missing order 99999",
+                tests="refuses absent order cleanly",
+                instruction="Check status of order #99999.",
+                solution=[Step(tool="get_orders_id", arguments={"id": 99999})],
+                sub_goals=["missing_order_refused"],
+            ),
+        ):
+            write_folder(sc, strong_cat, ws)
+        env_rel, suite_rel = seal_design(
+            ws,
+            tmp_path / "out_ok",
+            postgres_dsn=pg_dsn,
+            container_image=inspection,
+        )
+        assert env_rel.metadata["source_kind"] == "container_image"
+        assert env_rel.metadata["image_ref"] == inspection.image_ref
+        assert env_rel.metadata["proof"]["all_passed"] is True
+        assert len(env_rel.metadata["proof"]["checks"]) == 4
+        assert suite_rel.scenarios
+
+
+def test_pr2_declared_runtime_steers_auto_discovery_and_rejects_engine_mismatch(
+    tmp_path: Path,
+) -> None:
+    """PR 2: declared_runtime steers auto discovery; explicit engine mismatch fails loudly."""
+    from fi.alk.harness.container_image import sqlite_introspect
+
+    # Image root has BOTH a SQLite DB (e.g. dev cache) AND Postgres DDL + OpenAPI,
+    # with declared_runtime=postgres_rest. Auto discovery must pick Postgres DDL.
+    root = tmp_path / "mixed_root"
+    app = root / "app"
+    app.mkdir(parents=True)
+    _create_sample_sqlite_db(app / "cache.db")
+    (app / "schema.sql").write_text(
+        "CREATE TABLE tickets (id BIGSERIAL PRIMARY KEY, title TEXT NOT NULL);\n",
+        encoding="utf-8",
+    )
+    (app / "openapi.json").write_text(
+        json.dumps(SAMPLE_OPENAPI), encoding="utf-8"
+    )
+    (app / "alk_runtime.json").write_text(
+        json.dumps({"runtime": "postgres_rest"}), encoding="utf-8"
+    )
+
+    payload = sqlite_introspect.probe_filesystem(
+        {"search_roots": [str(app)], "runtime": "auto"}
+    )
+    assert payload["declared_runtime"] == "postgres_rest"
+    assert payload["detected_engine"] == "postgres"
+    assert [t["name"] for t in payload["tables"]] == ["tickets"]
+
+    # Explicit mysql_rest against Postgres-only BIGSERIAL DDL must fail loudly.
+    pg_ddl = tmp_path / "pg_only.sql"
+    pg_ddl.write_text(
+        "CREATE TABLE tickets (id BIGSERIAL PRIMARY KEY, meta JSONB);\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ContainerImageError) as mm_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "mysql_rest",
+            runner=LocalFixtureProbeRunner(
+                ddl_path=pg_ddl,
+                openapi_spec=SAMPLE_OPENAPI,
+            ),
+        )
+    assert mm_exc.value.code == "runtime_unsupported"
+    assert "Postgres-specific" in mm_exc.value.detail
+
+    # Explicit sqlite_rest against Postgres DDL must also fail loudly.
+    with pytest.raises(ContainerImageError) as sq_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "sqlite_rest",
+            runner=LocalFixtureProbeRunner(
+                ddl_path=pg_ddl,
+                openapi_spec=SAMPLE_OPENAPI,
+            ),
+        )
+    assert sq_exc.value.code == "runtime_unsupported"
+    assert "expects SQLite schema" in sq_exc.value.detail
+
+
+def test_pr4_supplied_openapi_rejects_yaml_alias_bomb_and_deep_nesting(
+    tmp_path: Path,
+) -> None:
+    """PR 4 security: YAML alias bombs and deeply nested JSON fail fast in sandboxed parser."""
+    db_path = _create_sample_sqlite_db(tmp_path / "bomb.sqlite")
+    # Classic billion-laughs YAML alias bomb (~366 bytes, expands to >10^9 items if allowed).
+    yaml_bomb = (
+        "a: &a [x, x, x, x, x, x, x, x, x]\n"
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
+        "e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+        "f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]\n"
+        "g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]\n"
+        "h: &h [*g, *g, *g, *g, *g, *g, *g, *g, *g]\n"
+        "i: [*h, *h, *h, *h, *h, *h, *h, *h, *h]\n"
+    )
+    t0 = time.monotonic()
+    with pytest.raises(ContainerImageError) as bomb_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=yaml_bomb,
+        )
+    elapsed = time.monotonic() - t0
+    assert bomb_exc.value.code == "openapi_parse_failed"
+    assert elapsed < 3.0
+
+    # Deeply nested JSON string (exceeds _MAX_STRIP_DEPTH=64).
+    deep_json = '{"a":' * 120 + "1" + "}" * 120
+    with pytest.raises(ContainerImageError) as deep_str_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=deep_json,
+        )
+    assert deep_str_exc.value.code == "openapi_parse_failed"
+
+    # Deeply nested Python dict passed directly.
+    deep_dict: dict[str, Any] = {"leaf": 1}
+    for _ in range(120):
+        deep_dict = {"nested": deep_dict}
+    with pytest.raises(ContainerImageError) as deep_dict_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_openapi_spec=deep_dict,
+        )
+    assert deep_dict_exc.value.code == "openapi_parse_failed"
+
+    # Deeply nested MCP tools JSON string.
+    deep_mcp = '[{"name":"t","inputSchema":' + '{"p":' * 100 + "1" + "}" * 100 + "}]"
+    with pytest.raises(ContainerImageError) as deep_mcp_exc:
+        inspect_container_image(
+            VALID_IMAGE_REF,
+            "auto",
+            runner=LocalFixtureProbeRunner(sqlite_path=db_path),
+            supplied_mcp_tools=deep_mcp,
+        )
+    assert deep_mcp_exc.value.code == "mcp_tools_parse_failed"
+
+
+def test_pr4_supplied_surface_clears_image_tools_for_truthful_provenance(
+    tmp_path: Path,
+) -> None:
+    """PR 4: supplying OpenAPI clears image MCP tools and vice versa so provenance is truthful."""
+    db_path = _create_sample_sqlite_db(tmp_path / "truth.sqlite")
+    image_mcp = [
+        {
+            "name": "image_secret_mcp_tool",
+            "description": "Discovered inside the image",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+    supplied_mcp = [
+        {
+            "name": "customer_supplied_mcp_tool",
+            "description": "Provided explicitly by caller",
+            "inputSchema": {"type": "object", "properties": {}},
+        }
+    ]
+
+    # Case 1: Image has MCP tools, customer supplies OpenAPI -> auto picks REST, 0 image MCP tools.
+    insp_rest = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path, mcp_tools=image_mcp),
+        supplied_openapi_spec=SAMPLE_OPENAPI,
+    )
+    assert insp_rest.runtime == ContainerRuntime.SQLITE_REST
+    assert insp_rest.artifact_sources == {"tables": "image", "tools": "supplied"}
+    rest_tool_names = {t.name for t in insp_rest.tool_definitions}
+    assert "image_secret_mcp_tool" not in rest_tool_names
+    assert rest_tool_names
+
+    # Case 2: Image has OpenAPI spec, customer supplies MCP tools -> auto picks MCP, 0 image REST tools.
+    insp_mcp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=LocalFixtureProbeRunner(sqlite_path=db_path, openapi_spec=SAMPLE_OPENAPI),
+        supplied_mcp_tools=supplied_mcp,
+    )
+    assert insp_mcp.runtime == ContainerRuntime.SQLITE_MCP
+    assert insp_mcp.artifact_sources == {"tables": "image", "tools": "supplied"}
+    mcp_tool_names = {t.name for t in insp_mcp.tool_definitions}
+    assert mcp_tool_names == {"customer_supplied_mcp_tool"}
+
+
+def test_pr4_supplied_large_yaml_spec_near_size_cap_parses_fast(
+    tmp_path: Path,
+) -> None:
+    """PR 4: a valid ~4.5 MiB YAML OpenAPI spec near the 5 MiB cap parses cleanly without timeout."""
+    from fi.alk.harness.container_image.probe import _parse_supplied_openapi
+
+    lines = [
+        "openapi: 3.0.3",
+        "info:",
+        "  title: Large Enterprise API",
+        "  version: 1.0.0",
+        "paths:",
+    ]
+    for i in range(23000):
+        lines.append(f"  /resources/{i}:")
+        lines.append("    get:")
+        lines.append(f"      operationId: get_resource_{i}")
+        lines.append(
+            f"      summary: Retrieve resource {i} metadata with realistic description length"
+        )
+        lines.append("      responses:")
+        lines.append('        "200":')
+        lines.append("          description: OK")
+    big_yaml = "\n".join(lines) + "\n"
+    size_bytes = len(big_yaml.encode("utf-8"))
+    assert 4_400_000 <= size_bytes <= 5 * 1024 * 1024
+
+    parsed = _parse_supplied_openapi(big_yaml)
+    assert parsed["openapi"] == "3.0.3"
+    assert len(parsed["paths"]) == 23000
+
+
+def test_pr4_supplied_artifacts_bypass_broken_image_openapi_and_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR 4: supplied OpenAPI/schema bypass broken or anchored files inside the image."""
+    from fi.alk.harness.container_image import probe as probe_mod
+    from fi.alk.harness.container_image import sqlite_introspect
+
+    # Image directory has an anchored openapi.yaml (valid YAML, refused by alias guard)
+    # and a broken schema.sql + malformed mcp_tools.json.
+    img_app = tmp_path / "img_export" / "app"
+    img_app.mkdir(parents=True)
+    (img_app / "openapi.yaml").write_text(
+        "openapi: 3.0.3\n"
+        "x-common: &common\n"
+        "  description: shared\n"
+        "paths:\n"
+        "  /orders:\n"
+        "    get:\n"
+        "      responses:\n"
+        '        "200": *common\n',
+        encoding="utf-8",
+    )
+    (img_app / "mcp_tools.json").write_text("{not valid json", encoding="utf-8")
+    (img_app / "schema.sql").write_text("SELECT 1; -- no CREATE TABLE\n", encoding="utf-8")
+
+    # Without skip flags, probe_filesystem reports errors for anchored YAML & bad MCP JSON.
+    broken = sqlite_introspect.probe_filesystem(
+        {"search_roots": [str(img_app)], "runtime": "auto"}
+    )
+    assert any(item["code"] == "openapi_parse_failed" for item in broken["error_items"])
+    assert any(item["code"] == "mcp_tools_parse_failed" for item in broken["error_items"])
+
+    # With skip_openapi + skip_mcp + skip_schema, probe_filesystem succeeds with 0 errors.
+    skipped = sqlite_introspect.probe_filesystem(
+        {
+            "search_roots": [str(img_app)],
+            "runtime": "auto",
+            "skip_schema": True,
+            "skip_openapi": True,
+            "skip_mcp": True,
+        }
+    )
+    assert skipped["errors"] == []
+    assert skipped["error_items"] == []
+
+    # End-to-end through inspect_container_image + DockerImageProbeRunner:
+    # verify skip flags propagate so an image with an anchored openapi.yaml & broken SQL succeeds
+    # when the caller supplies replacement openapi_spec and schema_sql.
+    captured_configs: list[dict[str, Any]] = []
+
+    def _fake_pull_and_verify(
+        self: DockerImageProbeRunner, validated_ref: str
+    ) -> tuple[str, str | None]:
+        return f"sha256:{VALID_DIGEST}", None
+
+    def _fake_inspect_config(
+        self: DockerImageProbeRunner, validated_ref: str
+    ) -> tuple[str | None, str | None]:
+        return "/app", None
+
+    def _fake_copy_target(
+        self: DockerImageProbeRunner,
+        container_name: str,
+        cp_source: str,
+        image_root: str,
+        export_dir: Path,
+        **kwargs: Any,
+    ) -> None:
+        if cp_source == "/app":
+            dest = export_dir / "app"
+            dest.mkdir(parents=True, exist_ok=True)
+            for fname in ("openapi.yaml", "mcp_tools.json", "schema.sql"):
+                (dest / fname).write_text(
+                    (img_app / fname).read_text(encoding="utf-8"), encoding="utf-8"
+                )
+
+    real_run_capped = probe_mod._run_capped_subprocess
+
+    def _fake_run_capped(cmd: Sequence[str], **kwargs: Any) -> tuple[int, str, str]:
+        if cmd[:2] == ["docker", "create"]:
+            return 0, "fake-ctr-id\n", ""
+        if len(cmd) >= 5 and cmd[1] == "-I" and cmd[2] == "-c":
+            if cmd[3] == probe_mod._INTROSPECT_SOURCE:
+                captured_configs.append(json.loads(cmd[4]))
+        return real_run_capped(cmd, **kwargs)
+
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_pull_and_verify_digest", _fake_pull_and_verify
+    )
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_inspect_image_config", _fake_inspect_config
+    )
+    monkeypatch.setattr(
+        DockerImageProbeRunner, "_copy_target_into_export", _fake_copy_target
+    )
+    monkeypatch.setattr(probe_mod, "_force_remove_container", lambda _name: None)
+    monkeypatch.setattr(probe_mod, "_run_capped_subprocess", _fake_run_capped)
+
+    insp = inspect_container_image(
+        VALID_IMAGE_REF,
+        "auto",
+        runner=DockerImageProbeRunner(pull=False),
+        supplied_openapi_spec=SAMPLE_OPENAPI,
+        supplied_schema_sql=(
+            "CREATE TABLE invoices (id SERIAL PRIMARY KEY, total INTEGER NOT NULL);\n"
+        ),
+    )
+    assert insp.runtime == ContainerRuntime.POSTGRES_REST
+    assert insp.artifact_sources == {"tables": "supplied", "tools": "supplied"}
+    assert [t.name for t in insp.source_model.tables] == ["invoices"]
+    assert captured_configs and captured_configs[0].get("skip_schema") is True
+    assert captured_configs[0].get("skip_openapi") is True
+    assert captured_configs[0].get("skip_mcp") is True

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +15,8 @@ from .prove import RECORDED_NOT_RUN, BlockedReason, Proof, refuses_keeping
 from .scenario import Scenario, scenario_slug
 
 PROOFS = "proofs.json"
+# Serializes read-modify-write on proofs.json when parallel writers offload accept_scenario to worker threads.
+_PROOFS_LOCK = threading.Lock()
 
 
 def load_proofs(destination: Path) -> dict[str, ProofEntry]:
@@ -56,9 +59,10 @@ def _save(destination: Path, proofs: Mapping[str, ProofEntry]) -> None:
 
 
 def discard_proofs(destination: Path, keys: set[str]) -> None:
-    proofs = load_proofs(destination)
-    if keys.intersection(proofs):
-        _save(destination, {key: value for key, value in proofs.items() if key not in keys})
+    with _PROOFS_LOCK:
+        proofs = load_proofs(destination)
+        if keys.intersection(proofs):
+            _save(destination, {key: value for key, value in proofs.items() if key not in keys})
 
 
 def utc_stamp() -> str:
@@ -106,14 +110,39 @@ def proof_entry(proof: Proof, solution_steps: int) -> ProofEntry:
         "refused": refuses_keeping(proof),
         **({"reviewed_source_digest": proof.reviewed_source_digest} if proof.reviewed_source_digest else {}),
         **({"trial": proof.trial} if proof.trial else {}),
+        **({"unchanged_setup_rows": proof.unchanged_setup_rows} if proof.unchanged_setup_rows else {}),
+        **(
+            {"unchanged_setup_rows_withheld": proof.unchanged_setup_rows_withheld}
+            if proof.unchanged_setup_rows_withheld
+            else {}
+        ),
     }
 
 
 def record_proof(destination: Path, scenario_key: str, proof: Proof, *, solution_steps: int = 0) -> None:
     """Save one scenario's proof, replacing its earlier one: what held, what ran and what was assumed."""
-    proofs = load_proofs(destination)
-    proofs[scenario_key] = proof_entry(proof, solution_steps)
-    _save(destination, proofs)
+    with _PROOFS_LOCK:
+        proofs = load_proofs(destination)
+        proofs[scenario_key] = proof_entry(proof, solution_steps)
+        _save(destination, proofs)
+
+
+def forget_setup_rows(destination: Path, scenario_key: str) -> None:
+    """Keep one scenario's proofs without their setup-row digests, in every file its shown proof is read from
+    (`load_shown_proofs`): its verdict and when it was proved stay as they are."""
+    with _PROOFS_LOCK:
+        proofs = load_proofs(destination)
+        entry = proofs.get(scenario_key)
+        if isinstance(entry, dict) and entry.pop("unchanged_setup_rows", None) is not None:
+            _save(destination, proofs)
+        path = Path(destination) / VALIDATED_PROOFS
+        try:
+            validated = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        entry = validated.get(scenario_key) if isinstance(validated, dict) else None
+        if isinstance(entry, dict) and entry.pop("unchanged_setup_rows", None) is not None:
+            write_json_atomic(path, validated)
 
 
 def unprovable_entry(why: str, blocked_reason: BlockedReason = BlockedReason.BROKEN_CHECK) -> ProofEntry:
@@ -145,9 +174,10 @@ def unprovable_entry(why: str, blocked_reason: BlockedReason = BlockedReason.BRO
 
 def record_unprovable(destination: Path, scenario_key: str, why: str) -> None:
     """Save that a scenario could not be proved at all."""
-    proofs = load_proofs(destination)
-    proofs[scenario_key] = unprovable_entry(why)
-    _save(destination, proofs)
+    with _PROOFS_LOCK:
+        proofs = load_proofs(destination)
+        proofs[scenario_key] = unprovable_entry(why)
+        _save(destination, proofs)
 
 
 def proof_counts(proofs: Mapping[str, ProofEntry], keys: list[str]) -> dict[str, int]:
