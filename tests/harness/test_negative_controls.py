@@ -270,6 +270,137 @@ def test_in_process_tool_stays_assumed(monkeypatch, tmp_path):
     assert proof.proved is False and proof.kept_as_written is True
 
 
+_IN_AGENT_MODULE = "agent_tools_th_live_in_process"
+# The agent's own tool keeps what it did in its process, as an agent with a module-level dict of orders does.
+_IN_AGENT_SOURCE = (
+    "REFUNDS = []\n"
+    "AGES = {'O-10': 10, 'O-20': 20}\n\n"
+    "def refund_order(order_id):\n"
+    "    if AGES.get(order_id, 99) > 14:\n"
+    "        raise ValueError('refused by policy')\n"
+    "    REFUNDS.append(order_id)\n"
+    "    return {'refunded': order_id, 'refunds_so_far': len(REFUNDS)}\n"
+)
+_IN_AGENT_HANDLER = (
+    f"from {_IN_AGENT_MODULE} import refund_order\n\ndef handle(args, db):\n    return refund_order(**args)\n"
+)
+
+
+class InAgentWorld(ServiceWorld):
+    """The live world, its in-process tool played through the handler child's world bound to it."""
+
+    _handler_world = None
+
+    def bind_tools(self, proxy, endpoint_for, runtime_tools, *, mcp_toolbox="", world_mcp="", handler_world=None):
+        super().bind_tools(proxy, endpoint_for, runtime_tools, mcp_toolbox=mcp_toolbox, world_mcp=world_mcp)
+        self._handler_world = handler_world
+
+    def forward(self, endpoint, arguments=None, *, record_as="", record=True):
+        if endpoint.startswith("handler:"):
+            from fi.alk.harness.world.handle import HostedWorld
+
+            self.forwarded.append(endpoint)
+            # The real world's own route to the agent's code.
+            return HostedWorld.forward(self, endpoint, arguments, record_as=record_as, record=record)
+        return super().forward(endpoint, arguments, record_as=record_as, record=record)
+
+
+class InAgentStack(Stack):
+    """A runtime whose agent process is known, so its in-process tools can run as it ran."""
+
+    def __init__(self, agent) -> None:
+        super().__init__()
+        self.agent = agent
+
+    def agent_process(self, runtime):
+        return self.agent
+
+    async def create(self, runtime, *, rng):
+        world = InAgentWorld(self.store)
+        self.worlds.append(world)
+        return world
+
+
+def test_in_process_tool_is_played_by_its_handler_in_a_child_as_the_agent_ran(monkeypatch, tmp_path):
+    # The refund runs inside the agent's own process. Its compiled handler runs it in a handler child started as the
+    # agent's process ran, a fresh child per world, so the reference, the empty run and the control are each played
+    # for real and the case is proved rather than kept as written.
+    import sys
+    from pathlib import Path
+
+    from fi.alk.harness import chat_call_runner
+    from fi.alk.harness.handler_child import ChildWorld, start_handler_child
+    from fi.alk.harness.process_runtime import AgentProcess
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / f"{_IN_AGENT_MODULE}.py").write_text(_IN_AGENT_SOURCE)
+    bundle = tmp_path / "bundle"
+    (bundle / "handlers").mkdir(parents=True)
+    (bundle / "handlers" / "refund_order.py").write_text(_IN_AGENT_HANDLER)
+    agent = AgentProcess({"PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin", "HOME": str(tmp_path)}, source)
+
+    children = []
+
+    def handler_child_at(bundle_dir, source_directory, work, lane, agent_process):
+        assert (bundle_dir, source_directory, agent_process) == (bundle, source, agent)
+        child = start_handler_child(source=source_directory, work_directory=work, world_index=0, agent=agent_process)
+        children.append(child)
+        return child
+
+    def tool_world(bundle_dir, contract, lane, source_directory, channel):
+        # The world's store is the only part stood in for: the agent's code runs in the real child.
+        assert source_directory is None
+        return ChildWorld(
+            store=None, channel=channel, tools=[], handlers={"refund_order": _IN_AGENT_HANDLER}, refusal_signature=""
+        )
+
+    monkeypatch.setattr(chat_call_runner, "handler_child_at", handler_child_at)
+    monkeypatch.setattr(chat_call_runner, "tool_world", tool_world)
+    monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [refund_case()])
+    goals = dict(refund_once=CALLED_ONCE, looked_up=REFUND_CATALOGUE["looked_up"])
+    monkeypatch.setattr(live_proof, "load_catalogue", lambda path: catalogue(**goals))
+    monkeypatch.setattr(live_proof, "_digest", lambda world: repr(sorted(world.state()["refunds"])))
+    stack = InAgentStack(agent)
+    results = asyncio.run(
+        live_proof.prove_live(
+            authoring=tmp_path, contract=_contract({"lookup_order": "service", "refund_order": "import"}),
+            runtime=stack, provider=stack, factory=stack, work=tmp_path / "work", bundle_dir=bundle, source=source,
+        )
+    )
+
+    live = results["refund_case"]
+    assert live["assumed"] == [] and live["refused"] == []
+    assert [(one["name"], one["held"]) for one in live["with_solution"]] == [("refund_once", True), ("looked_up", True)]
+    assert [one["held"] for one in live["with_nothing"]] == [False, False]
+    control = live["controls"][0]
+    assert control["name"] == "two_refunds" and control["failed"] is True and control["assumed"] == []
+    # The agent's own code ran: its results, and its state started afresh in each world (reference, nothing, control).
+    reference, _, played_control = stack.worlds
+    assert "handler:refund_order" in reference.forwarded
+    assert reference.calls[1].result == {"refunded": "O-10", "refunds_so_far": 1}
+    assert [call.result["refunds_so_far"] for call in played_control.calls[1:]] == [1, 2]
+    # The world's tables never saw the refund, so an unchanged world does not make this a no-change case.
+    assert live["outcome"] == "change"
+    # One child per world, every one stopped, and nothing of the agent's imported here.
+    assert len(children) == 3 and all(child.process.poll() is not None for child in children)
+    assert _IN_AGENT_MODULE not in sys.modules
+
+    proof = live_proof.apply_live(Proof(deferred=True), live)
+    assert proof.proved is True and proof.blocked_reason() is None
+
+
+def test_in_process_tool_without_an_agent_process_stays_assumed(monkeypatch, tmp_path):
+    # With a compiled handler but no agent process to run it as, nothing runs the agent's code: the step stays assumed.
+    bundle = tmp_path / "bundle"
+    (bundle / "handlers").mkdir(parents=True)
+    (bundle / "handlers" / "refund_order.py").write_text(_IN_AGENT_HANDLER)
+    goals = dict(refund_once=CALLED_ONCE, looked_up=REFUND_CATALOGUE["looked_up"])
+    modes = {"lookup_order": "service", "refund_order": "import"}
+    results, _ = _prove(monkeypatch, tmp_path, modes, goals, bundle_dir=bundle, source=tmp_path)
+    assert results["refund_case"]["assumed"] == ["refund_order"]
+
+
 def test_no_tool_proxy_plays_nothing(monkeypatch, tmp_path):
     contract = _contract({"lookup_order": "service", "refund_order": "service"})
     assert live_proof.service_endpoints(contract, {"target_http": "x"}) == {}

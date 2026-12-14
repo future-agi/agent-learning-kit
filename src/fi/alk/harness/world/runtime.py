@@ -200,6 +200,11 @@ def refusal_code_for(status: int) -> str:
     return WORLD_RULE if 400 <= status < 500 else ""
 
 
+# A route in a live world's `endpoint_for` naming a tool the agent runs in its own process: played by its generated
+# handler in a handler child, as the agent's process ran (`live_proof.InProcessTools`), never in the harness.
+HANDLER_ROUTE = "handler:"
+
+
 @dataclass
 class Call:
     """One tool call and what the world did with it."""

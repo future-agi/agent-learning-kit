@@ -3488,6 +3488,8 @@ async def validate_once(
                         factory=factory,
                         work=work,
                         seed=job.seed or 0,
+                        bundle_dir=bundle,
+                        source=source,
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(
@@ -3961,6 +3963,8 @@ async def prove_on_sealed_runtime(
                 seed=job.seed or 0,
                 keys=keys,
                 until=until,
+                bundle_dir=bundle,
+                source=source,
             )
         finally:
             await provider.close(work_directory=work)
@@ -4356,6 +4360,8 @@ async def play_this_attempt(
     factory,
     work: Path,
     seed: int,
+    bundle_dir: Path | None = None,
+    source: Path | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
@@ -4378,6 +4384,8 @@ async def play_this_attempt(
         work=work,
         seed=seed,
         keys=keys,
+        bundle_dir=bundle_dir,
+        source=source,
     )
     if live:
         print(f"runtime validation: {live_proof.live_summary(live)}", flush=True)

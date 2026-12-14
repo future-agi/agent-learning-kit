@@ -66,6 +66,7 @@ from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .source_model import is_harness_table
 from .understand import load
 from .world.runtime import (
+    HANDLER_ROUTE,
     REQUEST_NOT_ACCEPTED,
     WORLD_RULE,
     Call,
@@ -971,9 +972,11 @@ def play_reference_step(world: GeneratedWorld, step: object) -> Call:
     endpoint = getattr(world, "endpoint_for", {}).get(name)
     forward = getattr(world, "forward", None)
     if endpoint and callable(forward):
-        dependency_arguments = environment_arguments or arguments
+        # A tool played in the agent's own code takes the arguments the agent gives it, never a dependency's payload.
+        in_agent = str(endpoint).startswith(HANDLER_ROUTE)
+        dependency_arguments = arguments if in_agent else environment_arguments or arguments
         effect = forward(endpoint, dependency_arguments, record=False)
-        if not environment_arguments and _only_fields_the_agent_adds(effect, arguments):
+        if not in_agent and not environment_arguments and _only_fields_the_agent_adds(effect, arguments):
             # The step names no request for the service, so it was sent the agent-facing arguments. The service
             # asked only for fields those arguments do not have: the agent's own tool adds them from the
             # conversation. The step never ran as the agent runs it, so it is recorded unrun, not refused.

@@ -7,9 +7,12 @@ the bundle's tool proxy forwards a JSON POST to the agent's tools service, recor
 the change lands in the real datastore. So, per case and with a reset between each: set up, play
 the reference and run the checks; set up, play nothing and run the checks; set up, play each
 control and run the checks. A tool the bundle's MCP Toolbox serves is played the same way, as a `tools/call` to that
-server, which runs its SQL on the world's database. A tool the agent runs inside its own process has no endpoint and
-stays assumed. The result per case is written beside the authoring tree and laid over the offline proof
-by `prove_suite`, so leaks, sources and rule checks still come from the offline proof. Proving a certified pair
+server, which runs its SQL on the world's database. A tool the agent runs inside its own process (contract mode
+`import` or `construct`) is played by its compiled handler in a handler child started as the lane's agent process ran
+(its interpreter, environment and directory; under per-user isolation, as the agent's user), a fresh child for each
+world so no state the agent's code keeps in its process carries over (`InProcessTools`). Nothing of the agent's code
+runs in this process. Without a handler or a known agent process such a tool stays assumed. The result per case is
+written beside the authoring tree and laid over the offline proof by `prove_suite`, so leaks, sources and rule checks still come from the offline proof. Proving a certified pair
 again starts its sealed bundle and plays the cases the same way, without certifying it again.
 """
 
@@ -49,7 +52,7 @@ from .prove import (
 from .scenario import Scenario, Step
 from .scenario_tools import load_scenarios
 from .world.handle import MCP_ROUTE, WORLD_MCP_ROUTE, mcp_request
-from .world.runtime import Call, as_gone_through
+from .world.runtime import HANDLER_ROUTE, Call, as_gone_through
 from .world.snapshot import world_state_digest
 
 if TYPE_CHECKING:
@@ -79,20 +82,24 @@ def service_endpoints(
     endpoints: Mapping[str, RuntimeEndpoint],
     toolbox_tools: set[str] | frozenset[str] = frozenset(),
     world_mcp_tools: set[str] | frozenset[str] = frozenset(),
+    in_process_tools: Collection[str] = frozenset(),
 ) -> dict[str, str]:
     """Contract tool -> route a live proof plays it on: the path behind the tool proxy for an entry whose mode is
     `service`, else `MCP_ROUTE` for a tool in `toolbox_tools` (what the MCP Toolbox serves), else
     `WORLD_MCP_ROUTE` for a tool in `world_mcp_tools` (what `world_mcp` serves) that the contract does not
-    place in the agent's own process.
+    place in the agent's own process, else `HANDLER_ROUTE` for a tool the contract places there that is in
+    `in_process_tools` (what a handler child can run, `InProcessTools`).
 
-    Empty when none of those servers is up: nothing could be played."""
+    Empty when none of those servers is up and no handler child can run: nothing could be played."""
     endpoints = endpoints or {}
     outside = outside_the_agent(contract)
     bound: dict[str, str] = {}
     for name in contract.tool_names():
         entry = contract.entry_for(name)
         mode = entry.mode if entry is not None else ""
-        if TOOL_PROXY in endpoints and mode == "service":
+        if mode in IN_PROCESS_MODES and name in in_process_tools:
+            bound[name] = HANDLER_ROUTE + name
+        elif TOOL_PROXY in endpoints and mode == "service":
             bound[name] = str(entry.endpoint or name).strip("/")
         elif MCP_TOOLBOX in endpoints and name in toolbox_tools and name in outside:
             bound[name] = MCP_ROUTE + name
@@ -109,6 +116,95 @@ def outside_the_agent(contract: AgentContract) -> set[str]:
         for name in contract.tool_names()
         if getattr(contract.entry_for(name), "mode", "") not in IN_PROCESS_MODES
     }
+
+
+def _lane_key(lane: Any) -> Any:
+    return getattr(lane, "world_index", None) if getattr(lane, "world_index", None) is not None else id(lane)
+
+
+class InProcessTools:
+    """The contract's in-process tools (mode `import` or `construct`) a live proof plays with the agent's own code.
+
+    Each is played by the generated handler the bundle compiled for it (`handlers/<tool>.py`), which imports the agent's
+    code, in a handler child started as the lane's agent process ran. `open` starts a fresh child for each world, the
+    lane's previous one stopped first: what the agent's code keeps in its process (a module's dict of orders) starts
+    from its source every run, as the world's reset does for its tables."""
+
+    def __init__(self, handlers: Mapping[str, str], start: Any) -> None:
+        self.handlers = dict(handlers)
+        self._start = start
+        self._open: dict[Any, Any] = {}
+
+    @property
+    def tools(self) -> frozenset[str]:
+        return frozenset(self.handlers)
+
+    def open(self, lane: Any) -> Any:
+        """A tool world over a fresh handler child for `lane`; None when the lane can start none."""
+        self.close(lane)
+        started = self._start(lane)
+        if started is None:
+            return None
+        child, world = started
+        self._open[_lane_key(lane)] = child
+        return world
+
+    def close(self, lane: Any = None) -> None:
+        """Stop `lane`'s child, or every lane's when None."""
+        keys = list(self._open) if lane is None else [_lane_key(lane)]
+        for key in keys:
+            child = self._open.pop(key, None)
+            if child is None:
+                continue
+            try:
+                child.close()
+            except Exception as exc:  # noqa: BLE001 - a child that will not stop is gone with the sandbox
+                logger.warning("live proof: handler child not stopped: %s", type(exc).__name__)
+
+
+def in_process_tools(
+    contract: AgentContract,
+    *,
+    bundle_dir: Path | None,
+    source: Path | None,
+    provider: Any,
+    runtime: Any,
+    work: Path,
+) -> InProcessTools | None:
+    """The in-process tools this run can play in a handler child, or None when it can play none: no bundle, no compiled
+    handler for any of them, or no agent process to run the agent's code as (its code runs only as that process ran,
+    never with the harness's interpreter or environment)."""
+    if bundle_dir is None:
+        return None
+    handlers: dict[str, str] = {}
+    for name in contract.tool_names():
+        if getattr(contract.entry_for(name), "mode", "") not in IN_PROCESS_MODES:
+            continue
+        path = Path(bundle_dir) / "handlers" / f"{name}.py"
+        if path.is_file() and not path.is_symlink():
+            handlers[name] = path.read_text(encoding="utf-8")
+    agent_process = getattr(provider, "agent_process", None)
+    if not handlers or not callable(agent_process) or agent_process(runtime) is None:
+        return None
+
+    def start(lane: Any) -> tuple[Any, Any] | None:
+        from . import chat_call_runner
+        from .handler_child import HandlerChannel
+
+        agent = agent_process(lane)
+        if agent is None:
+            return None
+        child = chat_call_runner.handler_child_at(Path(bundle_dir), source, work, lane, agent)
+        if child is None:
+            return None
+        try:
+            world = chat_call_runner.tool_world(Path(bundle_dir), contract, lane, None, HandlerChannel(child.sock))
+        except BaseException:
+            child.close()
+            raise
+        return child, world
+
+    return InProcessTools(handlers, start)
 
 
 def _served_by_mcp(endpoints: Mapping[str, RuntimeEndpoint], capability: str) -> set[str]:
@@ -273,22 +369,29 @@ async def fresh_world(
     contract: AgentContract,
     work: Path,
     seed: int = 0,
+    in_process: InProcessTools | None = None,
 ) -> Any:
-    """`lane` reset to its baseline and a hosted world opened on it, with the tools the lane serves bound to it."""
+    """`lane` reset to its baseline and a hosted world opened on it, with the tools the lane serves bound to it. With
+    `in_process`, its tools are bound too, to a fresh handler child for this world."""
+    toolbox, world_mcp = served_by_toolbox(lane.endpoints), served_by_world_mcp(lane.endpoints)
+    await provider.reset(lane, work_directory=work)
+    world = await factory.create(lane, rng=random.Random(seed))
+    # Started after the reset, which restarts the agent's process: the child runs as it now runs.
+    handler_world = await asyncio.to_thread(in_process.open, lane) if in_process is not None else None
     endpoints = service_endpoints(
         contract,
         lane.endpoints,
-        served_by_toolbox(lane.endpoints),
-        served_by_world_mcp(lane.endpoints),
+        toolbox,
+        world_mcp,
+        in_process.tools if handler_world is not None else frozenset(),
     )
-    await provider.reset(lane, work_directory=work)
-    world = await factory.create(lane, rng=random.Random(seed))
     world.bind_tools(
         _address(lane.endpoints.get(TOOL_PROXY, "")),
         endpoints,
         contract.tool_names(),
         mcp_toolbox=_address(lane.endpoints.get(MCP_TOOLBOX, "")),
         world_mcp=_address(lane.endpoints.get(WORLD_MCP, "")),
+        **({"handler_world": handler_world} if handler_world is not None else {}),
     )
     return world
 
@@ -305,6 +408,8 @@ async def prove_live(
     keys: set[str] | None = None,
     until: float | None = None,
     runtimes: list[EnvironmentRuntime] | None = None,
+    bundle_dir: Path | None = None,
+    source: Path | None = None,
 ) -> dict[str, LiveResult]:
     """Play each case's reference, an empty run and its controls on the live runtime; write and
     return `{scenario_key: live result}`. Returns {} when no tool is bound to a running server.
@@ -312,7 +417,8 @@ async def prove_live(
     `keys` plays only those cases. No case starts once `until` (epoch seconds) has passed: a case not
     reached, or one the lane could not play, is written unplayed with why (`write_unplayed`). With `runtimes` (instances of the same sealed runtime in this sandbox, `runtime`
     among them), up to `prove_concurrency()` cases are played at once, one per instance; one instance plays them one
-    after another, as before."""
+    after another, as before. With `bundle_dir` (and the agent's `source`), a tool the agent runs in its own process is
+    played by its compiled handler in a handler child (`InProcessTools`)."""
     lanes = [runtime, *(one for one in runtimes or () if one is not runtime)][: prove_concurrency()]
     started = time.monotonic()
     record: dict[str, Any] = {
@@ -324,11 +430,16 @@ async def prove_live(
         "lane_changes": [],
         "cases": [],
     }
+    in_process = in_process_tools(
+        contract, bundle_dir=bundle_dir, source=source, provider=provider, runtime=runtime, work=work
+    )
+    record["in_process_tools"] = sorted(in_process.tools) if in_process is not None else []
     bound = service_endpoints(
         contract,
         runtime.endpoints,
         served_by_toolbox(runtime.endpoints),
         served_by_world_mcp(runtime.endpoints),
+        in_process.tools if in_process is not None else frozenset(),
     )
     if not bound:
         return {}
@@ -369,15 +480,19 @@ async def prove_live(
 
     async def _prove_on(lane: Any, scenario: Scenario) -> LiveResult:
         async def fresh() -> Any:
-            return await fresh_world(provider, factory, lane, contract, work, seed)
+            return await fresh_world(provider, factory, lane, contract, work, seed, in_process)
 
-        return await _prove_case(
-            scenario,
-            catalogue,
-            fresh,
-            recordable_tools(scenario, contract, checks_for(scenario, catalogue)),
-            Path(authoring),
-        )
+        try:
+            return await _prove_case(
+                scenario,
+                catalogue,
+                fresh,
+                recordable_tools(scenario, contract, checks_for(scenario, catalogue)),
+                Path(authoring),
+            )
+        finally:
+            if in_process is not None:
+                await asyncio.to_thread(in_process.close, lane)
 
     if len(lanes) == 1 or len(order) <= 1:
         # One instance: today's loop, case after case.
@@ -543,7 +658,11 @@ async def _prove_case(
         assumed,
         {one.name for one in with_solution if not one.held and not one.broken},
     )
-    right = await asyncio.to_thread(_digest, world)
+    # A tool played in the agent's own process may keep what it changed there, where the world's state cannot show it:
+    # an unchanged world then says nothing, so the case is never read as one that changes nothing.
+    routes = getattr(world, "endpoint_for", None) or {}
+    in_agent = {name for name, route in routes.items() if str(route).startswith(HANDLER_ROUTE)}
+    right = None if any(call.name in in_agent for call in calls) else await asyncio.to_thread(_digest, world)
     world = await fresh()
     nothing_calls, _, _ = await asyncio.to_thread(_play, scenario, world, [], frozenset(), authoring, False)
     with_nothing = await asyncio.to_thread(_outcomes, scenario, catalogue, world, nothing_calls)
