@@ -1582,10 +1582,15 @@ def _names_a_credential_argument(name: str) -> bool:
     )
 
 
-def credential_named_arg_values_refusal(arg_name: str, values: object) -> bool:
+def credential_named_arg_values_refusal(
+    arg_name: str, values: object, *, made_up: Collection[str] | None = None
+) -> bool:
     """Whether a tool argument named `arg_name` may not list `values`: its name is a credential's
     (see `_names_a_credential_argument`) and some value is not a reference (`$...`, `<...>`, `{{...}}`). The agent's settings
-    carry such a secret, and a shapeless one (hunter2) can't be told from honest text."""
+    carry such a secret, and a shapeless one (hunter2) can't be told from honest text.
+
+    With `made_up` (a scenario's `where`, matched against the world's records), a value among
+    them or the marked placeholder is not one."""
     if not _names_a_credential_argument(arg_name) or values is None:
         return False
     listed = values if isinstance(values, (list, tuple)) else [values]
@@ -1604,7 +1609,12 @@ def credential_named_arg_values_refusal(arg_name: str, values: object) -> bool:
         for value in literals
     ):
         return False
-    return bool(literals)
+    if made_up is None:
+        return bool(literals)
+    return any(
+        not (isinstance(value, str) and _is_made_up(value, made_up))
+        for value in literals
+    )
 
 
 # ---------------------------------------------------------------------------------- chat
