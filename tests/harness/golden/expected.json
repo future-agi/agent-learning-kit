@@ -82,11 +82,11 @@
       ]
     },
     "seed_files": {
-      "seed/source-schema.sql": "7bf7136f3a1be771cbca384edd9e59384468025d3962031fedf22495d9748513",
+      "seed/source-schema.sql": "7baee5281ff8c43decf2ca86214133b5f17022dfc32a08a87f914c5aa601b197",
       "seed/world-ir.json": "d69c21f3c8be7173409186db69dbc25dc98b82b744591f7f7b08e91c4c76cbea"
     },
     "stores": {
-      "world_db": "sha256:1dde4659f61d1aaa5f74a1e00cff1d6d7b0e8a96823da3d664f12abaccffb75a"
+      "world_db": "sha256:c34d2ec2e1ab92455fa0ba452827352213555178128cf5b1d6c50be01ff25301"
     }
   },
   "hosted_bundle_v2_chat_authoring": {
@@ -115,10 +115,10 @@
       ]
     },
     "seed_files": {
-      "seed/world.sql": "8f5fbe600627e046ec107a5c03b44349f96d136e27d4a3519e2f33a1aa0a5740"
+      "seed/world.sql": "36737e69054f7e54086c2d4b8d9b4913ea78436dc8ee55a6ada4c3686e2ebadc"
     },
     "stores": {
-      "world_db": "sha256:fa558895f9c9f59080cb6f669af66afb868c264c2443068011f58a3ced1493bd"
+      "world_db": "sha256:bfaf334421b4e6ed2862e5900bdfa89abae47fe2c63433571dca5a850e28eaaf"
     }
   },
   "langgraph_pg_checkpointer": {
@@ -147,10 +147,10 @@
       ]
     },
     "seed_files": {
-      "seed/world.sql": "c4efaf3ebc807ec472ef37b55c01827a7d6fbfad372ba3df5a2efab965e477e1"
+      "seed/world.sql": "804c4169eb5c44dd031d9611ab2ce993d32c83bc0fe471b9174ef68823167944"
     },
     "stores": {
-      "world_db": "sha256:f91e9dd6ac76158adc71f6d437e4405e0b26a9af8d4d804ffa3e03ed4a535427"
+      "world_db": "sha256:871e671f6a1c9c007a064fafbef56f02cdc07bf23e1025a186dc86dff2e4fd9c"
     }
   },
   "npm_locked": {

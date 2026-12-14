@@ -59,9 +59,20 @@ class DoorActs:
     """The world's door in this process: the harness itself is the caller, so no token is needed. On every channel an
     action whose tool declares who acts carries the acting actor's own identity, whatever the actor's model wrote."""
 
-    def __init__(self, door: Any, contract: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        door: Any,
+        contract: dict[str, Any] | None = None,
+        *,
+        call_execution_id: str | None = None,
+    ) -> None:
         self.door = door
         self.names_actor = actions_naming_actor(contract or {})
+        self.call_execution_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
 
     async def __call__(
         self,
@@ -87,6 +98,7 @@ class DoorActs:
             parent=parent,
             form=form,
             identity=identity,
+            call_execution_id=self.call_execution_id,
         )
         outcome = await asyncio.to_thread(self.door.enter, call)
         return {
@@ -177,6 +189,24 @@ def _args_match(arguments: Any, expected: Mapping[str, str] | None) -> bool:
         except re.error:
             return False
     return True
+
+
+# A history write the world kept: a duplicate is the same write already committed under its key.
+_HISTORY_KEPT = frozenset({"committed", "duplicate"})
+
+
+class PreRunWriteFailed(RuntimeError):
+    """A pre-run history message the world did not keep (refused, faulted, or not sent at all). The trial cannot test
+    the scenario as written, so it stops before the agent starts. Names the message, never what it said."""
+
+    def __init__(self, message: int, actor: str, action: str, outcome: str) -> None:
+        super().__init__(
+            f"pre_run_write_failed: history message {message} by {actor} ({action}) was {outcome or 'not answered'}"
+        )
+        self.message = message
+        self.actor = actor
+        self.action = action
+        self.outcome = outcome
 
 
 class ActorDispatcher:
@@ -795,7 +825,9 @@ class ActorDispatcher:
     async def replay(self) -> None:
         """Writes every pre-run session's thread through the world's door, in order, before the run starts. Each
         message has its own key (`h<n>`), and an argument that refers to an earlier message of its session is filled
-        from what the world answered for it (the id a reply needs only exists once that message is in)."""
+        from what the world answered for it (the id a reply needs only exists once that message is in). A message the
+        world does not keep (refused, faulted, or not sent) raises `PreRunWriteFailed` there: no later message is
+        sent, and the trial does not start on a world missing its history."""
         from .pre_run import generate
 
         number = 0
@@ -848,6 +880,10 @@ class ActorDispatcher:
                         **({"unresolved_refers": missing} if missing else {}),
                     }
                 )
+                if sent.get("outcome") not in _HISTORY_KEPT:
+                    raise PreRunWriteFailed(
+                        number, actor.id, message.action, str(sent.get("outcome") or "")
+                    )
 
     # -- the loop ------------------------------------------------------------------------------------------------
 

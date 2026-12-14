@@ -103,7 +103,7 @@ def test_authored_check_system_exit_returns_broken_outcome(
     if isolated:
         monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     else:
-        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
 
     source = f"import sys\ndef check(world, calls):\n    {exit_stmt}\n"
     outcome = run_check(source, _build_world(isolated=isolated), [], name="trial")
@@ -122,7 +122,7 @@ def test_authored_check_module_level_system_exit_returns_broken_outcome(
     if isolated:
         monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     else:
-        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
 
     source = "import sys\nsys.exit(2)\ndef check(world, calls):\n    return None\n"
     outcome = run_check(source, _build_world(isolated=isolated), [], name="trial")
@@ -135,7 +135,7 @@ def test_authored_check_module_level_system_exit_returns_broken_outcome(
 def test_world_check_setup_and_ready_catch_system_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world = _build_world()
 
     world_outcome = run_world_check(
@@ -186,7 +186,7 @@ def test_authored_check_catches_authored_keyboard_interrupt_and_generator_exit(
     if isolated:
         monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     else:
-        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
 
     source = f"def check(world, calls):\n    {raise_stmt}\n"
     outcome = run_check(source, _build_world(isolated=isolated), [], name="trial")
@@ -199,7 +199,7 @@ def test_authored_check_catches_authored_keyboard_interrupt_and_generator_exit(
 def test_real_sigint_is_not_swallowed_by_evaluate_authored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
@@ -236,7 +236,7 @@ def test_authored_check_blocks_fi_alk_harness_imports(
     expected_module: str,
     placement: str,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     if placement == "top_level":
         source = f"{import_line}\ndef check(world, calls):\n    return None\n"
     else:
@@ -255,7 +255,7 @@ def test_scenario_tools_try_check_survives_system_exit_and_blocked_import(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world_root, contract = _build_saved_world(tmp_path)
     server, _catalogue = scenario_tools(
         contract,
@@ -327,7 +327,7 @@ def test_world_tools_try_check_and_add_sub_goal_survive_system_exit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world_root, contract = _build_saved_world(tmp_path)
     server, _world = world_tools_module.world_tools(contract, world_root)
     try_check_handler = next(
@@ -384,7 +384,7 @@ def test_world_tools_try_check_and_add_sub_goal_survive_system_exit(
 def test_normal_check_with_stdlib_and_runnable_tail_is_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     sub_goal = SubGoal(
         name="order-open",
         what="order exists",
@@ -418,7 +418,7 @@ def test_handler_system_exit_and_blocked_import_become_failed_calls(
     if isolated:
         monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     else:
-        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
 
     world = _build_world(isolated=isolated)
     world.handlers["exiting_tool"] = (
@@ -445,7 +445,7 @@ def test_handler_system_exit_and_blocked_import_become_failed_calls(
 def test_in_process_adopted_handler_can_still_import_world_runtime(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world = _build_world(isolated=False)
     world.handlers["adopted"] = (
         "from fi.alk.harness.world.runtime import settled\n"
@@ -543,7 +543,7 @@ def test_run_handler_and_world_handle_directly_guard_exit_and_harness_imports(
     if isolated:
         monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
     else:
-        monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+        monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
 
     exit_source = "import sys\ndef handle(args, db):\n    sys.exit(2)\n"
     import_source = "def handle(args, db):\n    import fi.alk.harness.__main__\n    return {}\n"
@@ -761,7 +761,7 @@ def test_world_tools_in_process_handler_guards_exit_and_harness_imports(
     pytest.importorskip("psycopg")
     from fi.alk.harness.world_tools import WorldTools
 
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     tools = object.__new__(WorldTools)
     tools.attached = None
     exit_source = "import sys\ndef handle(args, db):\n    sys.exit(2)\n"

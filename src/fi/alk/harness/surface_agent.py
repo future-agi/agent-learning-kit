@@ -33,6 +33,7 @@ logger = logging.getLogger(__name__)
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
+    _clean_call_execution_id,
     _clear_tool_trace_calls,
     _find_postgres_endpoint,
     _read_tool_trace,
@@ -1031,9 +1032,17 @@ class SurfaceAgentCallRunner:
         executor = SurfaceExecutor(browser=browser, desktop=desktop, world=world)
         policy = self._policy_factory(scenario)
 
+        call_execution_id = _clean_call_execution_id(
+            getattr(scenario, "call_execution_id", None)
+        )
         world_db = _find_postgres_endpoint(runtime)
         if world_db is not None:
-            _clear_tool_trace_calls(world_db.address)
+            if call_execution_id:
+                _clear_tool_trace_calls(
+                    world_db.address, call_execution_id=call_execution_id
+                )
+            else:
+                _clear_tool_trace_calls(world_db.address)
 
         before_snap: world_snapshot.Snapshot | None = None
         if world is not None and hasattr(world, "state"):
@@ -1106,7 +1115,15 @@ class SurfaceAgentCallRunner:
             else None
         )
 
-        trace = _read_tool_trace(runtime) if world_db is not None else ()
+        trace = (
+            (
+                _read_tool_trace(runtime, call_execution_id=call_execution_id)
+                if call_execution_id
+                else _read_tool_trace(runtime)
+            )
+            if world_db is not None
+            else ()
+        )
         surface_calls = tuple(episode.calls) if episode is not None else ()
         all_calls = tuple(trace or ()) + surface_calls
 
@@ -1125,6 +1142,11 @@ class SurfaceAgentCallRunner:
                         all_calls,
                         scenario_key=scenario.scenario_key,
                         binding=None,
+                        **(
+                            {"call_execution_id": call_execution_id}
+                            if call_execution_id
+                            else {}
+                        ),
                     )
                 except Exception:  # noqa: BLE001 - never mask the original call failure
                     if failure is None:

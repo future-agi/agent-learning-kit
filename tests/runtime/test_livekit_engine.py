@@ -6085,6 +6085,180 @@ def test_caller_mood_rises_on_refusals_and_repeats_and_eases_on_progress() -> No
     assert mood.brief(_Ctx(turns)).messages()[-1].text_content == "Anything else?"
 
 
+def _caller_context(turns):
+    from livekit.agents.llm import ChatContext
+
+    context = ChatContext()
+    for role, text in turns:
+        context.add_message(role=role, content=text)
+    return context
+
+
+_SAID_TWICE = "I need to cancel tomorrow's booking please."
+
+
+def test_caller_echo_brief_when_caller_repeats_its_own_line() -> None:
+    plain = Persona(persona={"name": "Noor"}, situation="Cancel my booking.", outcome="")
+    repeated = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Okay, and what name is it under?"),
+        ]
+    )
+
+    briefed = livekit._caller_echo_brief(repeated, plain)
+
+    assert "You already said" in briefed.messages()[-1].text_content
+    assert _SAID_TWICE in briefed.messages()[-1].text_content
+    assert len(repeated.messages()) == 5
+    # Nothing is kept between calls, so a discarded speculative run leaves the next one unchanged.
+    again = livekit._caller_echo_brief(repeated, plain)
+    assert [message.text_content for message in again.messages()] == [
+        message.text_content for message in briefed.messages()
+    ]
+
+    differs = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", "The nine o'clock one, from the airport to my hotel."),
+            ("user", "Okay, and what name is it under?"),
+        ]
+    )
+    assert livekit._caller_echo_brief(differs, plain) is differs
+
+    for ask in ("Sorry, could you repeat that?", "Sorry, I didn't catch that.", "Come again?"):
+        asked_again = _caller_context(
+            [
+                ("user", "Hi, how can I help?"),
+                ("assistant", _SAID_TWICE),
+                ("user", "Which booking is that?"),
+                ("assistant", _SAID_TWICE),
+                ("user", ask),
+            ]
+        )
+        assert livekit._caller_echo_brief(asked_again, plain) is asked_again, ask
+
+    short = _caller_context(
+        [
+            ("user", "Is that the booking at nine?"),
+            ("assistant", "Yes, that's right."),
+            ("user", "And it's for two people?"),
+            ("assistant", "Yes, that's right."),
+            ("user", "Great."),
+        ]
+    )
+    assert livekit._caller_echo_brief(short, plain) is short
+    assert livekit._caller_echo_brief(None, plain) is None
+
+
+def test_caller_echo_brief_stays_out_when_the_scenario_has_the_caller_repeat() -> None:
+    repeated = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", _SAID_TWICE),
+        ]
+    )
+    for persona in (
+        Persona(
+            persona={"name": "Noor"},
+            situation="You repeat yourself as if unheard.",
+            outcome="",
+        ),
+        Persona(
+            persona={"name": "Noor", "keywords": ["repetitive", "impatient"]},
+            situation="Cancel my booking.",
+            outcome="",
+        ),
+    ):
+        assert livekit._repetition_licensed(persona)
+        assert livekit._caller_echo_brief(repeated, persona) is repeated
+
+    # The harness adds a habit, a reaction to being blocked and two moves to every situation. None
+    # of them asks for the same line twice, so none may switch the guard off for every caller.
+    from fi.alk.harness import simulator_voice
+
+    added = [
+        simulator_voice._DEFAULT_CALL_HABIT,
+        *(habit for _words, habit in simulator_voice._CALL_HABITS),
+        *simulator_voice._WHEN_BLOCKED,
+        *simulator_voice._WHEN_BLOCKED_SHORT_FUSE,
+        *simulator_voice._CALL_MOVES,
+    ]
+    for text in added:
+        persona = Persona(persona={"name": "Noor"}, situation=text, outcome="")
+        assert not livekit._repetition_licensed(persona), text
+
+
+def test_llm_node_applies_echo_brief_after_mood(monkeypatch) -> None:
+    from fi.simulate.simulation.models import BehaviorPolicy
+
+    captured: list = []
+
+    async def _base_llm_node(self, chat_ctx, tools, model_settings):
+        captured.append(chat_ctx)
+        yield "okay"
+
+    monkeypatch.setattr(livekit.Agent, "llm_node", _base_llm_node, raising=False)
+    monkeypatch.delenv("HARNESS_ANSWERED_BY", raising=False)
+
+    def agent_for(persona):
+        agent = livekit._TestRunnerAgent.__new__(livekit._TestRunnerAgent)
+        agent._persona = persona
+        agent._mood = livekit._CallerMood(persona)
+        agent._session = SimpleNamespace(history=SimpleNamespace(items=[]))
+        agent._mailbox_greeted = False
+        agent._voicemail_greeting = None
+        agent._end_requested = asyncio.Event()
+        agent._goodbye_said = False
+        return agent
+
+    async def drain(agent, chat_ctx):
+        return [chunk async for chunk in agent.llm_node(chat_ctx, [], None)]
+
+    persona = Persona(
+        persona={"name": "Noor"},
+        situation="Cancel my booking.",
+        outcome="",
+        behavior_policy=BehaviorPolicy(interruption_propensity=0.2),
+    )
+    refusal = "I'm afraid I can't cancel bookings on this line today."
+    context = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", refusal),
+            ("assistant", _SAID_TWICE),
+            ("user", refusal),
+        ]
+    )
+
+    assert asyncio.run(drain(agent_for(persona), context)) == ["okay"]
+    sent = [message.text_content for message in captured[-1].messages()]
+    assert "You are frustrated" in sent[-2]
+    assert "You already said" in sent[-1]
+    assert len(context.messages()) == 5
+
+    # The opening brief needs a caller that has not spoken and the echo brief one that has spoken
+    # twice, so the opening brief is checked on its own context.
+    opening = Persona(
+        persona={"name": "Noor", "initial_message": "I need to cancel tomorrow's booking."},
+        situation="Cancel my booking.",
+        outcome="",
+    )
+    greeted = _caller_context([("user", "Hi, how can I help?")])
+    assert asyncio.run(drain(agent_for(opening), greeted)) == ["okay"]
+    sent = [message.text_content for message in captured[-1].messages()]
+    assert "This is your first turn" in sent[-1]
+    assert not any("You already said" in text for text in sent)
+
+
 def test_a_target_turn_a_call_actor_answered_is_kept_and_never_answered_by_the_person() -> (
     None
 ):

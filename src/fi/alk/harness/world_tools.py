@@ -52,8 +52,8 @@ ATTACHED_START_SECONDS = 60.0
 TRACE_FAILURES_TABLE = "_alk_trace_failures"
 TRACE_FAILURES_SQL = (
     f"CREATE TABLE IF NOT EXISTS {TRACE_FAILURES_TABLE} (id bigserial PRIMARY KEY, "
-    "agent_tool text, provider_call_id text, tool_call_id text, error text, "
-    "at double precision NOT NULL)"
+    "agent_tool text, provider_call_id text, tool_call_id text, call_execution_id text, "
+    "error text, at double precision NOT NULL)"
 )
 # Passed through to attached servers besides what the MCP client already inherits, so a server
 # that is an ALK module runs from the same source as this process.
@@ -166,7 +166,7 @@ class AttachedServers:
         args, cwd = list(registered.argv[1:]), self._cwd
         if server.attach.database_reader is not None:
             if not self._reader_url:
-                raise ToolError(f"{server.id} needs the world's reader role")
+                raise RuntimeError(f"{server.id} needs the world's reader role")
             env["WORLD_READER_URL"] = self._reader_url
         if server.attach.directory is not None:
             # Resolved, because the server compares real paths; and its working directory, so a
@@ -217,7 +217,7 @@ class AttachedServers:
                         tool.name: tool for tool in (await session.list_tools()).tools
                     }
                     if missing := sorted(set(server.tools) - set(offered)):
-                        raise ToolError(f"{server.id} offers no {', '.join(missing)}")
+                        raise RuntimeError(f"{server.id} offers no {', '.join(missing)}")
                     for tool in server.tools:
                         name = f"{server.id}__{tool}"
                         self._sessions[name] = (session, tool)
@@ -258,7 +258,11 @@ class AttachedServers:
             part.text for part in result.content if getattr(part, "type", "") == "text"
         )
         if result.isError:
-            raise ToolError(text or f"{name} failed")
+            # Attached MCP servers report every failure (DB outage, malformed SQL, server
+            # error) through one `isError` flag without distinguishing world rules. Raising
+            # RuntimeError records a fault rather than a `WORLD_RULE` refusal so `answered()`
+            # never counts a broken query or database error as an answer.
+            raise RuntimeError(text or f"{name} failed")
         if result.structuredContent is not None:
             return result.structuredContent
         try:
@@ -351,6 +355,7 @@ class WorldTools:
         *,
         provider_call_id: str | None = None,
         tool_call_id: str | None = None,
+        call_execution_id: str | None = None,
         remember: bool = False,
     ) -> BoundResult:
         """Run one agent call and record its trace rows; never raises for the world's sake.
@@ -405,6 +410,7 @@ class WorldTools:
                         arguments,
                         provider_call_id,
                         tool_call_id,
+                        call_execution_id,
                     )
                 if remembered:
                     connection.execute(
@@ -437,7 +443,12 @@ class WorldTools:
                 operations=[],
             )
             self._trace_apart(
-                outcome, agent_tool, arguments, provider_call_id, tool_call_id
+                outcome,
+                agent_tool,
+                arguments,
+                provider_call_id,
+                tool_call_id,
+                call_execution_id,
             )
         return outcome
 
@@ -499,8 +510,14 @@ class WorldTools:
         arguments: Any,
         provider_call_id: str | None,
         tool_call_id: str | None,
+        call_execution_id: str | None = None,
     ) -> None:
         ok = outcome.status == "ok"
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         steps = [
             (operation.tool, operation.arguments, operation.result, operation.error)
             for operation in outcome.operations
@@ -521,6 +538,8 @@ class WorldTools:
                 "tool_call_id": tool_call_id,
                 "status": outcome.status,
             }
+            if "call_execution_id" in logged:
+                row["call_execution_id"] = active_call_id
             if "outcome" in logged:
                 row["outcome"] = _OUTCOMES.get(outcome.status, "faulted")
             if "effect" in logged:
@@ -541,12 +560,18 @@ class WorldTools:
         arguments: Any,
         provider_call_id: str | None,
         tool_call_id: str | None,
+        call_execution_id: str | None = None,
     ) -> None:
         """Record a call whose transaction failed. Its rows failing too would leave a trace that
         reads as complete without it, so a durable mark (`TRACE_FAILURES_TABLE`) says the trace
         is not the whole record; the agent's answer never changes for it."""
         if not self.traced:
             return
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         try:
             with psycopg.connect(self.database_url, autocommit=True) as connection:
                 self._trace(
@@ -556,6 +581,7 @@ class WorldTools:
                     arguments,
                     provider_call_id,
                     tool_call_id,
+                    active_call_id,
                 )
             return
         except Exception as exc:  # noqa: BLE001 - marked below instead
@@ -566,11 +592,26 @@ class WorldTools:
                     "SELECT to_regclass(%s) IS NULL", (TRACE_FAILURES_TABLE,)
                 ).fetchone()[0]:
                     connection.execute(TRACE_FAILURES_SQL)
+                failure_columns = {
+                    col.name
+                    for col in connection.execute(
+                        f"SELECT * FROM {TRACE_FAILURES_TABLE} LIMIT 0"
+                    ).description
+                    or ()
+                }
+                failure_row: dict[str, Any] = {
+                    "agent_tool": agent_tool,
+                    "provider_call_id": provider_call_id,
+                    "tool_call_id": tool_call_id,
+                    "error": failure,
+                    "at": time.time(),
+                }
+                if "call_execution_id" in failure_columns:
+                    failure_row["call_execution_id"] = active_call_id
                 connection.execute(
-                    f"INSERT INTO {TRACE_FAILURES_TABLE} "
-                    "(agent_tool, provider_call_id, tool_call_id, error, at) "
-                    "VALUES (%s, %s, %s, %s, %s)",
-                    (agent_tool, provider_call_id, tool_call_id, failure, time.time()),
+                    f"INSERT INTO {TRACE_FAILURES_TABLE} ({', '.join(failure_row)}) "  # noqa: S608 - fixed columns
+                    f"VALUES ({', '.join(['%s'] * len(failure_row))})",
+                    list(failure_row.values()),
                 )
         except Exception:  # noqa: BLE001, S110 - the database is out of reach: nothing durable is left
             pass

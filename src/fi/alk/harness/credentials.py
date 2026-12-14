@@ -16,6 +16,7 @@ import math
 import os
 import re
 import stat
+import sys
 from collections import deque
 from collections.abc import Sequence
 from enum import Enum
@@ -993,12 +994,22 @@ class _Workspace:
             self.cut = True
             return None
         self.read += len(raw)
-        try:
-            import tomllib
+        if sys.version_info >= (3, 11):
+            try:
+                import tomllib
 
-            table = tomllib.loads(raw.decode("utf-8-sig"))
-        except (ValueError, UnicodeError, RecursionError, ImportError):
-            return None
+                table = tomllib.loads(raw.decode("utf-8-sig"))
+            except (ValueError, UnicodeError, RecursionError, ImportError):
+                return None
+        else:
+            try:
+                from ._toml import tomllib
+
+                if tomllib is None:
+                    return None
+                table = tomllib.loads(raw.decode("utf-8-sig"))
+            except (ValueError, UnicodeError, RecursionError, ImportError):
+                return None
         return table if isinstance(table, dict) else None
 
     def expand(self, workspace: Path, patterns: object) -> list[Path]:
@@ -2348,7 +2359,10 @@ def assess_configuration(
     if runtime is None or selected is None:
         return ConfigurationAdmission()
     supplied_by_process = supplied_by_process or {}
-    unknown = set(runtime.required_environment) - set(supplied_by_process)
+    # A process named with an empty list needs nothing, so it has no scope to check.
+    unknown = {
+        process for process, names in runtime.required_environment.items() if names
+    } - set(supplied_by_process)
     if unknown:
         valid = ", ".join(sorted(supplied_by_process)) or "none"
         raise ValueError(

@@ -53,7 +53,7 @@ from ..actors import (
     environment_collections,
     record_changes,
 )
-from ..amend import add_rule, drop_rule, fix_tool, set_modality, widen
+from ..amend import add_rule, bind_in_process, drop_rule, fix_tool, set_modality, widen
 from ..catalogue import (
     worker_subjects_note,
     CONTRACT_SCHEMA,
@@ -519,54 +519,69 @@ def _world_columns(world: Any, table: str) -> dict[str, bool] | None:
         return None
 
 
-def _unreadable_arrays(world: Any, destination: Path) -> list[str]:
+def _unreadable_arrays(
+    world: Any, destination: Path, source_root: str = "", contract: Any = None
+) -> list[str]:
     """Rewrite Postgres array literals in array columns as JSON; the columns left unreadable.
 
-    Uses the source model and the converter the seed import uses, so what saves also seeds.
+    The array columns and their element types come from the agent's own schema, as the
+    JSON gate reads them: at authoring a repository agent's source model has no tables
+    yet. A column that schema does not declare is read from the recorded source model.
+    Uses the converter the seed import uses, so what saves also seeds.
     """
+    from ..bundle_author_v2 import declared_array_columns
     from ..certification import GenericHarnessArtifactStore
     from ..source_model import LogicalType
     from ..world_import.sqlite import array_value
 
     store = getattr(world, "store", None)
+    if getattr(store, "engine", "") != "sqlite":
+        return []
+    arrays: dict[tuple[str, str], LogicalType | None] = {}
     artifacts = GenericHarnessArtifactStore(destination / "generic-harness")
-    if (
-        getattr(store, "engine", "") != "sqlite"
-        or not (artifacts.root / artifacts.SOURCE_MODEL).is_file()
-    ):
-        return []
-    try:
-        source = artifacts.read_source_model()
-    except (OSError, ValueError):
-        return []
-    held = set(store.collections())
+    if (artifacts.root / artifacts.SOURCE_MODEL).is_file():
+        try:
+            recorded = artifacts.read_source_model().tables
+        except (OSError, ValueError):
+            recorded = ()
+        for table in recorded:
+            for column in table.columns:
+                if column.logical_type is LogicalType.ARRAY:
+                    key = table.name.lower(), column.name.lower()
+                    arrays[key] = column.element_type
+    arrays.update(
+        declared_array_columns(
+            source_root,
+            contract=contract.model_dump() if hasattr(contract, "model_dump") else None,
+        )
+    )
+    held = {str(name).lower(): name for name in store.collections()}
     problems: list[str] = []
-    for table in source.tables:
-        if table.name not in held:
+    for table_key, column_key in sorted(arrays):
+        table_name = held.get(table_key)
+        if table_name is None:
             continue
-        info = store.query(f'PRAGMA table_info("{table.name}")')
-        columns = {row["name"] for row in info}
-        for column in table.columns:
-            if column.logical_type is not LogicalType.ARRAY:
-                continue
-            if column.name not in columns:
-                continue
-            found = store.query(
-                f'SELECT DISTINCT "{column.name}" AS value FROM "{table.name}" '
-                f'WHERE "{column.name}" IS NOT NULL'
-            )
-            for value in (row["value"] for row in found):
-                try:
-                    items = array_value(value, column.element_type)
-                except ValueError:
-                    problems.append(f"{table.name}.{column.name}")
-                    break
-                if isinstance(value, str) and value.startswith("{"):
-                    store.execute(
-                        f'UPDATE "{table.name}" SET "{column.name}" = ? '
-                        f'WHERE "{column.name}" = ?',
-                        [items, value],
-                    )
+        info = store.query(f'PRAGMA table_info("{table_name}")')
+        columns = {str(row["name"]).lower(): row["name"] for row in info}
+        column_name = columns.get(column_key)
+        if column_name is None:
+            continue
+        found = store.query(
+            f'SELECT DISTINCT "{column_name}" AS value FROM "{table_name}" '
+            f'WHERE "{column_name}" IS NOT NULL'
+        )
+        for value in (row["value"] for row in found):
+            try:
+                items = array_value(value, arrays[table_key, column_key])
+            except ValueError:
+                problems.append(f"{table_name}.{column_name}")
+                break
+            if isinstance(value, str) and value.startswith("{"):
+                store.execute(
+                    f'UPDATE "{table_name}" SET "{column_name}" = ? '
+                    f'WHERE "{column_name}" = ?',
+                    [items, value],
+                )
     return problems
 
 
@@ -587,6 +602,42 @@ def _unreadable_json(world: Any, source_root: str, contract: Any) -> list[str]:
         contract=contract.model_dump() if hasattr(contract, "model_dump") else None,
     )
     return unreadable_json_columns(store.connection, columns) if columns else []
+
+
+# The databases a contract can name as where the agent keeps its records. A world for
+# one of them is where that database's baseline is authored.
+_BASELINE_STORES = ("postgres", "mysql", "mariadb", "clickhouse", "sqlite")
+
+
+def _baseline_store(contract: Any) -> str:
+    """The database the agent keeps its records in, such as postgres or sqlite, whose
+    baseline this world holds. Empty when the contract names no such database: its
+    state is in files, in the agent's own process, or nowhere."""
+    kind = str(getattr(getattr(contract, "data_store", None), "kind", "") or "").strip()
+    return kind if any(one in kind.lower() for one in _BASELINE_STORES) else ""
+
+
+def _seeds_itself(contract: Any) -> bool:
+    """Whether the contract names the agent's own loader for its database: any
+    ``loaded_by``, such as ``setup`` or a module and callable like
+    ``tickets.seed:load_tickets``. That loader builds the starting data, so a world
+    holding none of it is expected."""
+    store = getattr(contract, "data_store", None)
+    return bool(str(getattr(store, "loaded_by", "") or "").strip())
+
+
+def unseeded_database(contract: Any, destination: Path) -> str:
+    """The database the agent keeps its records in, when the world saved at
+    ``destination`` holds no records and no tools: the world save_world refuses, found
+    after the fact, as in a world saved before that refusal or resumed from one. Empty
+    when the world holds something, when a provider or a native runtime keeps all of
+    the state, or when the contract names the agent's own loader for that database."""
+    manifest = read_manifest(destination)
+    if manifest.get("tables") or manifest.get("tools"):
+        return ""
+    if manifest.get("external_runtime") or manifest.get("native_runtime"):
+        return ""
+    return "" if _seeds_itself(contract) else _baseline_store(contract)
 
 
 def _still_refusing(counts: dict[str, int], gate: str, problems: list[str]) -> bool:
@@ -1539,15 +1590,16 @@ def _requires_simulated_site(contract: AgentContract) -> bool:
     )
 
 
-def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
-    """The tools the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`): those of a server
-    the sandbox can't start that the agent's own code does not serve. They are not runtime-owned, so prove replays
-    them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay the agent's own."""
+def _stood_in_servers(contract: AgentContract, source_root: str) -> dict[str, str]:
+    """Each tool the world's own handlers serve through the stdio stand-in (`with_stdio_mcp`), with its server: the
+    tools of a server the sandbox can't start that the agent's own code does not serve. They are not runtime-owned,
+    so prove replays them. Every other server's tools, and a stood-in tool a function of the agent's serves, stay
+    the agent's own."""
     root = Path(source_root) if source_root else None
     runtime = contract.runtime
     # No source folder, or a contract that names no runtime: nothing starts a stdio server.
     if root is None or not root.is_dir() or runtime is None:
-        return set()
+        return {}
     from ..bundle_author_v2 import unstartable_stdio_servers
 
     _, servers, bound = unstartable_stdio_servers(
@@ -1557,7 +1609,13 @@ def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
         contract.model_dump(mode="json"),
         str(runtime.language or "python"),
     )
-    return {tool for mapped in servers.values() for tool in mapped.values()} - {item["name"] for item in bound}
+    own = {item["name"] for item in bound}
+    return {tool: server for server, mapped in servers.items() for tool in mapped.values() if tool not in own}
+
+
+def _stdio_mcp_tools(contract: AgentContract, source_root: str) -> set[str]:
+    """The tools the stdio stand-in serves from the world's own handlers (`_stood_in_servers`)."""
+    return set(_stood_in_servers(contract, source_root))
 
 
 _BLUEPRINT_SECTIONS = frozenset(
@@ -2926,7 +2984,8 @@ def world_tools(
     # and describing the world as something it is not.
     named = str(getattr(getattr(contract, "data_store", None), "kind", "") or "")
     # Read once: the tools the world's own handlers serve through the stdio stand-in, which are not the runtime's.
-    stood_in = _stdio_mcp_tools(contract, source_root)
+    stood_in_server = _stood_in_servers(contract, source_root)
+    stood_in = set(stood_in_server)
     if existing:
         world = restore(destination)
     elif native_runtime:
@@ -3075,6 +3134,12 @@ def world_tools(
         if deferred_runtime or external_runtime:
             world.runtime_tools = set(contract.tool_names()) - stood_in
         return set(getattr(world, "runtime_tools", set()))
+
+    def _baseline_database() -> str:
+        """The database this world holds the agent's baseline for. Empty where a
+        provider or a native runtime keeps all of the state, or there is no such
+        database."""
+        return "" if external_runtime or native_runtime else _baseline_store(contract)
 
     gaps = (
         json.loads((destination / TEMPLATE_GAPS).read_text(encoding="utf-8"))
@@ -3415,6 +3480,44 @@ def world_tools(
         held = world.checkpoint()
         call = world.call(name, args.get("smoke_arguments") or {})
         world.revert(held)
+        if (call.ok or call.refused) and name in stood_in:
+            # A tool of a stdio server the sandbox can't start, which a function of the agent's own code serves:
+            # it runs in the agent's process, where that code imports, not as a world handler.
+            if written or str(args.get("style") or "function") != "function":
+                del world.handlers[name]
+                return _err(
+                    f"{name} is a tool of an MCP server the sandbox can't start, so the agent's own code serves "
+                    "it from the agent's process, which takes a module-level function: give its module and "
+                    "callable with style 'function'."
+                )
+            shared = next(
+                (
+                    entry.tool
+                    for entry in contract.tool_entrypoints
+                    if entry.tool != name
+                    and entry.mode in ("import", "construct")
+                    and (entry.module, entry.callable) == (str(args["module"]), str(args["callable"]))
+                ),
+                None,
+            )
+            if shared is not None:
+                # The door holds a function under one tool's name (`tools_sharing_a_callable`): two tools on one
+                # function are neither bound nor served from the agent's process.
+                del world.handlers[name]
+                return _err(
+                    f"{name} can't be served by {args['module']}.{args['callable']}: {shared} is already served by "
+                    "that function, and one function can serve only one tool. Bind it to the function that is "
+                    "this tool's own."
+                )
+            bind_in_process(
+                contract,
+                destination,
+                tool_name=name,
+                module=str(args["module"]),
+                called=str(args["callable"]),
+                server=stood_in_server[name],
+            )
+            stood_in.discard(name)
         if call.refused:
             return _ok(
                 f"{name} adopted. Its own code answered with a refusal, which is it working: "
@@ -4070,6 +4173,8 @@ def world_tools(
             )
             and not world.state()
             and not world.handlers
+            # A database the agent keeps its records in needs this world's baseline.
+            and not (_baseline_database() and not _seeds_itself(contract))
         ):
             return _ok(
                 "World-data checks are not applicable: this conversational agent has no "
@@ -5358,7 +5463,7 @@ def world_tools(
                 "never stands up. Use the agent's own names, or drop what it does not have. A "
                 "column it never declares is one its code never reads."
             )
-        if unreadable := _unreadable_arrays(world, destination):
+        if unreadable := _unreadable_arrays(world, destination, source_root, contract):
             return _err(
                 "Not saved. These array columns hold values that are not lists: "
                 + ", ".join(unreadable)
@@ -5377,6 +5482,21 @@ def world_tools(
             and not world.state()
             and not world.handlers
         )
+        # An empty world for a database the agent keeps its records in saves no baseline
+        # and no checks, and nothing says so until a later stage needs the data. It is
+        # refused, unless the contract names the agent's own loader for that database.
+        unseeded = _baseline_database() if data_free else ""
+        if unseeded and not _seeds_itself(contract):
+            schema_from = str(getattr(contract.data_store, "schema_from", "") or "")
+            return _err(
+                "Not saved. This world holds nothing, but the agent keeps its records "
+                f"in {unseeded}, and every scenario starts from the baseline saved "
+                "here. Create the tables its own schema declares"
+                + (f" ({schema_from})" if schema_from else "")
+                + " with create_schema, seed realistic baseline records into them "
+                "with seed, add world checks for that data with add_world_check, and "
+                "save again."
+            )
         report = None if native_runtime else _probed()
         if report is not None and (crashed := handler_crashes(report)):
             return _err(
@@ -5608,6 +5728,15 @@ def world_tools(
                 else ""
             )
             + (
+                f"WARNING: this world holds no baseline for the agent's {unseeded} "
+                "database. It was saved because the contract names the agent's own "
+                "loader for that database (loaded_by is "
+                f"{str(contract.data_store.loaded_by).strip()}), so no world check "
+                "here covers that data. Nothing before the hosted runtime proves it.\n"
+                if unseeded
+                else ""
+            )
+            + (
                 "DEFERRED: live fixture readiness and native response checks remain required."
                 if native_runtime
                 else "Tool/data probes not applicable; conversational runtime proof remains required."
@@ -5640,6 +5769,13 @@ def world_tools(
         save_untestable_rules(destination, list(untestable_rules.values()))
         return _ok(f"Recorded {rid} as untestable: {reason}")
 
+    # Offered only where containers can run. A command tool listed on a worker with no
+    # daemon is one the model keeps retrying, and one that a later image change makes
+    # usable would start running commands with nobody having decided it should.
+    # A native-runtime world keeps it listed: there it only explains why it refuses.
+    from .workspace import available
+
+    env_command = [run_env_command] if native_runtime or not available() else []
     server = tool_server(
         name=WORLD_SERVER,
         version="0.1.0",
@@ -5666,7 +5802,7 @@ def world_tools(
             write_store_ops,
             add_world_check,
             write_env_file,
-            run_env_command,
+            *env_command,
             check_world,
             save_world,
             *(

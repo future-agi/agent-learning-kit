@@ -514,6 +514,19 @@ async def _build(args: argparse.Namespace) -> int:
     if not world_saved(destination):
         print("\nNo world was saved.", file=sys.stderr)
         return 1
+    from .world.tools import unseeded_database
+
+    # save_world refuses an empty world for the agent's database. A world saved empty
+    # before that refusal, or resumed from one, is still on disk, so the stage fails.
+    if not (external_runtime or native_runtime) and (
+        unseeded := unseeded_database(contract, destination)
+    ):
+        print(
+            f"\nThe saved world holds no baseline for the agent's {unseeded} "
+            "database, and the contract names no loader of the agent's own for it.",
+            file=sys.stderr,
+        )
+        return 1
     if native_runtime:
         if deferred_runtime:
             print(f"\nworld: {destination}")
@@ -2285,6 +2298,21 @@ async def _gate(args: argparse.Namespace) -> int:
     return 0 if report.get("passed") else 1
 
 
+
+
+async def _ui(args: argparse.Namespace) -> int:
+    try:
+        from .ui.server import serve_async
+    except ImportError as exc:
+        print(
+            f"harness-ui dependencies are not installed ({exc}). "
+            "Install them with: pip install 'agent-learning-kit[harness-ui]'",
+            file=sys.stderr,
+        )
+        return 1
+    return await serve_async(host=args.host, port=args.port, sessions_dir=args.sessions_dir)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-harness", description=__doc__)
     # Talking to it is the way in, so that is what happens when you just start it.
@@ -2294,6 +2322,12 @@ def build_parser() -> argparse.ArgumentParser:
     listing.add_argument('action', nargs='?', choices=['list'])
     listing.add_argument('--out', help='session root (defaults to artifacts/sessions)')
     listing.set_defaults(run=_sessions)
+
+    viewer = sub.add_parser("ui", aliases=["view"], help="open the local browser session viewer")
+    viewer.add_argument("--host", default="127.0.0.1", help="bind host (default: 127.0.0.1)")
+    viewer.add_argument("--port", type=int, default=8777, help="bind port (default: 8777)")
+    viewer.add_argument("--sessions-dir", dest="sessions_dir", default=None, help="directory containing saved sessions")
+    viewer.set_defaults(run=_ui)
 
 
     understand = add(

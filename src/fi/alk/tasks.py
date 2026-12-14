@@ -810,19 +810,95 @@ def make_cell_scorer(
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                result = asyncio.run(_sim.run_manifest(manifest))
+                try:
+                    result = asyncio.run(_sim.run_manifest(manifest))
+                except Exception as exc:
+                    return {
+                        "eval": "agent_report",
+                        "scalar": 0.0,
+                        "verdict": "void",
+                        "evidence_class": evidence_class,
+                        "fidelity_admissible": False,
+                        "executed": False,
+                        "unscored": True,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "metric_averages": {},
+                    }
             else:  # pragma: no cover
                 raise RuntimeError("make_cell_scorer cannot run inside an event loop")
 
+            unexecuted_reason = _detect_unexecuted_run(result)
+            if unexecuted_reason is not None:
+                return {
+                    "eval": "agent_report",
+                    "scalar": 0.0,
+                    "verdict": "void",
+                    "evidence_class": evidence_class,
+                    "fidelity_admissible": False,
+                    "executed": False,
+                    "unscored": True,
+                    "error": unexecuted_reason,
+                    "metric_averages": {},
+                }
+
         metrics = (result.get("summary") or {}).get("metric_averages") or {}
         s = objective_score(metrics, objective).get("score")
+        if s is None and "task_completion" in metrics:
+            s = metrics["task_completion"]
         scalar = float(s) if s is not None else 0.0
         return {
             "eval": "agent_report",
             "scalar": round(scalar, 6),
             "verdict": "pass" if scalar >= threshold else "fail",
             "evidence_class": evidence_class,
+            "executed": True,
+            "agent_type": str(agent.get("type") or ""),
             "metric_averages": metrics,
         }
 
     return cell_scorer
+
+def _detect_unexecuted_run(result: Mapping[str, Any]) -> str | None:
+    """Return an error reason when a simulation run did not actually execute the agent."""
+    if not isinstance(result, Mapping):
+        return "invalid_run_result"
+    if str(result.get("status") or "").lower() == "error":
+        return str(result.get("error") or "simulation_run_error")
+    cases = (result.get("report") or {}).get("results") or []
+    if not cases:
+        return None
+    failed_reasons: list[str] = []
+    for case in cases:
+        if not isinstance(case, Mapping):
+            continue
+        if case.get("error"):
+            failed_reasons.append(str(case.get("error")))
+            continue
+        trace_err = None
+        for art in case.get("artifacts") or []:
+            if not isinstance(art, Mapping):
+                continue
+            data = art.get("data")
+            if isinstance(data, Mapping) and data.get("kind") == "external_agent_http_trace":
+                code = data.get("status_code")
+                if data.get("error"):
+                    trace_err = str(data.get("error"))
+                    break
+                if code == 0 or (isinstance(code, int) and code >= 400):
+                    trace_err = f"external_agent_http_status_{code}"
+                    break
+        if trace_err is not None:
+            failed_reasons.append(trace_err)
+            continue
+        assistant_msgs = [
+            m for m in (case.get("messages") or [])
+            if isinstance(m, Mapping) and m.get("role") == "assistant"
+        ]
+        if assistant_msgs and all(
+            not str(m.get("content") or "").strip() and not case.get("tool_calls")
+            for m in assistant_msgs
+        ):
+            failed_reasons.append("empty_agent_response")
+    if failed_reasons and len(failed_reasons) == len(cases):
+        return failed_reasons[0]
+    return None

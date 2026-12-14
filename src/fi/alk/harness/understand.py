@@ -244,6 +244,8 @@ def open_stage(
                 instructions=_READER_INSTRUCTIONS,
                 servers={"reader": tool_server(name="reader", version="0.1.0", tools=[])},
                 builtins=("Read", "Glob", "Grep"),
+                # Its own, so it reads only the source in a session that reads more.
+                read_root=str(source.workdir()),
             )
         }
     if ask is not None:

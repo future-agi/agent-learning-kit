@@ -10,6 +10,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fi.alk.harness import build
 from fi.alk.harness.contract import AgentContract, SurfaceNeeds, SurfaceSite
 from fi.alk.harness.url_gym.blueprint import (
@@ -735,7 +737,12 @@ def test_save_route_aliases_site_routes_track_b_and_save_site_validation(
     assert "environment_site_routes_invalid" in site_fail["content"][0]["text"]
 
 
-def test_build_open_stage_hybrid_brief_and_site_tool_names(tmp_path: Path) -> None:
+def test_build_open_stage_hybrid_brief_and_site_tool_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.world import workspace
+
+    monkeypatch.setattr(workspace, "available", lambda: "")
     contract = _browser_contract(mode="simulated")
 
     # 1. Non-hybrid simulated site brief does NOT include Hybrid overlay instructions
