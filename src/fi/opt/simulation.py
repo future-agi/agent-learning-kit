@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 from .evidence import score_simulation_evidence
@@ -192,7 +193,8 @@ class SimulationEvaluator:
 
     def _score_report(self, report: Any, candidate: AgentCandidate) -> float:
         if self.report_scorer is not None:
-            return float(self.report_scorer(report, candidate))
+            scored = float(self.report_scorer(report, candidate))
+            return scored if math.isfinite(scored) else 0.0
         direct_score = _coerce_score(getattr(report, "score", None))
         if direct_score is not None:
             return direct_score
@@ -238,7 +240,10 @@ def _coerce_score(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return 1.0 if value else 0.0
     if isinstance(value, (int, float)):
-        return max(0.0, min(1.0, float(value)))
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, min(1.0, numeric))
     if isinstance(value, str):
         lowered = value.strip().lower()
         if lowered in {"pass", "passed", "true", "yes"}:
@@ -246,9 +251,12 @@ def _coerce_score(value: Any) -> Optional[float]:
         if lowered in {"fail", "failed", "false", "no"}:
             return 0.0
         try:
-            return max(0.0, min(1.0, float(lowered)))
+            numeric = float(lowered)
         except ValueError:
             return None
+        if not math.isfinite(numeric):
+            return None
+        return max(0.0, min(1.0, numeric))
     return None
 
 

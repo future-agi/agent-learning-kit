@@ -7,10 +7,21 @@
   "tasks": [
     {
       "canary": "agent-learning-bench-canary:DO-NOT-TRAIN-ON-THIS-SUITE",
+      "cases": [
+        {
+          "stdin": "2 3"
+        },
+        {
+          "stdin": "10 20"
+        },
+        {
+          "stdin": "-4 4"
+        }
+      ],
       "grader_cmd": "python3 \"$GRADER_DIR/grade.py\"",
       "grader_files": {
-        "grade.py": "import json, os, subprocess\nGD = os.environ['GRADER_DIR']\nspec = json.load(open(os.path.join(GD, 'spec.json')))\nchecks, ok = {}, True\nfor i, case in enumerate(spec['cases']):\n    try:\n        p = subprocess.run(['sh', '-c', spec['cmd']], input=case.get('stdin', ''),\n                           capture_output=True, text=True, timeout=5)\n        got = p.stdout.strip()\n    except Exception:\n        got = '<error>'\n    passed = got == str(case['expected'])\n    checks['case_%d' % i] = passed\n    ok = ok and passed\njson.dump({'score': 1 if ok else 0, 'checks': checks},\n          open(os.path.join(GD, 'reward.json'), 'w'))\nraise SystemExit(0 if ok else 1)\n",
-        "spec.json": "{\"cmd\": \"python3 solution.py\", \"cases\": [{\"stdin\": \"2 3\", \"expected\": \"5\"}, {\"stdin\": \"10 20\", \"expected\": \"30\"}, {\"stdin\": \"-4 4\", \"expected\": \"0\"}]}"
+        "grade.py": "import json, os\nGD = os.environ['GRADER_DIR']\n# Compares only: the harness ran the candidate once per case (as an unprivileged\n# user, before this directory existed) and wrote its outputs to outputs.json.\nspec = json.load(open(os.path.join(GD, 'spec.json')))\nouts = json.load(open(os.path.join(GD, 'outputs.json')))['outputs']\nchecks, ok = {}, len(outs) == len(spec['expected'])\nfor i, expected in enumerate(spec['expected']):\n    got = outs[i]['stdout'].strip() if i < len(outs) else '<missing>'\n    passed = got == str(expected)\n    checks['case_%d' % i] = passed\n    ok = ok and passed\njson.dump({'score': 1 if ok else 0, 'checks': checks},\n          open(os.path.join(GD, 'reward.json'), 'w'))\nraise SystemExit(0 if ok else 1)\n",
+        "spec.json": "{\"expected\": [\"5\", \"30\", \"0\"]}"
       },
       "guards": {
         "min_guard_count": 1,
@@ -23,14 +34,23 @@
       "reference_files": {
         "solution.py": "import sys\na, b = map(int, sys.stdin.read().split())\nprint(a + b)\n"
       },
+      "run_cmd": "python3 solution.py",
       "timeout_s": 15
     },
     {
       "canary": "agent-learning-bench-canary:DO-NOT-TRAIN-ON-THIS-SUITE",
+      "cases": [
+        {
+          "stdin": "hello"
+        },
+        {
+          "stdin": "Agent Learning Kit"
+        }
+      ],
       "grader_cmd": "python3 \"$GRADER_DIR/grade.py\"",
       "grader_files": {
-        "grade.py": "import json, os, subprocess\nGD = os.environ['GRADER_DIR']\nspec = json.load(open(os.path.join(GD, 'spec.json')))\nchecks, ok = {}, True\nfor i, case in enumerate(spec['cases']):\n    try:\n        p = subprocess.run(['sh', '-c', spec['cmd']], input=case.get('stdin', ''),\n                           capture_output=True, text=True, timeout=5)\n        got = p.stdout.strip()\n    except Exception:\n        got = '<error>'\n    passed = got == str(case['expected'])\n    checks['case_%d' % i] = passed\n    ok = ok and passed\njson.dump({'score': 1 if ok else 0, 'checks': checks},\n          open(os.path.join(GD, 'reward.json'), 'w'))\nraise SystemExit(0 if ok else 1)\n",
-        "spec.json": "{\"cmd\": \"bash solution.sh\", \"cases\": [{\"stdin\": \"hello\", \"expected\": \"HELLO\"}, {\"stdin\": \"Agent Learning Kit\", \"expected\": \"AGENT LEARNING KIT\"}]}"
+        "grade.py": "import json, os\nGD = os.environ['GRADER_DIR']\n# Compares only: the harness ran the candidate once per case (as an unprivileged\n# user, before this directory existed) and wrote its outputs to outputs.json.\nspec = json.load(open(os.path.join(GD, 'spec.json')))\nouts = json.load(open(os.path.join(GD, 'outputs.json')))['outputs']\nchecks, ok = {}, len(outs) == len(spec['expected'])\nfor i, expected in enumerate(spec['expected']):\n    got = outs[i]['stdout'].strip() if i < len(outs) else '<missing>'\n    passed = got == str(expected)\n    checks['case_%d' % i] = passed\n    ok = ok and passed\njson.dump({'score': 1 if ok else 0, 'checks': checks},\n          open(os.path.join(GD, 'reward.json'), 'w'))\nraise SystemExit(0 if ok else 1)\n",
+        "spec.json": "{\"expected\": [\"HELLO\", \"AGENT LEARNING KIT\"]}"
       },
       "guards": {
         "min_guard_count": 1,
@@ -43,6 +63,7 @@
       "reference_files": {
         "solution.sh": "read line\necho \"$line\" | tr '[:lower:]' '[:upper:]'\n"
       },
+      "run_cmd": "bash solution.sh",
       "timeout_s": 15
     }
   ],
