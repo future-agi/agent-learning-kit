@@ -8,6 +8,7 @@ PR-review vulns: verdict forgery (BH-01) and oracle reads (BH-02). Multi-languag
 
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 from pathlib import Path
