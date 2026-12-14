@@ -104,9 +104,12 @@ async def _record_text_usage(
     transcript: Transcript | None,
     failure: BaseException | None,
     agent_tokens: int = 0,
+    meter: Any = None,
 ) -> None:
     """`agent_tokens` is the agent under test's own model use when we host it; it is billed in
-    `text_call` with the simulator's."""
+    `text_call` with the simulator's. `meter` holds every actor model call of the trial (pre-run
+    writes, world actors, turns after the conversation ended); read once the actors settled, it is
+    billed whole, in place of the share the conversation counted when it closed."""
     if reporter is None:
         return
     partial = transcript or getattr(failure, "partial_transcript", None)
@@ -115,6 +118,11 @@ async def _record_text_usage(
         if isinstance(partial, Transcript)
         else 0
     )
+    actor_tokens = 0
+    if meter is not None:
+        tokens_in, tokens_out, _cost = meter.totals()
+        counted = partial.actor_tokens if isinstance(partial, Transcript) else 0
+        actor_tokens = tokens_in + tokens_out - counted
     # A call that failed midway still carries the transcript it got, for the record; it is billed as
     # failed, under the failure's domain, all the same.
     # A cancelled call has neither: it ended without a transcript, so it did not complete.
@@ -124,7 +132,7 @@ async def _record_text_usage(
             reporter.record,
             action="text_call",
             scenario_key=scenario_key,
-            amount=simulator_tokens + agent_tokens,
+            amount=simulator_tokens + actor_tokens + agent_tokens,
             funding=funding,
             occurred_at=started,
             outcome="completed" if completed else "failed",
@@ -2015,6 +2023,7 @@ class HostedChatCallRunner:
                 transcript=transcript,
                 failure=failure,
                 agent_tokens=int(getattr(target, "tokens", 0) or 0),
+                meter=meter,
             )
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
