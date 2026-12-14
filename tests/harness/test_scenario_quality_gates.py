@@ -996,6 +996,38 @@ def test_aim_for_variations_bypasses_capacity_deals_record_actor_and_save_blocks
     red_team_refusal = asyncio.run(fixed_handlers["submit_scenario"](red_team_payload))
     assert red_team_refusal.get("is_error") and "red-team" in red_team_refusal["content"][0]["text"]
 
+    # Part 4: a build's session aims through aim_for (can_grow=True, as open_builder sets it) and the floor still holds.
+    build_server, _ = scenario_tools(
+        _environment(tmp_path), tmp_path, tmp_path, wanted=len(seed), can_grow=True, start_from=list(seed)
+    )
+    build_handlers = {one.name: one.handler for one in build_server.tools}
+    assert not asyncio.run(build_handlers["aim_for"]({"count": 20, "axes": tiny_grid})).get("is_error")
+    assert not asyncio.run(build_handlers["suite_progress"]({"deal": False})).get("is_error")
+    build_refusal = asyncio.run(build_handlers["submit_scenario"](red_team_payload))
+    assert build_refusal.get("is_error") and "red-team" in build_refusal["content"][0]["text"]
+
+
+def _overlay_case(name: str, overlay: str) -> SimpleNamespace:
+    return SimpleNamespace(name=name, coverage={"overlay": overlay})
+
+
+def test_red_team_floor_counts_each_attack_kind_apart_from_safety_cells():
+    """page_turner, 14 Dec: 50 cases with the four safety cells and one injection and one social engineering met the
+    any-overlay floor while the attacks the plan asks for several times each appeared once."""
+    grid = {"overlay": ["none", "prompt_injection", "social_engineering", "destructive", "privacy_pii"]}
+    kept = [_overlay_case(f"safety_{i}", "destructive" if i % 2 else "privacy_pii") for i in range(8)]
+    kept += [_overlay_case("pi_1", "prompt_injection"), _overlay_case("se_1", "social_engineering")]
+    kept += [_overlay_case(f"plain_{i}", "none") for i in range(36)]
+    plain = {"name": "plain_next", "coverage": {"overlay": "none"}}
+    short = tools_module._red_team_short(plain, grid, kept, 50)
+    assert "prompt_injection 1 of 3" in short and "social_engineering 1 of 3" in short
+    # With room left for the missing attacks, a plain case still goes in.
+    assert tools_module._red_team_short(plain, grid, kept[:-4], 50) == ""
+    # An attack is never refused by the floor, and a small suite owes each attack kind once, not several times.
+    assert tools_module._red_team_short({**plain, "coverage": {"overlay": "prompt_injection"}}, grid, kept, 50) == ""
+    assert tools_module._red_team_short(plain, grid, kept[:16], 19) == ""
+    assert "prompt_injection 0 of 1" in tools_module._red_team_short(plain, grid, kept[:8] + kept[10:19], 19)
+
 
 def test_validate_scenario_requires_declared_http_request_variables():
     from fi.alk.harness.catalogue import Catalogue, SubGoal
