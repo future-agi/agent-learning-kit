@@ -62,9 +62,36 @@ _SLEEPER = f"""services:
 """
 
 
-def test_an_env_file_outside_the_job_is_refused_by_the_real_render(tmp_path):
+def test_an_env_file_outside_the_job_is_refused_before_packaging(tmp_path):
     source = _source(tmp_path, _SLEEPER + "    env_file: [/etc/hostname]\n")
-    _refused(tmp_path, source, "agent: env_file outside the project")
+    _refused(tmp_path, source, "agent reads an env file outside the repository")
+
+
+def test_an_env_file_outside_the_job_is_refused_by_the_real_render(tmp_path):
+    # Packaging reads only the main file, so this one reaches the check on the render.
+    (tmp_path / "outside.env").write_text("A=b\n")
+    part = f"services:\n  side:\n    image: {_IMAGE}\n    env_file: [../outside.env]\n"
+    main = "include:\n  - part.yml\n" + _SLEEPER
+    source = _source(tmp_path, main, **{"part.yml": part})
+    _refused(tmp_path, source, "side: env_file outside the project")
+
+
+def test_extends_from_a_file_outside_the_job_is_refused(tmp_path):
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / "compose.yml").write_text(_SLEEPER)
+    source = _source(
+        tmp_path,
+        "services:\n  agent:\n"
+        "    extends: {file: ../other/compose.yml, service: agent}\n",
+    )
+    _refused(tmp_path, source, "extends outside the project")
+
+
+def test_a_label_file_outside_the_job_is_refused_by_the_real_render(tmp_path):
+    (tmp_path / "labels.env").write_text("A=b\n")
+    source = _source(tmp_path, _SLEEPER + "    label_file: ../labels.env\n")
+    _refused(tmp_path, source, "agent: label_file outside the project")
 
 
 def test_an_include_with_its_own_env_file_is_refused(tmp_path):

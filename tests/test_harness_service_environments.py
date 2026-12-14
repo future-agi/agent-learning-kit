@@ -3778,6 +3778,132 @@ def test_an_include_inside_the_job_and_a_two_document_file_are_accepted(
     _validate_compose_security(config, source=tmp_path)
 
 
+# --- extends and label_file name files of the job only ----------------------------------------
+
+
+def _refused_project(source, monkeypatch, compose, violation, extra=None):
+    config = _env_config(source, monkeypatch, compose, extra=extra)
+    with pytest.raises(ProvisionError, match=violation):
+        _validate_compose_security(config, source=source)
+
+
+_EXTENDS = "services:\n  agent:\n    extends: {{file: '{}', service: db}}\n"
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["../other-job/base.yml", "{tmp}/other-job/base.yml", "out/base.yml", "a$b.yml"],
+    ids=["relative", "absolute", "link", "variable"],
+)
+def test_extends_from_a_file_outside_the_job_is_refused(tmp_path, monkeypatch, target):
+    source = _job_folder(tmp_path)
+    (tmp_path / "other-job" / "base.yml").write_text(_PLAIN)
+    _refused_project(
+        source,
+        monkeypatch,
+        _EXTENDS.format(target.replace("{tmp}", str(tmp_path))),
+        "extends outside the project",
+    )
+
+
+def test_extends_from_outside_the_job_in_an_included_file_is_refused(
+    tmp_path, monkeypatch
+):
+    source = _job_folder(tmp_path)
+    _refused_project(
+        source,
+        monkeypatch,
+        "include:\n  - inner.yml\n",
+        "extends outside the project",
+        extra={"inner.yml": _EXTENDS.format("../other-job/base.yml")},
+    )
+
+
+@pytest.mark.parametrize(
+    "first",
+    ["", "services:\n  first:\n    extends: {file: sub/inner.yml, service: agent}\n"],
+    ids=["included", "also-extended"],
+)
+def test_extends_is_read_from_the_folder_compose_reads_it_from(
+    tmp_path, monkeypatch, first
+):
+    # Under ``project_directory: .`` the path starts at the job's folder, so it leaves the job,
+    # although it would stay inside when read from the included file's own folder.
+    source = _job_folder(tmp_path)
+    _refused_project(
+        source,
+        monkeypatch,
+        "include:\n  - path: sub/inner.yml\n    project_directory: .\n" + first,
+        "extends outside the project",
+        extra={"sub/inner.yml": _EXTENDS.format("../base.yml")},
+    )
+
+
+def test_extends_in_an_override_file_is_read_from_the_project_folder(
+    tmp_path, monkeypatch
+):
+    source = _job_folder(tmp_path)
+    (source / "c.yml").write_text("services:\n  agent:\n    image: x\n")
+    (source / "over").mkdir()
+    (source / "over" / "o.yml").write_text(_EXTENDS.format("../base.yml"))
+    environment = _env_environment(source)
+    environment.compose_override_file = str(source / "over" / "o.yml")
+    _render_drops_env_file(monkeypatch)
+    config = provisioning._config(environment)
+    with pytest.raises(ProvisionError, match="extends outside the project"):
+        _validate_compose_security(config, source=source)
+
+
+def test_extends_from_files_of_the_job_is_accepted(tmp_path, monkeypatch):
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        _EXTENDS.format("shared/base.yml")
+        + "include:\n  - path: sub/inner.yml\n    project_directory: .\n",
+        extra={
+            "shared/base.yml": "services:\n  db:\n    extends: {file: more.yml, service: db}\n",
+            "shared/more.yml": _PLAIN,
+            "sub/inner.yml": _EXTENDS.replace("agent", "other").format("shared/more.yml"),
+        },
+    )
+    _validate_compose_security(config, source=tmp_path)
+
+
+def _label_file_config(source, monkeypatch, path):
+    import json
+
+    (source / "c.yml").write_text("services:\n  agent:\n    image: x\n")
+
+    def fake_run(_environment, *arguments, **_kwargs):
+        service = {"label_file": [path]} if "--no-env-resolution" in arguments else {}
+        return json.dumps({"services": {"agent": service}})
+
+    monkeypatch.setattr(provisioning, "_run", fake_run)
+    return provisioning._config(_env_environment(source))
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["{tmp}/other-job/labels.env", "{job}/out/labels.env", "{job}/a$b.env"],
+    ids=["outside", "link", "variable"],
+)
+def test_a_label_file_outside_the_job_is_refused(tmp_path, monkeypatch, path):
+    source = _job_folder(tmp_path)
+    path = path.replace("{tmp}", str(tmp_path)).replace("{job}", str(source))
+    config = _label_file_config(source, monkeypatch, path)
+    with pytest.raises(
+        ProvisionError, match="agent: label_file outside the project"
+    ) as error:
+        _validate_compose_security(config, source=source)
+    assert "labels.env" not in str(error.value)
+
+
+def test_a_label_file_of_the_job_is_accepted(tmp_path, monkeypatch):
+    source = _job_folder(tmp_path)
+    config = _label_file_config(source, monkeypatch, str(source / "labels.env"))
+    _validate_compose_security(config, source=source)
+
+
 # --- a writable bind cannot hold what the project reads --------------------------------------
 
 
