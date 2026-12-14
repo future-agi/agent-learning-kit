@@ -1120,3 +1120,37 @@ def test_integer_attempt_omits_attempt_id_header(call_file, trainer) -> None:
         assert ATTEMPT_ID_HEADER not in trainer.seen[-1]["headers"]
     finally:
         relay.close()
+
+
+def test_google_generative_ai_env_vars_handled_in_policy_env_helpers(
+    call_file, trainer
+) -> None:
+    from fi.alk.harness.policy_relay import (
+        is_known_model_env_var,
+        is_non_policy_llm_env,
+        is_unsupported_policy_sdk_env,
+        strip_non_policy_llm_env,
+    )
+
+    assert is_unsupported_policy_sdk_env("GOOGLE_GENERATIVE_AI_API_KEY") is True
+    assert is_known_model_env_var("GOOGLE_GENERATIVE_AI_API_KEY") is True
+    assert is_non_policy_llm_env("GOOGLE_GENERATIVE_AI_API_KEY") is True
+    assert is_non_policy_llm_env("GOOGLE_GENERATIVE_AI_BASE_URL") is True
+    assert is_non_policy_llm_env("GOOGLE_GEMINI_BASE_URL") is True
+
+    stripped = strip_non_policy_llm_env(
+        {
+            "GOOGLE_GENERATIVE_AI_API_KEY": "secret-g",
+            "GOOGLE_GENERATIVE_AI_BASE_URL": "https://generativelanguage.googleapis.com",
+            "GOOGLE_GEMINI_BASE_URL": "https://generativelanguage.googleapis.com",
+            "APP_CUSTOM_SETTING": "keep-me",
+        }
+    )
+    assert stripped == {"APP_CUSTOM_SETTING": "keep-me"}
+
+    relay = PolicyRelay(trainer.url, TRAINER_KEY, call_file, timeout=5)
+    try:
+        env = relay.environment(["GOOGLE_GENERATIVE_AI_API_KEY"])
+        assert "GOOGLE_GENERATIVE_AI_API_KEY" not in env
+    finally:
+        relay.close()

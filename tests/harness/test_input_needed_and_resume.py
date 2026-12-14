@@ -1366,3 +1366,11 @@ def test_hosted_authoring_entrypoint_broad_except_derives_stage_and_provider(
     assert marker.resume_stage == "scenarios"
     assert marker.failed_stage == "generating_scenarios"
     assert [f.key for f in marker.fields] == ["RETELL_API_KEY"]
+
+
+def test_google_generative_ai_api_key_has_known_env_label() -> None:
+    from fi.alk.harness.input_needed import _KNOWN_ENV_LABELS
+
+    assert _KNOWN_ENV_LABELS["GOOGLE_GENERATIVE_AI_API_KEY"] == (
+        "Google Generative AI API key"
+    )
