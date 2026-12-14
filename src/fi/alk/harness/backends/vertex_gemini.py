@@ -132,6 +132,20 @@ def _location() -> str:
     return os.environ.get("ALK_VERTEX_LOCATION", "global").strip() or "global"
 
 
+def _generate_content_config(model: str) -> Any:
+    """Build GenerateContentConfig with thinking_level for gemini-4-* models when configured."""
+    from ..config import thinking_level
+
+    level = thinking_level(model)
+    if level is None:
+        return None
+    from google.genai import types
+
+    return types.GenerateContentConfig(
+        thinking_config=types.ThinkingConfig(thinking_level=level)
+    )
+
+
 def _llm(model: str) -> Any:
     """What an agent runs on: the model name for Vertex, or a Gemini aimed at the gateway."""
     gateway = agentcc.gateway()
@@ -436,6 +450,7 @@ class VertexGeminiSession:
                     name=re.sub(r"[^0-9A-Za-z_]", "_", name),
                     description=worker.description,
                     model=_llm(worker.model or self._model),
+                    generate_content_config=_generate_content_config(worker.model or self._model),
                     mode="single_turn",
                     static_instruction=types.Content(
                         role="user", parts=[types.Part(text=worker.instructions)]
@@ -466,6 +481,7 @@ class VertexGeminiSession:
         agent = LlmAgent(
             name=name if name[:1].isalpha() else f"session_{name}",
             model=_llm(self._model),
+            generate_content_config=_generate_content_config(self._model),
             static_instruction=types.Content(
                 role="user", parts=[types.Part(text=self._spec.system_prompt)]
             ),
