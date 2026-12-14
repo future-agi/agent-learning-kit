@@ -6721,6 +6721,17 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"
         )
+    # Sections moved out of the scenario skill into modules a writer is handed: they
+    # name the same tools, so a rename must reach them too.
+    for module in ("tool-failures", "workers", "conversation-only", "outbound"):
+        path = SKILLS_ROOT / "modules" / f"{module}.md"
+        unknown = unknown_in(
+            path.read_text(encoding="utf-8"),
+            surface["write-scenarios"] | stage_fields["write-scenarios"],
+        )
+        assert not unknown, (
+            f"modules/{module}.md names tools that do not exist: {sorted(unknown)}"
+        )
 
     # A kind or module file is appended to a skill rather than being one, so it is
     # checked against every session that can be handed it. Every one can reach a
@@ -6734,11 +6745,17 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
     for modality in declared_modalities():
         for voicemail in ("on", "off"):
             for conversational in ("yes", "no"):
-                beside_the_world += discovered_skills(
-                    modality=modality,
-                    voicemail=voicemail,
-                    conversational=conversational,
-                )
+                # `tools` and `workers` gate modules too (scenarios.contract_flags), so
+                # every combination of them is handed here as well.
+                for tools in ("yes", "none"):
+                    for workers in ("yes", "no"):
+                        beside_the_world += discovered_skills(
+                            modality=modality,
+                            voicemail=voicemail,
+                            conversational=conversational,
+                            tools=tools,
+                            workers=workers,
+                        )
     # A reference solution on a browser or desktop surface replays that surface's own
     # actions, so a writer names those as tools too.
     from fi.alk.harness.world_door import (
@@ -11282,33 +11299,36 @@ def test_a_check_that_only_asks_whether_a_tool_was_called_is_refused():
         assert not validate_sub_goal(SubGoal(name="ok", what="w", check=body))
 
 
-def test_the_system_prompt_stays_within_budget():
-    import pathlib
-    from pathlib import Path
+# Each budget is the prompt as measured on 14 Dec (voice agent, voicemail on) plus about 15%
+# headroom, rounded up to the next ten thousand. Raise it only with a reason; trim first.
+# The scenario writer's whole prompt, as `writer_worker` assembles it: 204,366 characters.
+WRITER_BUDGET = 240_000
+# The planning loop's whole prompt, as `open_stage` assembles it: 300,736 characters.
+STAGE_BUDGET = 350_000
 
-    from fi.alk.harness.config import load_skill
-    from fi.alk.harness.contract import AgentContract
 
-    sample = Path(__file__).parent / "fixtures" / "ride-contract.json"
-    contract = (
-        AgentContract.model_validate_json(sample.read_text())
-        if sample.exists()
-        else AgentContract(agent="budget", one_liner="x", modality="voice")
+def test_the_system_prompt_stays_within_budget(tmp_path, monkeypatch):
+    """Measured on what the two sessions are actually handed, built by the stage itself, so a part
+    the assembly adds or drops moves the number. Voice, because its kind files are the largest, with
+    voicemail on, as it is unless a run turns it off. The contract and world are small, so the
+    numbers are a floor: a real contract's brief and world summary come on top."""
+    from fi.alk.harness import scenarios as stage
+    from fi.alk.harness.scenario import VOICEMAIL_SWITCH
+
+    monkeypatch.delenv(VOICEMAIL_SWITCH, raising=False)
+    root, cart, _catalogue = _built_environment(tmp_path)
+    contract = cart.model_copy(update={"modality": "voice"})
+    planner, _ = stage.open_stage(contract, out=root, wanted=20)
+    writer = len(planner.spec.workers[stage.WRITER].instructions)
+    loop = len(planner.spec.system_prompt)
+    # Both numbers in either failure, so one run reports both.
+    measured = (
+        f"writer prompt is {writer} chars (budget {WRITER_BUDGET}), "
+        f"stage loop prompt is {loop} chars (budget {STAGE_BUDGET})"
     )
-    kinds = (
-        pathlib.Path(load_skill.__globals__["SKILLS_ROOT"]) / "kinds" / "voice.md"
-    ).read_text()
-    sub_agent = (
-        contract.brief(with_data=True, sample_rows=3)
-        + load_skill("write-scenarios")
-        + kinds
-    )
-    main_loop = sub_agent + load_skill("plan-suite", preamble=False)
-    # A ratchet on the prompts as they are (2026-12-12: 196,834 and 280,747 characters, about 50k
-    # and 70k tokens), so they only grow by a deliberate change here. The first budgets (90k and
-    # 130k, 23 Sep) never held: the prompts were 124,837 and 185,170 characters that day.
-    assert len(sub_agent) <= 210_000, f"sub-agent prompt is {len(sub_agent)} chars"
-    assert len(main_loop) <= 300_000, f"main loop prompt is {len(main_loop)} chars"
+
+    assert writer <= WRITER_BUDGET, measured
+    assert loop <= STAGE_BUDGET, measured
 
 
 def test_a_sub_goal_defined_after_the_fact_reaches_the_folders_already_written(
@@ -16170,17 +16190,15 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(
 def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
     """Refusing a tool a worker may not use and stopping it at its deadline are the world's; a worker check that
     reads them holds for every agent. Every stage that writes worker checks says so."""
-    from fi.alk.harness.config import load_skill
+    from fi.alk.harness.config import discovered_skills, load_skill
 
-    writing = " ".join(load_skill("write-scenarios", preamble=False).split())
-    assert (
-        "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees."
-        in (writing)
+    # The writing half reaches only a writer whose contract lists workers.
+    writing = " ".join(discovered_skills(workers="yes").split())
+    assert "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees." in (
+        writing
     )
-    assert (
-        "worker sub-goal that holds only when no such write reached the world"
-        not in writing
-    )
+    assert "worker sub-goal that holds only when no such write reached the world" not in writing
+    assert "A worker sub-goal judges" not in discovered_skills(workers="no")
     building = " ".join(load_skill("build-environment", preamble=False).split())
     assert (
         "never an outcome the world enforces for it (a refused tool, a deadline)"
