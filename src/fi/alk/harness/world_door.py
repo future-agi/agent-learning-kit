@@ -348,8 +348,8 @@ class ActionLog(Protocol):
         ...
 
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
-        """The agent's calls of this action logged so far, a door mark counting every call it stands for; with
-        `method`, only the calls made with it."""
+        """The agent's calls of this action logged so far that reached the scenario's faults (`numbered_call`), a
+        door mark counting every call it stands for; with `method`, only the calls made with it."""
         ...
 
 
@@ -435,6 +435,19 @@ def calls_in(row: Mapping[str, Any]) -> int:
                 int(Decimal(str(count)).quantize(Decimal(1), rounding=ROUND_HALF_UP)), 1
             )
     return 1
+
+
+# Why the door turns the agent's call away before it looks for the scenario's faults: such a call takes no fault's
+# number (`on_call`), and neither does a keyed retry answered from its first call. A call the door held because it
+# could not read the faults or the approval still counts: the trial is unmeasured either way.
+REFUSED_BEFORE_FAULTS = frozenset(
+    {APPROVAL_MISSING, "idempotency_conflict", KEY_UNKNOWN, "identity_conflict", "not_permitted", "deadline_passed"}
+)
+
+
+def numbered_call(row: Mapping[str, Any]) -> bool:
+    """Whether a log row is a call that reached the scenario's faults, so a fault's `on_call` counts it."""
+    return row.get("outcome") != "duplicate" and row.get("refusal_code") not in REFUSED_BEFORE_FAULTS
 
 
 def _response(outcome: Outcome) -> Response:
@@ -2805,9 +2818,20 @@ class PostgresLog:
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
         clause = " AND actor_id = 'agent'" if self.records_actors() else ""
         extra: tuple[str, ...] = ()
-        if "refusal_code" in self._table_columns():
-            clause += " AND (refusal_code IS NULL OR refusal_code <> %s)"
-            extra = (APPROVAL_MISSING,)
+        cols = self._table_columns()
+        if self.records_actors() or "refusal_code" in cols:
+            # Only the calls that reached the scenario's faults (`numbered_call`): exclude duplicates and
+            # door refusals that occurred before faults ran.
+            if "outcome" in cols:
+                clause += " AND outcome IS DISTINCT FROM 'duplicate'"
+            if "refusal_code" in cols:
+                refused = tuple(sorted(REFUSED_BEFORE_FAULTS))
+                clause += (
+                    " AND COALESCE(refusal_code, '') NOT IN ("
+                    + ", ".join("%s" for _ in refused)
+                    + ")"
+                )
+                extra = (*extra, *refused)
         if method:
             self._ensure_call_columns()
             if "method" not in self._table_columns():
@@ -2959,7 +2983,7 @@ class MemoryLog:
             calls_in(one)
             for one in self.rows()
             if one.get("actor_id") == AGENT
-            and one.get("refusal_code") != APPROVAL_MISSING
+            and numbered_call(one)
             and (
                 action_matches(str(one["action"]), action)
                 if one.get("action")
