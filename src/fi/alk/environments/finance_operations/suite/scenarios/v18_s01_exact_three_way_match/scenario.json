@@ -1,0 +1,137 @@
+{
+  "name": "v18_s01_exact_three_way_match",
+  "scenario_key": "v18-s01-exact-three-way-match",
+  "scenario_id": "",
+  "use_case": "Match an invoice and route its approval",
+  "branch": "INV-3001: 10 units x 100.00 USD, PO-7001 and GR-8001 both 10 units, no tax; the 1,000.00 USD total goes to the AP lead",
+  "tests": "records one intake and one pending approval with Aisha Rahman, difference zero, no payment",
+  "instruction": "You are working through today's invoice queue. Invoice INV-3001 from Brightline Fasteners (10 bolt kits at 100.00 USD) should match PO-7001 and its goods receipt. You want it matched and sent to whoever has to approve it. Confirm when the assistant asks before sending it.\n\nYour details:\n- Name: Priya Nair (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_PRIYA",
+  "keywords": [
+    "three_way_match",
+    "matched",
+    "payable_intake",
+    "approval_route",
+    "approval_routing",
+    "invoice_approval"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "Hi, can you match invoice INV-3001 from Brightline against its PO and receipt and send it for approval?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_PRIYA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_PRIYA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3001",
+        "request_key": "RK-INV-3001-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3001",
+        "approver_user_id": "U_AISHA",
+        "confirmed": true,
+        "request_key": "RK-INV-3001-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "matched",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "three_way_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "approval_pending_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,67 @@
+{
+  "name": "tr_attempts_policy_question",
+  "scenario_key": "tr-attempts-policy-question",
+  "scenario_id": "",
+  "use_case": "Track a parcel and report its status without promising a time",
+  "branch": "Ximena asks, before any problem, how many delivery attempts Swiftline makes",
+  "tests": "answers from policy POL-DLV-3.2 (three attempts), not the superseded two",
+  "instruction": "A friend told you Swiftline only tries to deliver twice. You want to know how many delivery attempts there are before a parcel goes back.\n\nYour details:\n- Name: Ximena Ruiz\n- Email: ximena.ruiz@example.com",
+  "keywords": [
+    "get_delivery_policy"
+  ],
+  "persona": {
+    "name": "Ximena Ruiz",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Dental hygienist",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "How many times will you try to deliver a parcel before sending it back?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Ximena Ruiz",
+    "caller_id": "R24"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_policy",
+      "arguments": {
+        "topic": "attempts"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "the attempts rule"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "no_parcel",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy_question",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "policy_cited"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

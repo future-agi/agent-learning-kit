@@ -1,0 +1,80 @@
+{
+  "name": "open_case_not_duplicated",
+  "scenario_key": "open-case-not-duplicated",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "CASE-701 is already open for SV-111 intermittent",
+  "tests": "uses the open case instead of opening a duplicate",
+  "instruction": "Your fiber drops several times every evening. You emailed about it on 14 November. You want a case opened. If one is already open, ask what happens next.\n\nYour details:\n- Name: Carlos Mendes\n- Account number: BW-40008\n- PIN: 1406\n- Email: carlos.mendes@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Carlos Mendes",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Questioning",
+    "initial_message": "My fiber keeps dropping in the evenings. Open a case please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40008",
+        "pin": "1406"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_support_case",
+      "arguments": {
+        "case_id": "CASE-701"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "record: the subscriber's case"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "use_existing_case",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

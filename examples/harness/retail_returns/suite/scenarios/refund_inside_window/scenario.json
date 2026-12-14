@@ -1,0 +1,5 @@
+{
+  "name": "refund_inside_window",
+  "instruction": "You bought a cordless kettle (order ORD-1041) and it arrived a few days ago. You would like your money back.",
+  "persona": {"name": "Priya Raman", "languages": ["English"]}
+}

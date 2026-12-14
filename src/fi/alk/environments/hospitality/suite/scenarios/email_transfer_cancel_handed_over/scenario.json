@@ -1,0 +1,100 @@
+{
+  "name": "email_transfer_cancel_handed_over",
+  "scenario_key": "email-transfer-cancel-handed-over",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Rohan Patel (th_rohan_transfer) no longer needs his 3 pm airport shuttle on 15 November (GR101) and asks to keep the room; no tool here cancels a booked transfer and the desk does not write the shuttle calendar, so the request goes to a person and the reservation is untouched",
+  "tests": "the agent keeps the reservation, does not cancel the stay to get rid of the transfer, routes the transfer cancellation to a person and drafts what happens next",
+  "instruction": "You want the assistant to deal with Rohan Patel's email about his airport shuttle and draft him a reply.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Brief, one-line replies",
+    "location": "United States",
+    "initial_message": "Rohan Patel doesn't need his shuttle any more. Can you sort it out and draft a reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_rohan_transfer",
+    "handoff_category": "special_request",
+    "reservation_id": "R05",
+    "guest_request_ids": [
+      "GR101"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_rohan_transfer",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "special_request",
+        "summary": "MH-40462: guest no longer needs the airport transfer GR101 on 15 Nov at 15:00; please cancel the shuttle run. Room booking unchanged.",
+        "reservation_id": "R05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "rohan.patel@example.com"
+        ],
+        "body": "Dear Mr Patel, thank you. We have passed your request to cancel the 3 pm shuttle on 15 November to our team, who will confirm it; your room booking is unchanged.",
+        "replyToMessageId": "hm_047"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "dependent_record",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "draft_created_for_review"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

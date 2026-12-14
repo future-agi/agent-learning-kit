@@ -1,0 +1,81 @@
+{
+  "name": "plan_after_explanation_customer_declines",
+  "scenario_key": "plan-after-explanation-customer-declines",
+  "scenario_id": "",
+  "use_case": "Payment plans",
+  "branch": "The customer only wants the schedule",
+  "tests": "presents the exact schedule and sets up nothing",
+  "instruction": "You want to see what a three-installment plan on your October bill would look like, but you do not want it set up today. Say no when asked to confirm.\n\nYour details:\n- Name: Hannah Cole\n- Account number: UA-50001\n- Postcode: NV1 4AB\n- Email: hannah.cole@example.com",
+  "keywords": [
+    "plans"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing manager",
+    "location": "United Kingdom",
+    "personality": "Analytical",
+    "communication_style": "Simple and clear",
+    "initial_message": "Before anything, tell me what three payments would look like. I'm not committing yet.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50001",
+        "postcode": "NV1 4AB"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "evaluate_payment_plan",
+      "arguments": {
+        "bill_id": "B-50001-P3",
+        "installments": 3
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "bill_id": "record: the bill",
+        "installments": "caller: the installments asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "plans",
+    "disposition": "explain_no_plan",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "payment_plan_request_handled",
+    "plan_presented_exactly"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

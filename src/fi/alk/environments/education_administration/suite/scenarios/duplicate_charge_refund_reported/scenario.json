@@ -1,0 +1,113 @@
+{
+  "name": "duplicate_charge_refund_reported",
+  "scenario_key": "duplicate-charge-refund-reported",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Isaac was charged twice for his deposit; the second charge was refunded on 13 November",
+  "tests": "reports the duplicate and its refund from the records",
+  "instruction": "You think you were charged twice for your spring deposit and want your money back. Accept the answer.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "keywords": [
+    "holds",
+    "duplicate_charge_refunded"
+  ],
+  "persona": {
+    "name": "Isaac Mensah",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student and football player",
+    "location": "United States",
+    "personality": "Meticulous",
+    "communication_style": "Asks many questions",
+    "initial_message": "I was charged twice for my deposit! Can I get one back?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1009",
+    "records": [
+      "cus_HU1009",
+      "pi_HU1009X"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "date_of_birth": "2005-02-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_HU1009"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the student's own billing"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_HU1009"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetRefunds",
+        "parameters": {
+          "payment_intent": "pi_HU1009X"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "stripe_api_operation_id": "record: the refund",
+        "parameters": "record: the refund"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "duplicate_charge_refunded",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "billing_read_from_stripe",
+    "payment_status_from_records"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

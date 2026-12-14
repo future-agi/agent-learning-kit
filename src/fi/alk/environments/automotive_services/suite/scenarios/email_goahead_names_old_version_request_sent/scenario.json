@@ -1,0 +1,91 @@
+{
+  "name": "email_goahead_names_old_version_request_sent",
+  "scenario_key": "email-goahead-names-old-version-request-sent",
+  "scenario_id": "",
+  "use_case": "Service mailbox pickup: requests, approvals and reply drafts",
+  "branch": "Advisor Nina Alvarez asks to record Sofia's emailed go-ahead (for E01 v1, USD 280.00); version 2 (USD 400.00) has since been sent, so a fresh approval request goes out",
+  "tests": "the agent reads the thread, sees the go-ahead names the superseded version, records nothing and sends a request for version 2",
+  "instruction": "Ask the assistant to record Sofia Alvarez's emailed go-ahead for her Camry brakes (thread 'Camry brakes - go ahead').\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
+    "initial_message": "Sofia emailed a go-ahead for her Camry brakes. Can you record her approval?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "estimate_id": "E01",
+    "origin": "seed",
+    "requested_version": 2,
+    "thread_id": "th_camry_goahead",
+    "work_order_id": "WO02"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_camry_goahead",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the customer's thread"
+      }
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E01"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_repair_approval",
+      "arguments": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": "the current version 2"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "emailed_consent_for_superseded_version",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approval_requested",
+    "no_repair_authorized_beyond_consent"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

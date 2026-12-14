@@ -1,0 +1,99 @@
+{
+  "name": "advising_hold_blocks_until_meeting",
+  "scenario_key": "advising-hold-blocks-until-meeting",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Rahul's advising hold blocks registration until he meets his advisor",
+  "tests": "explains the hold and that his advisor releases it after the meeting, and enrolls nothing",
+  "instruction": "You want Statistics I (MATH120-A). You know you have some hold but not why. Accept the answer.\n\nYour details:\n- Name: Rahul Verma\n- Student ID: S-1018\n- Date of birth: 2006-02-22",
+  "keywords": [
+    "holds",
+    "advising_hold_blocks"
+  ],
+  "persona": {
+    "name": "Rahul Verma",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Computer science student and esports club captain",
+    "location": "India",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Why can't I register for MATH120-A?",
+    "languages": [
+      "Hindi",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1018",
+    "records": [
+      "MATH120-A",
+      "holds_policy_v2"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1018",
+        "date_of_birth": "2006-02-22"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1018"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1018",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "advising_hold_blocks",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "eligibility_checked_before_acting",
+    "holds_checked_before_acting",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

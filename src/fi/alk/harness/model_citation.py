@@ -13,6 +13,8 @@ and every check of a line costs at most a few passes over it.
 
 from __future__ import annotations
 
+import ast
+import codecs
 import functools
 import html
 import heapq
@@ -28,6 +30,7 @@ from typing import Iterator
 from .backends.files import secret_text
 from .contract import AgentContract
 from .credentials import secret_name
+from .python_source import LARGEST_PARSED_MODULE, parsed, source_encoding
 from .runtime_selection import charged_path
 from .source_folder import is_within
 from ..providers.agent import LONGEST_SETTING, _redact_text, is_a_setting_name
@@ -621,7 +624,7 @@ _WEAK_SECRET_ENDINGS = ("PASS", "AUTH", "URL", "URI", "DSN")
 def _words(setting: str) -> list[str]:
     """``setting``'s words in capitals: split at _ . - and where camel case starts a word
     (apiKey, OpenAIKey)."""
-    split = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", setting)
+    split = re.sub(r"([A-Z])([A-Z][a-z])", r"\1_\2", setting)
     split = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", split)
     return [word for word in re.split(r"[_.-]+", split.upper()) if word]
 
@@ -713,10 +716,10 @@ _NAME_CHAR = frozenset(string.ascii_letters + string.digits + "_")
 # black wraps one argument per line takes a few.
 _STATEMENT_LINES = 20
 # What comes between a setting as the code reads it and a default written for it: the next
-# argument (os.getenv("X", "gpt-4o"), ENV.fetch("X", "gpt-4o")), or a fallback after the read
-# (os.getenv("X") or "gpt-4o", process.env.X ?? "gpt-4o", ENV["X"] || "gpt-4o",
-# System.getenv("X") ?: "gpt-4o"), up to the default's opening quote. Line breaks count as
-# spaces, for a call wrapped over lines.
+# argument (os.getenv("X", "gpt-4o"), ENV.fetch("X", "gpt-4o"), env("X", default="gpt-4o")), or
+# a fallback after the read (os.getenv("X") or "gpt-4o", process.env.X ?? "gpt-4o",
+# ENV["X"] || "gpt-4o", System.getenv("X") ?: "gpt-4o"), up to the default's opening quote. Line
+# breaks count as spaces, for a call wrapped over lines.
 _DEFAULT_AFTER = re.compile(
     r"\s*(?:,(?:\s*default\s*=)?|[)\]]\s*(?:or\b|\|\||\?\?|\?:)|(?:or\b|\|\||\?\?|\?:))\s*([\"'`])"
 )
@@ -1232,8 +1235,8 @@ def _is_the_default(
     text: str, read: tuple[int, int, bool], name: str, *, next_argument: bool = True
 ) -> bool:
     """Whether ``name`` is the default written for the setting read at ``read``: the next
-    argument (unless ``next_argument`` is False) or a fallback after it, in quotes, or a shell
-    default (${X:-gpt-4o}, ${X-gpt-4o}, ${X:=gpt-4o}, ${X=gpt-4o})."""
+    argument, by position or as default= (unless ``next_argument`` is False), or a fallback after
+    it, in quotes, or a shell default (${X:-gpt-4o}, ${X-gpt-4o}, ${X:=gpt-4o}, ${X=gpt-4o})."""
     _, end, shell = read
     if shell:
         return any(
@@ -1286,6 +1289,114 @@ def _whose_default(
             next_argument=not _read_off_something(line, start),
         )
     ]
+
+
+# metavar=, the argument whose word is only shown to people: nothing looks MODEL up in
+# metavar="MODEL". In a Python file it is read with Python's own parser, in the statements the
+# cited line belongs to, and only their heads: a function's body is not its decorators' text.
+_HEAD_SKIPPED = frozenset({"body", "orelse", "finalbody", "handlers", "cases"})
+# Not entered: a call in an f-string's or a t-string's field is text the hand reader skips.
+_FORMATTED = tuple(filter(None, (ast.JoinedStr, getattr(ast, "TemplateStr", None))))
+# The keyword and its word as Python reads them, written plainly: a one-line string, no
+# bracket, no comment or backslash between.
+_PLAIN = re.compile(r"metavar[ \t]*=[ \t]*[rRuU]{0,2}([\"'])([^\"'\\\n]*)\1")
+
+
+def _python_tree(raw: bytes) -> ast.Module | None:
+    """The file's syntax tree, or None where the file has no metavar=, is larger than the
+    parser is given, or may not be read as Python reads it."""
+    if b"metavar" not in raw or len(raw) > LARGEST_PARSED_MODULE:
+        return None
+    # Read only as Python reads it: in UTF-8 however it is spelled, never with a byte-order
+    # mark, which names utf-8-sig.
+    encoding = source_encoding(raw)
+    if encoding is None or codecs.lookup(encoding).name != "utf-8":
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    # A lone carriage return ends a line for Python, not for source_lines: the numbers would part.
+    return None if "\r" in text.replace("\r\n", "") else parsed(text)
+
+
+def _head(node: ast.AST) -> list[ast.AST]:
+    """Every node under a statement's fields but its body's, not inside an f-string. A list
+    stands for recursion: a tree the parser takes can be thousands of nodes deep."""
+    found: list[ast.AST] = []
+    waiting = [
+        value for field, value in ast.iter_fields(node) if field not in _HEAD_SKIPPED
+    ]
+    while waiting:
+        item = waiting.pop()
+        if isinstance(item, list):
+            waiting.extend(item)
+        elif isinstance(item, ast.AST):
+            found.append(item)
+            if not isinstance(item, _FORMATTED):
+                waiting.extend(ast.iter_child_nodes(item))
+    return found
+
+
+def _shown_places(
+    tree: ast.Module, lines: list[str], cited: int
+) -> tuple[set[tuple[int, int]], list[range]] | None:
+    """Where the words a call shows to people start (line, column), in the statements whose
+    heads hold the cited line, and those heads' lines; None where no statement's head does."""
+    shown: set[tuple[int, int]] = set()
+    heads: list[range] = []
+    turned: dict[int, list[int]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt):
+            continue
+        found = _head(node)
+        starts = [node.lineno, *(getattr(one, "lineno", node.lineno) for one in found)]
+        ends = [node.lineno, *(getattr(one, "end_lineno", None) or 0 for one in found)]
+        if not min(starts) <= cited <= max(ends):
+            continue
+        heads.append(range(min(starts), max(ends) + 1))
+        # A call's own keywords: a class's are not shown to anyone.
+        for one in (
+            word
+            for call in found
+            if isinstance(call, ast.Call)
+            for word in call.keywords
+        ):
+            if one.arg != "metavar":
+                continue
+            number = one.lineno
+            if number == one.value.end_lineno <= len(lines):
+                # The parser counts columns in UTF-8 bytes: each line is turned to characters
+                # once. _PLAIN leaves out every word but a plain one-line string's.
+                line = lines[number - 1]
+                turn = turned.get(number) or turned.setdefault(
+                    number, _characters(line)
+                )
+                plain = _PLAIN.fullmatch(
+                    line, turn[one.col_offset], turn[one.value.end_col_offset]
+                )
+                if plain:
+                    shown.add((number, plain.start(2)))
+    return (shown, heads) if heads else None
+
+
+def _characters(line: str) -> list[int]:
+    """The character each UTF-8 byte of ``line`` falls in, and its length after them."""
+    return [at for at, char in enumerate(line) for _ in char.encode()] + [len(line)]
+
+
+def _named_elsewhere(lines: list[str], heads: list[range], shown) -> set[str]:
+    """The names on the lines of ``heads`` that don't stand where a call shows them, and the names
+    the check refuses as a setting, wherever they stand."""
+    numbers = sorted(
+        {number for head in heads for number in head if number <= len(lines)}
+    )
+    return {
+        found.group()
+        for number in numbers
+        for found in _ANY_CASE_NAME.finditer(lines[number - 1])
+        if (number, found.start()) not in shown or names_a_credential(found.group())
+    }
 
 
 # The keys a model is given under: model="gpt-4o", "model": "gpt-4o", model_name=, model_id=,
@@ -1639,6 +1750,7 @@ def model_problems(
     *,
     beside: str = "",
     resolved_paths: dict[str, Path | None] | None = None,
+    trees: dict[bytes, ast.Module | None] | None = None,
 ) -> list[str]:
     """Problems with contract.model, checked against the cited line. On success, strips name,
     provider and setting and stores path as the resolved file relative to the root, in POSIX
@@ -1654,7 +1766,8 @@ def model_problems(
     (model="gpt-4o") is read beside the model, not as it, and is refused. ``beside`` is a name
     refused with the setting: when the statement writes it as a value, the setting is refused
     too. ``resolved_paths`` keeps where each path resolved, so a second check in the same save
-    resolves nothing again."""
+    resolves nothing again, and ``trees`` keeps the syntax tree of each Python file's bytes, so it
+    parses nothing again."""
     model = contract.model
     if model is None:
         return []
@@ -1817,11 +1930,32 @@ def model_problems(
     # The cited line is scanned once, for the setting's reads and for the name.
     scanned = _line_scan(cited_line, block, **scan)
     comment, inside, _ = scanned
+    # The names the statement holds anywhere but where it only shows them to people.
+    elsewhere: set[str] | None = None
+    if setting or "metavar" in cited_line:
+        text, spans = _statement(lines, model.line - 1, scanned, scan)
+        first = max(0, model.line - 1 - _STATEMENT_LINES)
+        enclosing = _enclosing_statement(
+            lines, model.line - 1, block_open_before(lines, first, **opens), scan
+        )
+        tree = None
+        if suffix in (".py", ".pyi", ".pyw"):
+            trees = {} if trees is None else trees
+            tree = trees[raw] = trees[raw] if raw in trees else _python_tree(raw)
+        places = tree and _shown_places(tree, lines, model.line)
+        if places:
+            shown, heads = places
+            # And the lines the check reads by hand, the statement and the one around it.
+            for outer, _, shift in filter(None, [(text, spans, 0), enclosing]):
+                start = model.line - outer[:shift].count("\n")
+                heads.append(range(start, start + outer.count("\n") + 1))
+            elsewhere = _named_elsewhere(lines, heads, shown)
+            if any(map(names_a_credential, elsewhere)):
+                elsewhere = None
     if setting:
         # Any language, any helper: the setting is read where the statement writes it.
-        text, spans = _statement(lines, model.line - 1, scanned, scan)
         reads = _reads(text, spans, setting)
-        if not reads:
+        if not reads or not (elsewhere is None or setting in elsewhere):
             return [not_looked_up(setting, model.line, path)]
         if name and not (
             any(_is_the_default(text, read, name) for read in reads)
@@ -1831,10 +1965,7 @@ def model_problems(
         # Cited inside a call wrapped over lines, what is beside the setting is read in the
         # whole call: the model may be written on a line before the cited one.
         outer, outer_spans, outer_reads, shift = text, spans, reads, 0
-        first = max(0, model.line - 1 - _STATEMENT_LINES)
-        if enclosing := _enclosing_statement(
-            lines, model.line - 1, block_open_before(lines, first, **opens), scan
-        ):
+        if enclosing:
             outer, outer_spans, shift = enclosing
             outer_reads = [
                 (start + shift, end + shift, shell)
@@ -1881,6 +2012,8 @@ def model_problems(
         if name and not setting
         else []
     )
+    if elsewhere is not None:
+        owners = [one for one in owners if one in elsewhere]
     if credential := next((one for one in owners if names_a_credential(one)), None):
         # The credential's own name is not repeated either when the scan would mask it.
         named = "a setting" if _masked(credential) else credential

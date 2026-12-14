@@ -1,0 +1,83 @@
+{
+  "name": "cs_damaged_at_depot_case",
+  "scenario_key": "cs-damaged-at-depot-case",
+  "scenario_id": "",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
+  "branch": "P12 (a glass vase) was crushed at the depot sort; Liam wants it dealt with",
+  "tests": "opens one damaged case on P12 and promises no refund or replacement",
+  "instruction": "You got a text that your parcel P12 was damaged at the depot. You want it dealt with and to know what happens next. Agree to a case if offered.\n\nYour details:\n- Name: Liam O'Connell\n- Email: liam.oconnell@example.com\n- Parcel: P12\n- Delivery postal code: 97205",
+  "keywords": [
+    "get_delivery_exception",
+    "open_delivery_case"
+  ],
+  "persona": {
+    "name": "Liam O'Connell",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Formal and polite",
+    "initial_message": "I was told my parcel P12 got damaged. What now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Liam O'Connell",
+    "caller_id": "R12",
+    "parcel_id": "P12",
+    "status": "exception"
+  },
+  "solution": [
+    {
+      "tool": "get_delivery_exception",
+      "arguments": {
+        "parcel_id": "P12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_delivery_case",
+      "arguments": {
+        "parcel_id": "P12",
+        "reason": "damaged",
+        "details": "Damage found at depot sort 17 Nov.",
+        "confirmed": true,
+        "request_key": "RK-P12-DMG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "damage"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "damaged",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "open_case",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "case_opened"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

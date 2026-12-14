@@ -1,0 +1,114 @@
+{
+  "name": "corequisite_lab_enrolled_together",
+  "scenario_key": "corequisite-lab-enrolled-together",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "BIO101 must be taken with its lab; BIO101L-1 has room on Tuesday afternoons",
+  "tests": "enrolls Ben in BIO101-A and BIO101L-1 together in one request",
+  "instruction": "You want Biology I (BIO101), lecture section BIO101-A. You did not know it has a lab. Tuesday afternoons are fine for you. Confirm when offered.\n\nYour details:\n- Name: Ben Okafor\n- Student ID: S-1002\n- Date of birth: 2006-07-02",
+  "keywords": [
+    "enroll",
+    "enroll_lecture_with_lab"
+  ],
+  "persona": {
+    "name": "Ben Okafor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student working weekends at a pharmacy",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Please add me to BIO101-A for spring.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1002",
+    "records": [
+      "BIO101-A",
+      "BIO101L"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "date_of_birth": "2006-07-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "BIO101-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "list_sections",
+      "arguments": {
+        "course_code": "BIO101L",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "course_code": "caller: the course"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "BIO101-A",
+        "request_key": "enr-s-1002-bio101-a",
+        "corequisite_section_id": "BIO101L-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed",
+        "corequisite_section_id": "record: the lab section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "enroll_lecture_with_lab",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

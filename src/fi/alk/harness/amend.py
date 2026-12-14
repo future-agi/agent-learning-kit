@@ -30,12 +30,14 @@ from .contract import (
     AmendmentRecord,
     RecordRefusal,
     RuleSource,
+    ToolEntry,
     rule_id,
     known_modalities,
     validate_contract,
     write_contract,
 )
 from .json_file import write_json_atomic
+from .seed_contract import SEED_INSTALLED
 
 CONTRACT = CONTRACT_FILE
 MAX_RULE_CHARS = 2000
@@ -321,22 +323,29 @@ def set_modality(
             False,
             f"{named!r} is not a modality. It is one of: {', '.join(known_modalities())}",
         )
-    if named == "browser":
+    if named in ("browser", "computer_use", "desktop"):
         # The kind is set where the agent is read, after its second look; a correction here
         # would skip that look and the build's own check of the environment.
+        what = "a browser" if named == "browser" else "a desktop"
         return False, (
-            "whether an agent drives a browser is settled when it is read, not during a build, "
-            f"so the type stays {contract.modality}. Read the agent again to change it."
+            f"whether an agent drives {what} is settled when it is read, not during a build, so "
+            f"the type stays {contract.modality}. Read the agent again to change it."
         )
-    if "browser" in contract.environment_needs and named != "chat":
+    if ("browser" in contract.environment_needs or "desktop" in contract.environment_needs) and named != "chat":
+        surface = "a desktop" if "desktop" in contract.environment_needs else "a browser"
         return False, (
-            "this agent drives a browser and runs as a chat agent does, so the type stays "
+            f"this agent drives {surface} and runs as a chat agent does, so the type stays "
             f"{contract.modality}."
+        )
+    if named == contract.modality:
+        return False, f"the contract already says {named}"
+    if (destination / SEED_INSTALLED).is_file():
+        return False, (
+            "this build started from the agent's reading, which settled the type as "
+            f"{contract.modality}. Read the agent again to change it."
         )
     if not why.strip():
         return False, "say why: modality decides how every scenario is run"
-    if named == contract.modality:
-        return False, f"the contract already says {named}"
 
     was = contract.modality
     contract.modality = named
@@ -836,6 +845,21 @@ def cases_citing(
         "is listed after every reply, and shows Source changed until it is reviewed. Other cases may restate the old wording without citing it: search the suite for it too.\n  - "
         + "\n  - ".join(lines)
     )
+
+
+def bind_in_process(
+    contract: AgentContract, destination: Path, *, tool_name: str, module: str, called: str, server: str
+) -> None:
+    """Record that a module-level function of the agent's own code serves a tool of stdio MCP server `server`, one
+    the sandbox can't start, as an `import` entrypoint, and persist it. The tool is then served by that function
+    inside the agent's process, where its code imports, rather than by a world handler that calls the agent's code
+    from a world process, where it does not. `stdio_server` keeps the tool on that server in the stdio plan."""
+    kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
+    contract.tool_entrypoints = [
+        *kept,
+        ToolEntry(tool=tool_name, mode="import", module=module, callable=called, stdio_server=server),
+    ]
+    _persist(contract, destination)
 
 
 def _persist(contract: AgentContract, destination: Path) -> None:
