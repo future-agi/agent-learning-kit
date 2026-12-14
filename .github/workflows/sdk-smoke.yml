@@ -427,6 +427,19 @@ jobs:
         run: >-
           python -c "import opentelemetry.sdk.trace as t; assert hasattr(t.SpanProcessor, '_on_ending'), 'expected OTel SDK >= 1.40'"
           && python -m pytest -q tests/test_otel_and_namespace_packaging.py
+      - name: Build and install the wheel in a clean environment
+        if: matrix.dependencies == 'newest'
+        run: |
+          uv build --wheel --out-dir "$RUNNER_TEMP/kit-wheel"
+          uv venv "$RUNNER_TEMP/kit-venv" --python "$(command -v python)"
+          uv pip install --python "$RUNNER_TEMP/kit-venv/bin/python" "$RUNNER_TEMP"/kit-wheel/*.whl pytest pytest-asyncio 'hypothesis>=6.140'
+      - name: Build a default practice manifest outside the checkout
+        if: matrix.dependencies == 'newest'
+        working-directory: ${{ runner.temp }}
+        run: >-
+          "$RUNNER_TEMP/kit-venv/bin/python" -I -m pytest -q --import-mode=importlib
+          "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_default_practice_manifest_uses_committed_routing_table"
+          "$GITHUB_WORKSPACE/tests/practice/test_cli_simulation.py::test_packaged_routing_table_matches_example_bytes"
       - name: Install test dependencies
         if: matrix.dependencies == 'minimum-livekit'
         # Exercise the minimum LiveKit version supported by pyproject.toml. It needs openai 2, so
