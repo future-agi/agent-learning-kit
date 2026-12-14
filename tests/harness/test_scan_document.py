@@ -882,3 +882,72 @@ def test_bad_entry_options_are_refused(options: Any, problem: str) -> None:
     document["agents"][0]["entry_options"] = options
 
     assert problem in wire_problems(document)
+
+
+def test_row_required_env_choices_and_optional_wire_fields() -> None:
+    row = replace(
+        _row(
+            "agent.py",
+            env_names=("DB_URL",),
+            required_env=("DB_URL",),
+            env_reads=(("DB_URL", "required", "agent.py", 4),),
+            tools=2,
+        ),
+        required_env_choices=(
+            ("ANTHROPIC_API_KEY", "OPENAI_API_KEY"),
+            ("DB_URL", "FALLBACK_DB_URL"),
+        ),
+        tools=(
+            {
+                "name": "lookup_order",
+                "file": "tools.py",
+                "line": 3,
+                "kind": "python_decorator:tool",
+            },
+            {
+                "name": "transfer_to_billing",
+                "file": "agent.py",
+                "line": 12,
+                "kind": "python_handoff_tool",
+            },
+        ),
+        tool_names=("lookup_order", "transfer_to_billing"),
+        prompt={
+            "has_prompt": True,
+            "prompt_text": "You are a support assistant.",
+            "prompt_files": ["agent.py"],
+            "prompt_source": "python_kwarg:prompt",
+            "confidence": "high",
+        },
+        run_mode={
+            "mode": "cli",
+            "language": "python",
+            "runtime_version": "3.12",
+            "port": None,
+            "install_family": "pip",
+            "runtime_supported": True,
+            "confidence": "high",
+        },
+        install_command="pip install -r requirements.txt",
+        start_command="python agent.py",
+        framework_version="0.2.55",
+        secondary_frameworks=("langchain",),
+    )
+
+    document, _, dropped = _finish([row])
+
+    assert dropped is False
+    agent = document["agents"][0]
+    assert agent["required_env_names"] == ["DB_URL"]
+    assert agent["required_env_choices"] == [["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]]
+    assert {"DB_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY"} <= set(agent["env_names"])
+    assert agent["estimates"]["tools"] == 2
+    assert agent["tool_names"] == ["lookup_order", "transfer_to_billing"]
+    assert len(agent["tools"]) == 2
+    assert agent["prompt"]["has_prompt"] is True
+    assert agent["run_mode"]["mode"] == "cli"
+    assert agent["install_command"] == "pip install -r requirements.txt"
+    assert agent["start_command"] == "python agent.py"
+    assert agent["framework_version"] == "0.2.55"
+    assert agent["secondary_frameworks"] == ["langchain"]
+

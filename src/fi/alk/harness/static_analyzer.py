@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import posixpath
 import re
 import time
@@ -411,10 +412,114 @@ def _build_existing_env(
     }
 
 
-def _empty_result(elapsed_ms: float) -> dict[str, Any]:
+_INFO_ONLY_RUNTIME_WARNING_CODES = frozenset(
+    {
+        "missing_lockfile",
+        "no_lockfile",
+        "shared_parent_lockfile",
+        "root_apt_get",
+        "runtime_version_mismatch",
+    }
+)
+
+_EXPLICIT_LLM_NEGATIVE_REASONS = frozenset(
+    {
+        "published_library_sdk",
+        "pure_mcp_server",
+        "docs_or_collection_root",
+        "tutorial_or_course",
+        "web_app_no_agent",
+        "single_shot_utility",
+        "mock_or_test",
+        "non_ai",
+    }
+)
+
+
+def _compute_prebuild_verdict(result: dict[str, Any]) -> str:
+    if (
+        result.get("error")
+        or result.get("target_unreadable")
+        or result.get("_analyzer_unavailable")
+    ):
+        return "warn"
+
+    agent_found = bool(result.get("agent_found"))
+    run_mode_obj = (
+        result.get("run_mode") if isinstance(result.get("run_mode"), dict) else {}
+    )
+    runtime_blocks = [
+        item
+        for item in (run_mode_obj.get("runtime_blocks") or [])
+        if isinstance(item, dict)
+    ]
+    runtime_warnings = [
+        item
+        for item in (run_mode_obj.get("runtime_warnings") or [])
+        if isinstance(item, dict)
+        and str(item.get("code") or "") not in _INFO_ONLY_RUNTIME_WARNING_CODES
+    ]
+
+    if not agent_found:
+        if runtime_blocks:
+            return "block"
+        if str(result.get("structural_negative_reason") or "").strip():
+            return "block"
+        if not bool(result.get("has_llm_or_agent_signals")):
+            return "block"
+        llm_meta = (
+            result.get("llm_fallback")
+            if isinstance(result.get("llm_fallback"), dict)
+            else {}
+        )
+        llm_neg_reason = (
+            str(
+                llm_meta.get("non_agent_reason")
+                or llm_meta.get("negative_reason")
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if (
+            bool(llm_meta.get("triggered"))
+            and not llm_meta.get("error")
+            and str(result.get("agent_confidence") or "").lower() == "high"
+            and llm_neg_reason in _EXPLICIT_LLM_NEGATIVE_REASONS
+        ):
+            return "block"
+        return "warn"
+
+    if runtime_blocks:
+        return "block"
+
+    mode = str(run_mode_obj.get("mode") or "").strip().lower()
+    framework = str(result.get("framework") or "").strip().lower()
+    if (
+        bool(result.get("borderline_agent"))
+        or str(result.get("agent_confidence") or "").lower() == "low"
+        or bool(result.get("truncated"))
+        or framework in ("unknown", "none", "")
+        or mode in ("library", "compose")
+        or bool(runtime_warnings)
+        or (
+            str(result.get("framework_confidence") or "").lower() == "low"
+            and str(run_mode_obj.get("confidence") or "").lower() == "low"
+        )
+    ):
+        return "warn"
+    return "pass"
+
+
+def _unreadable_target_result(
+    elapsed_ms: float,
+    error_code: str,
+    target_path: Path,
+) -> dict[str, Any]:
+    error_message = f"{error_code}: {target_path}"
     return {
         "agent_found": False,
-        "agent_confidence": "high",
+        "agent_confidence": "low",
         "has_llm_or_agent_signals": False,
         "structural_negative_reason": "",
         "suggested_subfolders": [],
@@ -423,19 +528,19 @@ def _empty_result(elapsed_ms: float) -> dict[str, Any]:
         "framework": "none",
         "framework_version": None,
         "framework_label": None,
-        "framework_confidence": "high",
+        "framework_confidence": "low",
         "secondary_frameworks": [],
         "framework_legacy": {"name": "none", "version": None, "label": None},
         "tools": [],
         "tool_names": [],
-        "tools_confidence": "high",
+        "tools_confidence": "low",
         "prompt": {
             "has_prompt": False,
             "prompt_text": "",
             "prompt_files": [],
             "prompt_source": "",
             "evidence": [],
-            "confidence": "high",
+            "confidence": "low",
         },
         "env_vars": {
             "required": [],
@@ -443,7 +548,7 @@ def _empty_result(elapsed_ms: float) -> dict[str, Any]:
             "either_or_groups": [],
             "all_names": [],
             "evidence": {},
-            "confidence": "high",
+            "confidence": "low",
         },
         "run_mode": {
             "mode": "none",
@@ -458,13 +563,17 @@ def _empty_result(elapsed_ms: float) -> dict[str, Any]:
             "runtime_supported": True,
             "runtime_warnings": [],
             "runtime_blocks": [],
-            "confidence": "high",
+            "confidence": "low",
         },
         "install_command": "",
         "install_family": "none",
         "start_command": "",
         "evidence": [],
-        "confidence": "high",
+        "confidence": "low",
+        "verdict": "warn",
+        "error": error_message,
+        "target_unreadable": True,
+        "_analyzer_unavailable": True,
         "truncated": False,
         "borderline_agent": False,
         "walk_meta": {},
@@ -477,11 +586,65 @@ def _empty_result(elapsed_ms: float) -> dict[str, Any]:
             "total_tokens": 0,
             "cost_usd": 0.0,
             "fields_refined": [],
-            "skipped_reason": "no_agent",
-            "error": None,
+            "skipped_reason": "target_unreadable",
+            "error": error_message,
         },
         "elapsed_ms": round(elapsed_ms, 2),
     }
+
+
+def _resolve_target_dir(
+    target_dir: Path,
+    repo_root: Path | None,
+    subfolder: str,
+) -> tuple[Path, Path, str | None]:
+    base = Path(target_dir)
+    clean_sub = (subfolder or "").strip().strip("/")
+    try:
+        resolved_base = base.resolve()
+        resolved_root = (
+            Path(repo_root).resolve() if repo_root is not None else resolved_base
+        )
+    except OSError:
+        return (
+            base,
+            Path(repo_root) if repo_root is not None else base,
+            "target_unreadable",
+        )
+
+    if clean_sub:
+        if ".." in clean_sub.split("/"):
+            return base / clean_sub, resolved_root, "target_unreadable"
+        sub_candidate = base / clean_sub
+        try:
+            sub_is_dir = sub_candidate.is_dir()
+        except OSError:
+            return sub_candidate, resolved_root, "target_unreadable"
+        if sub_is_dir:
+            target = sub_candidate.resolve()
+            root = resolved_root
+        elif resolved_base != resolved_root or (
+            repo_root is None and resolved_base.as_posix().endswith("/" + clean_sub)
+        ):
+            target = resolved_base
+            root = resolved_root
+        else:
+            return sub_candidate, resolved_root, "target_not_found"
+    else:
+        target = resolved_base
+        root = resolved_root
+
+    try:
+        if not target.exists():
+            return target, root, "target_not_found"
+        if not target.is_dir():
+            return target, root, "target_not_directory"
+        with os.scandir(target):
+            pass
+    except OSError:
+        return target, root, "target_unreadable"
+
+    return target, root, None
 
 
 def analyze_target(
@@ -489,22 +652,19 @@ def analyze_target(
     *,
     repo_root: Path | None = None,
     subfolder: str = "",
-    use_llm_fallback: bool = True,
+    use_llm_fallback: bool = False,
+    allow_llm: bool | None = None,
     llm_model: str | None = None,
     walk_timeout_s: float = 25.0,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    base = Path(target_dir)
-    clean_sub = (subfolder or "").strip().strip("/")
-    if clean_sub and (base / clean_sub).is_dir():
-        target = (base / clean_sub).resolve()
-        root = Path(repo_root).resolve() if repo_root is not None else base.resolve()
-    else:
-        target = base.resolve()
-        root = Path(repo_root).resolve() if repo_root is not None else target
-
-    if not target.is_dir():
-        return _empty_result((time.monotonic() - t0) * 1000.0)
+    target, root, target_error = _resolve_target_dir(target_dir, repo_root, subfolder)
+    if target_error is not None:
+        return _unreadable_target_result(
+            (time.monotonic() - t0) * 1000.0,
+            target_error,
+            target,
+        )
 
     walk = walk_repo(
         target,
@@ -746,6 +906,9 @@ def analyze_target(
         "start_command": str(run_mode_obj.get("start_command") or ""),
         "evidence": evidence[:10],
         "confidence": overall_conf,
+        "verdict": "pass",
+        "error": None,
+        "target_unreadable": False,
         "truncated": bool(
             walk.more_than_fifty or bool(walk.stopped) or walk.paths_left_out > 0
         ),
@@ -775,7 +938,8 @@ def analyze_target(
         "elapsed_ms": 0.0,
     }
 
-    if use_llm_fallback:
+    llm_enabled = bool(allow_llm) if allow_llm is not None else bool(use_llm_fallback)
+    if llm_enabled:
         try:
             from .static_fallback_llm import maybe_refine_with_llm
 
@@ -802,6 +966,7 @@ def analyze_target(
         except (ImportError, OSError, ValueError, RuntimeError):
             pass
 
+    static_result["verdict"] = _compute_prebuild_verdict(static_result)
     static_result["elapsed_ms"] = round((time.monotonic() - t0) * 1000.0, 2)
     return static_result
 

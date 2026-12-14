@@ -5722,3 +5722,86 @@ def test_every_script_rule_package_counts_as_an_sdk_of_its_own() -> None:
     packages = {package for _, rule, _ in scan_walk._JS_AGENT_RULES for package in rule}
 
     assert packages <= fd._JS_SDK_SELF_PACKAGES
+
+
+def test_nested_manage_and_setup_scripts_are_never_agents(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "pyproject.toml": "[project]\nname = 'm'\n",
+            "app/manage.py": GRAPH,
+            "pkg/setup.py": GRAPH,
+            "app/agent.py": GRAPH,
+        },
+    )
+
+    assert _entries(_walk(tmp_path)) == ["app/agent.py"]
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        (
+            "def connect():\n"
+            "    try:\n"
+            "        host = os.environ['DB_HOST']\n"
+            "        return connect_db(host)\n"
+            "    except Exception:\n"
+            "        return None\n",
+            {"DB_HOST": "required"},
+        ),
+        (
+            "def load():\n"
+            "    try:\n"
+            "        val = os.environ['OPT_KEY']\n"
+            "    except KeyError:\n"
+            "        val = 'fallback'\n"
+            "    return val\n",
+            {"OPT_KEY": "optional"},
+        ),
+        (
+            "def load():\n"
+            "    try:\n"
+            "        return os.environ['OPT_RET']\n"
+            "    except KeyError:\n"
+            "        return 'fallback'\n",
+            {"OPT_RET": "optional"},
+        ),
+        (
+            "from os import environ\n"
+            "from langchain_openai import ChatOpenAI\n"
+            "GROQ_API_KEY = environ.get('GROQ_API_KEY')\n"
+            "GROQ_BASE_URL = environ.get('GROQ_BASE_URL')\n"
+            "OPENAI_BASE_URL = environ.get('OPENAI_BASE_URL')\n"
+            "def build():\n"
+            "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=GROQ_BASE_URL)\n"
+            "def other():\n"
+            "    return ChatOpenAI(api_key=GROQ_API_KEY, base_url=OPENAI_BASE_URL)\n",
+            {
+                "GROQ_API_KEY": "required",
+                "GROQ_BASE_URL": "required",
+                "OPENAI_BASE_URL": "unclear",
+            },
+        ),
+        (
+            "from os import environ\n"
+            "SHOW = environ.get('SHOW_TRACEBACKS', '').lower() in {'1', 'true'}\n",
+            {"SHOW_TRACEBACKS": "optional"},
+        ),
+    ],
+    ids=[
+        "broad_try_except_exception_keeps_subscript_required",
+        "keyerror_assign_fallback_is_optional",
+        "keyerror_simple_return_fallback_is_optional",
+        "module_level_environ_get_passed_into_client_kwargs",
+        "normalized_default_compare_is_optional",
+    ],
+)
+def test_try_environ_and_module_level_environ_get_classification(
+    tmp_path: Path, code: str, expected: dict[str, str]
+) -> None:
+    _write(tmp_path, {"agent.py": GRAPH + "import os\n" + code})
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent) == expected

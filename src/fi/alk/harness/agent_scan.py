@@ -12,15 +12,17 @@ may be missing from it.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
 import stat
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import Any
 
 from .job import FailureDomain, HarnessFailure, HarnessJob, SourceKind
 from .agent_type_check import EXIT_REFUSED
@@ -51,7 +53,15 @@ from .scan_env_ai import (
     classify_required_envs,
 )
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
-from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
+from .scan_walk import (
+    _WEAKEST,
+    Candidate,
+    Hazard,
+    WalkResult,
+    describe_entry,
+    sanitize_required_env_names,
+    walk_repo,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -402,6 +412,484 @@ def _write(
     return EXIT_DONE
 
 
+_STATIC_ENRICH_MAX_SECONDS = 20.0
+_STATIC_ENRICH_PER_ROW_SECONDS = 1.5
+_STATIC_ENRICH_ERRORS = (
+    ImportError,
+    OSError,
+    ValueError,
+    RuntimeError,
+    TypeError,
+    KeyError,
+    AttributeError,
+    RecursionError,
+)
+
+
+def _supports_kwarg(fn: Any, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _clean_wire_text(
+    value: Any, *, longest: int, allow_blank: bool = False
+) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = "".join(
+        ch for ch in value if ch != "\x00" and not (0xD800 <= ord(ch) <= 0xDFFF)
+    ).strip()
+    if not cleaned:
+        return "" if allow_blank else None
+    return cleaned[:longest]
+
+
+def _clean_wire_texts(values: Any, *, most: int, longest: int) -> tuple[str, ...]:
+    if not isinstance(values, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        text = _clean_wire_text(item, longest=longest)
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+        if len(out) >= most:
+            break
+    return tuple(out)
+
+
+def _compact_tools(raw_tools: Any, *, most: int = 100) -> tuple[dict[str, Any], ...]:
+    if not isinstance(raw_tools, (list, tuple)):
+        return ()
+    out: list[dict[str, Any]] = []
+    for item in raw_tools:
+        if not isinstance(item, Mapping):
+            continue
+        name = _clean_wire_text(item.get("name"), longest=128)
+        if not name:
+            continue
+        entry: dict[str, Any] = {"name": name}
+        file_val = _clean_wire_text(item.get("file"), longest=256)
+        if file_val:
+            entry["file"] = file_val
+        line_val = item.get("line")
+        if (
+            isinstance(line_val, int)
+            and not isinstance(line_val, bool)
+            and line_val >= 0
+        ):
+            entry["line"] = line_val
+        kind_val = _clean_wire_text(item.get("kind"), longest=64)
+        if kind_val:
+            entry["kind"] = kind_val
+        desc_val = _clean_wire_text(item.get("description"), longest=200)
+        if desc_val:
+            entry["description"] = desc_val
+        out.append(entry)
+        if len(out) >= most:
+            break
+    return tuple(out)
+
+
+def _compact_prompt(raw_prompt: Any) -> tuple[dict[str, Any] | None, int]:
+    if not isinstance(raw_prompt, Mapping):
+        return None, 0
+    prompt_files = _clean_wire_texts(
+        raw_prompt.get("prompt_files") or (), most=20, longest=256
+    )
+    prompt_text = (
+        _clean_wire_text(raw_prompt.get("prompt_text"), longest=2000, allow_blank=True)
+        or ""
+    )
+    prompt_source = (
+        _clean_wire_text(raw_prompt.get("prompt_source"), longest=128) or "none"
+    )
+    confidence = _clean_wire_text(raw_prompt.get("confidence"), longest=32) or "low"
+    return (
+        {
+            "has_prompt": bool(raw_prompt.get("has_prompt")),
+            "prompt_text": prompt_text,
+            "prompt_files": list(prompt_files),
+            "prompt_source": prompt_source,
+            "confidence": confidence,
+        },
+        len(prompt_files),
+    )
+
+
+def _compact_run_mode(raw_mode: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_mode, Mapping):
+        return None
+    mode = _clean_wire_text(raw_mode.get("mode"), longest=32) or "none"
+    language = (
+        _clean_wire_text(raw_mode.get("language"), longest=32, allow_blank=True) or ""
+    )
+    runtime_version = _clean_wire_text(raw_mode.get("runtime_version"), longest=32)
+    port = raw_mode.get("port")
+    clean_port = (
+        port
+        if isinstance(port, int) and not isinstance(port, bool) and port > 0
+        else None
+    )
+    install_family = (
+        _clean_wire_text(raw_mode.get("install_family"), longest=32) or "none"
+    )
+    confidence = _clean_wire_text(raw_mode.get("confidence"), longest=32) or "low"
+    return {
+        "mode": mode,
+        "language": language,
+        "runtime_version": runtime_version,
+        "port": clean_port,
+        "install_family": install_family,
+        "runtime_supported": bool(raw_mode.get("runtime_supported", True)),
+        "confidence": confidence,
+    }
+
+
+def _rel_to_sub(path: str, subfolder: str) -> str | None:
+    if not subfolder:
+        return path
+    prefix = subfolder + "/"
+    if path.startswith(prefix):
+        return path[len(prefix) :]
+    return None
+
+
+def _deeper_subfolders(
+    subfolder: str, entry: str, all_subfolders: frozenset[str]
+) -> tuple[str, ...]:
+    excluded: list[str] = []
+    if not subfolder:
+        for other in all_subfolders:
+            if other and not entry.startswith(other + "/"):
+                excluded.append(other)
+    else:
+        prefix = subfolder + "/"
+        for other in all_subfolders:
+            if other.startswith(prefix) and not entry.startswith(other + "/"):
+                excluded.append(other[len(prefix) :])
+    return tuple(sorted(set(excluded)))
+
+
+def _enrich_rows_static(
+    scan: _Scan,
+    rows: Sequence[Row],
+    *,
+    orig_subfolders: Mapping[str, str],
+    all_subfolders: frozenset[str],
+    clock: Callable[[], float],
+) -> list[Row]:
+    if scan.source is None or not rows or scan.cut_by_clock:
+        return list(rows)
+    remaining = scan.deadline - clock()
+    if remaining <= 1.0:
+        return list(rows)
+    try:
+        source_resolved = scan.source.resolve()
+    except OSError:
+        return list(rows)
+
+    try:
+        from .static_tools_prompts import extract_tools_and_prompts
+    except ImportError:
+        extract_tools_and_prompts = None
+    try:
+        from .static_env_runtime import analyze_env_and_runtime
+    except ImportError:
+        analyze_env_and_runtime = None
+    try:
+        from .framework_detection import (
+            canonicalize_framework,
+            extract_framework_version,
+        )
+    except ImportError:
+        canonicalize_framework = None
+        extract_framework_version = None
+
+    if extract_tools_and_prompts is None and analyze_env_and_runtime is None:
+        return list(rows)
+
+    chosen, _ = choose_rows(rows, models_first=scan.models_first)
+    chosen_entries = {row.candidate.entry for row in chosen}
+    total_budget = min(_STATIC_ENRICH_MAX_SECONDS, max(0.0, remaining - 2.0))
+    if total_budget <= 0.0:
+        return list(rows)
+    enrich_deadline = clock() + total_budget
+    left_count = len(chosen_entries)
+
+    tp_has_excl = extract_tools_and_prompts is not None and _supports_kwarg(
+        extract_tools_and_prompts, "exclude_subfolders"
+    )
+    tp_has_budget = extract_tools_and_prompts is not None and _supports_kwarg(
+        extract_tools_and_prompts, "budget_seconds"
+    )
+    er_has_excl = analyze_env_and_runtime is not None and _supports_kwarg(
+        analyze_env_and_runtime, "exclude_subfolders"
+    )
+    er_has_budget = analyze_env_and_runtime is not None and _supports_kwarg(
+        analyze_env_and_runtime, "budget_seconds"
+    )
+
+    enriched: list[Row] = []
+    for row in rows:
+        candidate = row.candidate
+        if candidate.entry not in chosen_entries or clock() >= enrich_deadline:
+            enriched.append(row)
+            continue
+
+        row_budget = min(
+            _STATIC_ENRICH_PER_ROW_SECONDS,
+            max(0.2, (enrich_deadline - clock()) / max(1, left_count)),
+        )
+        left_count = max(1, left_count - 1)
+
+        orig_sub = candidate.subfolder or orig_subfolders.get(candidate.entry, "")
+        if not orig_sub and row.entry_options:
+            for opt_path, _ in row.entry_options:
+                if orig_subfolders.get(opt_path):
+                    orig_sub = orig_subfolders[opt_path]
+                    break
+
+        target_dir = (source_resolved / orig_sub) if orig_sub else source_resolved
+        try:
+            target_resolved = target_dir.resolve()
+            if not (
+                target_resolved.is_relative_to(source_resolved)
+                and target_resolved.is_dir()
+            ):
+                target_resolved = source_resolved
+                orig_sub = ""
+        except OSError:
+            target_resolved = source_resolved
+            orig_sub = ""
+
+        rel_entry = _rel_to_sub(candidate.entry, orig_sub) or candidate.entry
+        cand_eps = [
+            rel
+            for opt_path, _ in row.entry_options
+            if (rel := _rel_to_sub(opt_path, orig_sub)) and rel != rel_entry
+        ]
+        deeper_subs = _deeper_subfolders(orig_sub, candidate.entry, all_subfolders)
+
+        fw_raw = (
+            row.framework.get("name") if isinstance(row.framework, Mapping) else None
+        )
+        fw_label = (
+            row.framework.get("label") if isinstance(row.framework, Mapping) else None
+        )
+        fw_name = (
+            fw_label
+            if fw_raw == "other" and isinstance(fw_label, str) and fw_label
+            else (fw_raw if isinstance(fw_raw, str) and fw_raw else "unknown")
+        )
+
+        new_tools_count = candidate.tools
+        new_prompt_files = candidate.prompt_files
+        row_tools = row.tools
+        row_tool_names = row.tool_names
+        row_prompt = row.prompt
+        row_run_mode = row.run_mode
+        row_install_cmd = row.install_command
+        row_start_cmd = row.start_command
+        row_fw_ver = row.framework_version
+        row_sec_fws = row.secondary_frameworks
+        row_choices = row.required_env_choices
+        new_env_names = candidate.env_names
+        new_env_reads = candidate.env_reads
+
+        if extract_tools_and_prompts is not None and clock() < enrich_deadline:
+            try:
+                tp_kwargs: dict[str, Any] = {
+                    "repo_root": source_resolved,
+                    "candidate_entrypoints": cand_eps or None,
+                }
+                if tp_has_excl and deeper_subs:
+                    tp_kwargs["exclude_subfolders"] = deeper_subs
+                if tp_has_budget:
+                    tp_kwargs["budget_seconds"] = row_budget
+                tp = extract_tools_and_prompts(
+                    target_resolved, [rel_entry], fw_name, **tp_kwargs
+                )
+                if isinstance(tp, Mapping):
+                    clean_names = _clean_wire_texts(
+                        tp.get("tool_names") or (), most=200, longest=128
+                    )
+                    clean_tools = _compact_tools(tp.get("tools") or (), most=100)
+                    new_tools_count = max(new_tools_count, len(clean_names))
+                    row_tools = clean_tools
+                    row_tool_names = clean_names
+                    compact_p, pf_count = _compact_prompt(tp.get("prompt"))
+                    if compact_p is not None:
+                        row_prompt = compact_p
+                        new_prompt_files = max(new_prompt_files, pf_count)
+            except _STATIC_ENRICH_ERRORS:
+                logger.warning(
+                    "agent scan: static tool extraction skipped for a row",
+                    exc_info=True,
+                )
+
+        if analyze_env_and_runtime is not None and clock() < enrich_deadline:
+            try:
+                er_kwargs: dict[str, Any] = {
+                    "repo_root": source_resolved,
+                    "existing_env": None,
+                    "candidate_entrypoints": cand_eps or None,
+                }
+                if er_has_excl and deeper_subs:
+                    er_kwargs["exclude_subfolders"] = deeper_subs
+                if er_has_budget:
+                    er_kwargs["budget_seconds"] = row_budget
+                er = analyze_env_and_runtime(
+                    target_resolved, [rel_entry], fw_name, **er_kwargs
+                )
+                if isinstance(er, Mapping):
+                    env_vars = er.get("env_vars")
+                    if isinstance(env_vars, Mapping):
+                        er_req = sanitize_required_env_names(
+                            env_vars.get("required") or ()
+                        )
+                        er_opt = sanitize_required_env_names(
+                            env_vars.get("optional") or ()
+                        )
+                        clean_groups: list[tuple[str, ...]] = []
+                        for grp in env_vars.get("either_or_groups") or ():
+                            cg = sanitize_required_env_names(grp)[:20]
+                            if len(cg) >= 2:
+                                clean_groups.append(cg)
+                        er_choice_names = tuple(
+                            dict.fromkeys(k for g in clean_groups for k in g)
+                        )
+                        reads_map = {
+                            name: (name, kind, src_p, line)
+                            for name, kind, src_p, line in new_env_reads
+                        }
+                        for name in er_req:
+                            prev = reads_map.get(name)
+                            if prev is not None:
+                                reads_map[name] = (
+                                    name,
+                                    "required",
+                                    prev[2] or candidate.entry,
+                                    prev[3] if prev[3] > 0 else 1,
+                                )
+                            else:
+                                reads_map[name] = (name, "required", candidate.entry, 1)
+                        for name in er_choice_names:
+                            if name not in reads_map:
+                                reads_map[name] = (name, "optional", candidate.entry, 1)
+                        for name in er_opt:
+                            if name not in reads_map:
+                                reads_map[name] = (name, "optional", candidate.entry, 0)
+                        new_env_reads = tuple(reads_map.values())
+                        new_env_names = tuple(
+                            dict.fromkeys(
+                                [
+                                    *new_env_names,
+                                    *er_req,
+                                    *er_choice_names,
+                                    *er_opt,
+                                ]
+                            )
+                        )
+                        if clean_groups:
+                            row_choices = tuple(
+                                dict.fromkeys([*row_choices, *clean_groups])
+                            )
+
+                    rm = er.get("run_mode")
+                    if isinstance(rm, Mapping):
+                        compact_rm = _compact_run_mode(rm)
+                        if compact_rm is not None:
+                            row_run_mode = compact_rm
+                        install_cmd = _clean_wire_text(
+                            rm.get("install_command"), longest=512, allow_blank=True
+                        )
+                        if install_cmd is not None:
+                            row_install_cmd = install_cmd
+                        start_cmd = _clean_wire_text(
+                            rm.get("start_command"), longest=512, allow_blank=True
+                        )
+                        if start_cmd is not None:
+                            row_start_cmd = start_cmd
+            except _STATIC_ENRICH_ERRORS:
+                logger.warning(
+                    "agent scan: static env/runtime extraction skipped for a row",
+                    exc_info=True,
+                )
+
+        if row_fw_ver is None:
+            raw_ver = (
+                row.framework.get("version")
+                if isinstance(row.framework, Mapping)
+                else None
+            )
+            row_fw_ver = _clean_wire_text(raw_ver, longest=64)
+            if (
+                row_fw_ver is None
+                and extract_framework_version is not None
+                and fw_name not in ("", "none", "unknown")
+            ):
+                try:
+                    row_fw_ver = _clean_wire_text(
+                        extract_framework_version(
+                            fw_name, target_resolved, source_resolved
+                        ),
+                        longest=64,
+                    )
+                except _STATIC_ENRICH_ERRORS:
+                    pass
+
+        if row_sec_fws is None:
+            primary_keys = {
+                k
+                for k in (fw_raw, fw_label, fw_name, "none", "unknown", "other")
+                if isinstance(k, str) and k
+            }
+            sec: list[str] = []
+            for b in candidate.builds:
+                tag = b
+                if canonicalize_framework is not None:
+                    try:
+                        canon, lbl = canonicalize_framework(b)
+                        tag = lbl if canon == "other" and lbl else canon
+                    except _STATIC_ENRICH_ERRORS:
+                        tag = b
+                if tag not in primary_keys and tag not in sec:
+                    sec.append(tag)
+            row_sec_fws = _clean_wire_texts(sec, most=20, longest=64)
+
+        updated_candidate = replace(
+            candidate,
+            tools=new_tools_count,
+            prompt_files=new_prompt_files,
+            env_names=new_env_names,
+            env_reads=new_env_reads,
+        )
+        enriched.append(
+            replace(
+                row,
+                candidate=updated_candidate,
+                required_env_choices=row_choices,
+                tools=row_tools,
+                tool_names=row_tool_names,
+                prompt=row_prompt,
+                run_mode=row_run_mode,
+                install_command=row_install_cmd,
+                start_command=row_start_cmd,
+                framework_version=row_fw_ver,
+                secondary_frameworks=row_sec_fws,
+            )
+        )
+    return enriched
+
+
 def _result(
     job: HarnessJob,
     output: Path,
@@ -411,11 +899,23 @@ def _result(
 ) -> int:
     """Turn the rows and the model's outcome into the file: an upload keeps one row, the
     outcome decides the status and ``truncated``, and the walk's flags add to ``truncated``."""
+    all_raw = [*scan.walk_rows, *scan.ai_rows]
+    orig_subfolders = {row.candidate.entry: row.candidate.subfolder for row in all_raw}
+    all_subfolders = frozenset(
+        row.candidate.subfolder for row in all_raw if row.candidate.subfolder
+    )
     if scan.upload:
         rows, others = _one_row(scan.walk_rows, scan.ai_rows)
     else:
-        rows, others = [*scan.walk_rows, *scan.ai_rows], False
+        rows, others = all_raw, False
     rows = _start_entries(scan, rows)
+    rows = _enrich_rows_static(
+        scan,
+        rows,
+        orig_subfolders=orig_subfolders,
+        all_subfolders=all_subfolders,
+        clock=time.monotonic,
+    )
     truncated = scan.truncated or others
     error: str | None = None
     if outcome is not None:

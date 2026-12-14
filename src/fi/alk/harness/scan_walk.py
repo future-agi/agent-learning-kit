@@ -279,9 +279,7 @@ _SDK_SETTINGS: frozenset[str] = frozenset(
         "TAVILY_API_KEY",
     }
     | frozenset(_CONNECTOR_REQUIREMENTS["livekit"])
-    | frozenset(
-        name for names in _LIVEKIT_PROVIDER_CREDENTIALS.values() for name in names
-    )
+    | frozenset(name for names in _LIVEKIT_PROVIDER_CREDENTIALS.values() for name in names)
 )
 _LANGGRAPH = "langgraph.json"
 _SCRIPT_SUFFIXES = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
@@ -402,19 +400,54 @@ _SIMPLE_STATEMENTS = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Re
 _SECRET_ARGUMENTS = frozenset(
     {
         "api_key",
+        "apikey",
         "api_secret",
         "api_token",
         "access_token",
         "auth_token",
+        "bot_token",
         "client_secret",
         "password",
         "secret",
         "secret_key",
         "token",
+        "base_url",
+        "url",
+        "uri",
+        "endpoint",
+        "azure_endpoint",
+        "host",
+        "dsn",
+        "connection_string",
+        "signing_secret",
+        "webhook_secret",
+        "account_sid",
+        "openai_api_key",
+        "anthropic_api_key",
+        "google_api_key",
+        "groq_api_key",
+        "tavily_api_key",
+    }
+)
+_URL_ARGUMENTS = frozenset({"base_url", "url", "uri", "endpoint", "azure_endpoint", "host"})
+_OPTIONAL_OVERRIDE_URLS = frozenset(
+    {
+        "BASE_URL",
+        "API_BASE_URL",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "ANTHROPIC_BASE_URL",
+        "LLM_BASE_URL",
+        "OLLAMA_BASE_URL",
+        "DEEPSEEK_BASE_URL",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GOOGLE_VERTEX_BASE_URL",
     }
 )
 _EXIT_CALLS = frozenset({"sys.exit", "exit", "quit", "os._exit"})
-_MISSING_ERRORS = frozenset({"KeyError", "LookupError", "Exception", "BaseException"})
+_MISSING_ERRORS = frozenset({"KeyError", "LookupError"})
+_SIMPLE_CAST_CALLS = frozenset({"int", "float", "str", "bool", "Path", "bytes"})
+_STRING_NORMALIZERS = frozenset({"lower", "upper", "strip", "lstrip", "rstrip", "casefold"})
 _SCOPES = (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
 _PROVIDER_MODULES = (
     ("openai",),
@@ -704,9 +737,10 @@ _SERVER_CLI_ENTRY_NAMES = frozenset(
         "agent.ts",
     }
 )
-_TOP_LEVEL_NON_AGENT_FILES = frozenset({"setup.py", "manage.py"})
 _NON_AGENT_FILES = frozenset(
     {
+        "setup.py",
+        "manage.py",
         "noxfile.py",
         "fabfile.py",
         "conftest.py",
@@ -763,9 +797,7 @@ _SERVER_SIGNALS = frozenset(
     }
 )
 _CLI_MODULES = frozenset({"argparse", "click", "typer", "fire", "optparse"})
-_TOOL_DISPATCH_ATTRS = frozenset(
-    {"tool_calls", "function_call", "tool_use", "call_tool"}
-)
+_TOOL_DISPATCH_ATTRS = frozenset({"tool_calls", "function_call", "tool_use", "call_tool"})
 _TOOL_DISPATCH_STRINGS = frozenset(
     {"tool_calls", "tool_use", "function_call", "tool_call_id", "tool_result"}
 )
@@ -1213,7 +1245,7 @@ class WalkResult:
     py_fw_findings: tuple[tuple[str, str, int, str], ...] = ()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _AstSignals:
     has_chat_call: bool = False
     has_non_agent_api: bool = False
@@ -1235,7 +1267,7 @@ class _AstSignals:
 _NO_AST = _AstSignals()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Facts:
     """What one Python or script file showed: small tuples, never its tokens."""
 
@@ -1304,7 +1336,7 @@ _TUPLE = 40
 _SLOT = 8
 _SET = 216
 _ENTRY = 112
-_FACTS = 1024
+_FACTS = 512
 _JOIN_SHARE = 768
 # What the join holds for every kept file however it's joined: its place in the sorted list of
 # paths and in one search's set of files seen. Held by
@@ -1341,9 +1373,7 @@ def _held_names(names: Iterable[str]) -> int:
     return sum(_ENTRY + _text(name) for name in names)
 
 
-def _held_package_dirs(
-    folder: str, found: tuple[tuple[tuple[str, ...], str], ...]
-) -> int:
+def _held_package_dirs(folder: str, found: tuple[tuple[tuple[str, ...], str], ...]) -> int:
     return (
         _ENTRY
         + _text(folder)
@@ -1368,18 +1398,12 @@ def _package_dirs(data: bytes) -> tuple[tuple[tuple[str, ...], str], ...]:
         return ()
     found: list[tuple[tuple[str, ...], str]] = []
     for name, folder in list(mapping.items())[:_NAMES_PER_FILE]:
-        if (
-            not isinstance(name, str)
-            or not isinstance(folder, str)
-            or folder.startswith("/")
-        ):
+        if not isinstance(name, str) or not isinstance(folder, str) or folder.startswith("/"):
             continue
         target = posixpath.normpath(folder) if folder else "."
         if target == ".." or target.startswith("../"):
             continue
-        found.append(
-            (tuple(name.split(".")) if name else (), "" if target == "." else target)
-        )
+        found.append((tuple(name.split(".")) if name else (), "" if target == "." else target))
     return tuple(sorted(found, key=lambda pair: -len(pair[0])))
 
 
@@ -1411,11 +1435,7 @@ def _package_name(data: bytes) -> str:
 def _joined(path: str, facts: _Facts) -> bool:
     """Whether the file counts against `_MAX_JOINED`: it imports something or carries its own
     sign. A graph target isn't known yet when its facts are kept, so it doesn't count."""
-    return (
-        bool(facts.imports)
-        or bool(facts.graph_refs)
-        or _sign(path, facts, {}) is not None
-    )
+    return bool(facts.imports) or bool(facts.graph_refs) or _sign(path, facts, {}) is not None
 
 
 def _join_share(path: str) -> int:
@@ -1671,7 +1691,6 @@ def _is_never_agent_path(path: str) -> bool:
     return (
         _is_test_file(name)
         or lowered in _NON_AGENT_FILES
-        or (len(parts) == 1 and lowered in _TOP_LEVEL_NON_AGENT_FILES)
         or ".test." in lowered
         or ".spec." in lowered
     )
@@ -1973,12 +1992,7 @@ class _OwnReader:
             return parts[0] in _DELEGATION_ARGUMENTS or (
                 self._named_calls[-1:] == [(self._depth, parts[0])]
             )
-        return parts[-1].startswith(_TRANSFER_PREFIX) and following in (
-            "(",
-            ",",
-            "]",
-            ")",
-        )
+        return parts[-1].startswith(_TRANSFER_PREFIX) and following in ("(", ",", "]", ")")
 
     def _call(
         self,
@@ -2556,7 +2570,7 @@ def _inspect_python_ast(
         and not has_chat_call
         and not raw_llm_hint
     )
-    return _AstSignals(
+    sig = _AstSignals(
         has_chat_call=has_chat_call,
         has_non_agent_api=has_non_agent_api,
         has_agent_loop=has_agent_loop,
@@ -2573,6 +2587,7 @@ def _inspect_python_ast(
         has_main_guard=has_main_guard,
         is_mcp_server_file=has_mcp_server_import or has_mcp_server_tool,
     )
+    return _NO_AST if sig == _NO_AST else sig
 
 
 _TRIES = (ast.Try, getattr(ast, "TryStar", ast.Try))
@@ -2702,10 +2717,62 @@ def _missing_test(test: ast.AST, variable: str) -> bool:
 def _catches_missing(handler: ast.ExceptHandler) -> bool:
     if handler.type is None:
         return True
-    caught = (
-        handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
-    )
+    caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
     return any(_dotted(error) in _MISSING_ERRORS for error in caught)
+
+
+def _is_required_kwarg(arg: str | None, env_name: str) -> bool:
+    if not arg:
+        return False
+    low = arg.lower()
+    if low not in _SECRET_ARGUMENTS:
+        return False
+    if low in _URL_ARGUMENTS and env_name in _OPTIONAL_OVERRIDE_URLS:
+        return False
+    return True
+
+
+def _assigned_target_key(stmt: ast.AST) -> tuple[str, str] | None:
+    if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+        target = stmt.targets[0]
+    elif isinstance(stmt, ast.AnnAssign):
+        target = stmt.target
+    else:
+        return None
+    if isinstance(target, ast.Name):
+        return ("name", target.id)
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        return ("attr", f"{target.value.id}.{target.attr}")
+    return None
+
+
+def _body_assigns_target(body: list[ast.stmt], target_key: tuple[str, str]) -> bool:
+    for stmt in body:
+        if _assigned_target_key(stmt) == target_key:
+            return True
+    return False
+
+
+def _body_returns_fallback(body: list[ast.stmt]) -> bool:
+    return any(isinstance(stmt, ast.Return) for stmt in body)
+
+
+def _is_optional_dep_guard(stmt: ast.stmt, imported_names: set[str], param_names: set[str]) -> bool:
+    if not isinstance(stmt, ast.If) or stmt.orelse:
+        return False
+    test = stmt.test
+    if (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id in imported_names
+        and test.left.id not in param_names
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], ast.Is)
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value is None
+    ):
+        return True
+    return False
 
 
 class _EnvReads:
@@ -2714,19 +2781,25 @@ class _EnvReads:
     direct `os.environ` or `os.getenv` read counts only for a name the token pass took, so
     both passes agree on which literals are names."""
 
-    def __init__(self, tree: ast.Module, taken: Iterable[str], work: _Work) -> None:
-        names = frozenset(taken)
+    def __init__(self, tree: ast.Module, taken: Iterable[str] | None, work: _Work) -> None:
+        names = frozenset(taken) if taken is not None else None
+        self.tree = tree
         self.work = work
         self.parents: dict[ast.AST, ast.AST] = {}
         self.blocks: dict[ast.AST, tuple[list[ast.AST], int]] = {}
         self.from_os: dict[str, str] = {}
+        self.imported_names: set[str] = set()
         self.bindings: dict[tuple[ast.AST, str], bool] = {}
         self.first_return: dict[ast.AST, int] = {}
         self.literals: dict[ast.AST, frozenset[str]] = {}
         self.first_mention: dict[ast.AST, dict[str, int]] = {}
         self.found: dict[str, tuple[EnvKind, int]] = {}
+        self.reasons: dict[str, str] = {}
         self.settings_prefixes: dict[str, str | None] = {}
         self.local_classes: set[str] = set()
+        self.module_env_vars: dict[str, tuple[str, int]] = {}
+        self.module_var_blocked: set[str] = set()
+        self.scope_locals: dict[ast.AST, set[str]] = {}
         for node in ast.walk(tree):
             work.charge(1)
             for _, value in ast.iter_fields(node):
@@ -2737,37 +2810,95 @@ class _EnvReads:
                         if isinstance(child, ast.AST):
                             self.parents[child] = node
                             self.blocks[child] = (value, at)
-            if (
-                isinstance(node, ast.ImportFrom)
-                and node.module == "os"
-                and not node.level
-            ):
+            if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name in ("environ", "getenv"):
-                        self.from_os[alias.asname or alias.name] = alias.name
+                    self.imported_names.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    self.imported_names.add(local)
+                    if node.module == "os" and not node.level and alias.name in ("environ", "getenv"):
+                        self.from_os[local] = alias.name
             if isinstance(node, ast.ClassDef):
                 self.local_classes.add(node.name)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 self._bind_parameters(node)
+                args = node.args
+                locals_set = self.scope_locals.setdefault(node, set())
+                for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs):
+                    locals_set.add(arg.arg)
+                for extra in (args.vararg, args.kwarg):
+                    if extra is not None:
+                        locals_set.add(extra.arg)
             elif isinstance(node, ast.Assign):
                 for target in node.targets:
                     self._bind(target, node.value)
-            elif (
-                isinstance(node, (ast.AnnAssign, ast.NamedExpr))
-                and node.value is not None
-            ):
+                    if isinstance(target, ast.Name):
+                        sc = self._scope(target)
+                        if sc is not None and sc is not tree:
+                            self.scope_locals.setdefault(sc, set()).add(target.id)
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)) and node.value is not None:
                 self._bind(node.target, node.value)
+                if isinstance(node.target, ast.Name):
+                    sc = self._scope(node.target)
+                    if sc is not None and sc is not tree:
+                        self.scope_locals.setdefault(sc, set()).add(node.target.id)
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                var_name = stmt.targets[0].id
+                read = self._read(stmt.value)
+                if read is not None and not read[1] and not read[2] and not _empty_fallback(stmt.value):
+                    if var_name in self.module_env_vars:
+                        self.module_var_blocked.add(var_name)
+                    else:
+                        self.module_env_vars[var_name] = (read[0], getattr(stmt.value, "lineno", 0))
+                else:
+                    self.module_var_blocked.add(var_name)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                var_name = stmt.target.id
+                read = self._read(stmt.value)
+                if read is not None and not read[1] and not read[2] and not _empty_fallback(stmt.value):
+                    if var_name in self.module_env_vars:
+                        self.module_var_blocked.add(var_name)
+                    else:
+                        self.module_env_vars[var_name] = (read[0], getattr(stmt.value, "lineno", 0))
+                else:
+                    self.module_var_blocked.add(var_name)
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.If, ast.IfExp, ast.While)):
+                if not (isinstance(node, ast.If) and _stops(node.body)):
+                    for part in ast.walk(node.test):
+                        if isinstance(part, ast.Name) and part.id in self.module_env_vars:
+                            self.module_var_blocked.add(part.id)
+            elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+                for val in node.values[:-1]:
+                    if isinstance(val, ast.Name) and val.id in self.module_env_vars:
+                        self.module_var_blocked.add(val.id)
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef):
                 self._collect_base_settings(node)
+            if names is None and isinstance(node, ast.Compare):
+                if (
+                    len(node.ops) == 1
+                    and isinstance(node.ops[0], (ast.In, ast.NotIn))
+                    and self._aliased(node.comparators[0])
+                ):
+                    key = _literal(node.left)
+                    if (
+                        key
+                        and _good_env_name(key)
+                        and key not in _OS_ENVIRONMENT
+                        and not _is_reserved_env(key)
+                    ):
+                        self._record(key, "optional", getattr(node, "lineno", 0), "optional_if")
             read = self._read(node)
             if read is None:
                 continue
             name, subscript, default, direct = read
             held = self.found.get(name)
             if (
-                (direct and name not in names)
+                (direct and names is not None and name not in names)
                 or (held is not None and held[0] == "required")
                 or not _good_env_name(name)
                 or name in _OS_ENVIRONMENT
@@ -2775,8 +2906,48 @@ class _EnvReads:
                 or (held is None and len(self.found) >= _NAMES_PER_FILE)
             ):
                 continue
-            kind = self._kind(node, name, subscript=subscript, default=default)
-            _keep_read(self.found, name, kind, getattr(node, "lineno", 0))
+            kind, reason = self._kind_with_reason(node, name, subscript=subscript, default=default)
+            self._record(name, kind, getattr(node, "lineno", 0), reason)
+        if self.module_env_vars:
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                for kw in node.keywords:
+                    if (
+                        not kw.arg
+                        or not isinstance(kw.value, ast.Name)
+                        or kw.value.id not in self.module_env_vars
+                        or kw.value.id in self.module_var_blocked
+                    ):
+                        continue
+                    scope = self._scope(kw)
+                    shadowed = False
+                    while scope is not None and scope is not tree:
+                        if kw.value.id in self.scope_locals.get(scope, ()):
+                            shadowed = True
+                            break
+                        scope = self._scope(scope)
+                    if shadowed:
+                        continue
+                    env_name, lineno = self.module_env_vars[kw.value.id]
+                    if not _is_required_kwarg(kw.arg, env_name):
+                        continue
+                    if (
+                        not _good_env_name(env_name)
+                        or env_name in _OS_ENVIRONMENT
+                        or _is_reserved_env(env_name)
+                    ):
+                        continue
+                    if self._condition(kw, None) == "plain":
+                        self._record(env_name, "required", lineno, "call_arg")
+
+    def _record(self, name: str, kind: EnvKind, line: int, reason: str) -> None:
+        held = self.found.get(name)
+        if held is None or _KIND_RANK[kind] > _KIND_RANK[held[0]]:
+            self.found[name] = (kind, line)
+            self.reasons[name] = reason
+        elif held[0] == kind and reason in ("optional_if", "empty_read") and self.reasons.get(name) != reason:
+            self.reasons[name] = reason
 
     def _collect_base_settings(self, cls: ast.ClassDef) -> None:
         """Extract env variable reads declared on pydantic_settings.BaseSettings subclasses."""
@@ -2855,12 +3026,16 @@ class _EnvReads:
             if held is None and len(self.found) >= _NAMES_PER_FILE:
                 continue
             is_optional_ann = self._annotation_allows_none(stmt.annotation)
-            required_field = (
-                self._field_is_required(field if field is not None else described)
-                and not is_optional_ann
-            )
+            field_val = field if field is not None else described
+            required_field = self._field_is_required(field_val) and not is_optional_ann
             kind: EnvKind = "required" if required_field else "optional"
-            _keep_read(self.found, env_name, kind, getattr(stmt, "lineno", 0))
+            if required_field:
+                reason = "base_settings_req"
+            elif not is_optional_ann and self._field_is_empty_str(field_val):
+                reason = "base_settings_empty"
+            else:
+                reason = "base_settings_opt"
+            self._record(env_name, kind, getattr(stmt, "lineno", 0), reason)
 
     @staticmethod
     def _extract_env_prefix(node: ast.AST) -> tuple[bool, str | None]:
@@ -2930,6 +3105,18 @@ class _EnvReads:
             return True
         return False
 
+    @staticmethod
+    def _field_is_empty_str(value: ast.AST | None) -> bool:
+        if isinstance(value, ast.Constant) and value.value == "":
+            return True
+        if isinstance(value, ast.Call) and _is_field(value):
+            if value.args and isinstance(value.args[0], ast.Constant) and value.args[0].value == "":
+                return True
+            for kw in value.keywords:
+                if kw.arg == "default" and isinstance(kw.value, ast.Constant) and kw.value.value == "":
+                    return True
+        return False
+
     def _scope(self, node: ast.AST) -> ast.AST | None:
         current = self.parents.get(node)
         while current is not None and not isinstance(current, _SCOPES):
@@ -2946,14 +3133,9 @@ class _EnvReads:
     ) -> None:
         args = function.args
         positional = [*args.posonlyargs, *args.args]
-        defaults: list[ast.expr | None] = [None] * (
-            len(positional) - len(args.defaults)
-        )
+        defaults: list[ast.expr | None] = [None] * (len(positional) - len(args.defaults))
         defaults += args.defaults
-        for arg, default in [
-            *zip(positional, defaults),
-            *zip(args.kwonlyargs, args.kw_defaults),
-        ]:
+        for arg, default in [*zip(positional, defaults), *zip(args.kwonlyargs, args.kw_defaults)]:
             key = (function, arg.arg)
             self.bindings[key] = self.bindings.get(key, False) or (
                 default is not None and self._environ(default)
@@ -3022,9 +3204,7 @@ class _EnvReads:
             and func.attr in ("get", "pop")
             and self._aliased(func.value)
         ):
-            given = node.args[1:2] or [
-                kw.value for kw in node.keywords if kw.arg == "default"
-            ]
+            given = node.args[1:2] or [kw.value for kw in node.keywords if kw.arg == "default"]
             default = any(not _empty_default(value) for value in given)
             direct = _dotted(func) == "os.getenv" or (
                 isinstance(func, ast.Attribute) and _dotted(func.value) == "os.environ"
@@ -3035,23 +3215,28 @@ class _EnvReads:
             return name, is_pop_required, default, direct
         return None
 
-    def _kind(
+    def _kind(self, node: ast.AST, name: str, *, subscript: bool, default: bool) -> EnvKind:
+        return self._kind_with_reason(node, name, subscript=subscript, default=default)[0]
+
+    def _kind_with_reason(
         self, node: ast.AST, name: str, *, subscript: bool, default: bool
-    ) -> EnvKind:
+    ) -> tuple[EnvKind, str]:
         if subscript:
             state = self._condition(node, name)
             if state == "guarded":
-                return "optional"
-            return "unclear" if state == "conditional" else "required"
+                return "optional", "try_fallback"
+            if state == "conditional":
+                return "unclear", "conditional"
+            return "required", "environ_subscript"
         if default:
-            return "optional"
+            return "optional", "default_read"
         parent = self.parents.get(node)
         if (
             isinstance(parent, ast.BoolOp)
             and isinstance(parent.op, ast.Or)
             and parent.values[-1] is not node
         ):
-            return "optional"
+            return "optional", "default_read"
         if self._missing_check(node, parent):
             check, holder = parent, self.parents.get(parent)
             while isinstance(holder, ast.BoolOp) and isinstance(holder.op, ast.Or):
@@ -3061,7 +3246,8 @@ class _EnvReads:
                 and holder.test is check
                 and _stops(holder.body)
             ):
-                return self._when_reached(holder)
+                kind = self._when_reached(holder)
+                return kind, ("guard_raise" if kind == "required" else "conditional")
         top, above = node, parent
         while (isinstance(above, ast.BoolOp) and isinstance(above.op, ast.And)) or (
             isinstance(above, ast.Compare)
@@ -3070,27 +3256,44 @@ class _EnvReads:
         ):
             top, above = above, self.parents.get(above)
         if isinstance(above, ast.Assert) and above.test is top:
-            return self._when_reached(above)
+            kind = self._when_reached(above)
+            return kind, ("assert" if kind == "required" else "conditional")
         top, above = node, parent
+        while isinstance(above, ast.Attribute) and above.attr in _STRING_NORMALIZERS:
+            call_node = self.parents.get(above)
+            if (
+                isinstance(call_node, ast.Call)
+                and call_node.func is above
+                and not call_node.args
+                and not call_node.keywords
+            ):
+                top, above = call_node, self.parents.get(call_node)
+            else:
+                break
+        if isinstance(above, ast.Compare):
+            return "optional", "optional_if"
         while isinstance(above, (ast.BoolOp, ast.UnaryOp, ast.Compare)):
             top, above = above, self.parents.get(above)
         if isinstance(parent, ast.Compare) or (
             isinstance(above, (ast.If, ast.IfExp, ast.While)) and above.test is top
         ):
-            return "optional"
-        if isinstance(above, ast.comprehension) and any(
-            test is top for test in above.ifs
-        ):
-            return "optional"
-        if isinstance(parent, ast.keyword) and parent.arg in _SECRET_ARGUMENTS:
-            return self._when_reached(parent)
+            return "optional", "optional_if"
+        if isinstance(above, ast.comprehension) and any(test is top for test in above.ifs):
+            return "optional", "optional_if"
+        if isinstance(parent, ast.keyword) and _is_required_kwarg(parent.arg, name):
+            kind = self._when_reached(parent)
+            return kind, ("call_arg" if kind == "required" else "conditional")
         if isinstance(parent, (ast.Assign, ast.AnnAssign)) and parent.value is node:
-            checked = self._checked_next(parent)
+            checked = self._checked_next(parent, name)
             if checked == "passed" and _empty_fallback(node):
-                return "optional"
+                return "optional", "default_read"
             if checked:
-                return self._when_reached(parent)
-        return "unclear"
+                kind = self._when_reached(parent)
+                reason = "guard_raise" if checked == "guarded" else "call_arg"
+                return kind, (reason if kind == "required" else "conditional")
+        if _empty_fallback(node):
+            return "unclear", "empty_read"
+        return "unclear", "bare_getenv"
 
     @staticmethod
     def _missing_check(node: ast.AST, parent: ast.AST | None) -> bool:
@@ -3106,7 +3309,7 @@ class _EnvReads:
         )
 
     def _checked_next(
-        self, statement: ast.Assign | ast.AnnAssign
+        self, statement: ast.Assign | ast.AnnAssign, env_name: str
     ) -> Literal["", "guarded", "passed"]:
         if isinstance(statement, ast.Assign):
             if len(statement.targets) != 1:
@@ -3138,7 +3341,7 @@ class _EnvReads:
                 break
             if isinstance(following, _SIMPLE_STATEMENTS) and any(
                 isinstance(part, ast.keyword)
-                and part.arg in _SECRET_ARGUMENTS
+                and _is_required_kwarg(part.arg, env_name)
                 and isinstance(part.value, ast.Name)
                 and part.value.id == var_name
                 for part in ast.walk(following)
@@ -3182,6 +3385,41 @@ class _EnvReads:
     def _when_reached(self, node: ast.AST) -> EnvKind:
         return "required" if self._condition(node, None) == "plain" else "unclear"
 
+    def _is_simple_lookup_try(self, try_node: ast.Try) -> bool:
+        if len(try_node.body) > 2:
+            return False
+        for stmt in try_node.body:
+            if not isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.Return, ast.Expr)):
+                return False
+            for part in ast.walk(stmt):
+                if isinstance(part, ast.Call):
+                    fn = _dotted(part.func)
+                    leaf = fn.rsplit(".", 1)[-1] if fn else ""
+                    if leaf not in _SIMPLE_CAST_CALLS and leaf not in _STRING_NORMALIZERS and self._read(part) is None:
+                        return False
+        return True
+
+    def _try_guards_env(self, try_node: ast.Try, body_stmt: ast.AST) -> bool:
+        matching = [
+            handler
+            for handler in try_node.handlers
+            if handler.type is None or _catches_missing(handler)
+        ]
+        if not matching:
+            return False
+        target_key = _assigned_target_key(body_stmt)
+        if target_key is not None:
+            for handler in matching:
+                if _body_assigns_target(handler.body, target_key):
+                    return True
+        if self._is_simple_lookup_try(try_node):
+            for handler in matching:
+                if _body_returns_fallback(handler.body):
+                    return True
+                if handler.type is not None and _catches_missing(handler):
+                    return True
+        return False
+
     def _condition(self, node: ast.AST, name: str | None) -> str:
         conditional = False
         current = node
@@ -3201,9 +3439,11 @@ class _EnvReads:
                     conditional = True
             elif isinstance(parent, _TRIES):
                 if parent.handlers and any(item is current for item in parent.body):
-                    if name is not None and any(map(_catches_missing, parent.handlers)):
-                        return "guarded"
-                    conditional = True
+                    if name is not None:
+                        if self._try_guards_env(parent, current):
+                            return "guarded"
+                    else:
+                        conditional = True
             elif (
                 isinstance(parent, _BRANCHES)
                 and current is not getattr(parent, "iter", None)
@@ -3222,8 +3462,16 @@ class _EnvReads:
         cached = self.first_return.get(function)
         if cached is not None:
             return cached
+        args = function.args
+        param_names = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        if args.vararg is not None:
+            param_names.add(args.vararg.arg)
+        if args.kwarg is not None:
+            param_names.add(args.kwarg.arg)
         found = len(function.body)
         for at, statement in enumerate(function.body):
+            if _is_optional_dep_guard(statement, self.imported_names, param_names):
+                continue
             pending: list[ast.AST] = [statement]
             while pending:
                 item = pending.pop()
@@ -3236,6 +3484,14 @@ class _EnvReads:
                 break
         self.first_return[function] = found
         return found
+
+
+def classify_python_env_ast(tree: ast.Module) -> dict[str, tuple[EnvKind, int, str]]:
+    reads = _EnvReads(tree, None, _Work(_FILE_WORK))
+    return {
+        name: (kind, line, reads.reasons.get(name, ""))
+        for name, (kind, line) in reads.found.items()
+    }
 
 
 def _python_env_reads(
@@ -3256,8 +3512,7 @@ def _python_env_reads(
 
 
 def _file_env_reads(
-    token_reads: dict[str, tuple[EnvKind, int]],
-    parsed: dict[str, tuple[EnvKind, int]] | None,
+    token_reads: dict[str, tuple[EnvKind, int]], parsed: dict[str, tuple[EnvKind, int]] | None
 ) -> dict[str, tuple[EnvKind, int]]:
     if parsed is None:
         return dict(token_reads)
@@ -3652,9 +3907,7 @@ def _script_reads(data: bytes) -> dict[str, tuple[EnvKind, int]]:
     direct(_PROCESS_ENV)
     if "import.meta.env" in text or "Deno.env" in text or "Bun.env" in text:
         direct(_SCRIPT_EXTRA_ENV)
-    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {
-        "process"
-    }
+    aliases = {match.group(1) for match in _SCRIPT_ENV_ALIAS.finditer(text)} - {"process"}
     if aliases:
         direct(_alias_reads(aliases))
     counted = 0
@@ -3836,11 +4089,13 @@ _NO_SCRIPT_FACTS = _Facts(
 )
 
 
-def _script_facts(data: bytes, path: str = "file.ts") -> _Facts:
+def _script_facts(
+    data: bytes, path: str = "file.ts", *, strict_static: bool = False
+) -> _Facts:
     if _has_long_line(data):
         raise _Unread()
-    ts = analyze_ts_file(data, path)
-    if ts.parsed_ok:
+    ts = analyze_ts_file(data, path) if strict_static else None
+    if ts is not None and ts.parsed_ok:
         reads: dict[str, tuple[EnvKind, int]] = {}
         for name, kind, line in ts.env_reads:
             if (
@@ -3981,9 +4236,7 @@ def _is_project_pyproject(data: bytes) -> bool:
     if any(isinstance(document.get(key), dict) for key in _PYPROJECT_PROJECT_KEYS):
         return True
     tool = document.get("tool")
-    return isinstance(tool, dict) and any(
-        key in _PYPROJECT_PROJECT_TOOLS for key in tool
-    )
+    return isinstance(tool, dict) and any(key in _PYPROJECT_PROJECT_TOOLS for key in tool)
 
 
 class _Projects:
@@ -3991,10 +4244,7 @@ class _Projects:
     folder. ``charge`` counts each entry before it is kept."""
 
     def __init__(
-        self,
-        top: str,
-        names: tuple[str, ...],
-        charge: Callable[[int], None] | None = None,
+        self, top: str, names: tuple[str, ...], charge: Callable[[int], None] | None = None
     ) -> None:
         self._top = top
         self._names = names
@@ -4303,9 +4553,7 @@ def _evidence(
         builds = _effective_builds(facts, shadowed_openai=shadowed_openai)
         found += [(f"builds {name}", entry, line) for name, line in builds]
     if not found and absorbed_builds:
-        found += [
-            (f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]
-        ]
+        found += [(f"builds {name}", path, line) for name, path, line in absorbed_builds[:3]]
     if graph is not None:
         found.append(("graph", graph, 0))
     if custom_agent and facts is not None:
@@ -4455,9 +4703,7 @@ class _ShadowedNames:
         else:
             project = self._projects.nearest(folder) or ""
         if project not in self._by_project:
-            names = _own_modules(
-                Path(self._top, project) if project else Path(self._top), set()
-            )
+            names = _own_modules(Path(self._top, project) if project else Path(self._top), set())
             if self._charge is not None:
                 self._charge(_ENTRY + _block(_SET) + _held_names(names))
             self._by_project[project] = names
@@ -4632,7 +4878,7 @@ class _Walk:
                         )
                 self._keep_facts(path, facts)
             elif is_script:
-                facts = _script_facts(data, path)
+                facts = _script_facts(data, path, strict_static=self.strict_static)
                 if not self.strict_static:
                     if facts.builds and self._is_js_sdk_self_folder(folder):
                         facts = replace(facts, builds=(), found_any=False)
@@ -4939,11 +5185,7 @@ class _Walk:
         roots: list[tuple[tuple[str, ...], str]] = []
         current = self.projects.nearest(folder)
         while current:
-            roots += [
-                *self._mapped_roots(current),
-                ((), current),
-                ((), _join(current, "src")),
-            ]
+            roots += [*self._mapped_roots(current), ((), current), ((), _join(current, "src"))]
             current = self.projects.nearest(posixpath.dirname(current))
         roots += [*self._mapped_roots(""), ((), ""), ((), "src")]
         if folder and ((), folder) not in roots:
@@ -5616,7 +5858,38 @@ class _Walk:
         multi_projects = {
             proj for proj, count in non_side_strong_per_project.items() if count >= 2
         }
-        if active_projects:
+        if not self.strict_static:
+            if multi_projects:
+                for path in sorted(self.facts):
+                    if (
+                        path in work_signs
+                        or posixpath.basename(path) not in _COORDINATOR_NAMES
+                        or _is_never_agent_path(path)
+                        or is_side(path)
+                    ):
+                        continue
+                    facts = self.facts[path]
+                    if not facts.imports or facts.ast.is_cli_script:
+                        continue
+                    proj = project_of(path)
+                    if proj not in multi_projects:
+                        continue
+                    reached = self._reached(path, work_signs)
+                    same_strong = [
+                        target
+                        for target in reached
+                        if not is_side(target)
+                        and project_of(target) == proj
+                        and work_signs[target] not in _WEAKEST
+                    ]
+                    if len(same_strong) >= 2 and (
+                        posixpath.basename(path) not in _GENERIC_ENTRY_NAMES
+                        or facts.delegates
+                        or any(_in_sub_agent_folder(target) for target in same_strong)
+                    ):
+                        work_signs[path] = "agent_py"
+                        coordinators.add(path)
+        elif active_projects:
             pending_coords: list[tuple[str, list[str], str]] = []
             for path in sorted(self.facts):
                 if (
@@ -6128,10 +6401,7 @@ class _Walk:
         reads: dict[str, tuple[EnvKind, str, int]] = {}
         at = start
         checked = 0
-        for skip_start, skip_end in [
-            *sorted(_range(paths, folder) for folder in deeper),
-            (end, end),
-        ]:
+        for skip_start, skip_end in [*sorted(_range(paths, folder) for folder in deeper), (end, end)]:
             while at < min(skip_start, end):
                 path = paths[at]
                 at += 1
@@ -6534,11 +6804,7 @@ def _env_names(
     clean_code = [name for name in code if not _is_reserved_env(name)]
     keys = _implied_keys(clean_code, templates, implied)
     required = _required_keys(keys)
-    sdk = {
-        name
-        for name in ((templates | keys) & _SDK_SETTINGS)
-        if not _is_reserved_env(name)
-    }
+    sdk = {name for name in ((templates | keys) & _SDK_SETTINGS) if not _is_reserved_env(name)}
     in_code = set(clean_code)
     held = reads or {}
 
@@ -6629,9 +6895,7 @@ def _prompt_count(paths: list[str], subfolder: str) -> int:
     )
 
 
-def _empty_result(
-    walk: _Walk, stopped: Literal["limit", "memory", "clock"]
-) -> WalkResult:
+def _empty_result(walk: _Walk, stopped: Literal["limit", "memory", "clock"]) -> WalkResult:
     return WalkResult(
         agents=(),
         more_than_fifty=False,
@@ -6757,9 +7021,7 @@ def _hazard(
     entries = 0
     listed = 0
     # os.walk reports no listing errors unless asked, so nothing here is expected to raise.
-    for index, (here, directories, files) in enumerate(
-        os.walk(folder, followlinks=False)
-    ):
+    for index, (here, directories, files) in enumerate(os.walk(folder, followlinks=False)):
         # The folder's own listing is one read and always looked at; the clock bounds the
         # folders below it.
         if index and clock() > deadline:
@@ -6972,8 +7234,7 @@ def describe_entry(
         reading.partial = True
     facts = reading.facts.get(entry)
     reads: dict[str, tuple[EnvKind, str, int]] = {
-        name: (kind, path, line)
-        for name, (path, kind, line) in reading.script_env.items()
+        name: (kind, path, line) for name, (path, kind, line) in reading.script_env.items()
     }
     keys: dict[str, tuple[str, int]] = dict(reading.script_keys)
     for path in sorted(reading.facts):
@@ -6993,9 +7254,7 @@ def describe_entry(
     if not partial:
         logger.info("agent description: files_read=%d", reading.reader.files_read)
     else:
-        logger.info(
-            "agent description: files_read=%d partial=yes", reading.reader.files_read
-        )
+        logger.info("agent description: files_read=%d partial=yes", reading.reader.files_read)
     return Candidate(
         entry=entry,
         subfolder=subfolder,

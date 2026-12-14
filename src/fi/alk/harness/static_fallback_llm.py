@@ -2271,6 +2271,12 @@ def _call_anthropic_model(
             "format": {"type": "json_schema", "schema": HOLISTIC_JSON_SCHEMA},
         }
 
+    api_error_cls = getattr(anthropic, "APIError", None)
+    caught_errors: tuple[type[BaseException], ...] = (
+        (api_error_cls, ValueError, TypeError, KeyError, OSError)
+        if isinstance(api_error_cls, type) and issubclass(api_error_cls, BaseException)
+        else (ValueError, TypeError, KeyError, OSError)
+    )
     last_err: str | None = None
     last_model = model_id
     for attempt in range(2):
@@ -2297,7 +2303,7 @@ def _call_anthropic_model(
                     "non_dict_json",
                 )
             return parsed, last_model, in_tok, out_tok, cw_tok, cr_tok, None
-        except (anthropic.APIError, ValueError, TypeError, KeyError, OSError) as exc:
+        except caught_errors as exc:
             last_err = f"{type(exc).__name__}: {str(exc)[:180]}"
             status = getattr(exc, "status_code", None)
             if attempt == 0 and (
@@ -3216,7 +3222,8 @@ def maybe_refine_with_llm(
     static_result: dict,
     *,
     repo_root: Path | None = None,
-    enabled: bool = True,
+    enabled: bool = False,
+    allow_llm: bool | None = None,
     model: str | None = None,
 ) -> tuple[dict, dict]:
     refined = copy.deepcopy(static_result)
@@ -3238,11 +3245,20 @@ def maybe_refine_with_llm(
         "error": None,
     }
 
-    if not enabled:
+    is_enabled = bool(allow_llm) if allow_llm is not None else bool(enabled)
+    if not is_enabled:
         meta["skipped_reason"] = "disabled"
         return refined, meta
 
     target = Path(target_dir).expanduser().resolve()
+    if (
+        static_result.get("error")
+        or static_result.get("target_unreadable")
+        or not target.is_dir()
+    ):
+        meta["skipped_reason"] = "target_unreadable"
+        return refined, meta
+
     effective_root = (
         Path(repo_root).expanduser().resolve() if repo_root is not None else target
     )
@@ -3269,6 +3285,9 @@ def maybe_refine_with_llm(
     llm_data, resolved_model, in_tok, out_tok, cw_tok, cr_tok, err = (
         _call_anthropic_model(api_key, dossier, model)
     )
+    if err == "anthropic_package_missing":
+        meta["triggered"] = False
+        meta["skipped_reason"] = "anthropic_package_missing"
     meta["model"] = resolved_model
     meta["input_tokens"] = in_tok
     meta["output_tokens"] = out_tok

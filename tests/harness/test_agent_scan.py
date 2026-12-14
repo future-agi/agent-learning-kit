@@ -1893,3 +1893,227 @@ def test_a_walk_rows_entry_follows_its_folders_dockerfile(tmp_path, ai) -> None:
         {"path": "app.py", "reason": "start_command"},
         {"path": "graph.py", "reason": "picked"},
     ]
+
+
+def test_scan_enriches_multifile_langgraph_nine_tools_and_wire_fields(
+    tmp_path, ai
+) -> None:
+    tool_defs = "\n\n".join(
+        f"@tool\ndef hr_tool_{i}(emp_id: str) -> str:\n"
+        f'    """HR payroll tool {i}."""\n'
+        f'    return f"{i}:{{emp_id}}"\n'
+        for i in range(1, 10)
+    )
+    source = _write(
+        tmp_path / "source",
+        {
+            "requirements.txt": "langgraph==0.2.55\nlangchain-openai>=0.2.0\n",
+            "tools.py": "from langchain_core.tools import tool\n\n" + tool_defs,
+            "agent.py": (
+                "from langchain_openai import ChatOpenAI\n"
+                "from langgraph.graph import StateGraph\n"
+                "from langgraph.prebuilt import ToolNode\n"
+                "from tools import (\n"
+                "    hr_tool_1, hr_tool_2, hr_tool_3,\n"
+                "    hr_tool_4, hr_tool_5, hr_tool_6,\n"
+                "    hr_tool_7, hr_tool_8, hr_tool_9,\n"
+                ")\n"
+                'SYSTEM_PROMPT = "You are an HR payroll assistant helping employees with benefits."\n'
+                "TOOLS = [\n"
+                "    hr_tool_1, hr_tool_2, hr_tool_3,\n"
+                "    hr_tool_4, hr_tool_5, hr_tool_6,\n"
+                "    hr_tool_7, hr_tool_8, hr_tool_9,\n"
+                "]\n"
+                "builder = StateGraph(dict)\n"
+                'builder.add_node("tools", ToolNode(TOOLS))\n'
+                "llm = ChatOpenAI().bind_tools(TOOLS)\n"
+                "graph = builder.compile()\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert ai.calls == []
+    assert agent["estimates"]["tools"] == 9
+    assert sorted(agent["tool_names"]) == [f"hr_tool_{i}" for i in range(1, 10)]
+    assert len(agent["tools"]) == 9
+    assert agent["prompt"]["has_prompt"] is True
+    assert isinstance(agent["run_mode"], dict)
+    assert agent["install_command"]
+    assert agent["start_command"]
+    assert agent["framework_version"] == "0.2.55"
+    assert isinstance(agent["secondary_frameworks"], list)
+
+
+def test_scan_counts_handoff_tools_alongside_decorated_tools(tmp_path, ai) -> None:
+    tool_defs = "\n\n".join(
+        f"@tool\ndef support_tool_{i}(ticket_id: str) -> str:\n"
+        f'    """Support tool {i}."""\n'
+        f"    return ticket_id\n"
+        for i in range(1, 6)
+    )
+    source = _write(
+        tmp_path / "source",
+        {
+            "tools.py": "from langchain_core.tools import tool\n\n" + tool_defs,
+            "agent.py": (
+                "from langchain_openai import ChatOpenAI\n"
+                "from langgraph.graph import StateGraph\n"
+                "from langgraph.prebuilt import create_react_agent\n"
+                "from langgraph_supervisor import create_supervisor\n"
+                "from langgraph_swarm import create_handoff_tool\n"
+                "from tools import (\n"
+                "    support_tool_1, support_tool_2, support_tool_3,\n"
+                "    support_tool_4, support_tool_5,\n"
+                ")\n"
+                "def transfer_to_billing(reason: str) -> str:\n"
+                "    return reason\n"
+                'to_shipping = create_handoff_tool(agent_name="shipping")\n'
+                "llm = ChatOpenAI()\n"
+                'returns_agent = create_react_agent(llm, [support_tool_1], name="returns")\n'
+                "supervisor = create_supervisor(agents=[returns_agent], model=llm)\n"
+                "builder = StateGraph(dict)\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert agent["estimates"]["tools"] == 8
+    assert {
+        "support_tool_1",
+        "support_tool_2",
+        "support_tool_3",
+        "support_tool_4",
+        "support_tool_5",
+        "transfer_to_billing",
+        "transfer_to_shipping",
+        "transfer_to_returns",
+    } == set(agent["tool_names"])
+
+
+def test_scan_counts_langchain_js_tools(tmp_path, ai) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "js-support-agent",
+                    "type": "module",
+                    "dependencies": {
+                        "@langchain/core": "^0.3.0",
+                        "@langchain/langgraph": "^0.2.0",
+                    },
+                }
+            ),
+            "src/agent.ts": (
+                "import { tool } from '@langchain/core/tools';\n"
+                "import { createReactAgent } from '@langchain/langgraph/prebuilt';\n\n"
+                "const getOrder = tool(async ({ id }) => id, {\n"
+                '  name: "get_order",\n'
+                '  description: "Fetch order details",\n'
+                "});\n"
+                "const cancelOrder = tool(async ({ id }) => id, {\n"
+                '  name: "cancel_order",\n'
+                '  description: "Cancel an order",\n'
+                "});\n"
+                "const refundOrder = tool(async ({ id }) => id, {\n"
+                '  name: "refund_order",\n'
+                '  description: "Refund an order",\n'
+                "});\n"
+                "export const agent = createReactAgent({\n"
+                "  llm,\n"
+                "  tools: [getOrder, cancelOrder, refundOrder],\n"
+                "});\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert ai.calls == []
+    assert agent["estimates"]["tools"] == 3
+    assert set(agent["tool_names"]) == {"get_order", "cancel_order", "refund_order"}
+
+
+def test_scan_includes_try_except_environ_subscript_in_required_env_names(
+    tmp_path, ai
+) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "db.py": (
+                "import os\n\n"
+                "def connect():\n"
+                "    try:\n"
+                '        return os.environ["DB_HOST"]\n'
+                "    except Exception:\n"
+                "        return None\n"
+            ),
+            "agent.py": (
+                "from langgraph.graph import StateGraph\n"
+                "from db import connect\n\n"
+                "connect()\n"
+                "graph = StateGraph(dict)\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert "DB_HOST" in agent["required_env_names"]
+    assert "DB_HOST" in agent["env_names"]
+
+
+def test_scan_monorepo_subfolders_do_not_cross_contaminate_tools_or_envs(
+    tmp_path, ai
+) -> None:
+    source = _write(
+        tmp_path / "source",
+        {
+            "agents/hr/tools.py": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "def hr_payroll_tool(x: str) -> str:\n"
+                "    return x\n"
+            ),
+            "agents/hr/agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "from tools import hr_payroll_tool\n"
+                'HR_TOKEN = os.environ["HR_API_TOKEN"]\n'
+                "graph = StateGraph(dict)\n"
+            ),
+            "agents/support/tools.py": (
+                "from langchain_core.tools import tool\n"
+                "@tool\n"
+                "def support_ticket_tool(x: str) -> str:\n"
+                "    return x\n"
+            ),
+            "agents/support/agent.py": (
+                "import os\n"
+                "from langgraph.graph import StateGraph\n"
+                "from tools import support_ticket_tool\n"
+                'SUPPORT_TOKEN = os.environ["SUPPORT_API_TOKEN"]\n'
+                "graph = StateGraph(dict)\n"
+            ),
+        },
+    )
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    agents = {a["subfolder"]: a for a in _agents(tmp_path / "out")["agents"]}
+    assert agents["agents/hr"]["estimates"]["tools"] == 1
+    assert agents["agents/hr"]["tool_names"] == ["hr_payroll_tool"]
+    assert "HR_API_TOKEN" in agents["agents/hr"]["required_env_names"]
+    assert "SUPPORT_API_TOKEN" not in agents["agents/hr"]["required_env_names"]
+    assert agents["agents/support"]["estimates"]["tools"] == 1
+    assert agents["agents/support"]["tool_names"] == ["support_ticket_tool"]
+    assert "SUPPORT_API_TOKEN" in agents["agents/support"]["required_env_names"]
+    assert "HR_API_TOKEN" not in agents["agents/support"]["required_env_names"]
+

@@ -182,6 +182,7 @@ class Row:
     finished: bool
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
+    required_env_choices: tuple[tuple[str, ...], ...] = ()
     entry_options: tuple[tuple[str, str], ...] = ()
     tools: tuple[dict[str, Any], ...] | None = None
     tool_names: tuple[str, ...] | None = None
@@ -387,7 +388,11 @@ def _evidence(row: Row, shares: bool) -> list[str]:
     return list(dict.fromkeys(ordered))[:EVIDENCE_KEPT]
 
 
-def _env_rank(candidate: Candidate, required: frozenset[str]) -> Callable[[str], int]:
+def _env_rank(
+    candidate: Candidate,
+    required: frozenset[str],
+    choice_members: frozenset[str] = frozenset(),
+) -> Callable[[str], int]:
     unclear = frozenset(candidate.unclear_env)
     read = frozenset(
         name
@@ -398,7 +403,7 @@ def _env_rank(candidate: Candidate, required: frozenset[str]) -> Callable[[str],
     def rank(name: str) -> int:
         if name in required:
             return _read_rank("required")
-        if name in unclear:
+        if name in choice_members or name in unclear:
             return _read_rank("unclear")
         if name in read:
             return _read_rank("optional")
@@ -417,18 +422,46 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
             *(env for env in row.required_env_names if env in read),
         ]
     )
+    static_groups: list[tuple[str, ...]] = []
+    for raw_group in row.required_env_choices:
+        cleaned_group = tuple(dict.fromkeys(sanitize_required_env_names(raw_group)))[
+            :20
+        ]
+        if len(cleaned_group) >= 2:
+            static_groups.append(cleaned_group)
+    choice_members = [env for grp in static_groups for env in grp]
     merged_env = _kept_by_rank(
-        list(dict.fromkeys([*candidate.env_names, *required])),
-        _env_rank(candidate, frozenset(required)),
+        list(dict.fromkeys([*candidate.env_names, *required, *choice_members])),
+        _env_rank(candidate, frozenset(required), frozenset(choice_members)),
     )
     kept_env = set(merged_env)
     required = tuple(name for name in required if name in kept_env)
-    model_keys = _model_keys_read(candidate, kept_env)
+    required_set = set(required)
     choices: list[list[str]] = []
-    if model_keys and not set(model_keys) & set(required):
+    seen_groups: set[tuple[str, ...]] = set()
+    for grp in static_groups:
+        if set(grp) & required_set:
+            continue
+        kept_grp = [env for env in grp if env in kept_env]
+        if len(kept_grp) < 2:
+            continue
+        key = tuple(sorted(kept_grp))
+        if key in seen_groups:
+            continue
+        seen_groups.add(key)
+        choices.append(kept_grp)
+        if len(choices) >= MAX_ENV_CHOICES:
+            break
+    chosen_choice_names = {env for grp in choices for env in grp}
+    model_keys = _model_keys_read(candidate, kept_env)
+    if (
+        model_keys
+        and not (set(model_keys) & required_set)
+        and not (set(model_keys) & chosen_choice_names)
+    ):
         if len(model_keys) == 1:
             required = (*required, *model_keys)
-        else:
+        elif len(choices) < MAX_ENV_CHOICES:
             choices.append(list(model_keys))
     payload: dict[str, Any] = {
         "name": name,

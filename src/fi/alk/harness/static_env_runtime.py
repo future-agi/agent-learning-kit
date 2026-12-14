@@ -10,12 +10,18 @@ import threading
 import time
 import warnings
 from collections import defaultdict, deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Any
 
-import yaml
+from .scan_walk import classify_python_env_ast
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 try:
     import tomllib
@@ -302,6 +308,10 @@ ENV_NOISE_VARS = frozenset(
         "GITHUB_RUN_ID",
         "GITHUB_EVENT_NAME",
         "GITHUB_REPOSITORY",
+        "GITHUB_OUTPUT",
+        "GITHUB_ENV",
+        "GITHUB_STEP_SUMMARY",
+        "GITHUB_PATH",
         "VERCEL",
         "VERCEL_ENV",
         "VERCEL_URL",
@@ -658,7 +668,7 @@ PLACEHOLDER_SUBSTR_RE = re.compile(
 
 OPTIONAL_COMMENT_RE = re.compile(
     r"\b(?:optional|if\s+using|only\s+(?:needed|required)\s+if|not\s+required|"
-    r"leave\s+(?:blank|empty)|tracing|observability|telemetry|monitoring|langsmith|langfuse|"
+    r"leave\s+(?:blank|empty|unset)|tracing|observability|telemetry|monitoring|langsmith|langfuse|"
     r"debug|override|fallback|alternative)\b",
     re.IGNORECASE,
 )
@@ -728,12 +738,77 @@ REQUIRED_CALL_ARG_NAMES = frozenset(
         "dsn",
         "uri",
         "url",
+        "base_url",
+        "host",
         "endpoint",
         "azure_endpoint",
         "account_sid",
         "connection_string",
         "signing_secret",
         "webhook_secret",
+        "openai_api_key",
+        "anthropic_api_key",
+        "google_api_key",
+        "groq_api_key",
+        "tavily_api_key",
+    }
+)
+TS_REQUIRED_PROP_NAMES = frozenset(
+    {
+        "apikey",
+        "api_key",
+        "token",
+        "authtoken",
+        "auth_token",
+        "bottoken",
+        "bot_token",
+        "accesstoken",
+        "access_token",
+        "secret",
+        "apisecret",
+        "api_secret",
+        "clientsecret",
+        "client_secret",
+        "password",
+        "dsn",
+        "uri",
+        "url",
+        "baseurl",
+        "base_url",
+        "host",
+        "endpoint",
+        "azureendpoint",
+        "azure_endpoint",
+        "connectionstring",
+        "connection_string",
+        "signingsecret",
+        "signing_secret",
+        "webhooksecret",
+        "webhook_secret",
+    }
+)
+SHARED_CODE_DIRS = frozenset(
+    {
+        "src",
+        "lib",
+        "shared",
+        "common",
+        "utils",
+        "core",
+        "config",
+        "configs",
+        "pkg",
+        "packages",
+        "app",
+        "apps",
+        "backend",
+        "server",
+        "client",
+        "agents",
+        "tools",
+        "prompts",
+        "types",
+        "schemas",
     }
 )
 
@@ -818,7 +893,7 @@ PY_IMPORT_SDK_KEYS: dict[str, tuple[str, ...]] = {
     "livekit.agents": ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"),
     "livekit.plugins.deepgram": ("DEEPGRAM_API_KEY",),
     "livekit.plugins.cartesia": ("CARTESIA_API_KEY",),
-    "livekit.plugins.elevenlabs": ("ELEVENLABS_API_KEY",),
+    "livekit.plugins.elevenlabs": ("ELEVEN_API_KEY",),
     "livekit.plugins.openai": ("OPENAI_API_KEY",),
     "livekit.plugins.anthropic": ("ANTHROPIC_API_KEY",),
     "livekit.plugins.google": ("GOOGLE_API_KEY",),
@@ -1451,12 +1526,19 @@ def _collect_scan_files(
     entrypoints: list[str],
     effective_root: Path,
     deadline: float | None = None,
-) -> tuple[list[tuple[Path, str, bool]], dict[str, list[Path]]]:
+    exclude_subfolders: Iterable[str] = (),
+) -> tuple[list[tuple[Path, str, bool]], dict[str, list[Path]], set[str]]:
     target_res = target_dir.resolve()
     root_res = effective_root.resolve()
     target_str = str(target_res)
     root_str = str(root_res)
     ep_norm = [ep.strip().lstrip("./").replace("\\", "/") for ep in entrypoints if ep]
+    excluded = {
+        sub.strip().strip("/").replace("\\", "/")
+        for sub in (exclude_subfolders or ())
+        if sub and sub.strip().strip("/")
+    }
+    excluded_prefixes = tuple(s + "/" for s in excluded)
     allow_examples = any(
         any(part.lower() in EXAMPLE_DIRS for part in ep.split("/")[:-1])
         for ep in ep_norm
@@ -1482,6 +1564,7 @@ def _collect_scan_files(
             cur_p = nxt
 
     manifest_dirs: set[str] = set()
+    top_level_dirs: set[str] = set()
     all_files: list[tuple[Path, str, str]] = []
     seen_rels: set[str] = set()
     special: dict[str, list[Path]] = defaultdict(list)
@@ -1552,6 +1635,12 @@ def _collect_scan_files(
                 if not allow_examples and low in EXAMPLE_DIRS:
                     continue
                 child_rel = f"{rel_dir}/{name}" if rel_dir else name
+                if excluded and (
+                    child_rel in excluded or child_rel.startswith(excluded_prefixes)
+                ):
+                    continue
+                if not rel_dir:
+                    top_level_dirs.add(name)
                 if child_rel in ep_rel_dirs or child_rel in ep_ancestors:
                     tier0.append((ent.path, child_rel))
                 elif low in NON_PRIMARY_INFRA_DIRS and low not in ep_infra_parts:
@@ -1640,6 +1729,16 @@ def _collect_scan_files(
             )
             if not is_related:
                 sibling_roots.add(mdir)
+    if (
+        "" not in manifest_dirs
+        and ep_norm
+        and all("/" in ep for ep in ep_norm)
+        and len(manifest_dirs) >= 2
+    ):
+        ep_top_dirs = {ep.split("/")[0] for ep in ep_norm}
+        for top_d in top_level_dirs:
+            if top_d not in ep_top_dirs and top_d.lower() not in SHARED_CODE_DIRS:
+                sibling_roots.add(top_d)
     sibling_prefixes = tuple(s + "/" for s in sibling_roots)
 
     result_files: list[tuple[Path, str, bool]] = []
@@ -1672,7 +1771,7 @@ def _collect_scan_files(
                 break
             cur_anc = cur_anc.parent
 
-    return result_files, special
+    return result_files, special, sibling_roots
 
 
 def _dotted_name(node: ast.AST) -> str:
@@ -1687,75 +1786,6 @@ def _dotted_name(node: ast.AST) -> str:
 def _const_str(node: ast.AST | None) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
-    return None
-
-
-def _stmt_raises_or_exits(stmts: list[ast.stmt]) -> bool:
-    for st in stmts:
-        if isinstance(st, (ast.Raise, ast.Assert)):
-            return True
-        for sub in ast.walk(st):
-            if isinstance(sub, ast.Raise):
-                return True
-            if isinstance(sub, ast.Call):
-                fn = _dotted_name(sub.func)
-                if fn in {
-                    "sys.exit",
-                    "exit",
-                    "quit",
-                    "os._exit",
-                    "click.Abort",
-                    "typer.Exit",
-                } or fn.endswith((".exit", ".abort", "HTTPException")):
-                    return True
-    return False
-
-
-def _extract_negated_var(test: ast.AST) -> str | None:
-    if (
-        isinstance(test, ast.UnaryOp)
-        and isinstance(test.op, ast.Not)
-        and isinstance(test.operand, ast.Name)
-    ):
-        return test.operand.id
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and len(test.comparators) == 1
-        and isinstance(test.left, ast.Name)
-    ):
-        op = test.ops[0]
-        comp = test.comparators[0]
-        if (
-            isinstance(op, ast.Is)
-            and isinstance(comp, ast.Constant)
-            and comp.value is None
-        ) or (
-            isinstance(op, ast.Eq)
-            and isinstance(comp, ast.Constant)
-            and comp.value in (None, "")
-        ):
-            return test.left.id
-    return None
-
-
-def _extract_positive_var(test: ast.AST) -> str | None:
-    if isinstance(test, ast.Name):
-        return test.id
-    if (
-        isinstance(test, ast.Compare)
-        and len(test.ops) == 1
-        and len(test.comparators) == 1
-        and isinstance(test.left, ast.Name)
-    ):
-        op = test.ops[0]
-        comp = test.comparators[0]
-        if (
-            isinstance(op, (ast.IsNot, ast.NotEq))
-            and isinstance(comp, ast.Constant)
-            and comp.value in (None, "")
-        ):
-            return test.left.id
     return None
 
 
@@ -2072,7 +2102,12 @@ def _extract_base_settings(
             for en in env_names:
                 if required:
                     collector.record(
-                        en, src, hard_required=True, primary=primary, from_ast=True
+                        en,
+                        src,
+                        hard_required=True,
+                        hard_in_core=True,
+                        primary=primary,
+                        from_ast=True,
                     )
                 elif empty_str_default:
                     collector.record(
@@ -2262,6 +2297,130 @@ def _extract_python_env_ast(
                     if isinstance(tgt, ast.Name):
                         environ_aliases.add(tgt.id)
 
+    is_core_file = is_entrypoint or Path(rel).name.lower() in (
+        "config.py",
+        "settings.py",
+        "env.py",
+        "main.py",
+        "app.py",
+        "server.py",
+    )
+    or_pair_keys: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            env_hits: list[str] = []
+            has_real_literal = False
+            for val in node.values:
+                if isinstance(val, ast.Call):
+                    res = _extract_python_env_from_call(
+                        val,
+                        os_aliases,
+                        environ_aliases,
+                        getenv_aliases,
+                        decouple_aliases,
+                        environs_aliases,
+                    )
+                    if res:
+                        if res[1] == "getenv_default":
+                            has_real_literal = True
+                        else:
+                            env_hits.append(res[0])
+                        continue
+                if isinstance(val, ast.Constant):
+                    if (
+                        isinstance(val.value, str)
+                        and not _is_named_placeholder(val.value)
+                    ) or isinstance(val.value, (int, float, bool)):
+                        has_real_literal = True
+            if not has_real_literal and len(env_hits) >= 2:
+                cleaned_hits = [c for h in env_hits if (c := _clean_env_name(h))]
+                if len(cleaned_hits) >= 2 and _is_valid_provider_group(
+                    set(cleaned_hits)
+                ):
+                    collector.add_pair(set(cleaned_hits), primary=primary)
+                    for eh in cleaned_hits:
+                        or_pair_keys.add(eh)
+                        collector.record(
+                            eh,
+                            f"{rel}:{node.lineno}:or_pair",
+                            conditional_required=True,
+                            primary=primary,
+                            from_ast=True,
+                        )
+
+    py_reads = classify_python_env_ast(tree)
+    for name, (kind, lineno, reason) in py_reads.items():
+        if name in or_pair_keys and kind != "required":
+            continue
+        src = f"{rel}:{lineno}:{reason or kind}"
+        if kind == "required":
+            if is_provider_file:
+                collector.record(
+                    name,
+                    src,
+                    conditional_required=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    name,
+                    src,
+                    hard_required=True,
+                    hard_in_core=is_core_file or reason == "base_settings_req",
+                    direct_call_arg=reason == "call_arg",
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+        elif kind == "optional":
+            if reason == "base_settings_empty":
+                collector.record(
+                    name,
+                    src,
+                    empty_str_settings=not is_provider_file,
+                    optional_explicit=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    name,
+                    src,
+                    optional_explicit=True,
+                    code_optional=True,
+                    has_optional_if=reason == "optional_if",
+                    primary=primary,
+                    from_ast=True,
+                )
+        else:
+            if reason == "empty_read":
+                collector.record(
+                    name,
+                    src,
+                    empty_str_settings=not is_provider_file,
+                    optional_explicit=True,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+            elif reason == "conditional":
+                collector.record(
+                    name,
+                    src,
+                    conditional_required=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    name,
+                    src,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+
     for node in class_defs:
         for base in node.bases:
             bname = _dotted_name(base).split(".")[-1]
@@ -2339,24 +2498,17 @@ def _extract_python_env_ast(
                 and explicit_key_env.upper() != "OPENAI_API_KEY"
             ):
                 collector.custom_openai_key_used = True
-            if cond_eff:
-                collector.record(
-                    explicit_key_env,
-                    f"{rel}:{call.lineno}:call_arg",
-                    conditional_required=True,
-                    primary=primary,
-                    from_ast=True,
-                )
-            else:
-                collector.record(
-                    explicit_key_env,
-                    f"{rel}:{call.lineno}:call_arg",
-                    soft_required=True,
-                    direct_call_arg=True,
-                    entrypoint_read=is_entrypoint,
-                    primary=primary,
-                    from_ast=True,
-                )
+        elif (
+            has_explicit_api_key
+            and leaf in ("OpenAI", "AsyncOpenAI", "ChatOpenAI")
+            and any(
+                kw.arg == "api_key"
+                and isinstance(kw.value, ast.Name)
+                and kw.value.id.upper() != "OPENAI_API_KEY"
+                for kw in call.keywords
+            )
+        ):
+            collector.custom_openai_key_used = True
 
         if leaf in ("text_input", "Textbox") and any(
             isinstance(a, ast.Constant)
@@ -2419,7 +2571,7 @@ def _extract_python_env_ast(
             plug_key_map = {
                 "deepgram": "DEEPGRAM_API_KEY",
                 "cartesia": "CARTESIA_API_KEY",
-                "elevenlabs": "ELEVENLABS_API_KEY",
+                "elevenlabs": "ELEVEN_API_KEY",
                 "openai": "OPENAI_API_KEY",
                 "anthropic": "ANTHROPIC_API_KEY",
                 "google": "GOOGLE_API_KEY",
@@ -2573,11 +2725,8 @@ def _extract_python_env_ast(
 
     def _walk_block(
         stmts: list[ast.stmt],
-        in_try_keyerr: bool,
         in_provider_branch: bool,
-        outer_bindings: dict[str, tuple[str, int, str]],
     ) -> None:
-        bindings = dict(outer_bindings)
         for stmt in stmts:
             if isinstance(stmt, ast.Assign):
                 if (
@@ -2595,576 +2744,115 @@ def _extract_python_env_ast(
                             collector.vertex_explicit_false = True
                         elif v_written.strip().lower() in ("true", "1", "yes"):
                             collector.vertex_explicit_true = True
-                    _walk_expr(
-                        stmt.value,
-                        in_try_keyerr,
-                        in_provider_branch,
-                        bindings,
-                        is_bool_test=False,
-                    )
-                    continue
-                assigned_var = (
-                    stmt.targets[0].id
-                    if (
-                        len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
-                    )
-                    else None
-                )
-                res = _walk_expr(
-                    stmt.value,
-                    in_try_keyerr,
-                    in_provider_branch,
-                    bindings,
-                    is_bool_test=False,
-                )
-                if assigned_var and res:
-                    bindings[assigned_var] = res
+                _walk_expr(stmt.value, in_provider_branch)
             elif isinstance(stmt, ast.AnnAssign):
-                assigned_var = (
-                    stmt.target.id if isinstance(stmt.target, ast.Name) else None
-                )
                 if stmt.value is not None:
-                    res = _walk_expr(
-                        stmt.value,
-                        in_try_keyerr,
-                        in_provider_branch,
-                        bindings,
-                        is_bool_test=False,
-                    )
-                    if assigned_var and res:
-                        bindings[assigned_var] = res
-            elif isinstance(stmt, ast.Delete):
-                continue
-            elif isinstance(stmt, ast.Assert):
-                if isinstance(stmt.test, ast.Name) and stmt.test.id in bindings:
-                    ek, eline, _ = bindings[stmt.test.id]
-                    collector.record(
-                        ek,
-                        f"{rel}:{eline}:assert",
-                        hard_required=True,
-                        entrypoint_read=is_entrypoint,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                else:
-                    _walk_expr(
-                        stmt.test,
-                        in_try_keyerr,
-                        in_provider_branch,
-                        bindings,
-                        is_bool_test=False,
-                    )
+                    _walk_expr(stmt.value, in_provider_branch)
             elif isinstance(stmt, ast.If):
-                neg_var = _extract_negated_var(stmt.test)
-                pos_var = _extract_positive_var(stmt.test)
-                env_gated_branch = False
-                if neg_var and neg_var in bindings and _stmt_raises_or_exits(stmt.body):
-                    ek, _, _ = bindings[neg_var]
-                    if is_provider_file or in_provider_branch:
-                        collector.record(
-                            ek,
-                            f"{rel}:{stmt.lineno}:guard_raise",
-                            conditional_required=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                    else:
-                        is_core_file = is_entrypoint or Path(rel).name.lower() in (
-                            "config.py",
-                            "settings.py",
-                            "env.py",
-                            "main.py",
-                            "app.py",
-                            "server.py",
-                        )
-                        collector.record(
-                            ek,
-                            f"{rel}:{stmt.lineno}:guard_raise",
-                            hard_required=True,
-                            hard_in_core=is_core_file,
-                            entrypoint_read=is_entrypoint,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                elif (
-                    pos_var
-                    and pos_var in bindings
-                    and not _stmt_raises_or_exits(stmt.orelse)
-                ):
-                    ek, _, _ = bindings[pos_var]
-                    collector.record(
-                        ek,
-                        f"{rel}:{stmt.lineno}:optional_if",
-                        optional_explicit=True,
-                        code_optional=True,
-                        has_optional_if=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    env_gated_branch = True
-                else:
-                    inline_call = None
-                    if (
-                        isinstance(stmt.test, ast.UnaryOp)
-                        and isinstance(stmt.test.op, ast.Not)
-                        and isinstance(stmt.test.operand, ast.Call)
-                    ):
-                        inline_call = _extract_python_env_from_call(
-                            stmt.test.operand,
-                            os_aliases,
-                            environ_aliases,
-                            getenv_aliases,
-                            decouple_aliases,
-                            environs_aliases,
-                        )
-                        if inline_call and _stmt_raises_or_exits(stmt.body):
-                            collector.record(
-                                inline_call[0],
-                                f"{rel}:{stmt.lineno}:inline_guard",
-                                hard_required=True,
-                                entrypoint_read=is_entrypoint,
-                                primary=primary,
-                                from_ast=True,
-                            )
-                    if not inline_call:
-                        test_res = _walk_expr(
-                            stmt.test,
-                            in_try_keyerr,
-                            in_provider_branch,
-                            bindings,
-                            is_bool_test=True,
-                        )
-                        if test_res is not None:
-                            env_gated_branch = True
-
-                branch_flag = (
-                    in_provider_branch
-                    or _is_provider_if_test(stmt.test)
-                    or env_gated_branch
-                )
-                _walk_block(stmt.body, in_try_keyerr, branch_flag, bindings)
+                branch_flag = in_provider_branch or _is_provider_if_test(stmt.test)
+                _walk_expr(stmt.test, in_provider_branch)
+                _walk_block(stmt.body, branch_flag)
                 if stmt.orelse:
-                    _walk_block(stmt.orelse, in_try_keyerr, branch_flag, bindings)
+                    _walk_block(stmt.orelse, branch_flag)
             elif isinstance(stmt, ast.Try):
-                catches_keyerr = any(
-                    h.type is None
-                    or _dotted_name(h.type).split(".")[-1]
-                    in ("KeyError", "Exception", "BaseException", "LookupError")
-                    for h in stmt.handlers
-                )
-                _walk_block(
-                    stmt.body,
-                    in_try_keyerr or catches_keyerr,
-                    in_provider_branch,
-                    bindings,
-                )
+                _walk_block(stmt.body, in_provider_branch)
                 for h in stmt.handlers:
-                    _walk_block(h.body, in_try_keyerr, True, bindings)
+                    _walk_block(h.body, True)
                 if stmt.orelse:
-                    _walk_block(
-                        stmt.orelse, in_try_keyerr, in_provider_branch, bindings
-                    )
+                    _walk_block(stmt.orelse, in_provider_branch)
                 if stmt.finalbody:
-                    _walk_block(
-                        stmt.finalbody, in_try_keyerr, in_provider_branch, bindings
-                    )
+                    _walk_block(stmt.finalbody, in_provider_branch)
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 for dec in stmt.decorator_list:
-                    _walk_expr(
-                        dec,
-                        in_try_keyerr,
-                        in_provider_branch,
-                        bindings,
-                        is_bool_test=False,
-                    )
-                _walk_block(stmt.body, False, in_provider_branch, {})
+                    _walk_expr(dec, in_provider_branch)
+                _walk_block(stmt.body, in_provider_branch)
             elif isinstance(stmt, ast.ClassDef):
-                _walk_block(stmt.body, False, in_provider_branch, {})
+                _walk_block(stmt.body, in_provider_branch)
             elif isinstance(
                 stmt, (ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)
             ):
                 for child in ast.iter_child_nodes(stmt):
                     if isinstance(child, ast.expr):
-                        _walk_expr(
-                            child,
-                            in_try_keyerr,
-                            in_provider_branch,
-                            bindings,
-                            is_bool_test=False,
-                        )
+                        _walk_expr(child, in_provider_branch)
                 if hasattr(stmt, "body"):
-                    _walk_block(stmt.body, in_try_keyerr, in_provider_branch, bindings)
+                    _walk_block(stmt.body, in_provider_branch)
                 if hasattr(stmt, "orelse") and stmt.orelse:
-                    _walk_block(stmt.orelse, in_try_keyerr, True, bindings)
-            elif isinstance(stmt, ast.Expr):
-                if isinstance(stmt.value, ast.Call):
-                    fn = _dotted_name(stmt.value.func)
-                    if (
-                        fn.endswith(".setdefault")
-                        and isinstance(stmt.value.func, ast.Attribute)
-                        and _is_environ_obj(stmt.value.func.value)
-                    ):
-                        continue
-                    if fn.endswith(".putenv"):
-                        continue
-                _walk_expr(
-                    stmt.value,
-                    in_try_keyerr,
-                    in_provider_branch,
-                    bindings,
-                    is_bool_test=False,
-                )
+                    _walk_block(stmt.orelse, True)
             else:
                 for child in ast.iter_child_nodes(stmt):
                     if isinstance(child, ast.expr):
-                        _walk_expr(
-                            child,
-                            in_try_keyerr,
-                            in_provider_branch,
-                            bindings,
-                            is_bool_test=False,
-                        )
+                        _walk_expr(child, in_provider_branch)
 
-    def _walk_expr(
-        expr: ast.AST,
-        in_try_keyerr: bool,
-        in_provider_branch: bool,
-        bindings: dict[str, tuple[str, int, str]],
-        *,
-        is_bool_test: bool,
-    ) -> tuple[str, int, str] | None:
+    def _walk_expr(expr: ast.AST, in_provider_branch: bool) -> None:
         cond_eff = in_provider_branch or is_provider_file
-        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.Or):
-            env_hits: list[str] = []
-            has_real_literal = False
-            for val in expr.values:
-                if isinstance(val, ast.Call):
-                    res = _extract_python_env_from_call(
-                        val,
-                        os_aliases,
-                        environ_aliases,
-                        getenv_aliases,
-                        decouple_aliases,
-                        environs_aliases,
-                    )
-                    if res:
-                        env_hits.append(res[0])
-                        continue
-                if isinstance(val, ast.Constant):
-                    if isinstance(val.value, str) and not _is_named_placeholder(
-                        val.value
-                    ):
-                        has_real_literal = True
-                        continue
-                    if isinstance(val.value, (int, float, bool)):
-                        has_real_literal = True
-                        continue
-                _walk_expr(
-                    val, in_try_keyerr, in_provider_branch, bindings, is_bool_test=False
-                )
-            if len(env_hits) >= 2:
-                cleaned_hits = [c for h in env_hits if (c := _clean_env_name(h))]
-                if has_real_literal:
-                    for eh in cleaned_hits:
-                        collector.record(
-                            eh,
-                            f"{rel}:{expr.lineno}:or_default",
-                            optional_explicit=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                elif len(cleaned_hits) >= 2 and _is_valid_provider_group(
-                    set(cleaned_hits)
-                ):
-                    collector.add_pair(set(cleaned_hits), primary=primary)
-                    for eh in cleaned_hits:
-                        collector.record(
-                            eh,
-                            f"{rel}:{expr.lineno}:or_pair",
-                            conditional_required=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                elif cleaned_hits:
-                    collector.record(
-                        cleaned_hits[0],
-                        f"{rel}:{expr.lineno}:or_primary",
-                        soft_required=not cond_eff,
-                        conditional_required=cond_eff,
-                        entrypoint_read=is_entrypoint,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    for eh in cleaned_hits[1:]:
-                        collector.record(
-                            eh,
-                            f"{rel}:{expr.lineno}:or_alias",
-                            optional_explicit=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                return None
-            if len(env_hits) == 1:
-                eh = env_hits[0]
-                if has_real_literal:
-                    collector.record(
-                        eh,
-                        f"{rel}:{expr.lineno}:or_default",
-                        optional_explicit=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (eh, expr.lineno, "optional")
-                collector.record(
-                    eh,
-                    f"{rel}:{expr.lineno}:getenv",
-                    conditional_required=cond_eff,
-                    soft_required=not cond_eff and not is_bool_test,
-                    entrypoint_read=is_entrypoint,
-                    optional_explicit=is_bool_test,
-                    primary=primary,
-                    from_ast=True,
-                )
-                return (eh, expr.lineno, "soft")
-            return None
-
-        if (
-            isinstance(expr, ast.Subscript)
-            and isinstance(expr.ctx, ast.Load)
-            and _is_environ_obj(expr.value)
-        ):
-            key = _const_str(expr.slice)
-            if key:
-                if in_try_keyerr:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:try_environ",
-                        optional_explicit=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (key, expr.lineno, "optional")
-                if cond_eff:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:cond_environ",
-                        conditional_required=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (key, expr.lineno, "cond")
-                collector.record(
-                    key,
-                    f"{rel}:{expr.lineno}:environ_subscript",
-                    hard_required=True,
-                    entrypoint_read=is_entrypoint,
-                    primary=primary,
-                    from_ast=True,
-                )
-                return (key, expr.lineno, "hard")
-            return None
-
-        if isinstance(expr, ast.Compare):
-            if (
-                len(expr.ops) == 1
-                and isinstance(expr.ops[0], (ast.In, ast.NotIn))
-                and _is_environ_obj(expr.comparators[0])
-            ):
-                key = _const_str(expr.left)
-                if key:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:in_environ",
-                        optional_explicit=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (key, expr.lineno, "in_env")
-            for child in ast.iter_child_nodes(expr):
-                _walk_expr(
-                    child,
-                    in_try_keyerr,
-                    in_provider_branch,
-                    bindings,
-                    is_bool_test=is_bool_test,
-                )
-            return None
-
         if isinstance(expr, ast.Call):
-            res = _extract_python_env_from_call(
-                expr,
-                os_aliases,
-                environ_aliases,
-                getenv_aliases,
-                decouple_aliases,
-                environs_aliases,
+            fn = _dotted_name(expr.func)
+            parts = fn.split(".") if fn else []
+            is_third_party_env = bool(
+                parts
+                and (
+                    (parts[0] in decouple_aliases and len(parts) == 1)
+                    or parts[0] in environs_aliases
+                    or REQUIRE_ENV_HELPER_RE.match(parts[-1])
+                    or fn.endswith((".option", ".Option"))
+                )
             )
-            if res:
-                key, kind, _ = res
-                if kind == "strict":
-                    if in_try_keyerr:
+            if is_third_party_env:
+                res = _extract_python_env_from_call(
+                    expr,
+                    os_aliases,
+                    environ_aliases,
+                    getenv_aliases,
+                    decouple_aliases,
+                    environs_aliases,
+                )
+                if res:
+                    key, kind, _ = res
+                    if kind == "strict":
+                        if cond_eff:
+                            collector.record(
+                                key,
+                                f"{rel}:{expr.lineno}:cond_strict",
+                                conditional_required=True,
+                                primary=primary,
+                                from_ast=True,
+                            )
+                        else:
+                            collector.record(
+                                key,
+                                f"{rel}:{expr.lineno}:strict_read",
+                                hard_required=True,
+                                hard_in_core=is_core_file,
+                                entrypoint_read=is_entrypoint,
+                                primary=primary,
+                                from_ast=True,
+                            )
+                    else:
                         collector.record(
                             key,
-                            f"{rel}:{expr.lineno}:try_strict",
+                            f"{rel}:{expr.lineno}:default_read",
                             optional_explicit=True,
                             code_optional=True,
                             primary=primary,
                             from_ast=True,
                         )
-                    elif cond_eff:
-                        collector.record(
-                            key,
-                            f"{rel}:{expr.lineno}:cond_strict",
-                            conditional_required=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                    else:
-                        is_core_file = is_entrypoint or Path(rel).name.lower() in (
-                            "config.py",
-                            "settings.py",
-                            "env.py",
-                            "main.py",
-                            "app.py",
-                            "server.py",
-                        )
-                        collector.record(
-                            key,
-                            f"{rel}:{expr.lineno}:strict_read",
-                            hard_required=True,
-                            hard_in_core=is_core_file,
-                            entrypoint_read=is_entrypoint,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                    return (key, expr.lineno, kind)
-                if kind == "getenv_empty":
-                    if is_bool_test:
-                        collector.record(
-                            key,
-                            f"{rel}:{expr.lineno}:bool_test",
-                            optional_explicit=True,
-                            code_optional=True,
-                            has_optional_if=True,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                    else:
-                        collector.record(
-                            key,
-                            f"{rel}:{expr.lineno}:empty_read",
-                            empty_str_settings=not cond_eff,
-                            optional_explicit=True,
-                            entrypoint_read=is_entrypoint,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                    return (key, expr.lineno, kind)
-                if kind == "getenv_default":
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:default_read",
-                        optional_explicit=True,
-                        code_optional=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (key, expr.lineno, kind)
-                if is_bool_test:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:bool_test",
-                        optional_explicit=True,
-                        code_optional=True,
-                        has_optional_if=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                    return (key, expr.lineno, "bool")
-                if cond_eff:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:cond_getenv",
-                        conditional_required=True,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                else:
-                    collector.record(
-                        key,
-                        f"{rel}:{expr.lineno}:getenv",
-                        soft_required=True,
-                        entrypoint_read=is_entrypoint,
-                        primary=primary,
-                        from_ast=True,
-                    )
-                return (key, expr.lineno, kind)
-
             _check_sdk_call(expr, in_provider_branch)
-
             for kw in expr.keywords:
-                if (
-                    kw.arg
-                    and kw.arg.lower() in REQUIRED_CALL_ARG_NAMES
-                    and isinstance(kw.value, ast.Name)
-                    and kw.value.id in bindings
-                ):
-                    ek, _, ekind = bindings[kw.value.id]
-                    if ekind != "getenv_default":
-                        collector.record(
-                            ek,
-                            f"{rel}:{expr.lineno}:kwarg:{kw.arg}",
-                            conditional_required=cond_eff,
-                            soft_required=not cond_eff,
-                            direct_call_arg=not cond_eff,
-                            entrypoint_read=is_entrypoint,
-                            primary=primary,
-                            from_ast=True,
-                        )
-                _walk_expr(
-                    kw.value,
-                    in_try_keyerr,
-                    in_provider_branch,
-                    bindings,
-                    is_bool_test=False,
-                )
+                _walk_expr(kw.value, in_provider_branch)
             for arg in expr.args:
-                _walk_expr(
-                    arg, in_try_keyerr, in_provider_branch, bindings, is_bool_test=False
-                )
-            _walk_expr(
-                expr.func,
-                in_try_keyerr,
-                in_provider_branch,
-                bindings,
-                is_bool_test=False,
-            )
-            return None
-
+                _walk_expr(arg, in_provider_branch)
+            _walk_expr(expr.func, in_provider_branch)
+            return
         if isinstance(expr, ast.IfExp):
-            _walk_expr(
-                expr.test,
-                in_try_keyerr,
-                in_provider_branch,
-                bindings,
-                is_bool_test=True,
-            )
-            _walk_expr(expr.body, in_try_keyerr, True, bindings, is_bool_test=False)
-            _walk_expr(expr.orelse, in_try_keyerr, True, bindings, is_bool_test=False)
-            return None
-
+            _walk_expr(expr.test, in_provider_branch)
+            _walk_expr(expr.body, True)
+            _walk_expr(expr.orelse, True)
+            return
         for child in ast.iter_child_nodes(expr):
             if isinstance(child, ast.expr):
-                _walk_expr(
-                    child,
-                    in_try_keyerr,
-                    in_provider_branch,
-                    bindings,
-                    is_bool_test=is_bool_test,
-                )
-        return None
+                _walk_expr(child, in_provider_branch)
 
-    _walk_block(tree.body, False, False, {})
+    _walk_block(tree.body, False)
 
 
 def _is_valid_provider_group(keys: set[str]) -> bool:
@@ -3222,6 +2910,434 @@ def _strip_quotes(text: str) -> str:
     return t
 
 
+def _extract_ts_env_fallback(
+    content: str,
+    rel: str,
+    primary: bool,
+    is_entrypoint: bool,
+    collector: EnvCollector,
+) -> None:
+    is_provider_file = _is_provider_adapter_path(rel)
+    is_clients_file = not is_entrypoint and "clients" in {
+        p.lower() for p in Path(rel).parts[:-1]
+    }
+    has_custom_base_url = bool(
+        re.search(
+            r"\b(?:baseURL|baseUrl|base_url)\s*:\s*['\"`][^'\"`]*(?:localhost|127\.0\.0\.1|ollama|azure|github|foundry|docker|11434)",
+            content,
+            re.IGNORECASE,
+        )
+    )
+    has_azure_in_file = "AZURE_OPENAI_" in content
+    is_core = is_entrypoint or Path(rel).name.lower() in (
+        "env.ts",
+        "env.js",
+        "config.ts",
+        "config.js",
+        "server.ts",
+        "index.ts",
+        "main.ts",
+    )
+
+    if primary:
+        for m in re.finditer(
+            r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|require\s*\(\s*)['"]([^'"]+)['"]""",
+            content,
+        ):
+            mod = m.group(1)
+            line = content.count("\n", 0, m.start()) + 1
+            if mod in JS_IMPORT_SDK_KEYS:
+                if mod in (
+                    "openai",
+                    "@ai-sdk/openai",
+                    "@langchain/openai",
+                    "@llamaindex/openai",
+                ) and (has_custom_base_url or has_azure_in_file):
+                    continue
+                if mod == "@google/genai":
+                    collector.cloud_llm_signals = True
+                    collector.record(
+                        "GEMINI_API_KEY",
+                        f"{rel}:{line}:sdk:{mod}",
+                        sdk_conditional=True,
+                        primary=primary,
+                    )
+                    collector.record(
+                        "GOOGLE_API_KEY",
+                        f"{rel}:{line}:sdk:{mod}",
+                        sdk_conditional=True,
+                        primary=primary,
+                    )
+                else:
+                    if JS_IMPORT_SDK_KEYS[mod]:
+                        collector.cloud_llm_signals = True
+                    for key in JS_IMPORT_SDK_KEYS[mod]:
+                        is_lk_core = key.startswith("LIVEKIT_")
+                        collector.record(
+                            key,
+                            f"{rel}:{line}:sdk:{mod}",
+                            sdk_implicit=is_lk_core or not is_provider_file,
+                            sdk_from_import=True,
+                            sdk_conditional=(not is_lk_core) and is_provider_file,
+                            primary=primary,
+                        )
+            elif "ollama" in mod.lower():
+                collector.local_llm_only_signals = True
+
+        for m in re.finditer(
+            r"""\b(?:Agent|Mastra|openai|anthropic|google|groq|mistral)\s*\(([^)]{0,400})\)""",
+            content,
+        ):
+            arg_txt = m.group(1)
+            line = content.count("\n", 0, m.start()) + 1
+            for pref, mkey in MODEL_PREFIX_TO_KEY.items():
+                if f'"{pref}' in arg_txt or f"'{pref}" in arg_txt:
+                    collector.cloud_llm_signals = True
+                    collector.record(
+                        mkey,
+                        f"{rel}:{line}:ts_model:{pref}",
+                        sdk_implicit=not is_provider_file,
+                        sdk_conditional=is_provider_file,
+                        primary=primary,
+                    )
+
+    for m in re.finditer(
+        r"""\b([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*['"`]([A-Z][A-Z0-9_]{1,80})['"`]""",
+        content,
+    ):
+        if REQUIRE_ENV_HELPER_RE.match(m.group(1)):
+            line = content.count("\n", 0, m.start()) + 1
+            collector.record(
+                m.group(2),
+                f"{rel}:{line}:ts_requireEnv",
+                hard_required=not is_provider_file,
+                hard_in_core=is_core and not is_provider_file,
+                conditional_required=is_provider_file,
+                entrypoint_read=is_entrypoint,
+                primary=primary,
+                from_ast=True,
+            )
+
+    var_to_env: dict[str, tuple[str, int]] = {}
+    for m in re.finditer(
+        r"""(?:const|let|var)\s*\{([^}]{1,600})\}\s*=\s*(?:process\.env|import\.meta\.env|Bun\.env)\b""",
+        content,
+    ):
+        line = content.count("\n", 0, m.start()) + 1
+        for item in m.group(1).split(","):
+            part = item.strip()
+            if not part:
+                continue
+            has_default = "=" in part
+            left = part.split("=", 1)[0].strip()
+            key_raw = left.split(":", 1)[0].strip()
+            alias_raw = left.split(":", 1)[1].strip() if ":" in left else key_raw
+            if not ENV_VAR_RE.match(key_raw):
+                continue
+            if has_default:
+                collector.record(
+                    key_raw,
+                    f"{rel}:{line}:ts_destruct_default",
+                    optional_explicit=True,
+                    code_optional=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                if alias_raw:
+                    var_to_env[alias_raw] = (key_raw, line)
+                collector.record(
+                    key_raw,
+                    f"{rel}:{line}:ts_destruct",
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+
+    env_expr_re = re.compile(
+        r"""(?:process\.env|import\.meta\.env|Bun\.env)\.([A-Z][A-Z0-9_]{1,80})"""
+        r"""|(?:process\.env|import\.meta\.env|Bun\.env)\[\s*['"`]([A-Z][A-Z0-9_]{1,80})['"`]\s*\]"""
+        r"""|(?:Deno\.env\.get|process\.env\.get)\s*\(\s*['"`]([A-Z][A-Z0-9_]{1,80})['"`]\s*\)"""
+    )
+
+    lines = content.splitlines()
+    for m in env_expr_re.finditer(content):
+        key = m.group(1) or m.group(2) or m.group(3)
+        if not key:
+            continue
+        start, end = m.start(), m.end()
+        line_idx = content.count("\n", 0, start)
+        line_no = line_idx + 1
+        line_start = content.rfind("\n", 0, start) + 1
+        line_end = content.find("\n", end)
+        if line_end == -1:
+            line_end = len(content)
+        before_on_line = content[line_start:start]
+        after_on_line = content[end:line_end]
+        after_stripped = after_on_line.lstrip()
+
+        if re.match(r"^=(?!=)", after_stripped):
+            continue
+
+        bind_m = re.search(
+            r"""(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*$""",
+            before_on_line,
+        )
+        if bind_m:
+            var_to_env[bind_m.group(1)] = (key, line_no)
+
+        if after_stripped.startswith("!") and not after_stripped.startswith("!="):
+            collector.record(
+                key,
+                f"{rel}:{line_no}:ts_non_null",
+                hard_required=not is_provider_file,
+                hard_in_core=is_core and not is_provider_file,
+                conditional_required=is_provider_file,
+                entrypoint_read=is_entrypoint,
+                primary=primary,
+                from_ast=True,
+            )
+            continue
+
+        after_norm = re.sub(r"^(?:\?\.|\.)trim\(\s*\)", "", after_stripped).lstrip()
+        fb_m = re.match(r"^(\?\?|\|\|)\s*(.+)$", after_norm)
+        if fb_m:
+            rhs = fb_m.group(2).strip().rstrip(";,)")
+            other_m = env_expr_re.match(rhs)
+            if other_m:
+                other_key = other_m.group(1) or other_m.group(2) or other_m.group(3)
+                k1, k2 = _clean_env_name(key), _clean_env_name(other_key or "")
+                if k1 and k2 and _is_valid_provider_group({k1, k2}):
+                    collector.add_pair({k1, k2}, primary=primary)
+                    collector.record(
+                        k1,
+                        f"{rel}:{line_no}:ts_or_pair",
+                        conditional_required=True,
+                        primary=primary,
+                        from_ast=True,
+                    )
+                    collector.record(
+                        k2,
+                        f"{rel}:{line_no}:ts_or_pair",
+                        conditional_required=True,
+                        primary=primary,
+                        from_ast=True,
+                    )
+                continue
+            if "throw " in rhs:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_or_throw",
+                    hard_required=not is_provider_file,
+                    hard_in_core=is_core and not is_provider_file,
+                    conditional_required=is_provider_file,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+                continue
+            if rhs in ("undefined", "null"):
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_env",
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+                continue
+            if rhs in ('""', "''", "``"):
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_empty_default",
+                    empty_str_settings=not is_provider_file,
+                    optional_explicit=True,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+                continue
+            if (
+                rhs
+                and rhs[0] in ("'", '"', "`")
+                and _is_named_placeholder(_strip_quotes(rhs))
+            ):
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_placeholder_default",
+                    optional_explicit=True,
+                    code_optional=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+                continue
+            collector.record(
+                key,
+                f"{rel}:{line_no}:ts_fallback",
+                optional_explicit=True,
+                code_optional=True,
+                primary=primary,
+                from_ast=True,
+            )
+            continue
+
+        next_line_stripped = (
+            lines[line_idx + 1].lstrip() if line_idx + 1 < len(lines) else ""
+        )
+        if re.match(r"^\?(?!\.|\?)", after_norm) or (
+            not after_norm and re.match(r"^\?(?!\.|\?)", next_line_stripped)
+        ):
+            ternary_window = after_norm or next_line_stripped
+            if "throw " in ternary_window:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_ternary_throw",
+                    hard_required=not is_provider_file,
+                    hard_in_core=is_core and not is_provider_file,
+                    conditional_required=is_provider_file,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_ternary",
+                    optional_explicit=True,
+                    code_optional=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            continue
+
+        if re.match(r"^(?:===|!==|==|!=)", after_norm):
+            window = "\n".join(lines[line_idx : min(len(lines), line_idx + 4)])
+            if (
+                re.search(r"\bif\s*\(", before_on_line)
+                and re.match(r"^(?:===|==)\s*(?:undefined|null|['\"]['\"])", after_norm)
+                and ("throw " in window or "process.exit" in window)
+            ):
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_guard_throw",
+                    hard_required=not is_provider_file,
+                    hard_in_core=is_core and not is_provider_file,
+                    conditional_required=is_provider_file,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_compare",
+                    optional_explicit=True,
+                    code_optional=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            continue
+
+        if re.search(r"\bif\s*\(\s*!\s*$", before_on_line):
+            window = "\n".join(lines[line_idx : min(len(lines), line_idx + 4)])
+            if "throw " in window or "process.exit" in window or "Deno.exit" in window:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_guard_throw",
+                    hard_required=not is_provider_file,
+                    hard_in_core=is_core and not is_provider_file,
+                    conditional_required=is_provider_file,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+            else:
+                collector.record(
+                    key,
+                    f"{rel}:{line_no}:ts_bool_neg",
+                    optional_explicit=True,
+                    code_optional=True,
+                    has_optional_if=True,
+                    primary=primary,
+                    from_ast=True,
+                )
+            continue
+
+        if re.search(r"(?:\bif\s*\(\s*|Boolean\s*\(\s*|!\s*)$", before_on_line):
+            collector.record(
+                key,
+                f"{rel}:{line_no}:ts_optional_if",
+                optional_explicit=True,
+                code_optional=True,
+                has_optional_if=True,
+                primary=primary,
+                from_ast=True,
+            )
+            continue
+
+        prop_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*:\s*$", before_on_line)
+        if (
+            prop_m
+            and prop_m.group(1).lower() in TS_REQUIRED_PROP_NAMES
+            and not is_provider_file
+            and not is_clients_file
+        ):
+            collector.record(
+                key,
+                f"{rel}:{line_no}:ts_prop:{prop_m.group(1)}",
+                soft_required=True,
+                direct_call_arg=True,
+                entrypoint_read=is_entrypoint,
+                primary=primary,
+                from_ast=True,
+            )
+            continue
+
+        collector.record(
+            key,
+            f"{rel}:{line_no}:ts_env",
+            conditional_required=is_provider_file,
+            entrypoint_read=is_entrypoint,
+            primary=primary,
+            from_ast=True,
+        )
+
+    for vname, (ek, _) in var_to_env.items():
+        esc = re.escape(vname)
+        for gm in re.finditer(
+            rf"\bif\s*\(\s*(?:!\s*{esc}|{esc}\s*(?:===|==)\s*(?:undefined|null|['\"]['\"]))\s*\)",
+            content,
+        ):
+            gline_idx = content.count("\n", 0, gm.start())
+            window = "\n".join(lines[gline_idx : min(len(lines), gline_idx + 4)])
+            if "throw " in window or "process.exit" in window or "Deno.exit" in window:
+                collector.record(
+                    ek,
+                    f"{rel}:{gline_idx + 1}:ts_var_guard",
+                    hard_required=not is_provider_file,
+                    hard_in_core=is_core and not is_provider_file,
+                    conditional_required=is_provider_file,
+                    entrypoint_read=is_entrypoint,
+                    primary=primary,
+                    from_ast=True,
+                )
+        for om in re.finditer(
+            rf"(?:\bif\s*\(\s*{esc}\s*\)|!\s*{esc}\s*&&|\b{esc}\s*\?(?!\.|\?))",
+            content,
+        ):
+            oline_idx = content.count("\n", 0, om.start())
+            window = "\n".join(lines[oline_idx : min(len(lines), oline_idx + 4)])
+            if "else" in window and ("throw " in window or "process.exit" in window):
+                continue
+            collector.record(
+                ek,
+                f"{rel}:{oline_idx + 1}:ts_var_optional_if",
+                optional_explicit=True,
+                code_optional=True,
+                has_optional_if=True,
+                primary=primary,
+                from_ast=True,
+            )
+
+
 def _extract_ts_env_ast(
     content: str,
     suffix: str,
@@ -3236,15 +3352,7 @@ def _extract_ts_env_ast(
         return
     parser = _get_ts_parser(suffix)
     if parser is None:
-        for m in re.finditer(r"process\.env\.([A-Z][A-Z0-9_]{1,80})", content):
-            collector.record(
-                m.group(1),
-                f"{rel}:regex_js_env",
-                soft_required=True,
-                entrypoint_read=is_entrypoint,
-                primary=primary,
-                from_ast=True,
-            )
+        _extract_ts_env_fallback(content, rel, primary, is_entrypoint, collector)
         return
 
     src = content.encode("utf-8", errors="replace")
@@ -3252,6 +3360,9 @@ def _extract_ts_env_ast(
     root = tree.root_node
 
     is_provider_file = _is_provider_adapter_path(rel)
+    is_clients_file = not is_entrypoint and "clients" in {
+        p.lower() for p in Path(rel).parts[:-1]
+    }
     has_custom_base_url = bool(
         re.search(
             r"\b(?:baseURL|baseUrl|base_url)\s*:\s*['\"`][^'\"`]*(?:localhost|127\.0\.0\.1|ollama|azure|github|foundry|docker|11434)",
@@ -3437,6 +3548,20 @@ def _extract_ts_env_ast(
                         from_ast=True,
                     )
                     return
+                if rtxt in ("undefined", "null"):
+                    anc = p.parent
+                    if anc is not None and anc.type == "variable_declarator":
+                        name_node = anc.child_by_field_name("name")
+                        if name_node is not None and name_node.type == "identifier":
+                            var_to_env[_ts_text(name_node, src).strip()] = (key, line)
+                    collector.record(
+                        key,
+                        f"{rel}:{line}:ts_env",
+                        entrypoint_read=is_entrypoint,
+                        primary=primary,
+                        from_ast=True,
+                    )
+                    return
                 collector.record(
                     key,
                     f"{rel}:{line}:ts_fallback",
@@ -3583,17 +3708,43 @@ def _extract_ts_env_ast(
                 )
             return
 
-        if p is not None and p.type == "variable_declarator":
-            name_node = p.child_by_field_name("name")
+        decl_node = p
+        while decl_node is not None and decl_node.type in (
+            "member_expression",
+            "call_expression",
+            "parenthesized_expression",
+            "non_null_expression",
+            "as_expression",
+            "binary_expression",
+        ):
+            if decl_node.type == "binary_expression":
+                op_n = decl_node.child_by_field_name("operator")
+                r_n = decl_node.child_by_field_name("right")
+                op_t = _ts_text(op_n, src).strip() if op_n else ""
+                r_t = _ts_text(r_n, src).strip() if r_n else ""
+                if not (op_t in ("||", "??") and r_t in ("undefined", "null")):
+                    break
+            decl_node = decl_node.parent
+        if decl_node is not None and decl_node.type == "variable_declarator":
+            name_node = decl_node.child_by_field_name("name")
             if name_node is not None and name_node.type == "identifier":
                 var_to_env[_ts_text(name_node, src).strip()] = (key, line)
 
         in_cond = _in_provider_branch(node) or is_provider_file
+        is_direct_prop = False
+        if p is not None and p.type == "pair" and not in_cond and not is_clients_file:
+            knode = p.child_by_field_name("key")
+            vnode = p.child_by_field_name("value")
+            if knode is not None and vnode is not None and vnode.id == node.id:
+                ktxt = _strip_quotes(_ts_text(knode, src).strip()).lower()
+                if ktxt in TS_REQUIRED_PROP_NAMES:
+                    is_direct_prop = True
         collector.record(
             key,
             f"{rel}:{line}:ts_env",
             conditional_required=in_cond,
-            soft_required=not in_cond,
+            soft_required=is_direct_prop,
+            direct_call_arg=is_direct_prop,
             entrypoint_read=is_entrypoint,
             primary=primary,
             from_ast=True,
@@ -4041,45 +4192,95 @@ def _extract_ts_env_ast(
                         from_ast=True,
                     )
 
+        if ntype == "unary_expression":
+            op_node = node.child_by_field_name("operator")
+            arg_node = node.child_by_field_name("argument")
+            if (
+                op_node is not None
+                and arg_node is not None
+                and _ts_text(op_node, src).strip() == "!"
+                and arg_node.type == "identifier"
+            ):
+                vname = _ts_text(arg_node, src).strip()
+                if vname in var_to_env:
+                    gp = node.parent
+                    in_throw_if = False
+                    if (
+                        gp is not None
+                        and gp.type == "parenthesized_expression"
+                        and gp.parent is not None
+                        and gp.parent.type == "if_statement"
+                    ):
+                        cons = gp.parent.child_by_field_name("consequence")
+                        if cons is not None and (
+                            "throw " in _ts_text(cons, src)
+                            or "process.exit" in _ts_text(cons, src)
+                        ):
+                            in_throw_if = True
+                    if not in_throw_if:
+                        ek, _ = var_to_env[vname]
+                        collector.record(
+                            ek,
+                            f"{rel}:{node.start_point[0] + 1}:ts_var_optional_if",
+                            optional_explicit=True,
+                            code_optional=True,
+                            has_optional_if=True,
+                            primary=primary,
+                            from_ast=True,
+                        )
+
         if ntype == "if_statement":
             cond = node.child_by_field_name("condition")
             cons = node.child_by_field_name("consequence")
             if cond is not None and cons is not None:
                 cond_txt = _ts_text(cond, src).strip().lstrip("(").rstrip(")").strip()
                 cons_txt = _ts_text(cons, src)
+                guard_vname: str | None = None
                 if cond_txt.startswith("!"):
-                    vname = cond_txt[1:].strip()
-                    if vname in var_to_env and (
-                        "throw " in cons_txt or "process.exit" in cons_txt
-                    ):
-                        ek, _ = var_to_env[vname]
-                        if is_provider_file or _in_provider_branch(node):
-                            collector.record(
-                                ek,
-                                f"{rel}:{node.start_point[0] + 1}:ts_var_guard",
-                                conditional_required=True,
-                                primary=primary,
-                                from_ast=True,
-                            )
-                        else:
-                            is_core = is_entrypoint or Path(rel).name.lower() in (
-                                "env.ts",
-                                "env.js",
-                                "config.ts",
-                                "config.js",
-                                "server.ts",
-                                "index.ts",
-                                "main.ts",
-                            )
-                            collector.record(
-                                ek,
-                                f"{rel}:{node.start_point[0] + 1}:ts_var_guard",
-                                hard_required=True,
-                                hard_in_core=is_core,
-                                entrypoint_read=is_entrypoint,
-                                primary=primary,
-                                from_ast=True,
-                            )
+                    guard_vname = cond_txt[1:].strip()
+                else:
+                    eq_m = re.match(
+                        r"^([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:===|==)\s*(?:undefined|null|['\"]['\"])$",
+                        cond_txt,
+                    )
+                    if eq_m:
+                        guard_vname = eq_m.group(1)
+                if (
+                    guard_vname
+                    and guard_vname in var_to_env
+                    and ("throw " in cons_txt or "process.exit" in cons_txt)
+                ):
+                    ek, _ = var_to_env[guard_vname]
+                    if is_provider_file or _in_provider_branch(node):
+                        collector.record(
+                            ek,
+                            f"{rel}:{node.start_point[0] + 1}:ts_var_guard",
+                            conditional_required=True,
+                            primary=primary,
+                            from_ast=True,
+                        )
+                    else:
+                        is_core = is_entrypoint or Path(rel).name.lower() in (
+                            "env.ts",
+                            "env.js",
+                            "config.ts",
+                            "config.js",
+                            "server.ts",
+                            "index.ts",
+                            "main.ts",
+                            "route.ts",
+                            "route.tsx",
+                            "route.js",
+                        )
+                        collector.record(
+                            ek,
+                            f"{rel}:{node.start_point[0] + 1}:ts_var_guard",
+                            hard_required=True,
+                            hard_in_core=is_core,
+                            entrypoint_read=is_entrypoint,
+                            primary=primary,
+                            from_ast=True,
+                        )
                 elif cond_txt in var_to_env:
                     alt = node.child_by_field_name("alternative")
                     if not (
@@ -4229,10 +4430,12 @@ def _extract_compose_env(
     if content is None:
         return
     literal_configured: set[str] = set()
-    try:
-        doc = yaml.safe_load(content)
-    except yaml.YAMLError:
-        doc = None
+    doc = None
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(content)
+        except yaml.YAMLError:
+            doc = None
     if isinstance(doc, dict) and isinstance(doc.get("services"), dict):
         for svc in doc["services"].values():
             if not isinstance(svc, dict):
@@ -4518,6 +4721,7 @@ def _reconcile_env_vars(
         and "GEMINI_API_KEY" in collector.records
         and collector.records["GOOGLE_API_KEY"].sdk_conditional
         and collector.records["GEMINI_API_KEY"].sdk_conditional
+        and not collector.records["GOOGLE_API_KEY"].sdk_implicit
     ):
         if framework == "google_adk":
             collector.records["GOOGLE_API_KEY"].sdk_implicit = True
@@ -4574,19 +4778,30 @@ def _reconcile_env_vars(
             or (name == "GOOGLE_CLOUD_PROJECT" and not collector.vertex_explicit_false)
         )
 
-        if is_obs or is_compose_infra or is_compose_defaulted:
+        if is_obs:
+            if ev.hard_required and not ev.code_optional and not ev.has_optional_if:
+                required.add(name)
+            else:
+                optional.add(name)
+            continue
+
+        if is_compose_infra or is_compose_defaulted:
             optional.add(name)
             continue
 
         if is_knob:
-            if ev.hard_required and not ev.code_optional:
+            if ev.hard_required and ev.hard_in_core and not ev.code_optional:
                 required.add(name)
             else:
                 optional.add(name)
             continue
 
         if ev.hard_required:
-            if ev.has_optional_if and not ev.hard_in_core and not ev.template_blank:
+            if (
+                (ev.has_optional_if or ev.code_optional)
+                and not ev.hard_in_core
+                and not ev.template_blank
+            ):
                 optional.add(name)
             else:
                 required.add(name)
@@ -4607,10 +4822,15 @@ def _reconcile_env_vars(
             if is_llm and not ev.code_optional and not ev.has_optional_if:
                 conditional_llm.add(name)
                 continue
-            if is_secret and (
-                ev.direct_call_arg
-                or (ev.entrypoint_read and concise_template and not ev.code_optional)
-                or (ev.template_blank and concise_template)
+            if (
+                is_secret
+                and not ev.template_optional
+                and (
+                    ev.direct_call_arg
+                    or (
+                        ev.entrypoint_read and concise_template and not ev.code_optional
+                    )
+                )
             ):
                 required.add(name)
                 continue
@@ -4654,48 +4874,45 @@ def _reconcile_env_vars(
             continue
 
         sdk_import_only = (
-            ev.sdk_implicit
-            and ev.sdk_from_import
-            and not ev.sdk_from_ctor
-            and name not in collector.ast_seen_names
+            ev.sdk_implicit and ev.sdk_from_import and not ev.sdk_from_ctor
         )
-        if (
-            sdk_import_only
-            and ev.template_commented
-            and not (framework == "livekit" and name.startswith("LIVEKIT_"))
+        if sdk_import_only and not (
+            framework == "livekit" and name.startswith("LIVEKIT_")
         ):
-            optional.add(name)
-            continue
+            if ev.template_commented or ev.has_optional_if:
+                optional.add(name)
+                continue
+            if name not in collector.ast_seen_names and not ev.template_blank:
+                vendor = name.split("_", 1)[0]
+                if len(vendor) >= 3 and any(
+                    other != name
+                    and other.startswith(vendor + "_")
+                    and other.endswith(("_KEY", "_TOKEN", "_SECRET"))
+                    for other in collector.ast_seen_names
+                ):
+                    optional.add(name)
+                    continue
 
         if ev.optional_explicit and not (
             ev.sdk_implicit and (is_llm or is_voice or name.startswith("LIVEKIT_"))
         ):
             if (
                 ev.soft_required
+                and ev.direct_call_arg
                 and (is_llm or is_secret)
+                and not ev.code_optional
                 and not ev.template_optional
                 and not ev.has_optional_if
             ):
                 if is_llm:
                     conditional_llm.add(name)
-                elif ev.template_blank and concise_template:
-                    required.add(name)
                 else:
-                    optional.add(name)
-            elif (
-                ev.template_blank
-                and is_secret
-                and concise_template
-                and not ev.template_optional
-                and name in collector.ast_seen_names
-                and not ev.has_optional_if
-            ):
-                required.add(name)
+                    required.add(name)
             else:
                 optional.add(name)
             continue
 
-        if ev.conditional_required or ev.sdk_conditional:
+        if (ev.conditional_required or ev.sdk_conditional) and not ev.sdk_implicit:
             if is_llm:
                 if (
                     name == "OPENAI_API_KEY"
@@ -4711,23 +4928,12 @@ def _reconcile_env_vars(
                 conditional_voice.add(name)
             elif is_tel:
                 conditional_telephony.add(name)
-            elif is_secret and ev.template_blank and concise_template:
-                required.add(name)
             else:
                 conditional_other.add(name)
             continue
 
         if ev.soft_required:
-            if (
-                is_llm
-                or is_secret
-                or is_voice
-                or is_tel
-                or name.startswith(
-                    ("LIVEKIT_", "TWILIO_", "VAPI_", "RETELL_", "AZURE_OPENAI_")
-                )
-                or (ev.template_blank and concise_template)
-            ):
+            if ev.direct_call_arg:
                 required.add(name)
             else:
                 optional.add(name)
@@ -4762,8 +4968,6 @@ def _reconcile_env_vars(
                     required.add(name)
                 else:
                     conditional_llm.add(name)
-            elif is_secret and concise_template and not ev.template_optional:
-                required.add(name)
             else:
                 optional.add(name)
             continue
@@ -5689,6 +5893,8 @@ def _parse_compose_info(compose_files: list[Path], target_dir: Path) -> dict[str
             info["root_compose"] = True
         if re.search(r"\b(?:nvidia|gpus|driver:\s*nvidia)\b", content, re.IGNORECASE):
             info["has_gpu"] = True
+        if yaml is None:
+            continue
         try:
             doc = yaml.safe_load(content)
         except yaml.YAMLError:
@@ -7394,50 +7600,59 @@ def _analyze_runtime(
     }
 
 
-def analyze_env_and_runtime(
-    target_dir: Path,
-    entrypoints: list[str],
-    framework: str,
-    *,
-    repo_root: Path | None = None,
-    existing_env: dict | None = None,
-    candidate_entrypoints: list[str] | None = None,
-) -> dict:
-    target = Path(target_dir).expanduser().resolve()
-    effective_root = (
-        Path(repo_root).expanduser().resolve() if repo_root is not None else target
-    )
-    if not _is_within(target, effective_root):
-        effective_root = target
+def _apply_env_override(target: Path, env_vars: dict[str, Any]) -> None:
+    override, _ = _read_futureagi_override(target)
+    if isinstance(override, dict) and isinstance(override.get("env_vars"), dict):
+        ov_env = override["env_vars"]
+        if isinstance(ov_env.get("required"), list):
+            env_vars["required"] = sorted(
+                {c for x in ov_env["required"] if (c := _clean_env_name(str(x)))}
+            )
+        if isinstance(ov_env.get("optional"), list):
+            req_set = set(env_vars["required"])
+            env_vars["optional"] = sorted(
+                {
+                    c
+                    for x in ov_env["optional"]
+                    if (c := _clean_env_name(str(x))) and c not in req_set
+                }
+            )
+        if isinstance(ov_env.get("either_or_groups"), list):
+            env_vars["either_or_groups"] = [
+                sorted({c for x in g if (c := _clean_env_name(str(x)))})
+                for g in ov_env["either_or_groups"]
+                if isinstance(g, list)
+            ]
+        grp_union = {k for g in env_vars["either_or_groups"] for k in g}
+        env_vars["all_names"] = sorted(
+            set(env_vars["required"]) | grp_union | set(env_vars["optional"])
+        )[:MAX_ENV_NAMES]
+        env_vars["confidence"] = "high"
 
-    norm_fw = (framework or "none").strip().lower()
-    has_agent = bool(entrypoints) or (norm_fw not in ("", "none", "unknown"))
+
+def _analyze_env_core(
+    target: Path,
+    effective_root: Path,
+    entrypoints: list[str],
+    norm_fw: str,
+    *,
+    existing_env: dict[str, Any] | None = None,
+    exclude_subfolders: Iterable[str] = (),
+    budget_seconds: float = SCAN_BUDGET_SECONDS,
+) -> tuple[dict[str, Any], list[tuple[Path, str, bool]], dict[str, list[Path]]]:
     ep_rel_set = {
         ep.strip().lstrip("./").replace("\\", "/") for ep in (entrypoints or []) if ep
     }
-
-    if not has_agent:
-        files, special = _collect_minimal_no_agent(target)
-        env_vars = _reconcile_env_vars(EnvCollector(), norm_fw, False)
-        run_mode = _analyze_runtime(
-            target,
-            [],
-            norm_fw,
-            effective_root,
-            files,
-            special,
-            False,
-            candidate_entrypoints=None,
-        )
-        return {
-            "env_vars": env_vars,
-            "run_mode": run_mode,
-        }
-
-    deadline = time.monotonic() + SCAN_BUDGET_SECONDS
-    files, special = _collect_scan_files(
-        target, entrypoints or [], effective_root, deadline=deadline
+    budget = max(0.05, float(budget_seconds))
+    deadline = time.monotonic() + budget
+    files, special, sibling_roots = _collect_scan_files(
+        target,
+        entrypoints or [],
+        effective_root,
+        deadline=deadline,
+        exclude_subfolders=exclude_subfolders,
     )
+    sibling_prefixes = tuple(s + "/" for s in sibling_roots)
 
     collector = EnvCollector()
     ordered_files = sorted(
@@ -7471,22 +7686,26 @@ def analyze_env_and_runtime(
             return ps[len(base_p) :].replace("\\", "/")
         return _norm_rel(p, target if base_s == target_str else effective_root)
 
+    def _is_primary_special(rel_path: str) -> bool:
+        rel_dir = posixpath.dirname(rel_path)
+        if sibling_roots and (
+            rel_dir in sibling_roots or rel_dir.startswith(sibling_prefixes)
+        ):
+            return False
+        return not any(
+            p.lower() in NON_PRIMARY_INFRA_DIRS for p in rel_path.split("/")[:-1]
+        )
+
     for tmpl in special.get("env_templates") or []:
         rel_t = _fast_rel(tmpl, target_str, target_pref)
-        is_pri_tmpl = not any(
-            p.lower() in NON_PRIMARY_INFRA_DIRS for p in rel_t.split("/")[:-1]
-        )
-        _extract_env_template(tmpl, rel_t, is_pri_tmpl, collector)
+        _extract_env_template(tmpl, rel_t, _is_primary_special(rel_t), collector)
     for tmpl in special.get("ancestor_env_templates") or []:
         _extract_env_template(
             tmpl, _fast_rel(tmpl, root_str, root_pref), False, collector
         )
     for cf in special.get("compose") or []:
         rel_c = _fast_rel(cf, target_str, target_pref)
-        is_pri_c = not any(
-            p.lower() in NON_PRIMARY_INFRA_DIRS for p in rel_c.split("/")[:-1]
-        )
-        _extract_compose_env(cf, rel_c, is_pri_c, collector)
+        _extract_compose_env(cf, rel_c, _is_primary_special(rel_c), collector)
     for df in special.get("dockerfiles") or []:
         _extract_dockerfile_env(
             df, _fast_rel(df, target_str, target_pref), True, collector
@@ -7495,7 +7714,93 @@ def analyze_env_and_runtime(
         _extract_readme_env(rm, _fast_rel(rm, target_str, target_pref), collector)
     _merge_existing_env(existing_env, collector)
 
-    env_vars = _reconcile_env_vars(collector, norm_fw, has_agent)
+    env_vars = _reconcile_env_vars(collector, norm_fw, True)
+    _apply_env_override(target, env_vars)
+    return env_vars, files, special
+
+
+def analyze_env_vars(
+    target_dir: Path,
+    entrypoints: list[str],
+    framework: str = "unknown",
+    *,
+    repo_root: Path | None = None,
+    existing_env: dict[str, Any] | None = None,
+    exclude_subfolders: Iterable[str] = (),
+    budget_seconds: float = SCAN_BUDGET_SECONDS,
+) -> dict[str, Any]:
+    target = Path(target_dir).expanduser().resolve()
+    effective_root = (
+        Path(repo_root).expanduser().resolve() if repo_root is not None else target
+    )
+    if not _is_within(target, effective_root):
+        effective_root = target
+
+    norm_fw = (framework or "none").strip().lower()
+    has_agent = bool(entrypoints) or (norm_fw not in ("", "none", "unknown"))
+    if not has_agent:
+        return _reconcile_env_vars(EnvCollector(), norm_fw, False)
+
+    env_vars, _, _ = _analyze_env_core(
+        target,
+        effective_root,
+        entrypoints or [],
+        norm_fw,
+        existing_env=existing_env,
+        exclude_subfolders=exclude_subfolders,
+        budget_seconds=budget_seconds,
+    )
+    return env_vars
+
+
+def analyze_env_and_runtime(
+    target_dir: Path,
+    entrypoints: list[str],
+    framework: str,
+    *,
+    repo_root: Path | None = None,
+    existing_env: dict | None = None,
+    candidate_entrypoints: list[str] | None = None,
+    exclude_subfolders: Iterable[str] = (),
+    budget_seconds: float = SCAN_BUDGET_SECONDS,
+) -> dict:
+    target = Path(target_dir).expanduser().resolve()
+    effective_root = (
+        Path(repo_root).expanduser().resolve() if repo_root is not None else target
+    )
+    if not _is_within(target, effective_root):
+        effective_root = target
+
+    norm_fw = (framework or "none").strip().lower()
+    has_agent = bool(entrypoints) or (norm_fw not in ("", "none", "unknown"))
+
+    if not has_agent:
+        files, special = _collect_minimal_no_agent(target)
+        env_vars = _reconcile_env_vars(EnvCollector(), norm_fw, False)
+        run_mode = _analyze_runtime(
+            target,
+            [],
+            norm_fw,
+            effective_root,
+            files,
+            special,
+            False,
+            candidate_entrypoints=None,
+        )
+        return {
+            "env_vars": env_vars,
+            "run_mode": run_mode,
+        }
+
+    env_vars, files, special = _analyze_env_core(
+        target,
+        effective_root,
+        entrypoints or [],
+        norm_fw,
+        existing_env=existing_env,
+        exclude_subfolders=exclude_subfolders,
+        budget_seconds=budget_seconds,
+    )
     run_mode = _analyze_runtime(
         target,
         entrypoints or [],
@@ -7507,34 +7812,6 @@ def analyze_env_and_runtime(
         candidate_entrypoints=candidate_entrypoints,
     )
 
-    override, _ = _read_futureagi_override(target)
-    if isinstance(override, dict) and isinstance(override.get("env_vars"), dict):
-        ov_env = override["env_vars"]
-        if isinstance(ov_env.get("required"), list):
-            env_vars["required"] = sorted(
-                {c for x in ov_env["required"] if (c := _clean_env_name(str(x)))}
-            )
-        if isinstance(ov_env.get("optional"), list):
-            req_set = set(env_vars["required"])
-            env_vars["optional"] = sorted(
-                {
-                    c
-                    for x in ov_env["optional"]
-                    if (c := _clean_env_name(str(x))) and c not in req_set
-                }
-            )
-        if isinstance(ov_env.get("either_or_groups"), list):
-            env_vars["either_or_groups"] = [
-                sorted({c for x in g if (c := _clean_env_name(str(x)))})
-                for g in ov_env["either_or_groups"]
-                if isinstance(g, list)
-            ]
-        grp_union = {k for g in env_vars["either_or_groups"] for k in g}
-        env_vars["all_names"] = sorted(
-            set(env_vars["required"]) | grp_union | set(env_vars["optional"])
-        )[:MAX_ENV_NAMES]
-        env_vars["confidence"] = "high"
-
     return {
         "env_vars": env_vars,
         "run_mode": run_mode,
@@ -7545,4 +7822,5 @@ __all__ = [
     "HOSTED_RUNTIME_CATALOG",
     "MAX_ENV_NAMES",
     "analyze_env_and_runtime",
+    "analyze_env_vars",
 ]

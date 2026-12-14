@@ -9,6 +9,7 @@ import textwrap
 import time
 import warnings
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -424,6 +425,7 @@ _PY_TOOL_DECORATORS = frozenset(
         "llm_tool",
         "tool_function",
         "tool_plain",
+        "omega_tool",
     }
 )
 
@@ -539,6 +541,20 @@ _WRAPPER_TOOL_NAMES = frozenset(
         "betaabstractbrowsertoolset",
         "betaabstractcomputertoolset",
         "betatoolset",
+        "create_handoff_tool",
+        "createhandofftool",
+        "handofftool",
+        "handoff",
+        "create_supervisor",
+        "createsupervisor",
+        "create_swarm",
+        "createswarm",
+        "defineomegatool",
+        "omega_tool",
+        "omegatool",
+        "add_tool",
+        "addtool",
+        "create_forward_message_tool",
     }
 )
 
@@ -887,6 +903,11 @@ _TOOL_CALL_RECEIVERS_OR_FUNCS = frozenset(
         "__init__",
         "tool_runner",
         "team",
+        "create_supervisor",
+        "create_swarm",
+        "createsupervisor",
+        "createswarm",
+        "handoff",
     }
 )
 
@@ -1000,6 +1021,13 @@ _PY_SCAN_FAST_TOKENS = (
     "你是",
     "作为一名",
     "你的任务",
+    "handoff",
+    "transfer_to_",
+    "create_supervisor",
+    "create_swarm",
+    "bind_tools",
+    "toolnode",
+    "omega",
 )
 
 _PY_DECORATOR_FAST_TOKENS = ("action", "callable", "function", "register")
@@ -1038,6 +1066,18 @@ _JS_SCAN_FAST_TOKENS = (
     "your mission",
     "act as",
     "你是",
+    "handoff",
+    "transfer_to_",
+    "createsupervisor",
+    "createswarm",
+    "bindtools",
+    "toolnode",
+    "dynamicstructuredtool",
+    "dynamictool",
+    "structuredtool",
+    "omega",
+    "registertool",
+    "addtool",
 )
 
 _PROMPT_VAR_SUBSTRS = (
@@ -1205,9 +1245,13 @@ _PY_TOOL_EXTRACT_SHORTS = frozenset(
         "register_for_llm",
         "register_llm_tool",
         "register_tool",
+        "define_tool",
         "add_tool",
         "tool",
         "tool_plain",
+        "create_handoff_tool",
+        "create_forward_message_tool",
+        "HandoffTool",
     }
 )
 
@@ -1221,6 +1265,8 @@ _PY_POS_CALL_SHORTS = frozenset(
         "from_tools",
         "create_react_agent",
         "initialize_agent",
+        "create_supervisor",
+        "create_swarm",
         "systemmessage",
         "systemmessageprompttemplate",
         "prompttemplate",
@@ -1394,6 +1440,45 @@ def _camel_to_snake(name: str) -> str:
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", name)
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
     return s.lower()
+
+
+def _format_handoff_tool_name(
+    raw_name: str, prefix: str = "transfer_to_"
+) -> str | None:
+    s = (raw_name or "").strip()
+    if not s:
+        return None
+    if prefix and s.lower().startswith(prefix.lower()):
+        return s if _is_valid_tool_name(s) else None
+    norm = re.sub(r"[^a-zA-Z0-9]+", "_", _camel_to_snake(s)).strip("_").lower()
+    if not norm:
+        return None
+    candidate = f"{prefix}{norm}" if prefix else norm
+    return candidate if _is_valid_tool_name(candidate) else None
+
+
+_JSONC_TOKEN_RE = re.compile(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*[\s\S]*?\*/')
+_JSONC_TRAILING_COMMA_RE = re.compile(r'("(?:\\.|[^"\\])*")|,(\s*[}\]])')
+
+
+def _strip_jsonc_comments(raw: str) -> str:
+    no_comments = _JSONC_TOKEN_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else "", raw
+    )
+    return _JSONC_TRAILING_COMMA_RE.sub(
+        lambda m: m.group(1) if m.group(1) is not None else m.group(2), no_comments
+    )
+
+
+_JSON_TOOL_STEMS = frozenset({"tools", "tool_schemas", "functions", "openai_tools"})
+_JSON_TOOL_SUFFIXES = ("_tools", "-tools", "_tool_schemas", "-tool-schemas")
+
+
+def _is_json_tool_schema_name(low_name: str) -> bool:
+    if not low_name.endswith(".json"):
+        return False
+    stem = low_name[:-5]
+    return stem in _JSON_TOOL_STEMS or stem.endswith(_JSON_TOOL_SUFFIXES)
 
 
 def _is_valid_tool_name(name: str) -> bool:
@@ -1844,7 +1929,9 @@ def _collect_files(
     subroots: set[str] | None = None,
     ep_exact: set[str] | None = None,
     has_unscoped_ep: bool = True,
+    exclude_subfolders: Iterable[str] | None = None,
 ) -> tuple[
+    list[Path],
     list[Path],
     list[Path],
     list[Path],
@@ -1862,6 +1949,11 @@ def _collect_files(
     ]
     ep_set = {e.lower() for e in ep_norm}
     ep_dirs = {e.rsplit("/", 1)[0].lower() if "/" in e else "" for e in ep_norm}
+    excluded_sub = {
+        s.strip().replace("\\", "/").strip("/").lower()
+        for s in (exclude_subfolders or ())
+        if s and s.strip()
+    }
 
     ep_allowed_prefixes: set[str] = set()
     for e in ep_norm:
@@ -1887,13 +1979,14 @@ def _collect_files(
     prompt_assets: list[Path] = []
     yaml_files: list[Path] = []
     mcp_files: list[Path] = []
+    json_tool_files: list[Path] = []
     file_index: dict[str, Path] = {}
     path_to_rel: dict[Path, str] = {}
 
     target_resolved = target_dir.resolve()
     sandbox_resolved = sandbox_root.resolve()
     if not target_resolved.is_relative_to(sandbox_resolved):
-        return ([], [], [], [], [], [], [], {}, {})
+        return ([], [], [], [], [], [], [], [], {}, {})
 
     stack: list[tuple[Path, str]] = [(target_resolved, "")]
     while stack:
@@ -1920,6 +2013,11 @@ def _collect_files(
                     d = entry.name
                     dl = d.lower()
                     child_rel = dl if not rel_dir_low else f"{rel_dir_low}/{dl}"
+                    if (
+                        child_rel in excluded_sub
+                        and child_rel not in ep_allowed_prefixes
+                    ):
+                        continue
                     if child_rel in ep_allowed_prefixes or not _is_skipped_dir_name(dl):
                         subdirs.append((d, cur / d))
                     continue
@@ -1998,6 +2096,8 @@ def _collect_files(
                 yaml_files.append(fpath)
             elif ext in _PROMPT_ASSET_EXTS and allow_asset:
                 prompt_assets.append(fpath)
+            elif ext == ".json" and allow_asset and _is_json_tool_schema_name(low_name):
+                json_tool_files.append(fpath)
 
     lang_eps = [
         ep.strip().replace("\\", "/").lstrip("./")
@@ -2060,6 +2160,7 @@ def _collect_files(
         prompt_assets[:300],
         yaml_files[:300],
         mcp_files[:50],
+        json_tool_files[:30],
         file_index,
         path_to_rel,
     )
@@ -2206,6 +2307,22 @@ def _py_store_assign(
     const_lines[name] = lineno
 
 
+def _py_const_or_field_str(node: ast.AST | None) -> str | None:
+    direct = _py_const_str(node)
+    if direct is not None:
+        return direct
+    if (
+        isinstance(node, ast.Call)
+        and _py_dotted_name(node.func).split(".")[-1] == "Field"
+    ):
+        kw_def = _py_const_str(_py_kwarg(node, "default"))
+        if kw_def is not None:
+            return kw_def
+        if node.args:
+            return _py_const_str(node.args[0])
+    return None
+
+
 def _py_class_explicit_name(cls: ast.ClassDef) -> tuple[str | None, str]:
     tool_name: str | None = None
     desc = _py_first_doc(cls)
@@ -2213,13 +2330,13 @@ def _py_class_explicit_name(cls: ast.ClassDef) -> tuple[str | None, str]:
         if isinstance(item, ast.Assign):
             for tgt in item.targets:
                 if isinstance(tgt, ast.Name):
-                    val = _py_const_str(item.value)
+                    val = _py_const_or_field_str(item.value)
                     if tgt.id == "name" and val:
                         tool_name = val.strip()
                     elif tgt.id == "description" and val:
                         desc = val.strip()[:300]
         elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
-            val = _py_const_str(item.value) if item.value is not None else None
+            val = _py_const_or_field_str(item.value) if item.value is not None else None
             if item.target.id == "name" and val:
                 tool_name = val.strip()
             elif (
@@ -2344,7 +2461,9 @@ def _parse_single_py_file(
     if not src:
         return (None, [])
     src_low = src.lower()
-    has_scan = _py_has_scan_interest(src_low)
+    rel_low = rel.lower()
+    is_tool_rel = any(tok in rel_low for tok in ("tool", "handoff"))
+    has_scan = _py_has_scan_interest(src_low) or is_tool_rel
     if require_interest and not (
         has_scan
         or ("@" in src and any(tok in src_low for tok in _PY_DECORATOR_FAST_TOKENS))
@@ -2465,19 +2584,37 @@ def _parse_single_py_file(
 
     has_at = "@" in src
     has_class = "class " in src
+    has_transfer = "transfer_to_" in src_low
     has_tc = "tool_choice" in src
-    if has_at or has_class:
+    if has_at or has_class or has_transfer:
         stmt_stack: list[ast.stmt] = list(reversed(tree.body))
         while stmt_stack:
             st = stmt_stack.pop()
             if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hit: _ToolHit | None = None
                 if has_at and st.decorator_list:
                     hit = _py_check_decorated_tool(st, rel)
-                    if hit is not None:
-                        key = st.name
-                        if key in idx.decorated_tools:
-                            key = f"{st.name}@{st.lineno}"
-                        idx.decorated_tools[key] = hit
+                if (
+                    hit is None
+                    and has_transfer
+                    and st.name.startswith("transfer_to_")
+                    and len(st.name) > len("transfer_to_")
+                    and _is_valid_tool_name(st.name)
+                ):
+                    hit = _ToolHit(
+                        name=st.name,
+                        file=rel,
+                        line=st.lineno,
+                        kind="python_handoff_function",
+                        description=_py_first_doc(st),
+                        parameters=_py_func_params(st),
+                        priority=0,
+                    )
+                if hit is not None:
+                    key = st.name
+                    if key in idx.decorated_tools:
+                        key = f"{st.name}@{st.lineno}"
+                    idx.decorated_tools[key] = hit
                 if st.body:
                     stmt_stack.extend(reversed(st.body))
             elif isinstance(st, ast.ClassDef):
@@ -3982,7 +4119,8 @@ def _py_resolve_tool_expr(
                         False,
                     )
                 if attr in tgt.consts and isinstance(
-                    tgt.consts[attr], (ast.List, ast.Tuple, ast.Set)
+                    tgt.consts[attr],
+                    (ast.List, ast.Tuple, ast.Set, ast.BinOp, ast.BoolOp, ast.IfExp),
                 ):
                     return _py_resolve_tool_expr(
                         tgt.consts[attr],
@@ -4048,6 +4186,50 @@ def _py_resolve_tool_expr(
             return (direct, False)
         dotted = _py_dotted_name(expr.func)
         short = dotted.split(".")[-1]
+        if short in ("list", "tuple", "set") and expr.args:
+            return _py_resolve_tool_expr(
+                expr.args[0],
+                fidx,
+                indexes,
+                local_env,
+                allow_str_names,
+                scope_rank,
+                depth + 1,
+                params,
+                allow_bare_ref,
+            )
+        if (
+            short == "values"
+            and isinstance(expr.func, ast.Attribute)
+            and isinstance(expr.func.value, ast.Name)
+        ):
+            dname = expr.func.value.id
+            dnode: ast.AST | None = local_env.get(dname) or fidx.consts.get(dname)
+            dfidx = fidx
+            if dnode is None and dname in fidx.imports:
+                tp, on = fidx.imports[dname]
+                if tp in indexes:
+                    dfidx = indexes[tp]
+                    dnode = dfidx.consts.get(on)
+            if isinstance(dnode, ast.Dict):
+                dhits: list[_ToolHit] = []
+                dunres = False
+                for dv in dnode.values:
+                    sh, su = _py_resolve_tool_expr(
+                        dv,
+                        dfidx,
+                        indexes,
+                        local_env if dfidx is fidx else {},
+                        allow_str_names,
+                        scope_rank,
+                        depth + 1,
+                        params,
+                        allow_bare_ref,
+                    )
+                    dhits.extend(sh)
+                    dunres = dunres or su
+                if dhits:
+                    return (dhits, dunres)
         if short in fidx.subclass_tools:
             h = fidx.subclass_tools[short]
             return (
@@ -4220,7 +4402,7 @@ def _py_extract_tool_call(
         if not kw_name and call.args:
             kw_name = _py_const_str(call.args[0])
         if not kw_name:
-            fn_arg = _py_kwarg(call, "func", "fn", "handler")
+            fn_arg = _py_kwarg(call, "func", "fn", "handler", "coroutine")
             if fn_arg is None and short == "FunctionTool" and call.args:
                 fn_arg = call.args[0]
             if isinstance(fn_arg, ast.Name) and fn_arg.id not in enclosing_params:
@@ -4251,7 +4433,7 @@ def _py_extract_tool_call(
         kw_name = _py_const_str(_py_kwarg(call, "name"))
         kw_desc = _py_const_str(_py_kwarg(call, "description")) or ""
         if not kw_name:
-            fn_arg = _py_kwarg(call, "func", "fn") or (
+            fn_arg = _py_kwarg(call, "func", "fn", "coroutine") or (
                 call.args[0] if call.args else None
             )
             if isinstance(fn_arg, ast.Name) and fn_arg.id not in enclosing_params:
@@ -4392,6 +4574,7 @@ def _py_extract_tool_call(
         "register_for_llm",
         "register_llm_tool",
         "register_tool",
+        "define_tool",
         "add_tool",
     ):
         fmap = _py_kwarg(call, "function_map")
@@ -4465,6 +4648,63 @@ def _py_extract_tool_call(
                 )
         return hits
 
+    if short in ("create_handoff_tool", "HandoffTool"):
+        consts = {**fidx.consts, **local_env}
+        explicit_name = _py_resolve_tc_name(
+            _py_kwarg(call, "name", "tool_name", "name_override"), consts
+        )
+        kw_desc = _py_const_str(_py_kwarg(call, "description")) or ""
+        tname: str | None = None
+        if explicit_name and _is_valid_tool_name(explicit_name):
+            tname = explicit_name.strip()
+        else:
+            target_expr = _py_kwarg(
+                call, "agent_name", "target", "destination", "agent"
+            )
+            if target_expr is None and call.args:
+                target_expr = call.args[0]
+            if target_expr is not None:
+                raw_target = _py_resolve_tc_name(target_expr, consts)
+                if not raw_target:
+                    raw_target = _py_resolve_agent_name(
+                        target_expr, fidx, indexes, local_env
+                    )
+                if raw_target:
+                    tname = _format_handoff_tool_name(raw_target)
+        if tname:
+            hits.append(
+                _ToolHit(
+                    name=tname,
+                    file=fidx.rel,
+                    line=call.lineno,
+                    kind="python_handoff_tool",
+                    description=kw_desc[:300],
+                    priority=0,
+                    scope_rank=scope_rank,
+                )
+            )
+        return hits
+
+    if short == "create_forward_message_tool":
+        consts = {**fidx.consts, **local_env}
+        explicit_name = _py_resolve_tc_name(_py_kwarg(call, "name"), consts)
+        tname = (
+            explicit_name.strip()
+            if explicit_name and _is_valid_tool_name(explicit_name)
+            else "forward_message_to_user"
+        )
+        hits.append(
+            _ToolHit(
+                name=tname,
+                file=fidx.rel,
+                line=call.lineno,
+                kind="python_handoff_tool",
+                priority=0,
+                scope_rank=scope_rank,
+            )
+        )
+        return hits
+
     if short in ("tool", "tool_plain") and (
         parent.lower() in ("mcp", "server", "fastmcp", "agent")
         or parent.lower().endswith("agent")
@@ -4511,6 +4751,218 @@ def _py_extract_tool_call(
                     )
                 )
 
+    return hits
+
+
+def _py_resolve_agent_name(
+    expr: ast.AST | None,
+    fidx: _PyFileIndex,
+    indexes: dict[Path, _PyFileIndex],
+    local_env: dict[str, ast.AST],
+    depth: int = 0,
+) -> str | None:
+    if expr is None or depth > _MAX_RESOLVE_DEPTH:
+        return None
+    direct = _py_const_str(expr)
+    if direct:
+        return direct.strip()
+    if isinstance(expr, ast.Call):
+        short = _py_dotted_name(expr.func).split(".")[-1]
+        if short == "handoff":
+            target = _py_kwarg(expr, "agent") or (expr.args[0] if expr.args else None)
+            return _py_resolve_agent_name(target, fidx, indexes, local_env, depth + 1)
+        consts = {**fidx.consts, **local_env}
+        explicit = _py_resolve_tc_name(_py_kwarg(expr, "name", "agent_name"), consts)
+        if explicit:
+            return explicit.strip()
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "compile":
+            comp_name = _py_resolve_tc_name(_py_kwarg(expr, "name"), consts)
+            if comp_name:
+                return comp_name.strip()
+            return _py_resolve_agent_name(
+                expr.func.value, fidx, indexes, local_env, depth + 1
+            )
+        return None
+    if isinstance(expr, ast.Name):
+        vname = expr.id
+        bound: ast.AST | None = local_env.get(vname)
+        bfidx = fidx
+        benv = local_env
+        if bound is None and vname in fidx.consts:
+            bound = fidx.consts[vname]
+            benv = {}
+        elif bound is None and vname in fidx.imports:
+            tp, on = fidx.imports[vname]
+            tgt = indexes.get(tp)
+            if tgt is not None and on in tgt.consts:
+                bound = tgt.consts[on]
+                bfidx = tgt
+                benv = {}
+        if bound is not None and bound is not expr:
+            resolved = _py_resolve_agent_name(bound, bfidx, indexes, benv, depth + 1)
+            if resolved:
+                return resolved
+        if vname.lower() not in _NOISE_IDENTIFIERS and not vname.startswith("_"):
+            return vname
+        return None
+    if isinstance(expr, ast.Attribute):
+        if isinstance(expr.value, ast.Name):
+            mp = fidx.module_imports.get(expr.value.id)
+            if mp and mp in indexes:
+                tgt = indexes[mp]
+                if expr.attr in tgt.consts:
+                    resolved = _py_resolve_agent_name(
+                        tgt.consts[expr.attr], tgt, indexes, {}, depth + 1
+                    )
+                    if resolved:
+                        return resolved
+        if expr.attr.lower() not in _NOISE_IDENTIFIERS and not expr.attr.startswith(
+            "_"
+        ):
+            return expr.attr
+    return None
+
+
+def _py_extract_handoff_hits(
+    expr: ast.AST | None,
+    fidx: _PyFileIndex,
+    indexes: dict[Path, _PyFileIndex],
+    local_env: dict[str, ast.AST],
+    scope_rank: int,
+    *,
+    prefix: str = "transfer_to_",
+    kind: str = "python_handoff_tool",
+    depth: int = 0,
+) -> list[_ToolHit]:
+    if expr is None or depth > _MAX_RESOLVE_DEPTH:
+        return []
+    hits: list[_ToolHit] = []
+    lineno = getattr(expr, "lineno", 1)
+    if isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+        for elt in expr.elts:
+            target = elt.value if isinstance(elt, ast.Starred) else elt
+            hits.extend(
+                _py_extract_handoff_hits(
+                    target,
+                    fidx,
+                    indexes,
+                    local_env,
+                    scope_rank,
+                    prefix=prefix,
+                    kind=kind,
+                    depth=depth + 1,
+                )
+            )
+        return hits
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        return _py_extract_handoff_hits(
+            expr.left,
+            fidx,
+            indexes,
+            local_env,
+            scope_rank,
+            prefix=prefix,
+            kind=kind,
+            depth=depth + 1,
+        ) + _py_extract_handoff_hits(
+            expr.right,
+            fidx,
+            indexes,
+            local_env,
+            scope_rank,
+            prefix=prefix,
+            kind=kind,
+            depth=depth + 1,
+        )
+    if isinstance(expr, ast.Name):
+        vname = expr.id
+        bound: ast.AST | None = local_env.get(vname)
+        bfidx = fidx
+        benv = local_env
+        if bound is None and vname in fidx.consts:
+            bound = fidx.consts[vname]
+            benv = {}
+        elif bound is None and vname in fidx.imports:
+            tp, on = fidx.imports[vname]
+            tgt = indexes.get(tp)
+            if tgt is not None and on in tgt.consts:
+                bound = tgt.consts[on]
+                bfidx = tgt
+                benv = {}
+        if isinstance(bound, (ast.List, ast.Tuple, ast.Set, ast.BinOp)):
+            return _py_extract_handoff_hits(
+                bound,
+                bfidx,
+                indexes,
+                benv,
+                scope_rank,
+                prefix=prefix,
+                kind=kind,
+                depth=depth + 1,
+            )
+        if isinstance(bound, ast.Call):
+            bshort = _py_dotted_name(bound.func).split(".")[-1]
+            if bshort in ("handoff", "create_handoff_tool", "HandoffTool"):
+                return _py_extract_handoff_hits(
+                    bound,
+                    bfidx,
+                    indexes,
+                    benv,
+                    scope_rank,
+                    prefix=prefix,
+                    kind=kind,
+                    depth=depth + 1,
+                )
+    if isinstance(expr, ast.Call):
+        short = _py_dotted_name(expr.func).split(".")[-1]
+        if short in ("create_handoff_tool", "HandoffTool"):
+            return _py_extract_tool_call(
+                expr, fidx, indexes, local_env, set(), scope_rank
+            )
+        if short == "handoff":
+            consts = {**fidx.consts, **local_env}
+            override = _py_resolve_tc_name(
+                _py_kwarg(expr, "tool_name_override", "name", "tool_name"), consts
+            )
+            if override and _is_valid_tool_name(override):
+                return [
+                    _ToolHit(
+                        name=override.strip(),
+                        file=fidx.rel,
+                        line=lineno,
+                        kind=kind,
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                ]
+            target = _py_kwarg(expr, "agent") or (expr.args[0] if expr.args else None)
+            aname = _py_resolve_agent_name(target, fidx, indexes, local_env, depth + 1)
+            tname = _format_handoff_tool_name(aname, prefix) if aname else None
+            if tname:
+                return [
+                    _ToolHit(
+                        name=tname,
+                        file=fidx.rel,
+                        line=lineno,
+                        kind=kind,
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                ]
+            return []
+    aname = _py_resolve_agent_name(expr, fidx, indexes, local_env, depth + 1)
+    tname = _format_handoff_tool_name(aname, prefix) if aname else None
+    if tname:
+        hits.append(
+            _ToolHit(
+                name=tname,
+                file=fidx.rel,
+                line=lineno,
+                kind=kind,
+                priority=0,
+                scope_rank=scope_rank,
+            )
+        )
     return hits
 
 
@@ -4775,6 +5227,7 @@ def _scan_python_files(
     deadline: float | None = None,
 ) -> tuple[list[_ToolHit], list[_PromptHit], bool, bool, bool]:
     tool_hits: list[_ToolHit] = []
+    swarm_handoff_hits: list[_ToolHit] = []
     prompt_hits: list[_PromptHit] = []
     has_unresolved_tools = False
     has_unresolved_prompt = False
@@ -5100,6 +5553,34 @@ def _scan_python_files(
                 if ntype is _Assign:
                     for tgt in node.targets:
                         if (
+                            isinstance(tgt, ast.Name)
+                            and tgt.id.startswith("transfer_to_")
+                            and len(tgt.id) > len("transfer_to_")
+                            and isinstance(node.value, ast.Call)
+                            and _py_dotted_name(node.value.func).split(".")[-1]
+                            in ("create_handoff_tool", "HandoffTool", "handoff")
+                            and _is_valid_tool_name(tgt.id)
+                        ):
+                            direct_h = _py_extract_tool_call(
+                                node.value,
+                                fidx,
+                                indexes,
+                                local_env,
+                                enclosing_params,
+                                scope_rank,
+                            )
+                            if not direct_h:
+                                tool_hits.append(
+                                    _ToolHit(
+                                        name=tgt.id,
+                                        file=fidx.rel,
+                                        line=node.lineno,
+                                        kind="python_handoff_tool",
+                                        priority=0,
+                                        scope_rank=scope_rank,
+                                    )
+                                )
+                        if (
                             isinstance(tgt, ast.Attribute)
                             and tgt.attr.lower() in _PROMPT_SINK_KEYS_DIRECT
                         ):
@@ -5215,8 +5696,58 @@ def _scan_python_files(
                             if unres and not th:
                                 has_unresolved_tools = True
 
+                        if short_low == "create_supervisor":
+                            agents_expr = _py_kwarg(node, "agents") or (
+                                node.args[0] if node.args else None
+                            )
+                            prefix_val = (
+                                _py_const_str(_py_kwarg(node, "handoff_tool_prefix"))
+                                or "transfer_to_"
+                            )
+                            if agents_expr is not None:
+                                tool_hits.extend(
+                                    _py_extract_handoff_hits(
+                                        agents_expr,
+                                        fidx,
+                                        indexes,
+                                        local_env,
+                                        scope_rank,
+                                        prefix=prefix_val,
+                                        kind="python_supervisor_handoff",
+                                    )
+                                )
+
+                        if short_low == "create_swarm":
+                            agents_expr = _py_kwarg(node, "agents") or (
+                                node.args[0] if node.args else None
+                            )
+                            if agents_expr is not None:
+                                swarm_handoff_hits.extend(
+                                    _py_extract_handoff_hits(
+                                        agents_expr,
+                                        fidx,
+                                        indexes,
+                                        local_env,
+                                        scope_rank,
+                                        prefix="transfer_to_",
+                                        kind="python_swarm_handoff",
+                                    )
+                                )
+
                         if has_kw:
                             for kw in node.keywords:
+                                if kw.arg == "handoffs":
+                                    tool_hits.extend(
+                                        _py_extract_handoff_hits(
+                                            kw.value,
+                                            fidx,
+                                            indexes,
+                                            local_env,
+                                            scope_rank,
+                                            prefix="transfer_to_",
+                                            kind="python_openai_handoff",
+                                        )
+                                    )
                                 if kw.arg == "allowed_tools":
                                     th, unres = _py_resolve_tool_expr(
                                         kw.value,
@@ -5865,6 +6396,12 @@ def _scan_python_files(
             break
         _scan_single_py_file(path, fidx)
 
+    if swarm_handoff_hits and not any(
+        "handoff" in h.kind or h.name.lower().startswith("transfer_to_")
+        for h in tool_hits
+    ):
+        tool_hits.extend(swarm_handoff_hits)
+
     return (
         tool_hits,
         prompt_hits,
@@ -5987,9 +6524,7 @@ def _load_tsconfig_paths(
         raw = _safe_read_text(cfg)
         if not raw:
             continue
-        cleaned = re.sub(r"//[^\n]*", "", raw)
-        cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
-        cleaned = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        cleaned = _strip_jsonc_comments(raw)
         data = _safe_load_json(cleaned)
         if not isinstance(data, dict):
             continue
@@ -7105,6 +7640,202 @@ def _js_resolve_ident_name(
     return None
 
 
+def _js_resolve_agent_name(
+    node: Any,
+    jidx: _JsFileIndex,
+    indexes: dict[Path, _JsFileIndex],
+    sandbox_root: Path,
+    target_dir: Path,
+    depth: int = 0,
+) -> str | None:
+    if node is None or depth > _MAX_RESOLVE_DEPTH:
+        return None
+    src = jidx.source_bytes
+    lit = _js_unquote_string(node, src)
+    if lit:
+        return lit.strip()
+    if node.type in ("call_expression", "new_expression"):
+        short = _js_callee_name(node, src).split(".")[-1]
+        cargs = _js_call_args(node)
+        if short == "handoff" and cargs:
+            return _js_resolve_agent_name(
+                cargs[0], jidx, indexes, sandbox_root, target_dir, depth + 1
+            )
+        for arg in cargs:
+            if arg.type == "object":
+                pairs = _js_object_pairs(arg, src)
+                nm = _js_resolve_ident_name(
+                    pairs.get("name")
+                    or pairs.get("agentName")
+                    or pairs.get("agent_name"),
+                    jidx,
+                    indexes,
+                    sandbox_root,
+                    target_dir,
+                )
+                if nm:
+                    return nm.strip()
+        return None
+    if node.type == "identifier":
+        vname = _js_text(node, src)
+        bound = jidx.var_nodes.get(vname)
+        bjidx = jidx
+        if bound is None and vname in jidx.imports:
+            tp, orig, _ = jidx.imports[vname]
+            tgt = indexes.get(tp)
+            if tgt is not None and orig in tgt.var_nodes:
+                bound = tgt.var_nodes[orig]
+                bjidx = tgt
+        if bound is not None and bound.id != node.id:
+            res = _js_resolve_agent_name(
+                bound, bjidx, indexes, sandbox_root, target_dir, depth + 1
+            )
+            if res:
+                return res
+        if vname.lower() not in _NOISE_IDENTIFIERS and not vname.startswith("_"):
+            return vname
+    return None
+
+
+def _js_extract_handoff_hits(
+    node: Any,
+    jidx: _JsFileIndex,
+    indexes: dict[Path, _JsFileIndex],
+    sandbox_root: Path,
+    target_dir: Path,
+    scope_rank: int,
+    *,
+    prefix: str = "transfer_to_",
+    kind: str = "js_handoff_tool",
+    depth: int = 0,
+) -> list[_ToolHit]:
+    if node is None or depth > _MAX_RESOLVE_DEPTH:
+        return []
+    src = jidx.source_bytes
+    lineno = node.start_point[0] + 1
+    hits: list[_ToolHit] = []
+    if node.type == "array":
+        for elt in node.named_children:
+            target = (
+                elt.named_children[0]
+                if elt.type == "spread_element" and elt.named_children
+                else elt
+            )
+            hits.extend(
+                _js_extract_handoff_hits(
+                    target,
+                    jidx,
+                    indexes,
+                    sandbox_root,
+                    target_dir,
+                    scope_rank,
+                    prefix=prefix,
+                    kind=kind,
+                    depth=depth + 1,
+                )
+            )
+        return hits
+    if node.type == "identifier":
+        vname = _js_text(node, src)
+        bound = jidx.var_nodes.get(vname)
+        bjidx = jidx
+        if bound is None and vname in jidx.imports:
+            tp, orig, _ = jidx.imports[vname]
+            tgt = indexes.get(tp)
+            if tgt is not None and orig in tgt.var_nodes:
+                bound = tgt.var_nodes[orig]
+                bjidx = tgt
+        if bound is not None and bound.type == "array":
+            return _js_extract_handoff_hits(
+                bound,
+                bjidx,
+                indexes,
+                sandbox_root,
+                target_dir,
+                scope_rank,
+                prefix=prefix,
+                kind=kind,
+                depth=depth + 1,
+            )
+        if bound is not None and bound.type in ("call_expression", "new_expression"):
+            bshort = _js_callee_name(bound, bjidx.source_bytes).split(".")[-1]
+            if bshort in ("handoff", "createHandoffTool", "HandoffTool"):
+                return _js_extract_handoff_hits(
+                    bound,
+                    bjidx,
+                    indexes,
+                    sandbox_root,
+                    target_dir,
+                    scope_rank,
+                    prefix=prefix,
+                    kind=kind,
+                    depth=depth + 1,
+                )
+    if node.type in ("call_expression", "new_expression"):
+        short = _js_callee_name(node, src).split(".")[-1]
+        if short in ("createHandoffTool", "HandoffTool"):
+            return _js_extract_tool_from_call(
+                node, jidx, indexes, sandbox_root, target_dir, scope_rank
+            )
+        if short == "handoff":
+            cargs = _js_call_args(node)
+            if len(cargs) >= 2 and cargs[1].type == "object":
+                hpairs = _js_object_pairs(cargs[1], src)
+                override = _js_resolve_ident_name(
+                    hpairs.get("toolNameOverride")
+                    or hpairs.get("tool_name_override")
+                    or hpairs.get("name"),
+                    jidx,
+                    indexes,
+                    sandbox_root,
+                    target_dir,
+                )
+                if override and _is_valid_tool_name(override):
+                    return [
+                        _ToolHit(
+                            name=override.strip(),
+                            file=jidx.rel,
+                            line=lineno,
+                            kind=kind,
+                            priority=0,
+                            scope_rank=scope_rank,
+                        )
+                    ]
+            target = cargs[0] if cargs else None
+            aname = _js_resolve_agent_name(
+                target, jidx, indexes, sandbox_root, target_dir, depth + 1
+            )
+            tname = _format_handoff_tool_name(aname, prefix) if aname else None
+            if tname:
+                return [
+                    _ToolHit(
+                        name=tname,
+                        file=jidx.rel,
+                        line=lineno,
+                        kind=kind,
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                ]
+            return []
+    aname = _js_resolve_agent_name(
+        node, jidx, indexes, sandbox_root, target_dir, depth + 1
+    )
+    tname = _format_handoff_tool_name(aname, prefix) if aname else None
+    if tname:
+        hits.append(
+            _ToolHit(
+                name=tname,
+                file=jidx.rel,
+                line=lineno,
+                kind=kind,
+                priority=0,
+                scope_rank=scope_rank,
+            )
+        )
+    return hits
+
+
 def _js_extract_tool_from_call(
     node: Any,
     jidx: _JsFileIndex,
@@ -7137,7 +7868,61 @@ def _js_extract_tool_from_call(
         )
         return hits
 
-    if short in ("createTool", "defineTool"):
+    if short in ("createHandoffTool", "HandoffTool"):
+        tname: str | None = None
+        desc = ""
+        if args:
+            if args[0].type == "string":
+                raw_t = _js_unquote_string(args[0], src)
+                if raw_t:
+                    tname = _format_handoff_tool_name(raw_t)
+            elif args[0].type == "object":
+                pairs = _js_object_pairs(args[0], src)
+                explicit = _js_resolve_ident_name(
+                    pairs.get("name") or pairs.get("toolName"),
+                    jidx,
+                    indexes,
+                    sandbox_root,
+                    target_dir,
+                )
+                desc = _js_unquote_string(pairs.get("description"), src) or ""
+                if explicit and _is_valid_tool_name(explicit):
+                    tname = explicit.strip()
+                else:
+                    target_node = (
+                        pairs.get("agentName")
+                        or pairs.get("agent_name")
+                        or pairs.get("target")
+                        or pairs.get("agent")
+                    )
+                    raw_t = _js_resolve_agent_name(
+                        target_node, jidx, indexes, sandbox_root, target_dir
+                    )
+                    if raw_t:
+                        tname = _format_handoff_tool_name(raw_t)
+        if not tname:
+            enclosing = _js_enclosing_key_or_var(node, src)
+            if (
+                enclosing
+                and enclosing.startswith("transfer_to_")
+                and _is_valid_tool_name(enclosing)
+            ):
+                tname = enclosing
+        if tname:
+            hits.append(
+                _ToolHit(
+                    name=tname,
+                    file=jidx.rel,
+                    line=lineno,
+                    kind="js_handoff_tool",
+                    description=desc[:300],
+                    priority=0,
+                    scope_rank=scope_rank,
+                )
+            )
+        return hits
+
+    if short in ("createTool", "defineTool", "defineOmegaTool", "omegaTool", "addTool"):
         if args:
             if args[0].type == "string":
                 nm = _js_unquote_string(args[0], src)
@@ -7179,7 +7964,20 @@ def _js_extract_tool_from_call(
         return hits
 
     if short == "tool" or (
-        short == "registerTool" and parent in ("server", "mcp", "mcpserver", "app")
+        short == "registerTool"
+        and parent
+        in (
+            "server",
+            "mcp",
+            "mcpserver",
+            "app",
+            "omega",
+            "registry",
+            "agent",
+            "tools",
+            "runtime",
+            "",
+        )
     ):
         if not args:
             return hits
@@ -7247,6 +8045,10 @@ def _js_extract_tool_from_call(
                 sandbox_root,
                 target_dir,
             )
+            if not nm and args[0].type == "identifier":
+                nm = _js_text(args[0], src)
+            if not nm:
+                nm = _js_enclosing_key_or_var(node, src)
             desc = _js_unquote_string(pairs.get("description"), src) or ""
             if nm and _is_valid_tool_name(nm):
                 hits.append(
@@ -7271,7 +8073,13 @@ def _js_extract_tool_from_call(
     ):
         if args and args[0].type == "object":
             pairs = _js_object_pairs(args[0], src)
-            nm = _js_unquote_string(pairs.get("name") or pairs.get("id"), src)
+            nm = _js_resolve_ident_name(
+                pairs.get("name") or pairs.get("id"),
+                jidx,
+                indexes,
+                sandbox_root,
+                target_dir,
+            )
             desc = _js_unquote_string(pairs.get("description"), src) or ""
             if nm and _is_valid_tool_name(nm):
                 hits.append(
@@ -7439,7 +8247,7 @@ def _js_extract_schema_object(
         not in_call_args
         and "outputSchema" not in pairs
         and ("name" in pairs or "id" in pairs)
-        and "execute" in pairs
+        and ("execute" in pairs or "handler" in pairs)
         and ("inputSchema" in pairs or "input_schema" in pairs or "parameters" in pairs)
     ):
         nm = _js_resolve_ident_name(
@@ -7526,6 +8334,40 @@ def _js_inspect_config_object(
     src = jidx.source_bytes
     unres_t = False
     unres_p = False
+
+    if "handoffs" in pairs:
+        tool_hits.extend(
+            _js_extract_handoff_hits(
+                pairs["handoffs"],
+                jidx,
+                indexes,
+                sandbox_root,
+                target_dir,
+                scope_rank,
+                prefix="transfer_to_",
+                kind="js_openai_handoff",
+            )
+        )
+
+    if short_low == "createsupervisor" and "agents" in pairs:
+        pref_val = (
+            _js_unquote_string(
+                pairs.get("handoffToolPrefix") or pairs.get("handoff_tool_prefix"), src
+            )
+            or "transfer_to_"
+        )
+        tool_hits.extend(
+            _js_extract_handoff_hits(
+                pairs["agents"],
+                jidx,
+                indexes,
+                sandbox_root,
+                target_dir,
+                scope_rank,
+                prefix=pref_val,
+                kind="js_supervisor_handoff",
+            )
+        )
 
     if "allowedTools" in pairs:
         raw_allowed = [
@@ -7757,6 +8599,7 @@ def _scan_js_files(
     deadline: float | None = None,
 ) -> tuple[list[_ToolHit], list[_PromptHit], bool, bool, bool]:
     tool_hits: list[_ToolHit] = []
+    swarm_handoff_hits: list[_ToolHit] = []
     prompt_hits: list[_PromptHit] = []
     has_unresolved_tools = False
     has_unresolved_prompt = False
@@ -7802,6 +8645,23 @@ def _scan_js_files(
                     scope_rank,
                 )
             )
+
+        for fname, fnode in jidx.func_nodes.items():
+            if (
+                fname.startswith("transfer_to_")
+                and len(fname) > len("transfer_to_")
+                and _is_valid_tool_name(fname)
+            ):
+                tool_hits.append(
+                    _ToolHit(
+                        name=fname,
+                        file=jidx.rel,
+                        line=fnode.start_point[0] + 1,
+                        kind="js_handoff_function",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
 
         if not is_ui_file:
             for fname, fnode in jidx.func_nodes.items():
@@ -7929,6 +8789,37 @@ def _scan_js_files(
                                 scope_rank=scope_rank,
                             )
                         )
+
+                if short_low == "createswarm":
+                    for arg in args:
+                        if arg.type == "object":
+                            spairs = _js_object_pairs(arg, src)
+                            if "agents" in spairs:
+                                swarm_handoff_hits.extend(
+                                    _js_extract_handoff_hits(
+                                        spairs["agents"],
+                                        jidx,
+                                        indexes,
+                                        sandbox_root,
+                                        target_dir,
+                                        scope_rank,
+                                        prefix="transfer_to_",
+                                        kind="js_swarm_handoff",
+                                    )
+                                )
+                        elif arg.type == "array":
+                            swarm_handoff_hits.extend(
+                                _js_extract_handoff_hits(
+                                    arg,
+                                    jidx,
+                                    indexes,
+                                    sandbox_root,
+                                    target_dir,
+                                    scope_rank,
+                                    prefix="transfer_to_",
+                                    kind="js_swarm_handoff",
+                                )
+                            )
 
                 if short_low in _TOOL_CALL_RECEIVERS_OR_FUNCS or any(
                     k in short_low
@@ -8113,6 +9004,12 @@ def _scan_js_files(
                     )
                 )
 
+    if swarm_handoff_hits and not any(
+        "handoff" in h.kind or h.name.lower().startswith("transfer_to_")
+        for h in tool_hits
+    ):
+        tool_hits.extend(swarm_handoff_hits)
+
     if rekeyed_vars:
         tool_hits = [
             h
@@ -8129,6 +9026,495 @@ def _scan_js_files(
         has_unresolved_prompt,
         saw_llm_signal,
     )
+
+
+_JS_REGEX_COMMENT_OR_STR = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/'
+)
+_JS_REGEX_TOOL_CALL = re.compile(
+    r"(?:(?P<lhs>[A-Za-z_$][\w$]*)\s*(?::|=)\s*)?"
+    r"(?:new\s+)?"
+    r"(?:(?P<recv>[A-Za-z_$][\w$]*)\s*\.\s*)?"
+    r"(?P<callee>tool|createTool|defineTool|defineOmegaTool|omegaTool|registerTool|addTool|"
+    r"DynamicStructuredTool|DynamicTool|StructuredTool|FunctionTool|createHandoffTool|"
+    r"HandoffTool|createSupervisor|createSwarm)\s*\("
+)
+_JS_REGEX_CLASS_TOOL = re.compile(
+    r"\bclass\s+([A-Za-z_$][\w$]*)\s+extends\s+(?:[A-Za-z_$][\w$]*\.)?"
+    r"(DynamicStructuredTool|DynamicTool|StructuredTool|BaseTool|Tool|FunctionTool|AgentTool|CoreTool)\b"
+)
+_JS_REGEX_CLASS_NAME_FIELD = re.compile(
+    r"""\bname\s*(?::\s*string\s*)?=\s*["']([^"'\n]{2,80})["']"""
+)
+_JS_REGEX_OBJ_NAME = re.compile(
+    r"""(?:^|[{,\s])(?:name|id|toolName|toolNameOverride)\s*:\s*["']([^"'\n]{2,80})["']"""
+)
+_JS_REGEX_OBJ_AGENT_NAME = re.compile(
+    r"""(?:^|[{,\s])(?:agentName|agent_name|target)\s*:\s*["']([^"'\n]{2,80})["']"""
+)
+_JS_REGEX_HANDOFF_FN = re.compile(
+    r"\b(?:async\s+)?function\s+(transfer_to_[A-Za-z0-9_]+)\s*\("
+    r"|\b(?:const|let|var)\s+(transfer_to_[A-Za-z0-9_]+)\s*="
+)
+_JS_REGEX_HANDOFFS_PROP = re.compile(r"\bhandoffs\s*:\s*\[([^\]]{1,2000})\]")
+_JS_REGEX_AGENTS_PROP = re.compile(r"\bagents\s*:\s*\[([^\]]{1,2000})\]")
+_JS_REGEX_AGENT_DEF = re.compile(
+    r"""\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:new\s+)?[A-Za-z_$][\w$.]*\s*\(\s*\{([^{}]{1,800})\}"""
+)
+_JS_REGEX_OPENAI_SCHEMA = re.compile(
+    r"""type\s*:\s*["']function["'][\s\S]{0,200}?name\s*:\s*["']([^"'\n]{2,80})["']"""
+)
+_JS_REGEX_OMEGA_NAME = re.compile(
+    r"""(?<![\w$])(?:name|id)\s*:\s*["']([^"'\n]{2,80})["']"""
+)
+_JS_REGEX_OMEGA_SCHEMA_KEY = re.compile(
+    r"(?<![\w$])(?:parameters|inputSchema|input_schema)\s*:"
+)
+_JS_REGEX_OMEGA_EXEC_KEY = re.compile(r"(?<![\w$])(?:execute|handler)\s*:")
+_JS_REGEX_STRING_LIT = re.compile(r"""^\s*["']([^"'\n]{2,80})["']""")
+
+
+def _strip_js_comments_keep_lines(text: str) -> str:
+    def _repl(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+        return "\n" * match.group(0).count("\n")
+
+    return _JS_REGEX_COMMENT_OR_STR.sub(_repl, text)
+
+
+def _extract_balanced_parens(text: str, open_idx: int, max_chars: int = 4000) -> str:
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    limit = min(len(text), open_idx + max_chars)
+    for idx in range(open_idx, limit):
+        ch = text[idx]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1 : idx]
+    return text[open_idx + 1 : limit]
+
+
+def _extract_enclosing_object(
+    text: str, pos: int, max_chars: int = 1200
+) -> tuple[int, str]:
+    start_limit = max(0, pos - max_chars)
+    depth = 0
+    obj_start = -1
+    for idx in range(pos - 1, start_limit - 1, -1):
+        ch = text[idx]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                obj_start = idx
+                break
+            depth -= 1
+    if obj_start < 0:
+        return (-1, "")
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    end_limit = min(len(text), obj_start + max_chars)
+    for idx in range(obj_start, end_limit):
+        ch = text[idx]
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return (obj_start, text[obj_start : idx + 1])
+    return (obj_start, text[obj_start:end_limit])
+
+
+def _split_top_level_args(arg_text: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    start = 0
+    for idx, ch in enumerate(arg_text):
+        if in_str is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == in_str:
+                in_str = None
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            parts.append(arg_text[start:idx].strip())
+            start = idx + 1
+    tail = arg_text[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _scan_js_files_regex(
+    js_files: list[Path],
+    target_dir: Path,
+    subroots: set[str],
+    ep_exact: set[str],
+    has_unscoped_ep: bool,
+    *,
+    path_to_rel: dict[Path, str] | None = None,
+    deadline: float | None = None,
+) -> tuple[list[_ToolHit], list[_PromptHit], bool, bool, bool]:
+    tool_hits: list[_ToolHit] = []
+    swarm_hits: list[_ToolHit] = []
+    saw_llm = False
+    p_rel = path_to_rel or {}
+    target_resolved = target_dir.resolve()
+
+    for fpath in js_files[:_MAX_JS_CODE_FILES]:
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        raw = _safe_read_text(fpath)
+        if not raw or _looks_minified(raw):
+            continue
+        if _LLM_SDK_IMPORT_RE.search(raw[:4000]):
+            saw_llm = True
+        if not _js_has_scan_interest(raw):
+            continue
+        rel = p_rel.get(fpath) or _rel_posix(fpath, target_resolved)
+        scope_rank = (
+            0
+            if rel.lower() in ep_exact
+            else (1 if _in_ep_subroot(rel, subroots, ep_exact, has_unscoped_ep) else 2)
+        )
+        cleaned = _strip_js_comments_keep_lines(raw)
+
+        agent_var_names: dict[str, str] = {}
+        for m_ag in _JS_REGEX_AGENT_DEF.finditer(cleaned):
+            vname, body = m_ag.group(1), m_ag.group(2)
+            m_nm = _JS_REGEX_OBJ_NAME.search(body)
+            if m_nm:
+                agent_var_names[vname] = m_nm.group(1).strip()
+
+        for m_hf in _JS_REGEX_HANDOFF_FN.finditer(cleaned):
+            fname = m_hf.group(1) or m_hf.group(2)
+            if fname and _is_valid_tool_name(fname):
+                line = cleaned.count("\n", 0, m_hf.start()) + 1
+                tool_hits.append(
+                    _ToolHit(
+                        name=fname,
+                        file=rel,
+                        line=line,
+                        kind="js_handoff_function",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+
+        for m_cls in _JS_REGEX_CLASS_TOOL.finditer(cleaned):
+            cname = m_cls.group(1)
+            line = cleaned.count("\n", 0, m_cls.start()) + 1
+            window = cleaned[m_cls.end() : m_cls.end() + 800]
+            m_nf = _JS_REGEX_CLASS_NAME_FIELD.search(window)
+            tname = m_nf.group(1).strip() if m_nf else _camel_to_snake(cname)
+            if tname and _is_valid_tool_name(tname):
+                tool_hits.append(
+                    _ToolHit(
+                        name=tname,
+                        file=rel,
+                        line=line,
+                        kind="js_tool_class",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+
+        for m_call in _JS_REGEX_TOOL_CALL.finditer(cleaned):
+            lhs = m_call.group("lhs") or ""
+            recv = (m_call.group("recv") or "").lower()
+            callee = m_call.group("callee")
+            line = cleaned.count("\n", 0, m_call.start()) + 1
+            inner = _extract_balanced_parens(cleaned, m_call.end() - 1)
+            args = _split_top_level_args(inner)
+            if callee in ("createHandoffTool", "HandoffTool"):
+                tname: str | None = None
+                if args:
+                    m_s0 = _JS_REGEX_STRING_LIT.match(args[0])
+                    if m_s0:
+                        tname = _format_handoff_tool_name(m_s0.group(1))
+                    else:
+                        m_nm = _JS_REGEX_OBJ_NAME.search(args[0])
+                        if m_nm and _is_valid_tool_name(m_nm.group(1)):
+                            tname = m_nm.group(1).strip()
+                        else:
+                            m_an = _JS_REGEX_OBJ_AGENT_NAME.search(args[0])
+                            if m_an:
+                                tname = _format_handoff_tool_name(m_an.group(1))
+                if (
+                    not tname
+                    and lhs.startswith("transfer_to_")
+                    and _is_valid_tool_name(lhs)
+                ):
+                    tname = lhs
+                if tname:
+                    tool_hits.append(
+                        _ToolHit(
+                            name=tname,
+                            file=rel,
+                            line=line,
+                            kind="js_handoff_tool",
+                            priority=0,
+                            scope_rank=scope_rank,
+                        )
+                    )
+                continue
+            if callee in ("createSupervisor", "createSwarm"):
+                m_ag_arr = _JS_REGEX_AGENTS_PROP.search(inner)
+                raw_items = m_ag_arr.group(1) if m_ag_arr else ""
+                for item in _split_top_level_args(raw_items):
+                    m_lit = _JS_REGEX_STRING_LIT.match(item)
+                    if m_lit:
+                        aname = m_lit.group(1)
+                    else:
+                        m_nm = _JS_REGEX_OBJ_NAME.search(item)
+                        aname = (
+                            m_nm.group(1)
+                            if m_nm
+                            else agent_var_names.get(item.strip(), item.strip())
+                        )
+                    tname = _format_handoff_tool_name(aname)
+                    if tname:
+                        target_list = (
+                            tool_hits if callee == "createSupervisor" else swarm_hits
+                        )
+                        target_list.append(
+                            _ToolHit(
+                                name=tname,
+                                file=rel,
+                                line=line,
+                                kind="js_supervisor_handoff"
+                                if callee == "createSupervisor"
+                                else "js_swarm_handoff",
+                                priority=0,
+                                scope_rank=scope_rank,
+                            )
+                        )
+                continue
+            if callee == "registerTool" and recv not in (
+                "",
+                "server",
+                "mcp",
+                "mcpserver",
+                "app",
+                "omega",
+                "registry",
+                "agent",
+                "tools",
+                "runtime",
+            ):
+                continue
+            tname = None
+            if args:
+                if len(args) >= 2 and args[1].startswith("{"):
+                    m_nm = _JS_REGEX_OBJ_NAME.search(args[1])
+                    if m_nm:
+                        tname = m_nm.group(1).strip()
+                    elif re.fullmatch(r"[A-Za-z_$][\w$]*", args[0]):
+                        tname = args[0]
+                    elif lhs:
+                        tname = lhs
+                elif args[0].startswith("{"):
+                    m_nm = _JS_REGEX_OBJ_NAME.search(args[0])
+                    if m_nm:
+                        tname = m_nm.group(1).strip()
+                    elif lhs:
+                        m_fac = _JS_FACTORY_TOOL_RE.match(lhs)
+                        tname = _camel_to_snake(m_fac.group(1)) if m_fac else lhs
+                else:
+                    m_s0 = _JS_REGEX_STRING_LIT.match(args[0])
+                    if m_s0 and (
+                        callee != "tool"
+                        or recv in ("server", "mcp", "mcpserver")
+                        or len(args) >= 4
+                    ):
+                        tname = m_s0.group(1).strip()
+            if tname and _is_valid_tool_name(tname):
+                tool_hits.append(
+                    _ToolHit(
+                        name=tname,
+                        file=rel,
+                        line=line,
+                        kind=f"js_regex_{callee}",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+
+        for m_harr in _JS_REGEX_HANDOFFS_PROP.finditer(cleaned):
+            line = cleaned.count("\n", 0, m_harr.start()) + 1
+            for item in _split_top_level_args(m_harr.group(1)):
+                m_ov = _JS_REGEX_OBJ_NAME.search(item)
+                if m_ov and "handoff(" in item:
+                    tname = m_ov.group(1).strip()
+                else:
+                    cleaned_item = re.sub(r"^handoff\s*\(\s*", "", item)
+                    cleaned_item = cleaned_item.split(",", 1)[0].strip().rstrip(")")
+                    aname = agent_var_names.get(cleaned_item, cleaned_item)
+                    tname = _format_handoff_tool_name(aname)
+                if tname and _is_valid_tool_name(tname):
+                    tool_hits.append(
+                        _ToolHit(
+                            name=tname,
+                            file=rel,
+                            line=line,
+                            kind="js_openai_handoff",
+                            priority=0,
+                            scope_rank=scope_rank,
+                        )
+                    )
+
+        for m_sc in _JS_REGEX_OPENAI_SCHEMA.finditer(cleaned):
+            nm = m_sc.group(1).strip()
+            if _is_valid_tool_name(nm):
+                line = cleaned.count("\n", 0, m_sc.start()) + 1
+                tool_hits.append(
+                    _ToolHit(
+                        name=nm,
+                        file=rel,
+                        line=line,
+                        kind="js_json_schema",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+
+        for m_om in _JS_REGEX_OMEGA_NAME.finditer(cleaned):
+            nm = m_om.group(1).strip()
+            if not _is_valid_tool_name(nm):
+                continue
+            obj_start, obj_body = _extract_enclosing_object(cleaned, m_om.start())
+            if not obj_body or "outputSchema" in obj_body:
+                continue
+            if re.search(
+                r"\bAgent\s*\(\s*$", cleaned[max(0, obj_start - 40) : obj_start]
+            ):
+                continue
+            if _JS_REGEX_OMEGA_SCHEMA_KEY.search(
+                obj_body
+            ) and _JS_REGEX_OMEGA_EXEC_KEY.search(obj_body):
+                line = cleaned.count("\n", 0, m_om.start()) + 1
+                tool_hits.append(
+                    _ToolHit(
+                        name=nm,
+                        file=rel,
+                        line=line,
+                        kind="js_exec_tool_obj",
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+
+    if swarm_hits and not any(
+        "handoff" in h.kind or h.name.lower().startswith("transfer_to_")
+        for h in tool_hits
+    ):
+        tool_hits.extend(swarm_hits)
+
+    return (tool_hits, [], False, False, saw_llm)
+
+
+def _scan_json_tool_files(
+    json_tool_files: list[Path],
+    target_dir: Path,
+    subroots: set[str],
+    ep_exact: set[str],
+    has_unscoped_ep: bool,
+    *,
+    path_to_rel: dict[Path, str] | None = None,
+    deadline: float | None = None,
+) -> list[_ToolHit]:
+    hits: list[_ToolHit] = []
+    p_rel = path_to_rel or {}
+    target_resolved = target_dir.resolve()
+    for jf in json_tool_files:
+        if deadline is not None and time.monotonic() > deadline:
+            break
+        raw = _safe_read_text(jf)
+        if not raw:
+            continue
+        data = _safe_load_json(raw)
+        items: list[Any] = []
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            for key in ("tools", "functions"):
+                val = data.get(key)
+                if isinstance(val, list):
+                    items.extend(val)
+        if not items:
+            continue
+        rel = p_rel.get(jf) or _rel_posix(jf, target_resolved)
+        scope_rank = (
+            1 if _in_ep_subroot(rel, subroots, ep_exact, has_unscoped_ep) else 2
+        )
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            nm: str | None = None
+            desc = ""
+            if item.get("type") == "function" and isinstance(
+                item.get("function"), dict
+            ):
+                fn_obj = item["function"]
+                nm = fn_obj.get("name") if isinstance(fn_obj.get("name"), str) else None
+                desc = str(fn_obj.get("description") or "")[:300]
+            elif item.get("type") == "function" and isinstance(item.get("name"), str):
+                nm = item["name"]
+                desc = str(item.get("description") or "")[:300]
+            elif isinstance(item.get("name"), str) and any(
+                k in item for k in ("parameters", "input_schema", "inputSchema")
+            ):
+                nm = item["name"]
+                desc = str(item.get("description") or "")[:300]
+            if nm and _is_valid_tool_name(nm):
+                hits.append(
+                    _ToolHit(
+                        name=nm.strip(),
+                        file=rel,
+                        line=1,
+                        kind="json_tool_schema",
+                        description=desc,
+                        priority=0,
+                        scope_rank=scope_rank,
+                    )
+                )
+    return hits
 
 
 def _js_lookup_tool_ident(
@@ -8952,6 +10338,8 @@ def extract_tools_and_prompts(
     *,
     repo_root: Path | None = None,
     candidate_entrypoints: list[str] | None = None,
+    exclude_subfolders: Iterable[str] | None = None,
+    budget_seconds: float | None = None,
 ) -> dict[str, Any]:
     target = Path(target_dir)
     if not entrypoints and (framework or "").strip().lower() in ("none", ""):
@@ -9039,8 +10427,13 @@ def extract_tools_and_prompts(
         Path(repo_root).resolve() if repo_root is not None else target_resolved
     )
     t_start = time.monotonic()
-    idx_deadline = t_start + _INDEX_TIME_BUDGET_S
-    deadline = t_start + _SCAN_TIME_BUDGET_S
+    total_budget = (
+        max(0.05, float(budget_seconds))
+        if budget_seconds is not None
+        else _SCAN_TIME_BUDGET_S
+    )
+    idx_deadline = t_start + min(_INDEX_TIME_BUDGET_S, total_budget * 0.6)
+    deadline = t_start + total_budget
     (
         py_primary,
         py_examples,
@@ -9049,6 +10442,7 @@ def extract_tools_and_prompts(
         prompt_assets,
         yaml_files,
         mcp_files,
+        json_tool_files,
         file_index,
         path_to_rel,
     ) = _collect_files(
@@ -9059,6 +10453,7 @@ def extract_tools_and_prompts(
         subroots=subroots,
         ep_exact=ep_exact,
         has_unscoped_ep=has_unscoped_ep,
+        exclude_subfolders=exclude_subfolders,
     )
 
     use_subroot_first = bool(subroots) and not has_unscoped_ep
@@ -9101,6 +10496,64 @@ def extract_tools_and_prompts(
     js_prompts: list[_PromptHit] = []
     js_unres_t = js_unres_p = js_llm = False
 
+    has_ts_parser = _get_ts_parser(".ts") is not None
+
+    def _run_js_scan(
+        files: list[Path],
+        *,
+        max_files: int,
+        scan_deadline: float,
+        skip_paths: set[Path] | None = None,
+        unscoped: bool | None = None,
+    ) -> tuple[
+        dict[Path, _JsFileIndex],
+        set[Path],
+        list[_ToolHit],
+        list[_PromptHit],
+        bool,
+        bool,
+        bool,
+    ]:
+        eff_unscoped = has_unscoped_ep if unscoped is None else unscoped
+        if not has_ts_parser:
+            rt, rp, rut, rup, rllm = _scan_js_files_regex(
+                files,
+                target_resolved,
+                subroots,
+                ep_exact,
+                eff_unscoped,
+                path_to_rel=path_to_rel,
+                deadline=scan_deadline,
+            )
+            return ({}, set(), rt, rp, rut, rup, rllm)
+        built = _build_js_indexes(
+            files,
+            target_resolved,
+            sandbox_root,
+            file_index=file_index,
+            path_to_rel=path_to_rel,
+            entrypoints=combined_eps if skip_paths is None else None,
+            max_files=max_files,
+            skip_paths=skip_paths,
+            deadline=min(idx_deadline, scan_deadline),
+        )
+        if skip_paths:
+            built = {k: v for k, v in built.items() if k not in skip_paths}
+        reach = _compute_js_reachable(
+            {**js_indexes, **built} if skip_paths else built, combined_eps
+        )
+        t_h, p_h, ut_h, up_h, llm_h = _scan_js_files(
+            built,
+            sandbox_root,
+            target_resolved,
+            reach if unscoped is None else set(),
+            subroots,
+            ep_exact,
+            eff_unscoped,
+            deadline=scan_deadline,
+        )
+        return (built, reach, t_h, p_h, ut_h, up_h, llm_h)
+
     if prim_has_py and not prim_has_js:
         if py_first:
             py_indexes = _build_py_indexes(
@@ -9130,53 +10583,37 @@ def extract_tools_and_prompts(
             and (not py_tools or not py_prompts)
             and time.monotonic() < deadline
         ):
-            js_indexes = _build_js_indexes(
+            (
+                js_indexes,
+                js_reachable,
+                js_tools,
+                js_prompts,
+                js_unres_t,
+                js_unres_p,
+                js_llm,
+            ) = _run_js_scan(
                 js_first,
-                target_resolved,
-                sandbox_root,
-                file_index=file_index,
-                path_to_rel=path_to_rel,
-                entrypoints=combined_eps,
                 max_files=min(
                     _MAX_JS_CODE_FILES, max(len(js_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
-                deadline=idx_deadline,
-            )
-            js_reachable = _compute_js_reachable(js_indexes, combined_eps)
-            js_tools, js_prompts, js_unres_t, js_unres_p, js_llm = _scan_js_files(
-                js_indexes,
-                sandbox_root,
-                target_resolved,
-                js_reachable,
-                subroots,
-                ep_exact,
-                has_unscoped_ep,
-                deadline=deadline,
+                scan_deadline=deadline,
             )
     elif prim_has_js and not prim_has_py:
         if js_first:
-            js_indexes = _build_js_indexes(
+            (
+                js_indexes,
+                js_reachable,
+                js_tools,
+                js_prompts,
+                js_unres_t,
+                js_unres_p,
+                js_llm,
+            ) = _run_js_scan(
                 js_first,
-                target_resolved,
-                sandbox_root,
-                file_index=file_index,
-                path_to_rel=path_to_rel,
-                entrypoints=combined_eps,
                 max_files=min(
                     _MAX_JS_CODE_FILES, max(len(js_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
-                deadline=idx_deadline,
-            )
-            js_reachable = _compute_js_reachable(js_indexes, combined_eps)
-            js_tools, js_prompts, js_unres_t, js_unres_p, js_llm = _scan_js_files(
-                js_indexes,
-                sandbox_root,
-                target_resolved,
-                js_reachable,
-                subroots,
-                ep_exact,
-                has_unscoped_ep,
-                deadline=deadline,
+                scan_deadline=deadline,
             )
         if (
             py_first
@@ -9230,28 +10667,20 @@ def extract_tools_and_prompts(
                 deadline=deadline,
             )
         if js_first and time.monotonic() < deadline:
-            js_indexes = _build_js_indexes(
+            (
+                js_indexes,
+                js_reachable,
+                js_tools,
+                js_prompts,
+                js_unres_t,
+                js_unres_p,
+                js_llm,
+            ) = _run_js_scan(
                 js_first,
-                target_resolved,
-                sandbox_root,
-                file_index=file_index,
-                path_to_rel=path_to_rel,
-                entrypoints=combined_eps,
                 max_files=min(
                     _MAX_JS_CODE_FILES, max(len(js_first) + 20, _MAX_OTHER_LANG_FILES)
                 ),
-                deadline=idx_deadline,
-            )
-            js_reachable = _compute_js_reachable(js_indexes, combined_eps)
-            js_tools, js_prompts, js_unres_t, js_unres_p, js_llm = _scan_js_files(
-                js_indexes,
-                sandbox_root,
-                target_resolved,
-                js_reachable,
-                subroots,
-                ep_exact,
-                has_unscoped_ep,
-                deadline=deadline,
+                scan_deadline=deadline,
             )
     cfg_tools, cfg_prompts, has_mcp_config, saw_prompt_like_asset = (
         _scan_yaml_and_prompt_files(
@@ -9266,6 +10695,18 @@ def extract_tools_and_prompts(
             deadline=deadline,
         )
     )
+    if json_tool_files and time.monotonic() < deadline:
+        cfg_tools.extend(
+            _scan_json_tool_files(
+                json_tool_files,
+                target_resolved,
+                subroots,
+                ep_exact,
+                has_unscoped_ep,
+                path_to_rel=path_to_rel,
+                deadline=deadline,
+            )
+        )
 
     all_tools = py_tools + js_tools + cfg_tools
     all_prompts = py_prompts + js_prompts + cfg_prompts
@@ -9402,27 +10843,13 @@ def extract_tools_and_prompts(
                 saw_llm = saw_llm or fb_llm
                 py_indexes = merged_py
         if js_rest and fb_js_budget > 0 and time.monotonic() < deadline:
-            fb_js_idx = _build_js_indexes(
+            _, _, fb_t, fb_p, fb_ut, fb_up, fb_llm = _run_js_scan(
                 js_rest,
-                target_resolved,
-                sandbox_root,
-                file_index=file_index,
-                path_to_rel=path_to_rel,
                 max_files=fb_js_budget,
-                deadline=min(deadline, time.monotonic() + 0.6),
+                scan_deadline=min(deadline, time.monotonic() + 0.6),
+                skip_paths=set(js_indexes.keys()) if has_ts_parser else None,
             )
-            fb_js_idx = {k: v for k, v in fb_js_idx.items() if k not in js_indexes}
-            if fb_js_idx:
-                fb_t, fb_p, fb_ut, fb_up, fb_llm = _scan_js_files(
-                    fb_js_idx,
-                    sandbox_root,
-                    target_resolved,
-                    js_reachable,
-                    subroots,
-                    ep_exact,
-                    has_unscoped_ep,
-                    deadline=deadline,
-                )
+            if fb_t or fb_p or fb_ut or fb_up or fb_llm:
                 if not all_tools:
                     all_tools.extend(fb_t)
                 if not all_prompts:
@@ -9440,15 +10867,6 @@ def extract_tools_and_prompts(
             max_files=len(py_examples),
             deadline=deadline,
         )
-        ex_js_idx = _build_js_indexes(
-            js_examples,
-            target_resolved,
-            sandbox_root,
-            file_index=file_index,
-            path_to_rel=path_to_rel,
-            max_files=len(js_examples),
-            deadline=deadline,
-        )
         ex_py_t, ex_py_p, ex_ut1, ex_up1, ex_llm1 = _scan_python_files(
             ex_py_idx,
             sandbox_root,
@@ -9459,15 +10877,11 @@ def extract_tools_and_prompts(
             True,
             deadline=deadline,
         )
-        ex_js_t, ex_js_p, ex_ut2, ex_up2, ex_llm2 = _scan_js_files(
-            ex_js_idx,
-            sandbox_root,
-            target_resolved,
-            set(),
-            subroots,
-            ep_exact,
-            True,
-            deadline=deadline,
+        _, _, ex_js_t, ex_js_p, ex_ut2, ex_up2, ex_llm2 = _run_js_scan(
+            js_examples,
+            max_files=len(js_examples),
+            scan_deadline=deadline,
+            unscoped=True,
         )
         all_tools.extend(ex_py_t + ex_js_t)
         if not all_prompts:

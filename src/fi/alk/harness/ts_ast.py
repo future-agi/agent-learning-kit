@@ -12,9 +12,6 @@ from typing import Any
 _MAX_TS_BYTES = 512 * 1024
 _TS_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
-_JSONC_LINE_COMMENT = re.compile(r"(?m)//[^\n]*$")
-_JSONC_BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-_JSONC_TRAILING_COMMA = re.compile(r",\s*([}\]])")
 
 _TS_FRAMEWORK_BUILDERS: tuple[
     tuple[str, tuple[str, ...], frozenset[str], frozenset[str]], ...
@@ -1720,11 +1717,61 @@ def matching_line(imports: list[TsImport], pkg: str) -> int:
     return 1
 
 
+def _skip_jsonc_ws_and_comments(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n:
+        ch = text[pos]
+        if ch in " \t\r\n":
+            pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+            pos += 2
+            while pos < n and text[pos] not in ("\n", "\r"):
+                pos += 1
+        elif ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+            pos += 2
+            while pos + 1 < n and not (text[pos] == "*" and text[pos + 1] == "/"):
+                pos += 1
+            pos += 2 if pos + 1 < n else 1
+        else:
+            break
+    return pos
+
+
 def _strip_jsonc(text: str) -> str:
-    text = _JSONC_BLOCK_COMMENT.sub("", text)
-    text = _JSONC_LINE_COMMENT.sub("", text)
-    text = _JSONC_TRAILING_COMMA.sub(r"\1", text)
-    return text
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] in ("/", "*"):
+            i = _skip_jsonc_ws_and_comments(text, i)
+            out.append(" ")
+        elif ch == ",":
+            nxt = _skip_jsonc_ws_and_comments(text, i + 1)
+            if nxt < n and text[nxt] in "}]":
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def load_tsconfig_paths(project_dir: Path) -> tuple[str, dict[str, tuple[str, ...]]]:

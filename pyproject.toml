@@ -128,6 +128,19 @@ harness-stores = [
 harness-browser = [
   "aiohttp>=3.10",
 ]
+scan-static = [
+  "dockerfile-parse>=2.0.0,<3",
+  "pip-requirements-parser>=32.0.0",
+  "python-dotenv>=1.0.0",
+  "pyyaml>=6.0",
+  "tree-sitter>=0.23,<1",
+  "tree-sitter-javascript>=0.23,<1",
+  "tree-sitter-python>=0.23,<1",
+  "tree-sitter-typescript>=0.23,<1",
+]
+scan-llm = [
+  "anthropic>=0.40.0",
+]
 # What a design job parses uploaded documents with, in a sandboxed child process: both pure Python.
 # DOCX is read with the standard library, which avoids python-docx's compiled lxml.
 documents = [
