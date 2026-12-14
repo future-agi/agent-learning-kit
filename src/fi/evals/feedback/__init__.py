@@ -4,12 +4,19 @@ Store developer feedback on metric results, retrieve similar past feedback
 as few-shot examples for LLM judges, and calibrate thresholds statistically.
 """
 
-from .types import FeedbackEntry, CalibrationProfile, FeedbackStats
-from .store import FeedbackStore, InMemoryFeedbackStore
+from .calibrator import (
+    ThresholdCalibrator,
+    calibrate_run_graders,
+    compute_cohens_kappa,
+    compute_confusion_metrics,
+    load_human_labels_file,
+    normalize_human_verdict,
+)
 from .collector import FeedbackCollector
-from .retriever import FeedbackRetriever
-from .calibrator import ThresholdCalibrator
 from .hooks import configure_feedback, get_default_store
+from .retriever import FeedbackRetriever
+from .store import FeedbackStore, InMemoryFeedbackStore
+from .types import CalibrationProfile, FeedbackEntry, FeedbackStats
 
 # ChromaFeedbackStore requires chromadb — import conditionally
 try:
@@ -27,6 +34,11 @@ __all__ = [
     "FeedbackCollector",
     "FeedbackRetriever",
     "ThresholdCalibrator",
+    "calibrate_run_graders",
+    "compute_cohens_kappa",
+    "compute_confusion_metrics",
+    "load_human_labels_file",
+    "normalize_human_verdict",
     "configure_feedback",
     "get_default_store",
 ]

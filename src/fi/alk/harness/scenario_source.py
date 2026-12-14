@@ -24,6 +24,7 @@ import ast
 import json
 import logging
 from dataclasses import dataclass, field, replace
+from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Sequence
 
@@ -36,6 +37,13 @@ from .catalogue import CATALOGUE, NO_OVERLAY, SubGoal
 from .contract import AgentContract
 from .framework_detection import FrameworkFolders, detect_framework
 from .job import FailureDomain, SourceKind
+from .scenario import SurfaceTask
+from .scenario_dates import (
+    StaleDateWarning,
+    find_stale_dates,
+    resolve_relative_dates,
+    warn_stale_dates,
+)
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ScenariosClient
@@ -101,7 +109,6 @@ class ScenarioDocumentInvalid(RuntimeError):
     a suite that passed with fewer scenarios than it should have."""
 
 
-
 def _is_docstring(node: ast.stmt) -> bool:
     return (
         isinstance(node, ast.Expr)
@@ -135,11 +142,15 @@ def does_nothing(function: Callable[..., object]) -> bool:
         isinstance(node, ast.Pass)
         or (
             isinstance(node, ast.Return)
-            and (node.value is None or (isinstance(node.value, ast.Constant) and node.value.value is None))
+            and (
+                node.value is None
+                or (isinstance(node.value, ast.Constant) and node.value.value is None)
+            )
         )
         for node in definition.body
         if not _is_docstring(node)
     )
+
 
 def bundle_has_scenarios(bundle_dir: Path) -> bool:
     """The LAYOUT DECISION's presence test: `<bundle_dir>/scenarios/` exists and at least one of
@@ -217,6 +228,14 @@ def _compile_entry(
         # SyntaxError is the common case; a NUL byte in the source raises ValueError on some
         # interpreter versions (R1-1) rather than SyntaxError -- both are the same content defect.
         raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    from .world.handler_child import (
+        AUTHORED_EXCEPTIONS,
+        guarded_builtins,
+        should_propagate_authored_exception,
+        track_interrupt,
+    )
+
+    allowed_imports = () if entry == "check" else ("fi.alk.harness.world.errors",)
     if defer_execution:
         definitions = ast.parse(source).body
         if not any(
@@ -230,7 +249,10 @@ def _compile_entry(
             # Compatibility for injected worlds; hosted worlds execute the source in a worker.
             from .checks import check_namespace
 
-            namespace: dict[str, Any] = check_namespace()
+            namespace: dict[str, Any] = {
+                **check_namespace(),
+                "__builtins__": guarded_builtins(allowed=allowed_imports),
+            }
             exec(code, namespace)  # noqa: S102 - compatibility for injected local worlds
             return namespace[entry](*args)
 
@@ -240,16 +262,22 @@ def _compile_entry(
     from .checks import check_namespace
 
     # A scenario file's checks see the same names as every other check.
-    namespace: dict[str, Any] = check_namespace()
-    try:
-        exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
-    except (Exception, SystemExit, KeyboardInterrupt) as exc:  # noqa: BLE001 - see R1-1
-        # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
-        # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
-        # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
-        # let them straight through this boundary and out of `run_job` with zero terminal events,
-        # the guest exiting with whatever code the scenario file itself chose.
-        raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
+    namespace: dict[str, Any] = {
+        **check_namespace(),
+        "__builtins__": guarded_builtins(allowed=allowed_imports),
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(code, namespace)  # noqa: S102 - scenario code is meant to be exec'd; see CONTRACT QUESTIONS
+        except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - see R1-1
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            # A module-level `sys.exit()`/`raise SystemExit(...)` in the file itself is a malformed
+            # document, not a request to shut the guest process down -- `SystemExit`/`KeyboardInterrupt`
+            # are `BaseException`, not `Exception`, so a bare `except Exception` (the pre-R1-1 shape)
+            # let them straight through this boundary and out of `run_job` with zero terminal events,
+            # the guest exiting with whatever code the scenario file itself chose.
+            raise ScenarioDocumentInvalid(f"{label} would not compile: {exc}") from exc
     function = namespace.get(entry)
     if not callable(function):
         raise ScenarioDocumentInvalid(f"{label} defines no {entry}()")
@@ -278,7 +306,9 @@ class _CompiledSubGoal:
 
     @property
     def worker(self) -> str:
-        return self.subject[len("worker:") :] if self.subject.startswith("worker:") else ""
+        return (
+            self.subject[len("worker:") :] if self.subject.startswith("worker:") else ""
+        )
 
 
 @dataclass(frozen=True)
@@ -313,6 +343,10 @@ class _CompiledScenario:
     actors: tuple[str, ...] = ()
     # Those of them that speak on the call: a call none of these reached is inconclusive.
     speaking_actors: tuple[str, ...] = ()
+    # Optional Browser/Desktop CUA surface_task declaration (None on voice/chat scenarios).
+    surface_task: SurfaceTask | None = None
+    # Hardcoded calendar dates already in the past as of the run date (empty when none).
+    stale_dates: tuple[StaleDateWarning, ...] = ()
 
 
 def _read_text(path: Path, *, label: str) -> str:
@@ -347,7 +381,11 @@ def _validate_subgoal_name(name: str, *, folder_name: str) -> None:
 
 
 def _presented(
-    body: dict[str, Any], *, scenario_key: str, fields: bool = False
+    body: dict[str, Any],
+    *,
+    scenario_key: str,
+    fields: bool = False,
+    surface_task: SurfaceTask | None = None,
 ) -> dict[str, Any]:
     """The persona record the platform stores for a scenario, built by the platform module's own
     helper rather than a second copy of it here, so both paths describe a person the same way.
@@ -380,12 +418,27 @@ def _presented(
         "tests": str(body.get("tests") or ""),
         "use_case": use_case,
     }
+    raw_surface_task: dict[str, Any] | None = None
+    if surface_task is not None:
+        raw_surface_task = surface_task.model_dump(mode="json", exclude_none=True)
+    elif isinstance(body.get("surface_task"), SurfaceTask):
+        raw_surface_task = body["surface_task"].model_dump(
+            mode="json", exclude_none=True
+        )
+    elif isinstance(body.get("surface_task"), dict):
+        raw_surface_task = dict(body["surface_task"])
     if fields:
-        return {**read, "scenario_key": scenario_key}
+        out = {**read, "scenario_key": scenario_key}
+        if raw_surface_task is not None:
+            out["surface_task"] = raw_surface_task
+        return out
     try:
-        return persona_of(SimpleNamespace(**read, scenario_key=scenario_key))
+        out = persona_of(SimpleNamespace(**read, scenario_key=scenario_key))
     except Exception:  # noqa: BLE001 - a scenario never fails to run over how it is displayed
-        return {}
+        out = {}
+    if raw_surface_task is not None:
+        out = {**out, "surface_task": raw_surface_task}
+    return out
 
 
 def deterministic_names(bundle_dir: Path) -> set[str]:
@@ -444,7 +497,9 @@ def _speaking_actor_ids(bundle_dir: Path) -> frozenset[str]:
     except (OSError, ValueError, AttributeError):
         return frozenset()
     return frozenset(
-        str(one.get("id") or "") for one in listed if isinstance(one, dict) and one.get("channel")
+        str(one.get("id") or "")
+        for one in listed
+        if isinstance(one, dict) and one.get("channel")
     )
 
 
@@ -477,7 +532,9 @@ def _load_catalogue_claims(bundle_dir: Path) -> dict[str, dict[str, str]]:
         try:
             goal = SubGoal.model_validate(entry)
         except ValidationError as exc:
-            logger.warning("sub-goal %s has an invalid check contract: %s", entry["name"], exc)
+            logger.warning(
+                "sub-goal %s has an invalid check contract: %s", entry["name"], exc
+            )
             goal = SubGoal(name=entry["name"])
         claims[entry["name"]] = {
             "what": str(entry.get("what") or ""),
@@ -524,6 +581,8 @@ def load_one(
     claims: dict[str, dict[str, str]] | None = None,
     defer_execution: bool = False,
     speaking: frozenset[str] = frozenset(),
+    reference_date: date | None = None,
+    world_has_clock: bool = False,
 ) -> _CompiledScenario:
     """One scenario folder -> a `Scenario`-protocol object. Mirrors `folder.py`'s documented
     layout (`scenario.json` + `setup.py` + `ready.py` + `checks/<goal>.py`) but reads
@@ -551,10 +610,15 @@ def load_one(
         raise ScenarioDocumentInvalid(
             f"{folder.name}: {_SCENARIO_JSON} is not a JSON object"
         )
+    body = resolve_relative_dates(body, reference_date=reference_date)
 
     scenario_key = body.get("scenario_key", "")
     if not isinstance(scenario_key, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_key is not a string")
+    if not scenario_key and isinstance(body.get("task_id"), str) and body["task_id"].strip():
+        # Public benchmark sealed scenario.json documents key each task by `task_id`
+        # (matching `suite_release.json`'s `scenarios[].key` and `execution_manifest[].scenario_key`).
+        scenario_key = body["task_id"].strip()
     scenario_id = body.get("scenario_id", "")
     if not isinstance(scenario_id, str):
         raise ScenarioDocumentInvalid(f"{folder.name}: scenario_id is not a string")
@@ -644,6 +708,16 @@ def load_one(
         # An event-started run that leaves the world untouched is graded as such, never errored for no evidence.
         requires_tool_evidence = False
 
+    raw_surface_task = body.get("surface_task")
+    surface_task: SurfaceTask | None = None
+    if raw_surface_task is not None:
+        try:
+            surface_task = SurfaceTask.model_validate(raw_surface_task)
+        except ValidationError as exc:
+            raise ScenarioDocumentInvalid(
+                f"{folder.name}: invalid surface_task: {exc}"
+            ) from exc
+
     return _CompiledScenario(
         scenario_key=scenario_key,
         scenario_id=scenario_id,
@@ -651,8 +725,12 @@ def load_one(
         requires_tool_evidence=requires_tool_evidence,
         setup=setup,
         ready=ready,
-        presented=_presented(body, scenario_key=scenario_key),
-        presented_fields=_presented(body, scenario_key=scenario_key, fields=True),
+        presented=_presented(
+            body, scenario_key=scenario_key, surface_task=surface_task
+        ),
+        presented_fields=_presented(
+            body, scenario_key=scenario_key, fields=True, surface_task=surface_task
+        ),
         solution=tuple(solution),
         actors=tuple(
             str((one or {}).get("id") or "") for one in body.get("actors") or []
@@ -661,6 +739,13 @@ def load_one(
             str((one or {}).get("id") or "")
             for one in body.get("actors") or []
             if str((one or {}).get("id") or "") in speaking
+        ),
+        surface_task=surface_task,
+        stale_dates=find_stale_dates(
+            body,
+            scenario_key=scenario_key or folder.name,
+            reference_date=reference_date,
+            world_has_clock=world_has_clock,
         ),
     )
 
@@ -706,8 +791,24 @@ def _with_claims(
     return replace(scenario, sub_goals=restored)
 
 
+def _bundle_has_world_clock(bundle_dir: Path) -> bool:
+    for rel in ("world.py", "world_ir.json", "contract.json"):
+        candidate = bundle_dir / rel
+        if candidate.is_file():
+            try:
+                text = candidate.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if '"clock"' in text or "'clock'" in text or "world_clock" in text:
+                return True
+    return False
+
+
 def load_scenarios(
-    bundle_dir: Path, *, defer_execution: bool = False
+    bundle_dir: Path,
+    *,
+    defer_execution: bool = False,
+    reference_date: date | None = None,
 ) -> list[_CompiledScenario]:
     """Every scenario document under `<bundle_dir>/scenarios/`, compiled and wrapped, in the same
     sorted-by-folder-name order `folder.py`'s `read_all` uses. Raises `ScenarioDocumentInvalid` on
@@ -731,6 +832,7 @@ def load_scenarios(
     declared_tools = declared_tool_names(bundle_dir)
     claims = _load_catalogue_claims(bundle_dir)
     speaking = _speaking_actor_ids(bundle_dir)
+    world_has_clock = _bundle_has_world_clock(bundle_dir)
     scenarios: list[_CompiledScenario] = []
     for folder in entries:
         if not folder.is_dir():
@@ -744,12 +846,17 @@ def load_scenarios(
                     claims=claims,
                     defer_execution=defer_execution,
                     speaking=speaking,
+                    reference_date=reference_date,
+                    world_has_clock=world_has_clock,
                 ),
                 claims,
             )
         )
     if not scenarios:
         raise ScenarioDocumentInvalid(f"{root} contains no scenario folders")
+    all_stale = [w for scenario in scenarios for w in scenario.stale_dates]
+    if all_stale:
+        warn_stale_dates(all_stale, reference_date=reference_date)
     return scenarios
 
 
@@ -766,14 +873,17 @@ def authored_agent_document(
     reads the contract, so what it checked is what is used. With ``source``, the agent's files
     the kit's Python can't parse are named in the document (``unparsed_note``), inside its hash.
     """
-    contract = AgentContract.model_validate(json.loads(contract_text)).model_dump(mode="json")
+    validated = AgentContract.model_validate(json.loads(contract_text))
+    contract = validated.model_dump(mode="json")
     # The echo proves which folder was built, so it comes from the contract.
     built_from = str((contract.get("runtime") or {}).get("source_subfolder") or "")
     if built_from != (subfolder or ""):
         raise AgentBuildError("agent_invalid", "subfolder_mismatch")
     note: dict[str, Any] = {}
+    binding_part: dict[str, Any] | None = None
     if source is not None:
         from .python_source import unparsed_note
+        from .tool_binding import document_part, tool_bindings
 
         note = unparsed_note(
             source,
@@ -784,10 +894,17 @@ def authored_agent_document(
                 if isinstance(entry, dict) and isinstance(entry.get("module"), str)
             ],
         )
+        bindings = tool_bindings(validated, source)
+        if bindings:
+            binding_part = document_part(bindings)
     return {
         "sdk_version": _sdk_version,
         "agent": build_authored_agent(
-            contract, subfolder=built_from or None, framework=framework, source_note=note
+            contract,
+            subfolder=built_from or None,
+            framework=framework,
+            source_note=note,
+            tool_binding=binding_part,
         ),
     }
 
@@ -816,9 +933,7 @@ class BundleScenarioSource:
                 package_dir=folders.package_dir,
             )
         except Exception as exc:
-            logger.warning(
-                "framework detection failed: class=%s", type(exc).__name__
-            )
+            logger.warning("framework detection failed: class=%s", type(exc).__name__)
             return {"name": "unknown", "version": None}
 
     async def build(
@@ -920,7 +1035,6 @@ class BundleScenarioSource:
             agent=authored_agent,
         )
         return sampled_for_calling(registered)
-
 
 
 def _scenarios_for_execution_manifest(
@@ -1115,7 +1229,6 @@ def _provision_payload(
     return payload
 
 
-
 def _scenario_ids_by_key(
     submitted: Sequence[_CompiledScenario], raw_scenarios: Any
 ) -> dict[str, str]:
@@ -1213,7 +1326,6 @@ async def register_with_platform(
             "provision response has no run_test_id",
         )
     id_by_key = _scenario_ids_by_key(scenarios, provision_result.get("scenarios"))
-
 
     return tuple(
         replace(scenario, scenario_id=id_by_key[scenario.scenario_key])

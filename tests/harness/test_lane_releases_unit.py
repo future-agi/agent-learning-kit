@@ -188,3 +188,171 @@ def test_a_secret_the_agent_was_started_with_never_reaches_a_refusal():
     for value in ("sk-live-abcdef123456", "hunter2hunter2", "pw-abcdef", "local-token-abcdef123456", "injected-secret-value"):
         assert value not in cleaned, cleaned
     assert cleaned.startswith("refused with ")
+
+
+def test_lane_trial_marks_user_built_and_records_train_sub_goal_reasons():
+    from fi.alk.harness.bundle_releases import _Trial, grade_trial
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.episode_driver import Episode
+    from fi.alk.harness.lane_releases import _LaneTrial
+    from fi.alk.harness.scenarios import Scenario
+
+    class _FakeLog:
+        def rows(self):
+            return []
+
+    class _FakeDoor:
+        log = _FakeLog()
+
+        def events(self, *_args, **_kwargs):
+            return []
+
+    class _FakeWorld:
+        calls = [SimpleNamespace(name="ping", arguments={}, result={}, ok=True, error=None)]
+
+    scenario = Scenario(
+        key="k1",
+        name="k1",
+        instruction="do x",
+        sub_goals=["rule_a"],
+    )
+    catalogue = Catalogue(sub_goals=[SubGoal(name="rule_a", what="did x", judged="did x?")])
+    lease = SimpleNamespace(held=True)
+
+    lane_trial = _LaneTrial(
+        scenario,
+        _FakeWorld(),
+        catalogue,
+        None,
+        {"task": "k1", "split": "train"},
+        door=lambda _faults: _FakeDoor(),
+        methods={},
+        lease=lease,
+        secrets={},
+    )
+    assert lane_trial.user_built is True
+
+    default_trial = _Trial(
+        scenario,
+        _FakeWorld(),
+        catalogue,
+        None,
+        {"task": "k1", "split": "train"},
+        door=lambda _faults: _FakeDoor(),
+    )
+    assert default_trial.user_built is False
+
+    async def _fail_judge(_goal, _world, _calls, *, messages=(), scenario=None):
+        return False, "missed the policy step"
+
+    for trial, expected in ((lane_trial, {"rule_a": "missed the policy step"}), (default_trial, None)):
+        ep = Episode(
+            episode_id="ep1",
+            prompt="hi",
+            door=trial,  # type: ignore[arg-type]
+            catalogue=SimpleNamespace(published=lambda: (), world_action=lambda t: t, effect=lambda t: ""),
+            customer=None,
+            speech_tool="say",
+            step_limit=5,
+        )
+        grade_trial(ep, _fail_judge, None)
+        assert trial.sub_goal_reasons == expected
+
+
+def test_lane_releases_grade_snapshots_log_before_closing_lane():
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.episode_driver import Episode
+    from fi.alk.harness.lane_releases import LaneReleases, _LaneTrial
+    from fi.alk.harness.ors_adapter import snapshot_episode_log
+    from fi.alk.harness.scenarios import Scenario
+
+    closed = False
+
+    class _LaneLog:
+        def rows(self):
+            if closed:
+                raise RuntimeError("lane was already released and reset")
+            return [{"tool": "refund", "ok": True, "outcome": "committed"}]
+
+    class _FakeDoor:
+        log = _LaneLog()
+
+        def events(self, *_args, **_kwargs):
+            return []
+
+    class _FakeWorld:
+        calls = [SimpleNamespace(name="refund", arguments={}, result={}, ok=True, error=None)]
+
+    scenario = Scenario(key="k1", name="k1", instruction="do x", sub_goals=["rule_a"])
+    catalogue = Catalogue(sub_goals=[SubGoal(name="rule_a", what="did x", judged="did x?")])
+    lease = SimpleNamespace(held=True)
+    trial = _LaneTrial(
+        scenario,
+        _FakeWorld(),
+        catalogue,
+        None,
+        {"task": "k1", "split": "train"},
+        door=lambda _faults: _FakeDoor(),
+        methods={},
+        lease=lease,
+        secrets={},
+    )
+
+    async def _fail_judge(_goal, _world, _calls, *, messages=(), scenario=None):
+        return False, "missed the policy step"
+
+    def _on_close():
+        nonlocal closed
+        closed = True
+        lease.held = False
+
+    ep = Episode(
+        episode_id="ep1",
+        prompt="hi",
+        door=trial,  # type: ignore[arg-type]
+        catalogue=SimpleNamespace(published=lambda: (), world_action=lambda t: t, effect=lambda t: ""),
+        customer=None,
+        speech_tool="say",
+        step_limit=5,
+        release=_on_close,
+    )
+    releases = object.__new__(LaneReleases)
+    releases._judge = _fail_judge
+    releases._joint_judge = None
+
+    releases.grade(ep)
+    assert closed is True
+    assert trial.episode_log_snapshot == {
+        "rows": [{"tool": "refund", "ok": True, "outcome": "committed"}],
+        "sub_goal_reasons": {"rule_a": "missed the policy step"},
+    }
+    assert snapshot_episode_log(ep) == trial.episode_log_snapshot
+
+
+def test_an_episode_on_the_lane_catalogue_refuses_an_unreadable_amount_and_takes_a_readable_one():
+    """The hosted RL lane marks the float argument it widened to take a string, so the episode reads that string:
+    "$75.00" is refused before the world sees it, "75.00" reaches the world."""
+    from fi.alk.harness.episode_driver import Episode, ToolNotPermitted
+    from fi.alk.harness.world_door import Outcome
+
+    from lane_fixture import CONTRACT as LANE_CONTRACT
+
+    contract = AgentContract.model_validate(LANE_CONTRACT)
+    drivable = {tool.name: None for tool in contract.tools if tool.name != "add_note"}
+    catalogue = _LaneCatalogue(contract, drivable, speaks=False)
+    refund = next(tool for tool in catalogue.published() if tool.name == "issue_refund")
+    assert refund.coerced == frozenset({"amount"})
+
+    calls = []
+
+    class _Door:
+        def enter(self, call):
+            calls.append(call)
+            return Outcome(outcome="committed", status=200, result={"ok": True})
+
+    episode = Episode(episode_id="ep-lane", prompt="Refund O-100.", door=_Door(), catalogue=catalogue)
+    with pytest.raises(ToolNotPermitted, match="amount must be a number"):
+        episode.step(action_id="a1", tool="issue_refund", arguments={"order_id": "O-100", "amount": "$75.00"})
+    assert calls == []
+    episode.step(action_id="a2", tool="issue_refund", arguments={"order_id": "O-100", "amount": "75.00"})
+    assert [call.arguments["amount"] for call in calls] == ["75.00"]

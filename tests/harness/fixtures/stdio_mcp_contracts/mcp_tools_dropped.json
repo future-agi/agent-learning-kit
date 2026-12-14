@@ -1,0 +1,50 @@
+{
+  "dependencies": [
+    {
+      "engine": "postgres",
+      "kind": "datastore",
+      "name": "records",
+      "used_by": [
+        "query_records"
+      ]
+    },
+    {
+      "engine": "mcp",
+      "kind": "service",
+      "name": "chat",
+      "used_by": []
+    }
+  ],
+  "modality": "chat",
+  "runtime": {
+    "command": [
+      "python",
+      "-m",
+      "app.server"
+    ],
+    "language": "python"
+  },
+  "schema_version": "agent_contract.v1",
+  "tool_entrypoints": [
+    {
+      "callable": "invoke",
+      "mode": "construct",
+      "module": "app.graph",
+      "tool": "describe_records"
+    },
+    {
+      "callable": "invoke",
+      "mode": "construct",
+      "module": "app.graph",
+      "tool": "query_records"
+    }
+  ],
+  "tools": [
+    {
+      "name": "describe_records"
+    },
+    {
+      "name": "query_records"
+    }
+  ]
+}

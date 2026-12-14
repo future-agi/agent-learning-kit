@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -657,14 +658,14 @@ def test_an_actor_needs_its_identity_where_its_action_s_tool_names_who_acts(tmp_
     contract = SimpleNamespace(modality="chat", model_dump=lambda: names_who)
     add, _drop, _note = world_actor_tools(tmp_path, contract, collections=lambda: ["approvals"])
     # A tool that does not name who acts needs no identity.
-    reader = asyncio.run(add.handler({"id": "reader", "name": "Kim", "permitted_actions": ["crm.get_deal"]}))
+    reader = asyncio.run(add.handler({"id": "reader", "name": "Kim", "role": "Analyst", "permitted_actions": ["crm.get_deal"]}))
     assert not reader.get("is_error")
-    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "permitted_actions": ["chat.post_message", "approvals.put"]}))
+    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "role": "Lead", "permitted_actions": ["chat.post_message", "approvals.put"]}))
     assert out.get("is_error") and "has no identity there" in out["content"][0]["text"] and "'chat'" in out["content"][0]["text"]
     assert [one.id for one in load_actors(tmp_path).actors] == ["reader"]
     ok = asyncio.run(
         add.handler(
-            {"id": "lead", "name": "Sam", "permitted_actions": ["chat.post_message", "approvals.put"], "identities": {"chat": "lead"}}
+            {"id": "lead", "name": "Sam", "role": "Lead", "permitted_actions": ["chat.post_message", "approvals.put"], "identities": {"chat": "lead"}}
         )
     )
     assert not ok.get("is_error") and load_actors(tmp_path).by_id()["lead"].identities == {"chat": "lead"}
@@ -684,13 +685,13 @@ def test_an_identity_is_keyed_by_a_service_of_the_world_never_by_a_record_field(
     add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: world))
     # Keyed by the record field the handle sits in, the world could never find who the actor is in a service.
     out = asyncio.run(
-        add.handler({"id": "lead", "name": "Sam", "permitted_actions": ["chat.post_message"], "identities": {"author": "lead"}})
+        add.handler({"id": "lead", "name": "Sam", "role": "Lead", "permitted_actions": ["chat.post_message"], "identities": {"author": "lead"}})
     )
     text = out["content"][0]["text"]
     assert out.get("is_error") and "'author'" in text and "chat, crm" in text
     assert load_actors(tmp_path).actors == []
     ok = asyncio.run(
-        add.handler({"id": "lead", "name": "Sam", "permitted_actions": ["chat.post_message"], "identities": {"chat": "lead", "crm": "u7"}})
+        add.handler({"id": "lead", "name": "Sam", "role": "Lead", "permitted_actions": ["chat.post_message"], "identities": {"chat": "lead", "crm": "u7"}})
     )
     assert not ok.get("is_error") and load_actors(tmp_path).by_id()["lead"].identities == {"chat": "lead", "crm": "u7"}
     # An actor saved earlier under a field key can still be changed in its other fields.
@@ -710,10 +711,10 @@ def test_the_builder_gives_an_actor_only_a_model_a_run_can_play_it_on(tmp_path, 
     ACTOR_MODELS = ("model-a", "model-b")
 
     add, _drop, _note = world_actor_tools(tmp_path, SimpleNamespace(modality="chat", model_dump=lambda: {"tools": []}))
-    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "model": "gpt-unknown"}))
+    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "role": "Lead", "model": "gpt-unknown"}))
     assert out.get("is_error") and ACTOR_MODELS[0] in out["content"][0]["text"]
     assert load_actors(tmp_path).actors == []
-    ok = asyncio.run(add.handler({"id": "lead", "name": "Sam", "model": ACTOR_MODELS[1]}))
+    ok = asyncio.run(add.handler({"id": "lead", "name": "Sam", "role": "Lead", "model": ACTOR_MODELS[1]}))
     assert not ok.get("is_error") and load_actors(tmp_path).by_id()["lead"].model == ACTOR_MODELS[1]
     # An actor saved earlier with another model keeps its other edits open.
     save_actors(tmp_path, ActorList(actors=[Actor(id="old", name="Kim", model="retired-model")]))
@@ -896,7 +897,7 @@ def test_an_actor_may_be_given_record_changes_on_the_world_s_own_collections(tmp
     tables = ["approvals", "deals", "harness_seed_sentinel", "_alk_tool_trace"]
     add, _drop, _note = world_actor_tools(tmp_path, contract, collections=lambda: tables)
     assert "approvals.put" in add.description and "_alk_tool_trace" not in add.description
-    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "permitted_actions": ["approvals.put"]}))
+    out = asyncio.run(add.handler({"id": "lead", "name": "Sam", "role": "Lead", "permitted_actions": ["approvals.put"]}))
     text = out["content"][0]["text"]
     assert "not among them" not in text and "deals.change" in text and "harness_seed_sentinel" not in text
     assert load_actors(tmp_path).by_id()["lead"].permitted_actions == ["approvals.put"]
@@ -948,8 +949,12 @@ class _InProcessWorld:
 
 def _chat_target(faults):
     from fi.alk.harness import chat_call_runner as chat
+    from fi.alk.harness.contract import AgentContract
 
-    contract = SimpleNamespace(tool_entrypoints=[{"tool": "update_deal", "endpoint": "crm/update_deal"}])
+    # A real contract, so the target reads every field it reads in a run (its runtime among them).
+    contract = AgentContract.model_validate(
+        {"tool_entrypoints": [{"tool": "update_deal", "endpoint": "crm/update_deal"}]}
+    )
     world = _InProcessWorld()
     target = chat.HostedChatTarget(
         wrapper=None, contract=contract, world=world, scenario_key="s", scenario_id="s-1", faults=faults
@@ -1389,3 +1394,8 @@ def test_a_policy_point_the_builder_could_not_model_is_kept_for_the_person_throu
     assert len(load_actors(tmp_path).unresolved) == 1
     asyncio.run(note.handler({"policy": "Refunds over $500 need a second approver", "drop": True}))
     assert load_actors(tmp_path).unresolved == []
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_actor_runtime.py" in workflows.read_text(encoding="utf-8")

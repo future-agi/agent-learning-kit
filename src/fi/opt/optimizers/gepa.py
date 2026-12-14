@@ -21,6 +21,12 @@ from ..utils.early_stopping import (
     EarlyStoppingChecker,
     EarlyStoppingException,
 )
+from ..utils.splits import (
+    build_score_note,
+    evaluate_prompt_on_dataset,
+    extract_row_ids,
+    split_dataset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,12 +210,99 @@ class GEPAOptimizer(BaseOptimizer):
         initial_prompts: List[str],
         max_metric_calls: Optional[int] = 150,
         early_stopping: Optional[EarlyStoppingConfig] = None,
+        valset: Optional[List[Dict[str, Any]]] = None,
+        testset: Optional[List[Dict[str, Any]]] = None,
+        validation_split: Optional[float] = None,
+        split_seed: int = 42,
     ) -> OptimizationResult:
+        """Optimize prompts using GEPA with optional held-out validation and test splits.
+
+        By default (when neither ``valset`` nor ``validation_split`` is provided),
+        GEPA evaluates candidates on ``dataset`` itself, so ``result.final_score``
+        is an **in-sample** score (labelled ``result.final_score_kind == "in_sample"``
+        with an explanatory note in ``result.score_note``).
+
+        To obtain an unbiased held-out score, pass a separate ``valset`` (or
+        ``validation_split``) for candidate selection and/or an untouched
+        ``testset`` (never seen during proposal or selection) to compare the
+        initial baseline prompt against the winning prompt. You can also score any
+        returned generator on held-out rows directly in one expression::
+
+            held_out_results = evaluator.evaluate(
+                [data_mapper.map(res.best_generator.generate(r), r) for r in held_out]
+            )
+
+        Args:
+            evaluator: Framework evaluator instance.
+            data_mapper: Maps generated outputs and dataset rows into evaluator inputs.
+            dataset: Training rows used by GEPA for reflective proposal (and
+                selection when no separate validation split is provided).
+            initial_prompts: Seed prompt list (must be non-empty; index 0 is the seed).
+            max_metric_calls: Budget of metric calls forwarded to ``gepa.optimize``.
+            early_stopping: Optional early-stopping configuration.
+            valset: Optional separate validation rows passed as ``valset`` to
+                ``gepa.optimize`` so candidate selection is performed off-train.
+            testset: Optional untouched test rows never passed to ``gepa.optimize``.
+                When provided, both ``initial_prompts[0]`` (baseline) and the
+                winning prompt are scored on ``testset`` and reported via
+                ``baseline_test_score`` and ``test_score``.
+            validation_split: Optional fraction in ``(0.0, 1.0)`` to deterministically
+                split ``dataset`` into disjoint ``(trainset, valset)`` lists. Mutually
+                exclusive with ``valset``.
+            split_seed: Random seed used when ``validation_split`` is set (default 42).
+
+        Returns:
+            ``OptimizationResult`` with ``final_score_kind``, ``score_note``,
+            ``split_ids``, and (when configured) ``val_score``,
+            ``baseline_test_score``, and ``test_score``.
+        """
         opt_start_time = time.time()
         logger.info("--- Starting GEPA Prompt Optimization ---")
         logger.info(f"Dataset size: {len(dataset)}")
         logger.info(f"Initial prompts: {initial_prompts}")
         logger.info(f"Max metric calls: {max_metric_calls}")
+
+        if not initial_prompts:
+            raise ValueError("Initial prompts list cannot be empty for GEPAOptimizer.")
+        if not dataset:
+            raise ValueError("Dataset cannot be empty for GEPAOptimizer.")
+        if valset is not None and validation_split is not None:
+            raise ValueError("Specify either 'valset' or 'validation_split', not both.")
+        if valset is not None and len(valset) == 0:
+            raise ValueError("valset cannot be empty when provided.")
+        if testset is not None and len(testset) == 0:
+            raise ValueError("testset cannot be empty when provided.")
+
+        if valset is not None:
+            trainset = list(dataset)
+            effective_valset = list(valset)
+            has_separate_valset = True
+        elif validation_split is not None:
+            trainset, effective_valset = split_dataset(
+                dataset, validation_split, seed=split_seed
+            )
+            has_separate_valset = True
+        else:
+            trainset = list(dataset)
+            effective_valset = trainset
+            has_separate_valset = False
+            logger.warning(
+                "GEPAOptimizer.optimize called without valset or validation_split; "
+                "final_score will be in-sample on the training dataset."
+            )
+
+        proposal_ids = extract_row_ids(trainset, prefix="train")
+        selection_ids = extract_row_ids(
+            effective_valset, prefix="val" if has_separate_valset else "train"
+        )
+        split_ids: Dict[str, List[Any]] = {
+            "train": proposal_ids,
+            "proposal": proposal_ids,
+            "val": selection_ids,
+            "selection": selection_ids,
+        }
+        if testset is not None:
+            split_ids["test"] = extract_row_ids(testset, prefix="test")
 
         # Initialize early stopping checker
         checker = None
@@ -217,8 +310,6 @@ class GEPAOptimizer(BaseOptimizer):
             checker = EarlyStoppingChecker(early_stopping)
             logger.info(f"Early stopping enabled: {early_stopping}")
 
-        if not initial_prompts:
-            raise ValueError("Initial prompts list cannot be empty for GEPAOptimizer.")
         history: List[IterationHistory] = []
         # 1. Create the internal adapter that bridges our framework to GEPA
         logger.info("Creating internal GEPA adapter...")
@@ -231,18 +322,21 @@ class GEPAOptimizer(BaseOptimizer):
         )
 
         # 2. Prepare the inputs for gepa.optimize
-        seed_candidate = {"prompt": initial_prompts[0]}
+        baseline_prompt = initial_prompts[0]
+        seed_candidate = {"prompt": baseline_prompt}
         logger.info(f"Seed candidate for GEPA: {seed_candidate}")
 
         # 3. Call the external GEPA library's optimize function
         logger.info("Calling gepa.optimize...")
         gepa_start_time = time.time()
 
+        early_stopped = False
+        stop_reason: Optional[str] = None
         try:
             gepa_result = gepa.optimize(
                 seed_candidate=seed_candidate,
-                trainset=dataset,
-                valset=dataset,
+                trainset=trainset,
+                valset=effective_valset,
                 adapter=adapter,
                 reflection_lm=self.reflection_model,
                 max_metric_calls=max_metric_calls,
@@ -252,71 +346,118 @@ class GEPAOptimizer(BaseOptimizer):
             logger.info(
                 f"gepa.optimize finished in {gepa_end_time - gepa_start_time:.2f}s."
             )
-            logger.info(
-                f"GEPA result best score: {gepa_result.val_aggregate_scores[gepa_result.best_idx]}"
-            )
+            selection_score = gepa_result.val_aggregate_scores[gepa_result.best_idx]
+            winning_prompt = gepa_result.best_candidate.get("prompt", "")
+            logger.info(f"GEPA result best score: {selection_score}")
             logger.info(f"GEPA best candidate: {gepa_result.best_candidate}")
-
             logger.info(f"Captured {len(history)} iterations in history.")
-            # 4. Translate GEPA's result back into our framework's standard format
-            logger.info("Translating GEPA result to OptimizationResult...")
-
-            final_best_generator = LiteLLMGenerator(
-                model=self.generator_model,
-                prompt_template=gepa_result.best_candidate.get("prompt", ""),
-            )
-
-            # Build result with early stopping metadata
-            result = OptimizationResult(
-                best_generator=final_best_generator,
-                history=history,
-                final_score=gepa_result.val_aggregate_scores[gepa_result.best_idx],
-                early_stopped=False,
-                stop_reason=None,
-                total_iterations=len(history),
-                total_evaluations=(
-                    checker.get_state()["total_evaluations"]
-                    if checker
-                    else sum(len(h.individual_results) for h in history)
-                ),
-            )
 
         except EarlyStoppingException as e:
             gepa_end_time = time.time()
             logger.info(
                 f"GEPA stopped early after {gepa_end_time - gepa_start_time:.2f}s: {e.reason}"
             )
-
-            # Use best from history
             if not history:
                 raise RuntimeError(
                     "Early stopping triggered before any evaluations completed"
                 )
-
             best_history = max(history, key=lambda h: h.average_score)
-            final_best_generator = LiteLLMGenerator(
-                model=self.generator_model,
-                prompt_template=best_history.prompt,
+            winning_prompt = best_history.prompt
+            selection_score = best_history.average_score
+            early_stopped = True
+            stop_reason = e.reason
+
+        # 4. Score baseline and winner on untouched test split (if provided)
+        baseline_test_score: Optional[float] = None
+        test_score: Optional[float] = None
+        if testset is not None:
+            baseline_gen = LiteLLMGenerator(
+                model=self.generator_model, prompt_template=baseline_prompt
+            )
+            baseline_test_score, _ = evaluate_prompt_on_dataset(
+                baseline_prompt,
+                testset,
+                evaluator,
+                data_mapper,
+                generator=baseline_gen,
+            )
+            winner_gen = LiteLLMGenerator(
+                model=self.generator_model, prompt_template=winning_prompt
+            )
+            test_score, _ = evaluate_prompt_on_dataset(
+                winning_prompt,
+                testset,
+                evaluator,
+                data_mapper,
+                generator=winner_gen,
             )
 
-            result = OptimizationResult(
-                best_generator=final_best_generator,
-                history=history,
-                final_score=best_history.average_score,
-                early_stopped=True,
-                stop_reason=e.reason,
-                total_iterations=len(history),
-                total_evaluations=(
-                    checker.get_state()["total_evaluations"]
-                    if checker
-                    else sum(len(h.individual_results) for h in history)
-                ),
-            )
+        final_score_kind = "validation" if has_separate_valset else "in_sample"
+        val_score = selection_score if has_separate_valset else None
+        score_note = build_score_note(
+            optimizer_name="GEPAOptimizer",
+            final_score_kind=final_score_kind,
+            train_count=len(trainset),
+            val_count=len(effective_valset) if has_separate_valset else 0,
+            test_count=len(testset) if testset is not None else 0,
+            baseline_test_score=baseline_test_score,
+            test_score=test_score,
+        )
+
+        result_metadata: Dict[str, Any] = {
+            "final_score_kind": final_score_kind,
+            "is_in_sample": not has_separate_valset,
+            "score_note": score_note,
+            "split_ids": split_ids,
+            "train_size": len(trainset),
+            "val_size": len(effective_valset) if has_separate_valset else 0,
+            "test_size": len(testset) if testset is not None else 0,
+        }
+        if val_score is not None:
+            result_metadata["val_score"] = val_score
+        if testset is not None:
+            result_metadata["baseline_test_score"] = baseline_test_score
+            result_metadata["test_score"] = test_score
+            result_metadata["test_evaluation"] = {
+                "baseline_prompt": baseline_prompt,
+                "baseline_score": baseline_test_score,
+                "winner_prompt": winning_prompt,
+                "winner_score": test_score,
+                "row_ids": split_ids["test"],
+            }
+
+        final_best_generator = LiteLLMGenerator(
+            model=self.generator_model,
+            prompt_template=winning_prompt,
+        )
+
+        result = OptimizationResult(
+            best_generator=final_best_generator,
+            history=history,
+            final_score=selection_score,
+            final_score_kind=final_score_kind,
+            score_note=score_note,
+            val_score=val_score,
+            baseline_test_score=baseline_test_score,
+            test_score=test_score,
+            split_ids=split_ids,
+            metadata=result_metadata,
+            early_stopped=early_stopped,
+            stop_reason=stop_reason,
+            total_iterations=len(history),
+            total_evaluations=(
+                checker.get_state()["total_evaluations"]
+                if checker
+                else sum(len(h.individual_results) for h in history)
+            ),
+        )
 
         opt_end_time = time.time()
         logger.info(
             f"--- GEPA Prompt Optimization finished in {opt_end_time - opt_start_time:.2f}s ---"
         )
-        logger.info(f"Final best score: {result.final_score}")
+        logger.info(
+            f"Final best score ({final_score_kind}): {result.final_score}"
+        )
 
         return result
