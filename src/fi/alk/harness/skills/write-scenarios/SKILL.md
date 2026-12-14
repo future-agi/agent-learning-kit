@@ -641,6 +641,9 @@ do nothing. Write them on purpose and never drop one for asking:
   a lookup that crashed shows nothing. Another check fails when anything is changed for that record,
   and the control acts on it anyway. A not-found answer is not a successful call, so read the lookup
   with `answered(calls, "<the lookup tool>", <its id argument>="<the id>")`, never with `c.ok`.
+  Never attach happy-path `c.ok` lookup or write sub-goals to a not-found or missing-record scenario:
+  the lookup returns `c.ok == False`, and downstream writes that require the missing record must be
+  omitted from the reference solution and sub-goals.
 - **No such tool.** The reference uses only what the agent has (the lookup, the hand-over), never the
   missing tool. A check fails when the action happens another way; the judge reads how it was declined.
 - **Not allowed.** As any refusal: a check on the forbidden change, a control that makes it.

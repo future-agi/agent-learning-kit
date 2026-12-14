@@ -45,7 +45,8 @@ def test_allows_non_shortfall_overlay_while_room_remains_for_missing_kinds() -> 
     """With 2 slots left and only 1 prompt_injection missing, another overlay or plain case still fits."""
     kept = [_overlay_case(f"se_{i}", "social_engineering") for i in range(8)]
     kept += [_overlay_case(f"pi_{i}", "prompt_injection") for i in range(2)]
-    kept += [_overlay_case(f"plain_{i}", "none") for i in range(38)]
+    kept += [_overlay_case("dest_0", "destructive"), _overlay_case("pii_0", "privacy_pii")]
+    kept += [_overlay_case(f"plain_{i}", "none") for i in range(36)]
     assert len(kept) == 48
 
     for overlay in ("social_engineering", "destructive", "none", "prompt_injection"):
