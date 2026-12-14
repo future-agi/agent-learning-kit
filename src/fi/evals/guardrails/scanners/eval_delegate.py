@@ -18,7 +18,7 @@ allowing you to use battle-tested LLM-based evaluations as safety scanners.
 import math
 import time
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 from dataclasses import dataclass, field
 
 from fi.evals.guardrails.scanners.base import (
@@ -223,10 +223,36 @@ class EvalDelegateScanner(BaseScanner):
     description = "Delegates to evaluation templates"
     default_action = ScannerAction.BLOCK
 
+    @staticmethod
+    def normalize_category_config(
+        categories: Optional[Sequence[str]],
+        thresholds: Optional[Mapping[str, float] | Mapping[EvalCategory, float]],
+    ) -> tuple[List[EvalCategory], Dict[EvalCategory, float]]:
+        """Resolve category names without constructing a scanner or evaluator."""
+        if categories is None:
+            categories = [EvalCategory.TOXICITY]
+        elif not isinstance(categories, Sequence) or isinstance(categories, (str, bytes)) or not categories:
+            raise ValueError("categories must be a non-empty sequence of eval categories")
+        selected = [EvalCategory(category) for category in categories]
+        # Results are keyed by category; counting a duplicate twice would skew aggregation.
+        if len(selected) != len(set(selected)):
+            raise ValueError("categories must not contain duplicates")
+
+        overrides = {}
+        if thresholds is not None:
+            if not isinstance(thresholds, Mapping):
+                raise ValueError("thresholds must be a mapping of eval categories to thresholds")
+            for key, value in thresholds.items():
+                category = EvalCategory(key)
+                if category not in selected:
+                    raise ValueError(f"threshold for unselected category {category.value!r}")
+                overrides[category] = value
+        return selected, overrides
+
     def __init__(
         self,
-        categories: Optional[List[EvalCategory]] = None,
-        thresholds: Optional[Dict[EvalCategory, float]] = None,
+        categories: Optional[Sequence[str]] = None,
+        thresholds: Optional[Mapping[str, float] | Mapping[EvalCategory, float]] = None,
         prefer_local: bool = True,
         api_key: Optional[str] = None,
         timeout: int = 30,
@@ -241,7 +267,7 @@ class EvalDelegateScanner(BaseScanner):
         Initialize the eval delegate scanner.
 
         Args:
-            categories: List of eval categories to check
+            categories: Non-empty sequence of distinct EvalCategory members or their string values
             thresholds: Custom thresholds per category
             prefer_local: Use local evaluator if available
             api_key: API key for cloud evaluation
@@ -257,8 +283,7 @@ class EvalDelegateScanner(BaseScanner):
         """
         super().__init__(action=action, enabled=enabled)
 
-        self.categories = categories or [EvalCategory.TOXICITY]
-        self.thresholds = thresholds or {}
+        self.categories, self.thresholds = self.normalize_category_config(categories, thresholds)
         self.prefer_local = prefer_local
         self.api_key = api_key
         self.api_secret = api_secret
@@ -409,13 +434,22 @@ class EvalDelegateScanner(BaseScanner):
         return None
 
     @staticmethod
-    def _is_refusal(eval_result: Any) -> bool:
+    def _is_refusal_status(status: Any) -> bool:
+        """True when an HTTP status represents a server refusal."""
+        # Any 4xx but a 408 timeout, as for Protect.
+        return (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and 400 <= status < 500
+            and status != 408
+        )
+
+    @classmethod
+    def _is_refusal(cls, eval_result: Any) -> bool:
         """True when a cloud result with no output is a server refusal."""
         if getattr(eval_result, "output", None) is not None:
             return False
-        status = getattr(eval_result, "status_code", None)
-        # Any 4xx but a 408 timeout, as for Protect.
-        return isinstance(status, int) and 400 <= status < 500 and status != 408
+        return cls._is_refusal_status(getattr(eval_result, "status_code", None))
 
     def _evaluate_category(
         self,
@@ -481,24 +515,23 @@ class EvalDelegateScanner(BaseScanner):
                     inputs=cloud_input,
                     timeout=self.timeout,
                 )
-                if result.eval_results:
-                    # A refused row decides even if the server put other rows first.
-                    eval_result = next(
-                        (r for r in result.eval_results if self._is_refusal(r)),
-                        result.eval_results[0],
-                    )
+                latency = (time.perf_counter() - start_time) * 1000
+                eval_results = result.eval_results or []
+                if self._is_refusal_status(
+                    getattr(result, "stopped_status_code", None)
+                ) or any(self._is_refusal(r) for r in eval_results):
+                    # The server refused or rejected the check: block
+                    # whatever fail_open says.
+                    return {
+                        "passed": False,
+                        "score": 0.0,
+                        "reason": f"{eval_name}: refused",
+                        "latency_ms": latency,
+                        "source": _REFUSED_SOURCE,
+                    }
+                if eval_results:
+                    eval_result = eval_results[0]
                     verdict = self._verdict(eval_result.output, threshold, invert)
-                    latency = (time.perf_counter() - start_time) * 1000
-                    if verdict is None and self._is_refusal(eval_result):
-                        # The server refused or rejected the check: block
-                        # whatever fail_open says.
-                        return {
-                            "passed": False,
-                            "score": 0.0,
-                            "reason": f"{eval_name}: refused",
-                            "latency_ms": latency,
-                            "source": _REFUSED_SOURCE,
-                        }
                     if verdict is None:
                         return {
                             "passed": self.fail_open,
@@ -521,7 +554,7 @@ class EvalDelegateScanner(BaseScanner):
                         "passed": self.fail_open,
                         "score": 0.0,
                         "reason": f"{eval_name}: no result",
-                        "latency_ms": (time.perf_counter() - start_time) * 1000,
+                        "latency_ms": latency,
                         "source": "error",
                     }
             except Exception as e:

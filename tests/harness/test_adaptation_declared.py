@@ -52,6 +52,177 @@ from fi.alk.harness.scenario import Scenario, Step
 from fi.alk.harness.world_tools import WorldTools
 
 SHA = "sha256:" + "ab" * 32
+
+
+@pytest.fixture
+def context_bench(tmp_path):
+    """A large shared check must not be copied into each of 100 scenario descriptions."""
+    import sqlite3
+
+    from fi.alk.harness.folder import write_folder
+
+    w = Workbench.__new__(Workbench)
+    w.output = tmp_path / "out"
+    w.output.mkdir()
+    w.suite_root = tmp_path / "suite"
+    w.target_root = tmp_path
+    (tmp_path / "world").mkdir()
+    sqlite3.connect(tmp_path / "world" / "world.sqlite").close()
+    w.mode = BindingMode.TOOL_ROUTED
+    w.identity = None
+    w.environment_tools = []
+    w.policy = SimpleNamespace(model_dump=lambda **_: {"rules": []})
+    w.profile = SimpleNamespace(
+        target={"name": "test", "instructions": "Use the records."},
+        connector="mcp_client",
+        agent_tools=[],
+    )
+    w.catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="record_matches",
+                check="# unique_check_marker\n" + "# 雪🙂\n" * 12_000,
+                judged="The recorded value must match the caller's request.",
+            )
+        ]
+    )
+    entries = []
+    for i in range(100):
+        scenario = Scenario(
+            name=f"case-{i}",
+            instruction=f"Caller instruction {i}",
+            persona={"name": "Asha", "initial_message": "Please look up my request."},
+            setup_code=f"# setup {i}\ndef setup(world):\n    pass\n"
+            + ("# large setup 雪🙂\n" * 3_000 if i == 99 else ""),
+            solution=[Step(tool="lookup", arguments={"id": i})],
+            alternatives=[[Step(tool="lookup_alternative", arguments={"id": i})]],
+            sub_goals=["record_matches"],
+        )
+        write_folder(scenario, w.catalogue, w.suite_root)
+        entries.append(SimpleNamespace(key=f"key-{i}", path=f"scenarios/case-{i}"))
+    w.base_suite = SimpleNamespace(scenarios=entries)
+    return w
+
+
+def test_adaptation_builder_uses_index_but_auto_keeps_complete_deduplicated_context(
+    context_bench,
+):
+    from fi.alk.harness.builder import open_for_adapting
+
+    async def approve(*_):
+        return "no"
+
+    prompt = open_for_adapting(context_bench, approve=approve).spec.system_prompt
+    assert len(prompt.encode()) < 200_000
+    assert "unique_check_marker" not in prompt
+    assert "Caller instruction 99" not in prompt
+    assert "key-99" in prompt and "lookup_alternative" in prompt
+    assert "read_adaptation_detail" in prompt
+    full = (
+        context_bench.brief()
+    )  # auto mode has no tools, so must get the details up front
+    assert full.count("unique_check_marker") == 1
+    for i in range(100):
+        assert f"Caller instruction {i}" in full
+        assert f"# setup {i}" in full
+    assert (
+        json.dumps(context_bench.catalogue.sub_goals[0].check, ensure_ascii=False)
+        in full
+    )
+
+
+def test_adaptation_detail_pages_reassemble_original_context_without_mutating_suite(
+    context_bench,
+):
+    from fi.alk.harness.folder import read_folder
+
+    w = context_bench
+    before = {p: p.read_bytes() for p in w.suite_root.rglob("*") if p.is_file()}
+    fingerprint = w.fingerprint()
+
+    def read(kind, key):
+        offset, parts = 0, []
+        while True:
+            raw = w.read_adaptation_detail(kind, key, offset)
+            assert (
+                len(raw.encode()) < 130_000
+            )  # bounded even with non-ASCII and escaping
+            page = json.loads(raw)
+            assert page["offset"] == offset
+            assert len(page["text"]) <= 16_000
+            parts.append(page["text"])
+            if page["next_offset"] is None:
+                break
+            assert page["next_offset"] > offset
+            offset = page["next_offset"]
+        text = "".join(parts)
+        assert len(text) == page["total_chars"]
+        return json.loads(text), len(parts)
+
+    check, pages = read("check", "record_matches")
+    assert pages > 1
+    assert check == w.catalogue.sub_goals[0].model_dump(mode="json")
+    detail, pages = read("scenario", "key-99")
+    assert pages > 1
+    original = read_folder(w.suite_root, "case-99")
+    assert detail["instruction"] == original.instruction
+    assert detail["persona"] == original.persona.model_dump(mode="json")
+    assert detail["setup_code"] == original.setup_code
+    assert detail["reference_solution"] == [{"tool": "lookup", "arguments": {"id": 99}}]
+    assert detail["alternatives"] == [
+        [{"tool": "lookup_alternative", "arguments": {"id": 99}}]
+    ]
+    assert detail["checks"] == original.sub_goals
+    assert w.fingerprint() == fingerprint
+    assert before == {p: p.read_bytes() for p in w.suite_root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    "kind,key,offset",
+    [
+        ("scenario", "../../outside", 0),
+        ("check", "missing", 0),
+        ("file", "case-1", 0),
+        ("scenario", "key-0", -1),
+        ("scenario", "key-0", True),
+        ("scenario", "key-0", "0"),
+        ("scenario", "key-0", 1.5),
+        ("scenario", "key-0", 10**9),
+    ],
+)
+def test_adaptation_detail_rejects_invalid_requests(context_bench, kind, key, offset):
+    with pytest.raises(ValueError):
+        context_bench.read_adaptation_detail(kind, key, offset)
+
+
+def test_adaptation_detail_tool_exposes_pagination_and_returns_errors(context_bench):
+    import asyncio
+
+    from jsonschema import Draft202012Validator
+
+    from fi.alk.harness.adaptation.workbench import binding_server
+
+    async def approve(*_):
+        return "no"
+
+    tool = next(
+        t
+        for t in binding_server(context_bench, approve).tools
+        if t.name == "read_adaptation_detail"
+    )
+    args = {"kind": "check", "key": "record_matches"}
+    Draft202012Validator(tool.input_schema).validate(args)
+    response = asyncio.run(tool.handler(args))
+    assert not response.get("is_error")
+    page = json.loads(response["content"][0]["text"])
+    args["offset"] = page["next_offset"]
+    Draft202012Validator(tool.input_schema).validate(args)
+    next_page = asyncio.run(tool.handler(args))
+    assert json.loads(next_page["content"][0]["text"])["offset"] == page["next_offset"]
+    bad = asyncio.run(tool.handler({"kind": "scenario", "key": "../secret"}))
+    assert bad["is_error"]
+
+
 BOOK = ToolDefinition(
     name="book_appointment",
     description="Book a slot.",
@@ -700,6 +871,8 @@ def test_a_fixed_value_the_reference_also_passes_needs_no_agent_argument():
         agent_tools=[SCHEDULE],
         fixtures={"reason": "check-up"},
     )
+    # Existing fixture-backed compositions must still seal and remain editable.
+    check_tool_routed(binding, TOOLS)
     steps = [
         Step(
             tool="book_appointment",

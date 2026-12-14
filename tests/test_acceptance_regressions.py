@@ -493,3 +493,36 @@ def test_project_root_discovers_source_tree_and_rejects_unrelated_path(
     assert project_root(module) == root
     with pytest.raises(RuntimeError, match="agent_learning_kit_project_root_not_found"):
         project_root(tmp_path / "unrelated")
+
+
+def test_adapter_discovery_without_getmembers_static_finds_what_python_311_finds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Python 3.10 has no inspect.getmembers_static. Its fallback starts from dir() as 3.11 does, so a custom
+    __dir__ hides the same methods and the 24-method cap keeps the same ones."""
+    import inspect
+
+    from fi.simulate.agent.frameworks import _adapter_public_callable_names
+
+    class Base:
+        def answer_question(self):
+            return "answer"
+
+    class Agent(Base):
+        def aaa_hidden(self):
+            return "hidden"
+
+        def __dir__(self):
+            return [name for name in object.__dir__(self) if name != "aaa_hidden"]
+
+    for index in range(25):
+        setattr(Agent, f"tool_{index:02d}", lambda self: None)
+    agent = Agent()
+    agent.review_answer = lambda: None  # type: ignore[attr-defined]
+
+    # Inherited and instance methods are found; the hidden one would sort first and push tool_21 past the cap.
+    expected = ["answer_question", "review_answer", *(f"tool_{index:02d}" for index in range(22))]
+    if hasattr(inspect, "getmembers_static"):
+        assert _adapter_public_callable_names(agent) == expected
+    monkeypatch.delattr(inspect, "getmembers_static", raising=False)
+    assert _adapter_public_callable_names(agent) == expected

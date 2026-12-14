@@ -1,0 +1,339 @@
+"""Tests for Phase 5 (Steps 5.1 & 5.2): run_frozen_bundle extraction, post-seal pass@k
+solvability sampling, classification, procedural-coverage.json keys, and cli solvability."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from fi.alk.harness.cli import build_parser
+from fi.alk.harness.job import HarnessJob
+from fi.alk.harness.local_certified_runtime import LocalCertifiedSink, run_frozen_bundle
+from fi.alk.harness.solvability import (
+    DEFAULT_REFERENCE_MODEL,
+    PROCEDURAL_COVERAGE_FILE,
+    PROCEDURAL_COVERAGE_SCHEMA_VERSION,
+    build_coverage_report,
+    classify_scenario_receipts,
+    run_solvability,
+    sample_solvability_scenarios,
+)
+
+
+def _setup_authoring(
+    tmp_path: Path,
+    *,
+    environment_needs: list[str] = ["browser"],
+    site_mode: str = "simulated",
+    scenarios: list[tuple[str, str]] | None = None,
+) -> tuple[Path, Path]:
+    source = tmp_path / "source"
+    source.mkdir(parents=True, exist_ok=True)
+    authoring = tmp_path / "authoring"
+    bundle = authoring / "generic-harness" / "certified-bundle"
+    bundle.mkdir(parents=True, exist_ok=True)
+
+    contract: dict[str, Any] = {
+        "agent": "portal_agent",
+        "one_liner": "Operates portal",
+        "modality": "chat",
+        "environment_needs": environment_needs,
+        "real_use_cases": ["Approve orders"],
+    }
+    if environment_needs:
+        contract["surface"] = {
+            "sites": [
+                {
+                    "name": "Portal",
+                    "purpose": "Orders",
+                    "host": "portal.acme.test"
+                    if site_mode == "simulated"
+                    else "portal.example.com",
+                    "mode": site_mode,
+                }
+            ]
+        }
+    (bundle / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    (bundle / "manifest.json").write_text(
+        json.dumps({"digest": "sha256:" + "f" * 64}), encoding="utf-8"
+    )
+
+    for key, use_case in (
+        scenarios
+        if scenarios is not None
+        else [
+            ("case_impossible", "Approvals"),
+            ("case_kept", "Approvals"),
+            ("case_trivial", "Billing"),
+            ("case_errored", "Billing"),
+        ]
+    ):
+        sdir = bundle / "scenarios" / key
+        sdir.mkdir(parents=True)
+        (sdir / "scenario.json").write_text(
+            json.dumps({"name": key, "use_case": use_case}), encoding="utf-8"
+        )
+
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "00000000-0000-0000-0000-000000000010",
+            "run_id": "00000000-0000-0000-0000-000000000011",
+            "execution": "local",
+            "scenario_count": 4,
+            "source": {"kind": "archive", "archive_artifact_id": "portal-archive"},
+            "agent": {"connector": "http"},
+        }
+    )
+    (tmp_path / "job.json").write_text(job.model_dump_json(), encoding="utf-8")
+    return authoring, source
+
+
+def test_run_frozen_bundle_is_exported() -> None:
+    assert callable(run_frozen_bundle)
+
+
+def test_deterministic_sampling_per_category() -> None:
+    records = [
+        {"scenario_key": f"a_{i}", "use_case": "Approvals"} for i in range(5)
+    ] + [{"scenario_key": f"b_{i}", "use_case": "Billing"} for i in range(5)]
+
+    first = sample_solvability_scenarios(
+        records, suite_digest="sha256:abc", per_category=2
+    )
+    second = sample_solvability_scenarios(
+        list(reversed(records)), suite_digest="sha256:abc", per_category=2
+    )
+    assert first == second
+    assert len(first) == 4
+    assert sum(1 for k in first if k.startswith("a_")) == 2
+    assert sum(1 for k in first if k.startswith("b_")) == 2
+
+    # Different digest changes ordering deterministically
+    other = sample_solvability_scenarios(
+        records, suite_digest="sha256:xyz", per_category=2
+    )
+    assert len(other) == 4
+
+
+def test_classification_0_2_4_and_errored() -> None:
+    def _receipts(statuses: list[str]) -> list[SimpleNamespace]:
+        return [SimpleNamespace(status=s) for s in statuses]
+
+    assert classify_scenario_receipts(_receipts(["failed"] * 4), k=4) == {
+        "passes": 0,
+        "attempts": 4,
+        "verdict": "impossible",
+    }
+    assert classify_scenario_receipts(
+        _receipts(["passed", "failed", "passed", "failed"]), k=4
+    ) == {
+        "passes": 2,
+        "attempts": 4,
+        "verdict": "kept",
+    }
+    assert classify_scenario_receipts(_receipts(["passed"] * 4), k=4) == {
+        "passes": 4,
+        "attempts": 4,
+        "verdict": "trivial",
+    }
+    assert (
+        classify_scenario_receipts(
+            _receipts(["passed", "errored", "passed", "passed"]), k=4
+        )["verdict"]
+        == "ungraded"
+    )
+    assert (
+        classify_scenario_receipts(_receipts(["passed", "failed"]), k=4)["verdict"]
+        == "ungraded"
+    )
+
+    report = build_coverage_report(
+        ["s_imp", "s_kept", "s_triv", "s_err"],
+        {
+            "s_imp": _receipts(["failed"] * 4),
+            "s_kept": _receipts(["passed", "failed", "passed", "failed"]),
+            "s_triv": _receipts(["passed"] * 4),
+            "s_err": _receipts(["passed", "errored", "passed", "passed"]),
+        },
+        k=4,
+    )
+    assert report["schema_version"] == PROCEDURAL_COVERAGE_SCHEMA_VERSION
+    assert report["k"] == 4
+    assert report["total_variants"] == 4
+    assert report["total_evaluated"] == 4
+    assert report["kept_count"] == 1
+    assert report["dropped_impossible_count"] == 1
+    assert report["dropped_too_hard_count"] == 0
+    assert report["dropped_trivial_count"] == 1
+    assert report["dropped_ungraded_count"] == 1
+    assert report["excluded"] == ["s_imp"]
+    assert report["rl_excluded"] == ["s_imp", "s_triv"]
+
+
+def test_run_solvability_end_to_end_with_fake_runner_and_ui_keys(
+    tmp_path: Path,
+) -> None:
+    authoring, source = _setup_authoring(tmp_path)
+    captured_jobs: list[HarnessJob] = []
+
+    scripted_statuses = {
+        "case_impossible": ["failed", "failed", "failed", "failed"],
+        "case_kept": ["passed", "failed", "passed", "failed"],
+        "case_trivial": ["passed", "passed", "passed", "passed"],
+        "case_errored": ["passed", "errored", "passed", "passed"],
+    }
+
+    async def fake_runner(
+        job: HarnessJob,
+        *,
+        source: Path,
+        bundle_dir: Path,
+        work: Path,
+        sink: LocalCertifiedSink,
+    ) -> tuple[int, int]:
+        del source, bundle_dir, work
+        captured_jobs.append(job)
+        for entry in job.metadata["execution_manifest"]:
+            src_key = entry["scenario_key"]
+            idx = entry["trial_index"] - 1
+            status = scripted_statuses[src_key][idx]
+            sink.receipts.append(
+                SimpleNamespace(scenario_key=entry["execution_key"], status=status)  # type: ignore[arg-type]
+            )
+        return 0, len(sink.receipts)
+
+    report = asyncio.run(
+        run_solvability(
+            authoring=authoring,
+            source=source,
+            k=4,
+            per_category=2,
+            model=DEFAULT_REFERENCE_MODEL,
+            budget_seconds=60.0,
+            runner=fake_runner,
+        )
+    )
+    assert len(captured_jobs) == 1
+    solv_job = captured_jobs[0]
+    assert solv_job.agent.connector == "hosted_agent"
+    assert solv_job.agent.config["name"] == "reference-solver"
+    assert solv_job.agent.config["model"] == DEFAULT_REFERENCE_MODEL
+    assert solv_job.metadata["reference_solver"] is True
+    assert len(solv_job.metadata["execution_manifest"]) == 16  # 4 scenarios * k=4
+
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    assert cov_path.is_file()
+    saved = json.loads(cov_path.read_text(encoding="utf-8"))
+    assert saved == report
+
+    # Keys consumed by FE/BrowserSitesCard.jsx:414-447
+    for ui_key in (
+        "k",
+        "total_variants",
+        "kept_count",
+        "dropped_impossible_count",
+        "dropped_too_hard_count",
+        "dropped_trivial_count",
+    ):
+        assert ui_key in saved
+    assert saved["excluded"] == ["case_impossible"]
+    assert set(saved["rl_excluded"]) == {"case_impossible", "case_trivial"}
+
+
+def test_run_solvability_skips_live_site_and_non_cua(tmp_path: Path) -> None:
+    live_auth, live_src = _setup_authoring(tmp_path / "live", site_mode="live")
+    live_res = asyncio.run(run_solvability(authoring=live_auth, source=live_src))
+    assert live_res == {"skipped": "live_site"}
+    assert json.loads(
+        (live_auth / "generic-harness" / PROCEDURAL_COVERAGE_FILE).read_text(
+            encoding="utf-8"
+        )
+    ) == {"skipped": "live_site"}
+
+    chat_auth, chat_src = _setup_authoring(tmp_path / "chat", environment_needs=[])
+    chat_res = asyncio.run(run_solvability(authoring=chat_auth, source=chat_src))
+    assert chat_res == {"skipped": "not_cua"}
+
+
+def test_run_solvability_budget_timeout_marks_unfinished_ungraded(
+    tmp_path: Path,
+) -> None:
+    authoring, source = _setup_authoring(tmp_path)
+
+    async def slow_runner(job, *, source, bundle_dir, work, sink):
+        del job, source, bundle_dir, work, sink
+        await asyncio.sleep(5)
+        return 0, 0
+
+    report = asyncio.run(
+        run_solvability(
+            authoring=authoring,
+            source=source,
+            k=4,
+            per_category=2,
+            budget_seconds=0.05,
+            runner=slow_runner,
+        )
+    )
+    assert report["dropped_ungraded_count"] == 4
+    assert all(entry["verdict"] == "ungraded" for entry in report["scenarios"].values())
+
+
+def test_cli_solvability_subparser_defaults() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        ["solvability", "--authoring", "/work/authoring", "--source", "/work/source"]
+    )
+    assert args.authoring == "/work/authoring"
+    assert args.source == "/work/source"
+    assert args.k == 4
+    assert args.per_category == 2
+    assert args.model == DEFAULT_REFERENCE_MODEL
+    assert args.budget_seconds == 1800.0
+
+
+def test_solvability_resolves_scenario_key_and_survives_runner_errors(
+    tmp_path: Path,
+) -> None:
+    from fi.alk.harness.scenario_source import ScenarioDocumentInvalid
+
+    authoring, source = _setup_authoring(tmp_path, scenarios=[])
+    bundle = authoring / "generic-harness" / "certified-bundle"
+    sdir = bundle / "scenarios" / "folder_slug"
+    sdir.mkdir(parents=True)
+    (sdir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "explicit-key-1",
+                "name": "display-name",
+                "use_case": "Approvals",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    seen_keys: list[str] = []
+
+    async def invalid_doc_runner(job, *, source, bundle_dir, work, sink):
+        del source, bundle_dir, work, sink
+        seen_keys.extend(e["scenario_key"] for e in job.metadata["execution_manifest"])
+        raise ScenarioDocumentInvalid("bad check syntax")
+
+    report = asyncio.run(
+        run_solvability(
+            authoring=authoring,
+            source=source,
+            k=2,
+            per_category=2,
+            runner=invalid_doc_runner,
+        )
+    )
+    assert set(seen_keys) == {"explicit-key-1"}
+    assert "explicit-key-1" in report["scenarios"]
+    assert report["scenarios"]["explicit-key-1"]["verdict"] == "ungraded"
+    cov_path = authoring / "generic-harness" / PROCEDURAL_COVERAGE_FILE
+    assert cov_path.is_file()
+    assert json.loads(cov_path.read_text(encoding="utf-8")) == report

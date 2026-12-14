@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import sys
 from collections.abc import Callable, Mapping
 from enum import Enum
 from pathlib import Path
@@ -40,6 +41,17 @@ _PR_CAP_AMBIENT_CLEAR_ALL = 4
 
 
 class IsolationMode(str, Enum):
+    """Process UID isolation mode for customer workloads.
+
+    OS-enforced separation that prevents a running agent process from replacing
+    staged startup hooks inside its world directory applies only under
+    ``PER_USER`` isolation. Under ``FIXED_USER`` (default on hosts without
+    per-user capabilities, including single-user containers), the harness and
+    child processes share one UID; the harness therefore re-verifies hook file
+    contents on spawn/reset and authenticates hook-written trace/mark records
+    with a per-start secret key.
+    """
+
     FIXED_USER = "fixed_user"
     PER_USER = "per_user"
 
@@ -139,6 +151,19 @@ def _clear_ambient_capabilities() -> None:
         )
 
 
+def drop_ambient_capabilities() -> bool:
+    """Best effort: clear the ambient capability set on a server that could not isolate and will serve only
+    ``/health``, so nothing it might still start inherits a capability. True when cleared; never raises."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        _clear_ambient_capabilities()
+    except (IsolationUnavailable, OSError, AttributeError) as exc:
+        logger.warning("could not clear the ambient capability set: %s", exc)
+        return False
+    return True
+
+
 def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
     """Every file and folder of the harness's own source (each `fi` package root) that the current user can write.
     The tested agent shares the harness's user under `fixed_user`, so a writable one is a grader it could rewrite;
@@ -153,3 +178,42 @@ def writable_harness_source(roots: list[Path] | None = None) -> list[str]:
             if not path.is_symlink() and os.access(path, os.W_OK):
                 found.append(str(path))
     return found
+
+
+_PR_SET_NO_NEW_PRIVS = 38
+
+
+def _load_prctl():
+    if not sys.platform.startswith("linux"):
+        return None, None
+    import ctypes.util
+
+    lib_name = ctypes.util.find_library("c")
+    libc = (
+        ctypes.CDLL(lib_name, use_errno=True)
+        if lib_name
+        else ctypes.CDLL(None, use_errno=True)
+    )
+    fn = libc.prctl
+    fn.argtypes = [
+        ctypes.c_int,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+        ctypes.c_ulong,
+    ]
+    fn.restype = ctypes.c_int
+    return fn, ctypes.get_errno
+
+
+# Loaded once at import time in the parent so preexec_fn never calls dlopen after fork().
+_PRCTL_FN, _GET_ERRNO = _load_prctl()
+
+
+def set_no_new_privs() -> None:
+    """Lock PR_SET_NO_NEW_PRIVS on Linux so setuid/setgid binaries cannot elevate privileges."""
+    if _PRCTL_FN is None or _GET_ERRNO is None:
+        return
+    if _PRCTL_FN(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = _GET_ERRNO()
+        raise OSError(err, os.strerror(err), "prctl(PR_SET_NO_NEW_PRIVS)")

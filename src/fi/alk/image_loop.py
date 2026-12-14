@@ -419,16 +419,16 @@ def run_keyed_image_live_proof(
     seed: int,
     task_mode: str = "generation",
     name: str = "image-keyed-live-proof",
+    execution_result: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The one owner-keyed live-proof entry (WORKFLOW Step 5 real-keys ground
-    rule). Refuses LOUDLY without a key (``ImageKeyedLaneUnavailable`` ->
-    ``image_judge_key_unavailable``) — never a fake number, never a release
-    prerequisite. With a key, it builds the generation-profile manifest and marks
-    the run ``live_lane`` / ``fidelity_tier=keyed_live_model``.
+    """The one owner-keyed live-proof entry. Refuses LOUDLY without a key
+    (``ImageKeyedLaneUnavailable`` -> ``image_judge_key_unavailable``).
 
-    The keyed run itself (calling the judge/VLM) is left to the caller's runtime;
-    this returns the keyed manifest + the honest evidence-class stamp so an
-    owner can execute it once with real keys."""
+    Without a completed ``execution_result`` (action/prompt, observed image,
+    provider result, and score/judgment), this helper only prepares the manifest
+    and returns ``status="prepared"`` with ``evidence_class="local_gate"`` — it
+    never stamps an unrun manifest as ``live_lane``. Only when a completed
+    ``execution_result`` is supplied is ``evidence_class="live_lane"`` assigned."""
     if not image_judge_key_present():
         raise ImageKeyedLaneUnavailable(
             "image_judge_key_unavailable: the keyed real-VLM lane requires a "
@@ -445,9 +445,35 @@ def run_keyed_image_live_proof(
         seed=seed,
         task_mode=task_mode,
     )
+    if execution_result is None:
+        return {
+            "status": "prepared",
+            "executed": False,
+            "manifest": manifest,
+            "evidence_class": "local_gate",
+            "target_evidence_class": "live_lane",
+            "fidelity_tier": "keyed_live_model",
+            "task_mode": task_mode,
+        }
+    has_action = bool(execution_result.get("action") or execution_result.get("prompt"))
+    has_obs = bool(
+        execution_result.get("image")
+        or execution_result.get("screenshot")
+        or execution_result.get("observed_state")
+    )
+    has_provider = execution_result.get("provider_result") is not None
+    has_score = execution_result.get("score") is not None or execution_result.get("judgment") is not None
+    if not (has_action and has_obs and has_provider and has_score):
+        raise ValueError(
+            "incomplete_live_proof_execution: live_lane evidence requires linked "
+            "action/prompt, image/observed_state, provider_result, and score/judgment"
+        )
     return {
+        "status": "executed",
+        "executed": True,
         "manifest": manifest,
-        "evidence_class": "live_lane",          # the ONLY honest live_lane
+        "execution_result": dict(execution_result),
+        "evidence_class": "live_lane",
         "fidelity_tier": "keyed_live_model",
         "task_mode": task_mode,
     }

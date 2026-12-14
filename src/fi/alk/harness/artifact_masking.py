@@ -8,24 +8,35 @@ sandbox before any of this, so it still sees the values the tools gave.
 Two rules, both the cleaner's:
 
 - The value rule, on every string of tool content: the job's declared secret values (8 characters
-  or more) become `***`, a URL loses its userinfo, query and fragment, and a key, a key block or a
-  named value written in the text is masked (`outbound.redact_outbound_text`).
+  or more) become `***`, each also as JSON writes it inside a string (a quote, a backslash, a tab
+  or a character outside ASCII escaped), so a value is found in JSON cleaned as text; a URL loses
+  its userinfo, query and fragment, and a key, a key block or a named value written in the text is
+  masked (`outbound.redact_outbound_text`).
 - The named rule, on the strings inside a call's arguments, result and error only: a value is
   masked whole where the cleaner masks it written as `{"<name>": "<value>"}` and keeps it written
   alone (`named_secret`).
 - Inside a call's arguments, result and error, and anywhere in a failure trace, a number is
   masked where the cleaner masks its text: under its name, written as `{"<name>": <number>}`, or
-  by the value rule on its digits. A masked number is written as the masked text.
+  by the value rule on its digits. A float holding a whole number whose value is an all-digit
+  declared value's is masked however it is written (`8.675309123e9`). A masked number is written
+  as the masked text.
 
-Documents are parsed by kind and cleaned string by string, so JSON stays JSON. A string that holds
-a JSON object or list is walked and written back only if something in it changed. Other numbers,
-booleans and null are kept. Bytes with nothing to mask are returned as they came.
+Documents are parsed by kind and cleaned string by string, so JSON stays JSON. A document is walked
+with a stack of its own, not Python's, so a value nested any depth is cleaned with the names above
+it, as it would be near the top (`_walk`). A string that holds a JSON object or list is walked and
+written back only if something in it changed; a string holding JSON nested too deep to parse, or
+whose cleaned JSON is too deep to write back, is masked whole, since cleaning it as text would lose
+the names its values are under. A document nested too deep to parse or to write back is not
+masked: `mask_artifact` raises and the caller refuses the upload. Other numbers, booleans and null
+are kept. Bytes with nothing to mask are returned as they came.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Generator
+from decimal import Decimal
 from typing import Any
 
 from ..providers import secret_shapes
@@ -60,7 +71,9 @@ _MESSAGE_CALL_KEYS = frozenset(
 
 MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.TOOL_TRACE: "masked: one line per tool call, every string",
-    ArtifactKind.WORLD_STATE: "masked: the action log; the tables are sent as they are",
+    ArtifactKind.WORLD_STATE: (
+        "masked: the action log, and declared secret values in tables"
+    ),
     ArtifactKind.TRANSCRIPT: (
         "masked: tool calls, tool answers, actor and world records and notices; "
         "the conversation's own text is sent as it is"
@@ -70,6 +83,11 @@ MASKING: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_STEREO: "sent as it is: audio",
     ArtifactKind.RECORDING_CUSTOMER: "sent as it is: audio",
     ArtifactKind.RECORDING_ASSISTANT: "sent as it is: audio",
+    ArtifactKind.RECORDING_VIDEO: "sent as it is: video",
+    ArtifactKind.VISUAL_TIMELINE: "sent as it is: step timeline metadata",
+    ArtifactKind.SCREENSHOT: "sent as it is: image",
+    ArtifactKind.CUA_GUARDS: "sent as it is: guard evaluation verdicts",
+    ArtifactKind.RLDS_TRAJECTORY: "sent as it is: content-addressed RLDS transitions (digests only)",
     ArtifactKind.RESULT: "sent as it is: the run's verdict, built from cleaned fields",
     ArtifactKind.BUILD: "sent as it is: the build's own output",
     ArtifactKind.LOG: "sent as it is: lines cleaned when they were logged",
@@ -104,7 +122,7 @@ def named_secret(key: str, value: str | float) -> bool:
 def mask_call_content(value: Any, secret_values: tuple[str, ...] = ()) -> Any:
     """A call's arguments, result or error with both rules applied; `value` is not changed."""
     hits: _Hits = []
-    masked = _walk(value, tuple(secret_values), True, "", hits, numbers=True)
+    masked = _walk(value, _declared(secret_values), True, "", hits, numbers=True)
     if hits:
         _log_redacted([], hits)
     return masked
@@ -116,14 +134,15 @@ def mask_artifact(
     """`data` with its tool content masked, for an artifact of `kind`.
 
     Returns `data` itself when there was nothing to mask, or when the kind holds no tool content.
-    Raises when `data` can't be read as UTF-8: the caller refuses the upload.
+    Raises when `data` can't be read as UTF-8, or holds JSON nested too deep to parse or to write
+    back (`RecursionError`): the caller refuses the upload.
     """
     handler = _HANDLERS.get(kind)
     if handler is None:
         return data
     text = data.decode("utf-8")
     hits: _Hits = []
-    masked = handler(text, tuple(secret_values), hits)
+    masked = handler(text, _declared(secret_values), hits)
     if masked == text:
         return data
     if hits:
@@ -132,6 +151,28 @@ def mask_artifact(
 
 
 # -- One string -----------------------------------------------------------------------------------
+
+
+def _declared(secret_values: tuple[str, ...]) -> tuple[str, ...]:
+    """The declared values, each followed by the forms JSON writes it in inside a string where
+    those differ (a quote, a backslash, a tab or a character outside ASCII escaped, with
+    `ensure_ascii` off and on): a value is matched in JSON that is cleaned as its text (text that
+    repeats a name, a line that does not parse) in the form it is written there."""
+    forms: list[str] = []
+    for secret in secret_values:
+        escaped = (
+            (
+                json.dumps(secret, ensure_ascii=False)[1:-1],
+                json.dumps(secret)[1:-1],
+            )
+            # A value too short to mask stays unmasked however it is written.
+            if len(secret) >= _SHORTEST
+            else ()
+        )
+        for form in (secret, *escaped):
+            if form not in forms:
+                forms.append(form)
+    return tuple(forms)
 
 
 def _value(text: str, secrets: tuple[str, ...], hits: _Hits) -> str:
@@ -206,14 +247,22 @@ def _number_text(number: float) -> str:
     return getattr(number, "text", None) or json.dumps(number)
 
 
+# What `_json_inside` gives for a string holding JSON nested deeper than parsing goes.
+_TOO_DEEP = object()
+
+
 def _json_inside(text: str, secrets: tuple[str, ...]) -> Any:
-    """The object or list a string holds as JSON, or None."""
+    """The object or list a string holds as JSON, None where it holds none, or `_TOO_DEEP`."""
     start = text.lstrip()[:1]
     if start not in ("{", "["):
         return None
     try:
         inner = _loads(text, secrets)
+    except RecursionError:
+        # Cleaned as text, a value it holds would lose the names it is under: masked whole.
+        return _TOO_DEEP
     except ValueError:
+        # Not JSON, or JSON that repeats a name: cleaned as text.
         return None
     return inner if isinstance(inner, (dict, list)) else None
 
@@ -228,6 +277,14 @@ def _dumped_like(inner: Any, text: str) -> str:
 # -- Walking a document ---------------------------------------------------------------------------
 
 
+# A value inside the one being walked, with what it is walked under: whether the named rule
+# applies, the name it is under, and whether its numbers are masked.
+_Inside = tuple[Any, bool, str, bool]
+# One value being walked: yields each value inside it and is sent that value walked; returns the
+# value walked.
+_Steps = Generator[_Inside, Any, Any]
+
+
 def _walk(
     node: Any,
     secrets: tuple[str, ...],
@@ -239,15 +296,59 @@ def _walk(
 ) -> Any:
     """`node` with every string cleaned; the named rule where `named`, and numbers masked where
     `numbers` (inside a call's arguments, result and error, and in a failure trace). Returns `node`
-    itself when nothing in it changed."""
+    itself when nothing in it changed.
+
+    Walked with a stack of its own, not Python's: each value nested inside another is walked by
+    `_steps` with the name, named rule and number rule the value above hands it, at any depth, and
+    no depth raises `RecursionError`."""
+    stack: list[_Steps] = [_steps(node, secrets, named, key, hits, numbers)]
+    walked: Any = None
+    while stack:
+        try:
+            inside, inside_named, inside_key, inside_numbers = stack[-1].send(walked)
+        except StopIteration as done:
+            stack.pop()
+            walked = done.value
+            continue
+        stack.append(
+            _steps(inside, secrets, inside_named, inside_key, hits, inside_numbers)
+        )
+        # A new walk is started by sending None.
+        walked = None
+    return walked
+
+
+def _steps(
+    node: Any,
+    secrets: tuple[str, ...],
+    named: bool,
+    key: str,
+    hits: _Hits,
+    numbers: bool,
+) -> _Steps:
+    """`_walk` on one value. Each value inside it is yielded with what it is walked under, and
+    `_walk` sends it back walked."""
     if isinstance(node, str):
         if named and node and named_secret(key, node):
             hits.append("named value")
             return secret_shapes.REDACTED
         inner = _json_inside(node, secrets)
+        if inner is _TOO_DEEP:
+            hits.append("nested value")
+            return secret_shapes.REDACTED
         if inner is not None:
-            walked = _walk(inner, secrets, named, key, hits, numbers=numbers)
-            return node if walked is inner else _dumped_like(walked, node)
+            mark = len(hits)
+            walked = yield inner, named, key, numbers
+            if walked is inner:
+                return node
+            try:
+                return _dumped_like(walked, node)
+            except RecursionError:
+                # Too deep to write back, and cleaned as text a value would lose the names it
+                # is under: masked whole.
+                del hits[mark:]
+                hits.append("nested value")
+                return secret_shapes.REDACTED
         return _value(node, secrets, hits)
     if isinstance(node, dict):
         changed = False
@@ -264,14 +365,7 @@ def _walk(
                 or name in _ERROR_COPIES
                 or name in _ERROR_COPIES_IN.get(key, ())
             )
-            new_item = _walk(
-                item,
-                secrets,
-                named or call_field,
-                name,
-                hits,
-                numbers=numbers or call_field,
-            )
+            new_item = yield item, named or call_field, name, numbers or call_field
             # Two keys that mask to the same text are both kept.
             unique, count = new_key, 1
             while unique in out:
@@ -281,9 +375,9 @@ def _walk(
             out[unique] = new_item
         return out if changed else node
     if isinstance(node, (list, tuple)):
-        items = [
-            _walk(item, secrets, named, key, hits, numbers=numbers) for item in node
-        ]
+        items: list[Any] = []
+        for item in node:
+            items.append((yield item, named, key, numbers))
         if all(new is old for new, old in zip(items, node)):
             return node
         return tuple(items) if isinstance(node, tuple) else items
@@ -293,20 +387,61 @@ def _walk(
         return _number(node, secrets, key, hits) if numbers else node
     # Anything else is written out as its text, so its text is what is masked.
     text = str(node)
-    masked = _walk(text, secrets, named, key, hits, numbers=numbers)
+    masked = yield text, named, key, numbers
     return node if masked == text else masked
 
 
 def _number(
     number: float, secrets: tuple[str, ...], key: str, hits: _Hits
 ) -> float | str:
-    """A number of a call's content, or the masked text where the cleaner masks its text."""
+    """A number of a call's content, or the masked text where the cleaner masks its text or it is
+    an all-digit declared value written as a float."""
     if key and named_secret(key, number):
         hits.append("named value")
         return secret_shapes.REDACTED
     text = _number_text(number)
     masked = redact_outbound_text(text, secrets, hits=hits)
-    return number if masked == text else masked
+    if masked != text:
+        return masked
+    if _declared_whole_number(number, secrets):
+        hits.append("declared value")
+        return "***"
+    return number
+
+
+def _declared_whole_number(number: float, secrets: tuple[str, ...]) -> bool:
+    """Whether `number` is a float holding a whole number whose value is an all-digit declared
+    value's, though the text it is written in does not hold the value's digits: `1.23456789e9`,
+    `1234567890e0`, or a float too large to keep every digit (`1.2345678901234567e+19`). A whole
+    number written with its digits (`1234567890`, `1234567890.0`) is masked by the value rule."""
+    if not isinstance(number, float):
+        return False
+    declared = [
+        secret
+        for secret in secrets
+        if len(secret) >= _SHORTEST and secret.isascii() and secret.isdigit()
+    ]
+    if not declared:
+        return False
+    written = getattr(number, "text", None)
+    try:
+        exact = Decimal(written) if written else Decimal(float(number))
+        if not exact.is_finite() or exact != exact.to_integral_value():
+            return False
+    except (ArithmeticError, ValueError):
+        # `decimal.InvalidOperation` is an `ArithmeticError`.
+        return False
+    # `copy_abs`, not `abs`: `abs` rounds to the context's 28 digits. Compared as decimals, which
+    # is exact and never writes out the digits an exponent stands for.
+    exact = exact.copy_abs()
+    value = abs(float(number))
+    for secret in declared:
+        if exact == Decimal(secret):
+            return True
+        # A float keeps 17 digits: a value with more is matched by the float it rounds to.
+        if math.isfinite(value) and value == float(secret):
+            return True
+    return False
 
 
 # -- Each kind ------------------------------------------------------------------------------------
@@ -351,12 +486,129 @@ def _document(
     return handle
 
 
+def _declared_only_text(
+    text: str, secrets: tuple[str, ...], hits: _Hits
+) -> str:
+    """Mask only eligible declared secret values in `text`, longest-first."""
+    eligible = tuple(
+        sorted((s for s in secrets if len(s) >= _SHORTEST), key=len, reverse=True)
+    )
+    if not eligible:
+        return text
+    redacted = text
+    if len(redacted) in _CUTS:
+        for secret in eligible:
+            for size in range(len(secret) - 1, _SHORTEST - 1, -1):
+                if redacted.endswith(secret[:size]):
+                    redacted = redacted[:-size] + "***"
+                    hits.append("declared value")
+                    break
+    before_replace = redacted
+    for secret in eligible:
+        redacted = redacted.replace(secret, "***")
+    if redacted != before_replace:
+        hits.append("declared value")
+    return text if redacted == text else redacted
+
+
+def _declared_only_number(
+    number: float, secrets: tuple[str, ...], hits: _Hits
+) -> float | str:
+    if _declared_whole_number(number, secrets):
+        hits.append("declared value")
+        return "***"
+    text = _number_text(number)
+    masked = _declared_only_text(text, secrets, hits)
+    if masked != text:
+        return masked
+    return number
+
+
+def _declared_steps(
+    node: Any, secrets: tuple[str, ...], hits: _Hits
+) -> Generator[Any, Any, Any]:
+    if isinstance(node, str):
+        start = node.lstrip()[:1]
+        if start in ("{", "["):
+            try:
+                inner = _loads(node, secrets)
+            except (ValueError, RecursionError):
+                inner = None
+            if isinstance(inner, (dict, list)):
+                walked = yield inner
+                if walked is inner:
+                    return _declared_only_text(node, secrets, hits)
+                try:
+                    return _dumped_like(walked, node)
+                except RecursionError:
+                    return _declared_only_text(node, secrets, hits)
+        return _declared_only_text(node, secrets, hits)
+    if isinstance(node, dict):
+        changed = False
+        out: dict[Any, Any] = {}
+        for item_key, item in node.items():
+            new_key = (
+                _declared_only_text(item_key, secrets, hits)
+                if isinstance(item_key, str)
+                else item_key
+            )
+            new_item = yield item
+            unique, count = new_key, 1
+            while unique in out:
+                count += 1
+                unique = f"{new_key} ({count})"
+            changed = changed or unique != item_key or new_item is not item
+            out[unique] = new_item
+        return out if changed else node
+    if isinstance(node, (list, tuple)):
+        items: list[Any] = []
+        for item in node:
+            items.append((yield item))
+        if all(new is old for new, old in zip(items, node)):
+            return node
+        return tuple(items) if isinstance(node, tuple) else items
+    if node is None or isinstance(node, bool):
+        return node
+    if isinstance(node, (int, float)):
+        return _declared_only_number(node, secrets, hits)
+    text = str(node)
+    masked = _declared_only_text(text, secrets, hits)
+    return node if masked == text else masked
+
+
+def _walk_declared(node: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:
+    """Iterative walk masking only declared secret values (`len >= _SHORTEST`) in `node`."""
+    if not any(len(s) >= _SHORTEST for s in secrets):
+        return node
+    stack: list[Generator[Any, Any, Any]] = [_declared_steps(node, secrets, hits)]
+    walked: Any = None
+    while stack:
+        try:
+            inside = stack[-1].send(walked)
+        except StopIteration as done:
+            stack.pop()
+            walked = done.value
+            continue
+        stack.append(_declared_steps(inside, secrets, hits))
+        walked = None
+    return walked
+
+
 def _end_state(
     body: dict[str, Any], secrets: tuple[str, ...], hits: _Hits
 ) -> dict[str, Any]:
     log = body.get("action_log")
-    walked = _walk(log, secrets, False, "action_log", hits, numbers=False)
-    return body if walked is log else {**body, "action_log": walked}
+    walked_log = _walk(log, secrets, False, "action_log", hits, numbers=False)
+    tables = body.get("tables")
+    walked_tables = _walk_declared(tables, secrets, hits)
+    if walked_log is log and walked_tables is tables:
+        return body
+    out = dict(body)
+    if walked_log is not log:
+        out["action_log"] = walked_log
+    if walked_tables is not tables:
+        out["tables"] = walked_tables
+    return out
 
 
 def _message(message: Any, secrets: tuple[str, ...], hits: _Hits) -> Any:
