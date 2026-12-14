@@ -999,7 +999,7 @@ def test_saving_a_suite_with_a_key_in_replayed_text_stops_and_names_it(
 
 
 def test_sealing_does_not_rewrite_replayed_text(tmp_path: Path):
-    from fi.alk.harness.bundle_author_v2 import _copy_scenarios
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _copy_scenarios
 
     authoring = tmp_path / "authoring"
     folder = authoring / "scenarios" / "reset"
@@ -1020,8 +1020,32 @@ def test_sealing_does_not_rewrite_replayed_text(tmp_path: Path):
     )
     second = tmp_path / "second"
     second.mkdir()
-    with pytest.raises(ValueError, match="instruction"):
+    with pytest.raises(BundleAuthorError, match="instruction"):
         _copy_scenarios(authoring, second, count=1)
+
+
+def test_sealing_an_older_suite_names_the_scenario_and_field_it_stops_on(
+    tmp_path: Path,
+):
+    from fi.alk.harness.bundle_author_v2 import BundleAuthorError, _copy_scenarios
+
+    authoring, staging = tmp_path / "authoring", tmp_path / "staging"
+    for name, instruction in (
+        ("first", "Ask to reset it."),
+        ("second", "Open http://127.0.0.1:8080/reset?token=RT4821X and reset it."),
+    ):
+        folder = authoring / "scenarios" / name
+        folder.mkdir(parents=True)
+        (folder / "scenario.json").write_text(
+            json.dumps({"name": name, "instruction": instruction}), encoding="utf-8"
+        )
+    staging.mkdir()
+
+    with pytest.raises(BundleAuthorError) as refused:
+        _copy_scenarios(authoring, staging, count=2)
+
+    assert "'second'" in str(refused.value) and "instruction" in str(refused.value)
+    assert "RT4821X" not in str(refused.value)
 
 
 # A made-up value the scenario's own fixture or solution holds is part of the case: seeding it and
