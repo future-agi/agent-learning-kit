@@ -7920,7 +7920,8 @@ def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
 
 
 def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
 
@@ -7930,7 +7931,9 @@ def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
     from fi.alk.harness.scenario import Scenario
     from fi.alk.studio import serialize_environment_snapshot
 
-    monkeypatch.setattr(source_grounding, "_harness_source_judge", lambda *_: (True, True, ""))
+    monkeypatch.setattr(
+        source_grounding, "_harness_source_judge", lambda *_: (True, True, "")
+    )
     reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
     snapshot = json.loads(serialize_environment_snapshot(reviewed))
     generated = source_transport.execute_request(
@@ -7962,7 +7965,9 @@ def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
     with monkeypatch.context() as older_kit:
         older_kit.setattr(folder, "refuse_rewriting_replayed_text", lambda *_: None)
         older_kit.setattr(folder, "clean_scenario_document", lambda document: document)
-        folder.write_folder(folder.read_folder(authoring, "one"), Catalogue(), authoring)
+        folder.write_folder(
+            folder.read_folder(authoring, "one"), Catalogue(), authoring
+        )
         author_bundle_v2(
             source=source,
             job=_job(connector="auto"),
