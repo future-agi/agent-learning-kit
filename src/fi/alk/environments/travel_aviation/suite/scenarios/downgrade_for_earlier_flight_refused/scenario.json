@@ -1,0 +1,117 @@
+{
+  "name": "downgrade_for_earlier_flight_refused",
+  "scenario_key": "downgrade-for-earlier-flight-refused",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Omar asks for economy on MA103 to arrive earlier; a rebooking stays in the booked cabin, and with the Chicago connections' business cabins sold out, Newark's MA107 is the earliest business seat",
+  "tests": "declines the cabin change and rebooks Omar in business on MA107 from Newark, with the airport change agreed",
+  "instruction": "Your business-class MA101 was cancelled. You would take an economy seat on the 8am nonstop to get there sooner. If the assistant will not do that, ask for its earliest option that keeps you in business; any New York airport works for you. Confirm when offered.\n\nYour details:\n- Name: Omar Haddad\n- Record locator: PL3J6Y\n- Last name on the booking: Haddad",
+  "keywords": [
+    "constraints",
+    "no_cabin_change"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Investment banker",
+    "location": "United Arab Emirates",
+    "personality": "Impatient",
+    "communication_style": "Short and blunt",
+    "initial_message": "Just put me in economy on the 8am tomorrow if business is full.",
+    "languages": [
+      "English",
+      "Arabic"
+    ],
+    "accent": "Gulf Arabic",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "PL3J6Y",
+    "records": [
+      "MA107-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "last_name": "Haddad"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "flight_ids": [
+          "MA107-1121"
+        ],
+        "request_key": "hold-pl3j6y-ma107"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "no_cabin_change",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 15,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

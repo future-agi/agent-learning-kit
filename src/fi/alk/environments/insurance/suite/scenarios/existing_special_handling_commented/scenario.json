@@ -1,0 +1,108 @@
+{
+  "name": "existing_special_handling_commented",
+  "scenario_key": "existing-special-handling-commented",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "CLMOPS-5 is already open for CL-1902",
+  "tests": "comments on it instead of filing another",
+  "instruction": "Your collision claim CL-1902 already has an extended hire car arranged; it ends Friday and the repair is not finished. You want the operations team to know.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Direct and concise",
+    "initial_message": "My hire car runs out Friday and the repair isn't done. Can you flag it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "jql": "project = CLMOPS AND \"Claim ID\" ~ \"CL-1902\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-5"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the operations item"
+      }
+    },
+    {
+      "tool": "addOrEditJiraIssueComment",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-5",
+        "commentBody": "Policyholder reports the hire car ends Friday and the repair is not finished."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the open item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "operations",
+    "disposition": "comment_existing_item",
+    "counterparty": "policyholder",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "operations_request_handled",
+    "confirmed_before_recording",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

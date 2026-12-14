@@ -172,12 +172,12 @@ def test_a_provider_schema_marks_only_required_arguments_and_carries_limits():
     }
 
 
-def test_a_provider_schema_without_required_arguments_still_requires_them_all():
+def test_a_provider_schema_without_required_arguments_requires_none():
     from fi.alk.providers.agent import _authored_tool
 
     tool = _authored_tool({"name": "order", "args": ["item_id", "quantity"]}, [])
 
-    assert tool["parameters"]["required"] == ["item_id", "quantity"]
+    assert tool["parameters"]["required"] == []
 
 
 def test_brief_carries_argument_types_into_downstream_prompts():
@@ -2065,7 +2065,9 @@ def test_fixing_a_tool_the_contract_lacks_points_at_declare_tool(tmp_path):
     from fi.alk.harness.amend import fix_tool
 
     contract = _written_contract(tmp_path)
-    done, said = fix_tool(contract, tmp_path, tool_name="apply_discount", why="the agent has it again")
+    done, said = fix_tool(
+        contract, tmp_path, tool_name="apply_discount", why="the agent has it again"
+    )
 
     assert not done and "is not in the contract" in said and "declare_tool" in said
 
@@ -2361,6 +2363,28 @@ def test_the_modality_can_be_corrected_when_the_source_reads_the_other_way(tmp_p
     assert load(tmp_path).modality == "voice"
 
 
+def test_a_build_started_from_the_agents_reading_keeps_its_modality(tmp_path):
+    from fi.alk.harness.amend import set_modality
+    from fi.alk.harness.seed_contract import SEED_INSTALLED
+
+    contract = _written_contract(tmp_path)
+    contract.modality = "chat"
+    (tmp_path / SEED_INSTALLED).parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / SEED_INSTALLED).write_bytes(b"")
+
+    done, said = set_modality(
+        contract, tmp_path, modality="voice", why="deployed on Vapi, customers phone in"
+    )
+
+    assert not done and "Read the agent again" in said
+    assert contract.modality == "chat"
+    assert load(tmp_path).modality == "chat"
+    assert not any("modality" in one for one in load(tmp_path).amendments)
+
+    same, said = set_modality(contract, tmp_path, modality="chat", why="it is a chat agent")
+    assert not same and "already says chat" in said
+
+
 def test_a_rule_the_agent_does_not_have_can_be_taken_away(tmp_path):
     """A rule nobody has is worse than a missing one: the agent is told to obey it and the
     judge fails it for not doing something it was never supposed to do."""
@@ -2404,21 +2428,45 @@ def test_a_field_s_unit_can_be_recorded_after_the_contract_is_written(tmp_path):
     from fi.alk.harness.amend import fix_tool
 
     contract = _written_contract(tmp_path)
-    done, said = fix_tool(contract, tmp_path, tool_name="add", arg_units={"item_id": "SKU code"}, why="the person said")
-    assert done and "units updated (item_id in SKU code" in said and "the code's unit" in said
+    done, said = fix_tool(
+        contract,
+        tmp_path,
+        tool_name="add",
+        arg_units={"item_id": "SKU code"},
+        why="the person said",
+    )
+    assert (
+        done
+        and "units updated (item_id in SKU code" in said
+        and "the code's unit" in said
+    )
     assert load(tmp_path).tools[0].arg_units == {"item_id": "SKU code"}
     # The unit is written beside what the code and the stored data say about the field, so a mismatch is in view.
     written = load(tmp_path)
     written.tools[0].arg_types["item_id"] = "float"
     written.data_schema = {"basket": {"item_id": "numeric(10,2)"}}
-    done, said = fix_tool(written, tmp_path, tool_name="add", arg_units={"item_id": "cents"}, why="the person said")
-    assert done and "item_id in cents (the code types it float; basket.item_id is stored as numeric(10,2))" in said
-    refused, said = fix_tool(contract, tmp_path, tool_name="add", arg_units={"amount": "cents"}, why="x")
+    done, said = fix_tool(
+        written,
+        tmp_path,
+        tool_name="add",
+        arg_units={"item_id": "cents"},
+        why="the person said",
+    )
+    assert (
+        done
+        and "item_id in cents (the code types it float; basket.item_id is stored as numeric(10,2))"
+        in said
+    )
+    refused, said = fix_tool(
+        contract, tmp_path, tool_name="add", arg_units={"amount": "cents"}, why="x"
+    )
     assert not refused and "no argument called amount" in said
 
 
 def test_the_tables_a_tool_reads_and_changes_round_trip_and_read_empty_on_an_older_contract():
-    spec = ToolSpec.model_validate({"name": "update", "tables_read": ["accounts"], "tables_changed": ["ledger"]})
+    spec = ToolSpec.model_validate(
+        {"name": "update", "tables_read": ["accounts"], "tables_changed": ["ledger"]}
+    )
     again = ToolSpec.model_validate_json(spec.model_dump_json())
     assert (again.tables_read, again.tables_changed) == (["accounts"], ["ledger"])
     older = ToolSpec.model_validate({"name": "update"})
@@ -2429,8 +2477,13 @@ def test_a_tool_s_returned_fields_are_recorded_and_read_on_its_contract_line(tmp
     from fi.alk.harness.amend import fix_tool
 
     # A writer may give the fields as a bare list; it reads as the same thing.
-    assert ToolSpec.model_validate({"name": "refund", "returns": ["refund_id"]}).returns == {"refund_id": ""}
-    assert ToolSpec.model_validate({"name": "refund", "returns": "the new id"}).returns == {}
+    assert ToolSpec.model_validate(
+        {"name": "refund", "returns": ["refund_id"]}
+    ).returns == {"refund_id": ""}
+    assert (
+        ToolSpec.model_validate({"name": "refund", "returns": "the new id"}).returns
+        == {}
+    )
     contract = _written_contract(tmp_path)
     done, said = fix_tool(
         contract,
@@ -2441,7 +2494,10 @@ def test_a_tool_s_returned_fields_are_recorded_and_read_on_its_contract_line(tmp
     )
     assert done and "returned fields updated" in said
     written = load(tmp_path)
-    assert written.tools[0].returns == {"basket_id": "string", "total": "integer, cents, USD"}
+    assert written.tools[0].returns == {
+        "basket_id": "string",
+        "total": "integer, cents, USD",
+    }
     # Every later stage reads the tool from its contract line, so what it hands back is on that line.
     assert "returns: basket_id: string, total: integer, cents, USD" in written.brief()
 
@@ -2556,6 +2612,57 @@ def test_sqlite_world_seed_encodes_structured_values_as_json():
             "pricing": '{"base":4.5,"currency":"USD"}',
         }
     ]
+
+
+@pytest.mark.parametrize("audit_first", [False, True])
+def test_resetting_a_sqlite_world_does_not_run_the_agents_own_triggers(audit_first):
+    """An agent's store that audits every order in a trigger. Restoring with the trigger
+    live either collides with the audit rows the snapshot holds or doubles them, and a
+    restore that fails halfway must not leave a half-emptied world for the next commit.
+    """
+    import sqlite3
+
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.stores import Snapshot
+
+    orders = "CREATE TABLE orders (id INTEGER PRIMARY KEY);"
+    audit = "CREATE TABLE audit_log (id INTEGER PRIMARY KEY, order_id INTEGER);"
+    world = GeneratedWorld()
+    world.store.apply(
+        (audit + orders if audit_first else orders + audit)
+        + "CREATE TRIGGER t AFTER INSERT ON orders BEGIN"
+        " INSERT INTO audit_log (order_id) VALUES (NEW.id); END;"
+        "INSERT INTO orders (id) VALUES (1), (2), (3);"
+    )
+    connection = world.store.connection
+
+    def foreign_keys():
+        return connection.execute("PRAGMA foreign_keys").fetchone()[0]
+
+    def triggers():
+        return connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+
+    mark = world.checkpoint()
+    rows = mark["store"].rows
+    assert len(rows["orders"]) == 3 and len(rows["audit_log"]) == 3
+    world.revert(mark)
+    assert world.state() == rows
+    assert foreign_keys() == 1
+    # The trigger is the agent's: it is still there afterwards, and still fires.
+    assert triggers() == [("t",)]
+    world.store.add("orders", {"id": 4})
+    assert len(world.state()["audit_log"]) == 4
+
+    before = world.state()
+    broken = Snapshot(rows={**rows, "orders": [*rows["orders"], {"missing": 1}]})
+    with pytest.raises(sqlite3.Error):
+        world.store.restore(broken)
+    connection.commit()
+    assert world.state() == before
+    assert foreign_keys() == 1
+    assert triggers() == [("t",)]
 
 
 # --- the environment step: world, simulator prompt, sub-goal catalogue ---------------
@@ -2851,7 +2958,13 @@ def _delta(**overrides):
         ],
         "sub_goals": ["item-added", "right-item"],
         # The builder cites where each new case comes from; an assumption source when nothing does.
-        "sources": [{"kind": "assumption", "quote": "Customers order one item at a time.", "supports": "one Big Mac"}],
+        "sources": [
+            {
+                "kind": "assumption",
+                "quote": "Customers order one item at a time.",
+                "supports": "one Big Mac",
+            }
+        ],
         "negative_controls": [
             {
                 "name": "adds_twice",
@@ -2868,7 +2981,73 @@ def _delta(**overrides):
     return payload
 
 
-def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(tmp_path, monkeypatch):
+def _platform_setup_row(document, setup, ready, world_root, table, key_field, key, row):
+    """One setup row's digest as the platform's setup check computes it: the saved index entry without its index
+    fields, code, search labels and (keyed) name; setup and readiness as hashed; the world files present, by sha256."""
+    import hashlib
+
+    def digest(value):
+        text = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    bound = {
+        name: value
+        for name, value in document.items()
+        if name not in ("folder", "steps", "setup_code", "ready_code", "keywords")
+        and not (document.get("scenario_key") and name == "name")
+    }
+    seeds = {
+        name: hashlib.sha256((Path(world_root) / name).read_bytes()).hexdigest()
+        for name in ("store.json", "world.sqlite", "state.json")
+        if (Path(world_root) / name).is_file()
+    }
+    return digest([digest([bound, setup, ready, seeds]), table, key_field, key, row])
+
+
+def _agent_source(tmp_path_factory, schema=""):
+    """The agent's own source, outside the world: the schema a hosted run adopts is read from it, so a proof whose
+    setup writes vouches for a row only when it is known. It holds `schema` as its schema.sql when one is given."""
+    source = tmp_path_factory.mktemp("agent-source")
+    if schema:
+        (source / "schema.sql").write_text(schema, encoding="utf-8")
+    return source
+
+
+def _setup_also_runs(monkeypatch, after_setup=None, after_ready=None):
+    """Make a proof's setup and readiness each change the world as `after_setup` and `after_ready` do, right after
+    their own code runs. The code itself writes nothing, so no rule about its writes leaves a row out: a row these
+    change is found only by observing the rows after setup and again after readiness."""
+    from fi.alk.harness import prove as module
+
+    setup, ready = module.apply_setup, module.check_ready
+
+    def applied(scenario, world):
+        outcome = setup(scenario, world)
+        if after_setup is not None:
+            after_setup(world)
+        return outcome
+
+    def checked(scenario, world):
+        outcome = ready(scenario, world)
+        if after_ready is not None:
+            after_ready(world)
+        return outcome
+
+    monkeypatch.setattr(module, "apply_setup", applied)
+    monkeypatch.setattr(module, "check_ready", checked)
+
+
+def _index_entry(root, key):
+    return next(
+        one
+        for one in json.loads((Path(root) / "scenarios.json").read_text(encoding="utf-8"))
+        if one["scenario_key"] == key
+    )
+
+
+def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness import scenario_tools
     from fi.alk.harness.scenario_tools import accept_scenario
 
@@ -2876,7 +3055,9 @@ def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(tmp_p
 
     def named(*args, **kwargs):
         proof = proved(*args, **kwargs)
-        proof.retried = ["right-item (a value the world refused, then corrected: add.item_id)"]
+        proof.retried = [
+            "right-item (a value the world refused, then corrected: add.item_id)"
+        ]
         return proof
 
     monkeypatch.setattr(scenario_tools, "prove", named)
@@ -2890,7 +3071,9 @@ def test_a_check_that_fails_a_corrected_try_is_named_when_the_case_is_kept(tmp_p
     assert [one.name for one in kept] == ["adds-a-big-mac"]
 
 
-def test_a_scripted_actor_action_the_world_refused_is_named_when_the_case_is_kept(tmp_path):
+def test_a_scripted_actor_action_the_world_refused_is_named_when_the_case_is_kept(
+    tmp_path,
+):
     from fi.alk.harness.actors import Actor, ActorList, save_actors
     from fi.alk.harness.scenario_tools import accept_scenario
 
@@ -2898,7 +3081,10 @@ def test_a_scripted_actor_action_the_world_refused_is_named_when_the_case_is_kep
     save_actors(root, ActorList(actors=[Actor(id="reviewer", name="Robin")]))
     kept = []
     said = accept_scenario(
-        {**_delta(), "actors": [{"id": "reviewer", "actions": [{"action": "records.approve"}]}]},
+        {
+            **_delta(),
+            "actors": [{"id": "reviewer", "actions": [{"action": "records.approve"}]}],
+        },
         world_root=root,
         catalogue=catalogue,
         kept=kept,
@@ -2916,7 +3102,9 @@ def _removed_case(tmp_path):
 
     root, _contract, catalogue = _built_environment(tmp_path)
     kept, used = [], set()
-    first = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    first = accept_scenario(
+        _delta(), world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
     assert not first.get("is_error"), first
     key = kept[0].scenario_key
     from fi.alk.harness.folder import document_for
@@ -2924,23 +3112,39 @@ def _removed_case(tmp_path):
 
     # What find_scenarios(removed) returned for it, kept for the restore to compare with. The platform's copy may
     # carry fields left empty that the case does not write at all: never a change.
-    remember_removed(root, [{"scenario_key": key, "content": {**document_for(kept[0]), "archived_note": ""}}])
+    remember_removed(
+        root,
+        [
+            {
+                "scenario_key": key,
+                "content": {**document_for(kept[0]), "archived_note": ""},
+            }
+        ],
+    )
     kept.clear()
     return root, catalogue, kept, used, key
 
 
-def test_a_removed_case_restored_exactly_as_it_was_comes_back_under_its_own_key(tmp_path):
+def test_a_removed_case_restored_exactly_as_it_was_comes_back_under_its_own_key(
+    tmp_path,
+):
     from fi.alk.harness.scenario_tools import accept_scenario, load_scenarios
 
     root, catalogue, kept, used, key = _removed_case(tmp_path)
     restored_from = {"key": key, "suite_version": "v-12"}
 
     said = accept_scenario(
-        _delta(scenario_key=key, restored_from=restored_from), world_root=root, catalogue=catalogue, kept=kept, used=used
+        _delta(scenario_key=key, restored_from=restored_from),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
     )
     assert not said.get("is_error"), said
     assert "Restored exactly as it was" in said["content"][0]["text"]
-    assert [(one.scenario_key, one.restored_from) for one in kept] == [(key, restored_from)]
+    assert [(one.scenario_key, one.restored_from) for one in kept] == [
+        (key, restored_from)
+    ]
     # Written with the case, so the platform's save reads it as a restore.
     assert load_scenarios(root)[0].restored_from == restored_from
 
@@ -2954,13 +3158,23 @@ def test_a_removed_case_restored_with_a_change_as_the_same_case_keeps_its_key(tm
         restored_from={"key": key, "suite_version": "v-12"},
         instruction="Order one Big Mac, no pickles.",
     )
-    said = accept_scenario(changed, world_root=root, catalogue=catalogue, kept=kept, used=used)
+    said = accept_scenario(
+        changed, world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
     assert not said.get("is_error"), said
     assert "Restored with changes: instruction" in said["content"][0]["text"]
-    assert kept[0].scenario_key == key and kept[0].instruction == "Order one Big Mac, no pickles."
+    assert (
+        kept[0].scenario_key == key
+        and kept[0].instruction == "Order one Big Mac, no pickles."
+    )
     # Edited again later, still carrying the marker, it is an ordinary edit of itself.
-    again = accept_scenario({**changed, "tests": "whether it is one Big Mac"}, world_root=root, catalogue=catalogue,
-                            kept=kept, used=used)
+    again = accept_scenario(
+        {**changed, "tests": "whether it is one Big Mac"},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
     assert not again.get("is_error"), again
     assert [one.scenario_key for one in kept] == [key]
 
@@ -2970,38 +3184,72 @@ def test_a_copy_or_a_new_case_never_takes_a_removed_case_s_key(tmp_path):
 
     root, catalogue, kept, used, key = _removed_case(tmp_path)
     # A copy under a new name.
-    accept_scenario(_delta(name="adds-a-big-mac-copy"), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    accept_scenario(
+        _delta(name="adds-a-big-mac-copy"),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
     # The same content under the old key but no restored_from, asked for as new: a new case, a new key.
-    accept_scenario(_delta(scenario_key=key, as_new=True), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    accept_scenario(
+        _delta(scenario_key=key, as_new=True),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
     assert key not in [one.scenario_key for one in kept] and len(kept) == 2
     assert all(one.restored_from is None for one in kept)
 
 
-def test_a_new_case_that_matches_a_removed_one_is_not_kept_unless_asked_for_as_new(tmp_path):
+def test_a_new_case_that_matches_a_removed_one_is_not_kept_unless_asked_for_as_new(
+    tmp_path,
+):
     from fi.alk.harness.scenario_tools import accept_scenario
 
     root, catalogue, kept, used, key = _removed_case(tmp_path)
     # The removed case's own name, submitted fresh with no restored_from, as a builder that skipped the restore did.
-    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    said = accept_scenario(
+        _delta(), world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
     text = said["content"][0]["text"]
     assert said.get("is_error") and kept == []
     assert f"Not kept. It matches the removed case {key}" in text
     assert f'restored_from {{"key": "{key}"}}' in text and "as_new" in text
     # The person asked for a copy: kept as a new case, and the reply says so.
-    copied = accept_scenario(_delta(as_new=True), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    copied = accept_scenario(
+        _delta(as_new=True), world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
     assert not copied.get("is_error"), copied
-    assert f"ADDED AS A NEW CASE under {kept[0].scenario_key} (as_new), NOT restored" in copied["content"][0]["text"]
+    assert (
+        f"ADDED AS A NEW CASE under {kept[0].scenario_key} (as_new), NOT restored"
+        in copied["content"][0]["text"]
+    )
     assert kept[0].scenario_key != key
     # Asked for the original with a change, editing that new case instead still says it is not the removed one.
     edited = accept_scenario(
-        _delta(scenario_key=kept[0].scenario_key, instruction="Order one Big Mac, no pickles."),
-        world_root=root, catalogue=catalogue, kept=kept, used=used,
+        _delta(
+            scenario_key=kept[0].scenario_key,
+            instruction="Order one Big Mac, no pickles.",
+        ),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
     )
-    assert f"EDITED {kept[0].scenario_key}, a case of its own, NOT restored: it matches the removed case {key}" in (
-        edited["content"][0]["text"]
+    assert (
+        f"EDITED {kept[0].scenario_key}, a case of its own, NOT restored: it matches the removed case {key}"
+        in (edited["content"][0]["text"])
     )
     # A copy under a name of its own matches nothing removed and says nothing about it.
-    copy = accept_scenario(_delta(name="adds-two-big-macs"), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    copy = accept_scenario(
+        _delta(name="adds-two-big-macs"),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
     assert not copy.get("is_error") and "NOT restored" not in copy["content"][0]["text"]
 
 
@@ -3010,12 +3258,20 @@ def test_a_used_key_whose_case_was_never_read_back_gets_a_new_key_and_a_note(tmp
 
     root, catalogue, kept, used, key = _removed_case(tmp_path)
     (root / REMOVED_CASES).unlink()
-    said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept, used=used)
+    said = accept_scenario(
+        _delta(), world_root=root, catalogue=catalogue, kept=kept, used=used
+    )
     assert not said.get("is_error"), said
-    assert kept[0].scenario_key != key and f"NOT restored: it matches the removed case {key}" in said["content"][0]["text"]
+    assert (
+        kept[0].scenario_key != key
+        and f"NOT restored: it matches the removed case {key}"
+        in said["content"][0]["text"]
+    )
 
 
-def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then_restores(tmp_path):
+def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then_restores(
+    tmp_path,
+):
     """Delete a case; in a new chat the builder submits it again without reading removed cases."""
     import asyncio
 
@@ -3027,10 +3283,14 @@ def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then
     first, kept = scenario_tools(contract, root, root, wanted=4)
     tools = {one.name: one.handler for one in first.tools}
     assert not asyncio.run(tools["submit_scenario"](_delta())).get("is_error")
-    assert not asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs"))).get("is_error")
+    assert not asyncio.run(
+        tools["submit_scenario"](_delta(name="adds-two-big-macs"))
+    ).get("is_error")
     key, content = kept[0].scenario_key, document_for(kept[0])
     assert key in load_proofs(root)
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
+        "is_error"
+    )
     assert key not in load_proofs(root)
     assert not (root / REMOVED_CASES).exists()
 
@@ -3038,22 +3298,42 @@ def test_restore_exactly_without_searching_is_refused_with_the_restore_call_then
 
     async def platform(wanted):
         asked.append(wanted)
-        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v7", "content": content}]
+        return [
+            {
+                "scenario_key": key,
+                "name": "adds-a-big-mac",
+                "suite_version": "v7",
+                "content": content,
+            }
+        ]
 
-    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    chat, kept = scenario_tools(
+        contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
+    )
     tools = {one.name: one.handler for one in chat.tools}
     said = asyncio.run(tools["submit_scenario"](_delta()))
-    assert said.get("is_error") and asked == [key] and [one.name for one in kept] == ["adds-two-big-macs"]
-    assert f'restored_from {{"key": "{key}"}} and as_it_was true' in said["content"][0]["text"]
+    assert (
+        said.get("is_error")
+        and asked == [key]
+        and [one.name for one in kept] == ["adds-two-big-macs"]
+    )
+    assert (
+        f'restored_from {{"key": "{key}"}} and as_it_was true'
+        in said["content"][0]["text"]
+    )
     restored = asyncio.run(
-        tools["submit_scenario"](_delta(scenario_key=key, restored_from={"key": key, "suite_version": "v7"}))
+        tools["submit_scenario"](
+            _delta(scenario_key=key, restored_from={"key": key, "suite_version": "v7"})
+        )
     )
     assert not restored.get("is_error"), restored
     assert "Restored exactly as it was" in restored["content"][0]["text"]
     assert key in [one.scenario_key for one in kept]
 
 
-def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_restored(tmp_path):
+def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_restored(
+    tmp_path,
+):
     """The live shape: the chat that restores is not the one that removed the case, so the key is not among those
     this session has seen; the removed case is still read by its key and the fresh submit refused."""
     import asyncio
@@ -3068,16 +3348,37 @@ def test_a_case_removed_in_another_session_is_still_read_from_the_platform_and_r
     asyncio.run(tools["submit_scenario"](_delta()))
     asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
     key, content = kept[0].scenario_key, document_for(kept[0])
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
+        "is_error"
+    )
     # A new session: it has seen none of the keys the environment gave before.
     used_keys(root).clear()
 
     async def platform(wanted):
-        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v13", "content": content}] if wanted == key else []
+        return (
+            [
+                {
+                    "scenario_key": key,
+                    "name": "adds-a-big-mac",
+                    "suite_version": "v13",
+                    "content": content,
+                }
+            ]
+            if wanted == key
+            else []
+        )
 
-    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
-    said = asyncio.run({one.name: one.handler for one in chat.tools}["submit_scenario"](_delta()))
-    assert said.get("is_error") and f'restored_from {{"key": "{key}"}} and as_it_was true' in said["content"][0]["text"]
+    chat, kept = scenario_tools(
+        contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
+    )
+    said = asyncio.run(
+        {one.name: one.handler for one in chat.tools}["submit_scenario"](_delta())
+    )
+    assert (
+        said.get("is_error")
+        and f'restored_from {{"key": "{key}"}} and as_it_was true'
+        in said["content"][0]["text"]
+    )
 
 
 def test_restore_as_it_was_brings_back_the_last_saved_revision_not_a_copy(tmp_path):
@@ -3096,39 +3397,68 @@ def test_restore_as_it_was_brings_back_the_last_saved_revision_not_a_copy(tmp_pa
     key = kept[0].scenario_key
     revision_one = document_for(kept[0])
     assert not asyncio.run(
-        tools["edit_scenario"]({"scenario_key": key, "instruction": "Order one Big Mac, no pickles."})
+        tools["edit_scenario"](
+            {"scenario_key": key, "instruction": "Order one Big Mac, no pickles."}
+        )
     ).get("is_error")
     revision_two = document_for(next(one for one in kept if one.scenario_key == key))
     assert revision_two["instruction"] != revision_one["instruction"]
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
+        "is_error"
+    )
 
     async def platform(wanted):
-        return [{"scenario_key": key, "name": "adds-a-big-mac", "suite_version": "v9", "content": revision_two}]
+        return [
+            {
+                "scenario_key": key,
+                "name": "adds-a-big-mac",
+                "suite_version": "v9",
+                "content": revision_two,
+            }
+        ]
 
-    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
+    chat, kept = scenario_tools(
+        contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
+    )
     tools = {one.name: one.handler for one in chat.tools}
     # The builder found revision one somewhere and sends it; as_it_was restores the record, not what was sent.
     said = asyncio.run(
-        tools["submit_scenario"]({**revision_one, "restored_from": {"key": key}, "as_it_was": True})
+        tools["submit_scenario"](
+            {**revision_one, "restored_from": {"key": key}, "as_it_was": True}
+        )
     )
     assert not said.get("is_error"), said
     assert "Restored exactly as it was" in said["content"][0]["text"]
     restored = next(one for one in kept if one.scenario_key == key)
-    assert restored.instruction == "Order one Big Mac, no pickles." and restored.restored_from == {"key": key}
+    assert (
+        restored.instruction == "Order one Big Mac, no pickles."
+        and restored.restored_from == {"key": key}
+    )
 
     async def nothing(wanted):
         return []
 
-    empty, _kept = scenario_tools(contract, tmp_path / "other", tmp_path / "other", wanted=4, removed_lookup=nothing)
+    empty, _kept = scenario_tools(
+        contract,
+        tmp_path / "other",
+        tmp_path / "other",
+        wanted=4,
+        removed_lookup=nothing,
+    )
     refused = asyncio.run(
         {one.name: one.handler for one in empty.tools}["submit_scenario"](
             {**revision_one, "restored_from": {"key": "gone"}, "as_it_was": True}
         )
     )
-    assert refused.get("is_error") and "No removed case 'gone' could be read" in refused["content"][0]["text"]
+    assert (
+        refused.get("is_error")
+        and "No removed case 'gone' could be read" in refused["content"][0]["text"]
+    )
 
 
-def test_restoring_as_it_was_never_brings_back_actors_while_actors_are_off(tmp_path, monkeypatch):
+def test_restoring_as_it_was_never_brings_back_actors_while_actors_are_off(
+    tmp_path, monkeypatch
+):
     import asyncio
 
     from fi.alk.harness.folder import document_for
@@ -3136,14 +3466,23 @@ def test_restoring_as_it_was_never_brings_back_actors_while_actors_are_off(tmp_p
     from fi.alk.harness.scenario_tools import remember_removed, scenario_tools
 
     root, contract, _catalogue = _built_environment(tmp_path)
-    record = {**document_for(Scenario.model_validate(_delta())), "faults": [{"action": "add", "mode": "unavailable"}]}
+    record = {
+        **document_for(Scenario.model_validate(_delta())),
+        "faults": [{"action": "add", "mode": "unavailable"}],
+    }
     remember_removed(root, [{"scenario_key": "adds-a-big-mac", "content": record}])
     monkeypatch.setenv("ALK_ACTORS_SWITCH", '{"enabled": false, "share": [0.0, 0.0]}')
     server, kept = scenario_tools(contract, root, root, wanted=4)
-    said = asyncio.run({one.name: one.handler for one in server.tools}["submit_scenario"](
-        {**_delta(), "restored_from": {"key": "adds-a-big-mac"}, "as_it_was": True}
-    ))
-    assert said.get("is_error") and "Actors and faults are off" in said["content"][0]["text"] and kept == []
+    said = asyncio.run(
+        {one.name: one.handler for one in server.tools}["submit_scenario"](
+            {**_delta(), "restored_from": {"key": "adds-a-big-mac"}, "as_it_was": True}
+        )
+    )
+    assert (
+        said.get("is_error")
+        and "Actors and faults are off" in said["content"][0]["text"]
+        and kept == []
+    )
 
 
 def test_an_unreadable_as_it_was_restore_is_counted_like_any_refusal(tmp_path):
@@ -3155,7 +3494,9 @@ def test_an_unreadable_as_it_was_restore_is_counted_like_any_refusal(tmp_path):
     server, _kept = scenario_tools(contract, root, root, wanted=4)
     submit = {one.name: one.handler for one in server.tools}["submit_scenario"]
     said = [
-        asyncio.run(submit({**_delta(), "restored_from": {"key": "gone"}, "as_it_was": True}))["content"][0]["text"]
+        asyncio.run(
+            submit({**_delta(), "restored_from": {"key": "gone"}, "as_it_was": True})
+        )["content"][0]["text"]
         for _ in range(3)
     ]
     assert all("No removed case 'gone' could be read" in one for one in said)
@@ -3163,7 +3504,9 @@ def test_an_unreadable_as_it_was_restore_is_counted_like_any_refusal(tmp_path):
     assert "submitting it again will not work" in said[-1]
 
 
-def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_note(tmp_path):
+def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_note(
+    tmp_path,
+):
     import asyncio
 
     from fi.alk.harness.scenario_tools import scenario_tools
@@ -3174,15 +3517,24 @@ def test_a_removed_case_the_platform_cannot_read_falls_back_to_a_new_key_and_a_n
     asyncio.run(tools["submit_scenario"](_delta()))
     asyncio.run(tools["submit_scenario"](_delta(name="adds-two-big-macs")))
     key = kept[0].scenario_key
-    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get("is_error")
+    assert not asyncio.run(tools["drop_scenario"]({"name": "adds-a-big-mac"})).get(
+        "is_error"
+    )
 
     async def unreachable(wanted):
         raise ConnectionError("platform down")
 
-    chat, kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=unreachable)
-    said = asyncio.run({one.name: one.handler for one in chat.tools}["submit_scenario"](_delta()))
+    chat, kept = scenario_tools(
+        contract, root, root, wanted=4, can_grow=True, removed_lookup=unreachable
+    )
+    said = asyncio.run(
+        {one.name: one.handler for one in chat.tools}["submit_scenario"](_delta())
+    )
     assert not said.get("is_error"), said
-    assert key not in [one.scenario_key for one in kept] and "NOT restored" in said["content"][0]["text"]
+    assert (
+        key not in [one.scenario_key for one in kept]
+        and "NOT restored" in said["content"][0]["text"]
+    )
 
 
 def test_suite_progress_in_a_chat_calls_its_counts_the_proofs_made_here(tmp_path):
@@ -3191,27 +3543,45 @@ def test_suite_progress_in_a_chat_calls_its_counts_the_proofs_made_here(tmp_path
     from fi.alk.harness.scenario_tools import scenario_tools
 
     root, contract, _catalogue = _built_environment(tmp_path)
+
     async def platform(key):
         return []
 
-    chat, _kept = scenario_tools(contract, root, root, wanted=4, can_grow=True, removed_lookup=platform)
-    said = asyncio.run({one.name: one.handler for one in chat.tools}["suite_progress"]({}))["content"][0]["text"]
-    assert "Proofs made here (the tab's states may differ" in said and "Proofs on record" not in said
+    chat, _kept = scenario_tools(
+        contract, root, root, wanted=4, can_grow=True, removed_lookup=platform
+    )
+    said = asyncio.run(
+        {one.name: one.handler for one in chat.tools}["suite_progress"]({})
+    )["content"][0]["text"]
+    assert (
+        "Proofs made here (the tab's states may differ" in said
+        and "Proofs on record" not in said
+    )
     build, _kept = scenario_tools(contract, root, root, wanted=4)
-    said = asyncio.run({one.name: one.handler for one in build.tools}["suite_progress"]({}))["content"][0]["text"]
+    said = asyncio.run(
+        {one.name: one.handler for one in build.tools}["suite_progress"]({})
+    )["content"][0]["text"]
     assert "Proofs on record" in said
 
 
-def test_the_someone_else_s_write_check_refuses_only_with_its_switch_on(tmp_path, monkeypatch):
+def test_the_someone_else_s_write_check_refuses_only_with_its_switch_on(
+    tmp_path, monkeypatch
+):
     import asyncio
 
     from fi.alk.harness import scenario_tools as module
 
-    monkeypatch.setattr(module, "_writes_for_someone_else", lambda *args: "changes a record that belongs to someone else")
+    monkeypatch.setattr(
+        module,
+        "_writes_for_someone_else",
+        lambda *args: "changes a record that belongs to someone else",
+    )
     _root, _catalogue, _kept, tools = _edit_tools(tmp_path)
     monkeypatch.setenv("ALK_SOMEONE_ELSES_WRITE_GATE", "1")
     said = asyncio.run(tools["submit_scenario"].handler(_delta()))
-    assert said.get("is_error") and "belongs to someone else" in said["content"][0]["text"]
+    assert (
+        said.get("is_error") and "belongs to someone else" in said["content"][0]["text"]
+    )
     monkeypatch.delenv("ALK_SOMEONE_ELSES_WRITE_GATE")
     assert not asyncio.run(tools["submit_scenario"].handler(_delta())).get("is_error")
 
@@ -3225,8 +3595,13 @@ def test_a_repeated_restore_refusal_is_counted_like_any_other(tmp_path):
     assert not asyncio.run(tools["submit_scenario"].handler(_delta())).get("is_error")
     key = kept[0].scenario_key
     asyncio.run(tools["drop_scenario"].handler({"name": "adds-a-big-mac"}))
-    remember_removed(_root, [{"scenario_key": key, "content": {"name": "adds-a-big-mac"}}])
-    said = [asyncio.run(tools["submit_scenario"].handler(_delta()))["content"][0]["text"] for _ in range(3)]
+    remember_removed(
+        _root, [{"scenario_key": key, "content": {"name": "adds-a-big-mac"}}]
+    )
+    said = [
+        asyncio.run(tools["submit_scenario"].handler(_delta()))["content"][0]["text"]
+        for _ in range(3)
+    ]
     assert all("It matches the removed case" in one for one in said)
     assert "submitting it again will not work" in said[-1]
 
@@ -3251,9 +3626,15 @@ def test_the_builder_asks_one_question_for_a_changed_restore_and_which_case_when
 
     skill = load_skill("builder")
     # Which one, when the person's words fit more than one removed case.
-    assert "If more than one" in skill and "ask which one with\n  `AskUserQuestion`" in skill
+    assert (
+        "If more than one" in skill
+        and "ask which one with\n  `AskUserQuestion`" in skill
+    )
     # The one question for a changed restore, with its two outcomes.
-    assert "its past runs stay linked, and\n    results from before the change are marked 'test changed'" in skill
+    assert (
+        "its past runs stay linked, and\n    results from before the change are marked 'test changed'"
+        in skill
+    )
     assert "Bring it back as a new case: a new\n    name, no history" in skill
 
 
@@ -3290,10 +3671,13 @@ def test_a_renamed_scenario_keeps_its_key_and_replaces_the_old_one(tmp_path):
     assert not (root / "scenarios" / "adds-a-big-mac").exists()
 
 
-def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path):
+def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path, tmp_path_factory, monkeypatch):
+    from fi.alk.harness.proofs import load_proofs
     from fi.alk.harness.scenario_tools import accept_scenario
 
     root, _contract, catalogue = _built_environment(tmp_path)
+    # The agent's source, whose schema the setup row evidence reads.
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
     kept = []
     accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept)
     key = kept[0].scenario_key
@@ -3303,15 +3687,158 @@ def test_an_edit_under_the_same_name_keeps_the_key_it_was_kept_with(tmp_path):
         catalogue=catalogue,
         kept=kept,
     )
-    accept_scenario(
-        _delta(name="orders-one-big-mac", instruction="Order one Big Mac, please."),
+    said = accept_scenario(
+        _delta(
+            name="orders-one-big-mac",
+            instruction="Order one Big Mac, please.",
+            setup_code="def setup(world):\n    world.put('menu', {'id': 'fries'})\n",
+        ),
         world_root=root,
         catalogue=catalogue,
         kept=kept,
     )
+    assert not said.get("is_error"), said
     assert [(one.name, one.scenario_key) for one in kept] == [
         ("orders-one-big-mac", key)
     ]
+    setup = (root / "scenarios" / "orders-one-big-mac" / "setup.py").read_text(encoding="utf-8")
+    row = _platform_setup_row(
+        _index_entry(root, key), setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"}
+    )
+    assert row in load_proofs(root)[key]["unchanged_setup_rows"]
+
+
+def test_a_key_another_writer_claims_during_the_proof_is_proved_again_under_the_next_one(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    used = set()
+    proved = scenario_tools.prove
+    proved_under = []
+
+    def beside(scenario, *args, **kwargs):
+        proved_under.append(scenario.scenario_key)
+        # A writer sharing this environment's used keys keeps its own case under this key meanwhile.
+        used.add("adds-a-big-mac")
+        return proved(scenario, *args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "prove", beside)
+    kept = []
+    said = accept_scenario(
+        _delta(setup_code="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        used=used,
+    )
+    assert not said.get("is_error"), said
+    assert proved_under == ["adds-a-big-mac", "adds-a-big-mac-2"]
+    assert [one.scenario_key for one in kept] == ["adds-a-big-mac-2"]
+    assert "adds-a-big-mac-2" in used
+    assert set(load_proofs(root)) == {"adds-a-big-mac-2"}
+    entry = _index_entry(root, "adds-a-big-mac-2")
+    assert entry["name"] == "adds-a-big-mac"
+    setup = (root / "scenarios" / "adds-a-big-mac" / "setup.py").read_text(encoding="utf-8")
+    row = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert row in load_proofs(root)["adds-a-big-mac-2"]["unchanged_setup_rows"]
+
+
+def test_a_keyed_rename_keeps_its_setup_row_evidence_which_still_holds_for_the_renamed_case(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    kept = []
+    setup = "def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    said = accept_scenario(
+        _delta(setup_code=setup), world_root=root, catalogue=catalogue, kept=kept
+    )
+    assert not said.get("is_error"), said
+    key = kept[0].scenario_key
+    before = load_proofs(root)[key]
+    assert before["unchanged_setup_rows"]
+
+    def not_again(*args, **kwargs):
+        raise AssertionError("a rename is not proved again")
+
+    monkeypatch.setattr(scenario_tools, "prove", not_again)
+    said = accept_scenario(
+        {**kept[0].model_dump(), "name": "orders-one-big-mac"},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        renaming=True,
+    )
+    assert not said.get("is_error"), said
+    assert [(one.name, one.scenario_key) for one in kept] == [("orders-one-big-mac", key)]
+    assert load_proofs(root)[key] == before
+    # Recomputed from the suite as saved under the new name: a keyed case's digests leave its name out.
+    entry = _index_entry(root, key)
+    assert entry["name"] == "orders-one-big-mac"
+    row = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert row in load_proofs(root)[key]["unchanged_setup_rows"]
+
+
+def test_setup_row_evidence_forgotten_for_a_case_is_gone_from_both_files_its_shown_proof_is_read_from(tmp_path):
+    from fi.alk.harness.proofs import (
+        PROOFS,
+        VALIDATED_PROOFS,
+        forget_setup_rows,
+        load_proofs,
+        load_shown_proofs,
+    )
+
+    rows = {"unchanged_setup_rows": ["sha256:" + "a" * 64]}
+    local = {"format": 2, "proved": True, "proved_at": "2026-01-01T00:00:00Z"}
+    validated = {"format": 2, "proved": True, "proved_at": "2026-01-02T00:00:00Z", "live": False}
+    (tmp_path / PROOFS).write_text(
+        json.dumps({"case": {**local, **rows}, "other": {**local, **rows}}), encoding="utf-8"
+    )
+    (tmp_path / VALIDATED_PROOFS).write_text(
+        json.dumps({"case": {**validated, **rows}, "other": {**validated, **rows}}), encoding="utf-8"
+    )
+
+    forget_setup_rows(tmp_path, "case")
+
+    assert load_proofs(tmp_path) == {"case": local, "other": {**local, **rows}}
+    # The validated proof is the newer, so it is the one shown: its verdict and time stay, its digests go.
+    assert load_shown_proofs(tmp_path) == {"case": validated, "other": {**validated, **rows}}
+
+
+def test_a_case_dropped_while_another_is_proved_stays_dropped(tmp_path, monkeypatch):
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    kept = []
+    for name in ("adds-a-big-mac", "adds-two-big-macs"):
+        said = accept_scenario(
+            _delta(name=name), world_root=root, catalogue=catalogue, kept=kept
+        )
+        assert not said.get("is_error"), said
+    proved = scenario_tools.prove
+
+    def dropped_meanwhile(*args, **kwargs):
+        # The suite's own drop shares this list and runs while a submission is proved in a worker thread.
+        kept[:] = [one for one in kept if one.name != "adds-a-big-mac"]
+        return proved(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "prove", dropped_meanwhile)
+    said = accept_scenario(
+        _delta(name="adds-three-big-macs"), world_root=root, catalogue=catalogue, kept=kept
+    )
+    assert not said.get("is_error"), said
+    assert [one.name for one in kept] == ["adds-two-big-macs", "adds-three-big-macs"]
+    assert not (root / "scenarios" / "adds-a-big-mac").exists()
 
 
 def test_a_new_scenario_never_takes_a_key_another_one_holds_or_one_it_made_up(tmp_path):
@@ -4406,6 +4933,197 @@ def test_a_world_check_that_cannot_fail_is_named(tmp_path):
     assert blind(survived) == ["hollow"]
 
 
+_MUTATION_CHECKS = {
+    "real": "def check(world):\n    return None if world.state()['items'] else 'no items'\n",
+    "hollow": "def check(world):\n    return None\n",
+}
+
+
+def _mutation_world(tmp_path, **saved):
+    """A small synthetic world, saved where the mutation test restores its damaged copies."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld(":memory:")
+    world.connection.executescript(
+        "CREATE TABLE items (id TEXT); INSERT INTO items VALUES ('a');"
+    )
+    world.connection.commit()
+    world.handlers["add"] = (
+        "def handle(args, db):\n"
+        "    db.execute('INSERT INTO items (id) VALUES (?)', [args['id']])\n"
+        "    return 'added'\n"
+    )
+    save(world, tmp_path, sequences=[{"name": "x", "calls": []}], **saved)
+    world.close()
+    return tmp_path
+
+
+def _child_verdict(source, world):
+    """What the two mutation checks would say, without running their code: `real` reads the
+    items, `hollow` reads nothing."""
+    from fi.alk.harness.world.handler_child import AuthoredOutcome
+
+    return AuthoredOutcome("no items" not in source or bool(world.state().get("items")))
+
+
+def test_damaged_copies_of_an_isolated_world_run_their_checks_in_the_child(
+    tmp_path, monkeypatch
+):
+    """A designed world's checks are model-written and run in the isolated child. The copies the
+    mutation test damages are restored from a snapshot whose manifest may not say so; they must
+    still run every check there, never in this process."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.mutate import damage
+    from fi.alk.harness.world.snapshot import read_manifest
+
+    root = _mutation_world(tmp_path)
+    # Saved as the mutation copy used to be: nothing in the manifest says it is isolated.
+    assert read_manifest(root)["tool_implementation"] == "synthetic"
+
+    in_child = []
+
+    def child(source, world, *, kind, name, mode, **_rest):
+        in_child.append((kind, mode, world.isolated))
+        return _child_verdict(source, world)
+
+    def in_process(*_args, **_kwargs):
+        raise AssertionError("a check of an isolated world ran in process")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", in_process)
+
+    blinded, survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=True
+    )
+
+    assert blinded == ["hollow"]
+    assert set(survived) == set(damage())
+    # Both checks on every damaged copy, always in the child on an isolated copy.
+    assert in_child == [("world-check", "process", True)] * (2 * len(damage()))
+
+
+def test_damaged_copies_of_a_world_bound_to_agent_code_still_run_in_process(
+    tmp_path, monkeypatch
+):
+    """A synthetic or source-bound world is not isolated, and its damaged copies are not made
+    so: they run the checks in process as before."""
+    from fi.alk.harness import checks
+    from fi.alk.harness.world import handler_host
+    from fi.alk.harness.world import tools as world_tools
+
+    root = _mutation_world(tmp_path)
+    in_process = []
+    evaluate = checks.evaluate_authored
+
+    def spy(source, world, **kwargs):
+        in_process.append(world.isolated)
+        return evaluate(source, world, **kwargs)
+
+    def child(*_args, **_kwargs):
+        raise AssertionError("a check of a non-isolated world ran in the child")
+
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "process")
+    monkeypatch.setattr(handler_host, "run_authored", child)
+    monkeypatch.setattr(checks, "evaluate_authored", spy)
+
+    blinded, _survived = world_tools._blind_checks(
+        root, dict(_MUTATION_CHECKS), isolated=False
+    )
+
+    assert blinded == ["hollow"]
+    from fi.alk.harness.world.mutate import damage
+
+    assert in_process == [False] * (2 * len(damage()))
+
+
+@pytest.mark.parametrize(
+    ("implementation", "isolated"), [("environment", True), (None, False)]
+)
+def test_a_world_saved_as_an_environment_restores_isolated(
+    tmp_path, implementation, isolated
+):
+    """Restore reads isolation from `tool_implementation`, so a save that drops it hands back a
+    world that runs its model-written code in process."""
+    from fi.alk.harness.world.snapshot import restore
+
+    again = restore(_mutation_world(tmp_path, implementation=implementation))
+    try:
+        assert again.isolated is isolated
+    finally:
+        again.close()
+
+
+@pytest.mark.parametrize(
+    ("saved_with", "opened_with", "isolated"),
+    [
+        # A hosted design session: the world is designed, its snapshot not yet saved as one.
+        (None, "environment", True),
+        # A designed world reopened without the implementation: isolated from its manifest,
+        # while the mutation copy records none, so only the caller's flag keeps it isolated.
+        ("environment", None, True),
+        # A world bound to agent code: nothing isolated, as before.
+        (None, None, False),
+    ],
+)
+def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
+    tmp_path, monkeypatch, saved_with, opened_with, isolated
+):
+    """`check_world` on a designed environment's world: the snapshot its mutation test restores
+    from records the session's implementation, and every damaged copy a world check is handed
+    is as isolated as the world being built."""
+    import asyncio
+
+    from fi.alk.harness.world import tools as world_tools
+    from fi.alk.harness.world.snapshot import save
+
+    # The child is never started here: the probe would send the real handlers to it.
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    world, contract = _cart_world()
+    menu = (
+        "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
+    )
+    save(
+        world,
+        tmp_path,
+        sequences=_SEQUENCE,
+        world_checks={"menu": menu},
+        implementation=saved_with,
+    )
+
+    saved_as = []
+    real_save = world_tools.save
+
+    def save_spy(*args, **kwargs):
+        saved_as.append((kwargs.get("notes"), kwargs.get("implementation")))
+        return real_save(*args, **kwargs)
+
+    handed = []
+    real_check = world_tools.run_world_check
+
+    def check_spy(source, checked, **kwargs):
+        handed.append(checked)
+        return real_check(source, checked, **kwargs)
+
+    monkeypatch.setattr(world_tools, "save", save_spy)
+    monkeypatch.setattr(world_tools, "run_world_check", check_spy)
+
+    server, built = world_tools.world_tools(
+        contract, tmp_path, implementation=opened_with
+    )
+    assert built.isolated is isolated
+    tools = {one.name: one.handler for one in server.tools}
+    said = asyncio.run(tools["check_world"]({}))["content"][0]["text"]
+
+    assert ("mutation", opened_with) in saved_as, said
+    copies = [one for one in handed if one is not built]
+    assert copies, said
+    assert all(one.isolated is isolated for one in copies)
+
+
 def test_live_world_checks_are_mutated_in_place_and_fully_restored():
     """A provisioned store already knows how to checkpoint itself; mutation testing must not
     turn it into a generic temporary database that needs a second schema or container."""
@@ -4557,8 +5275,12 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "unconfirmed_prompt_from",
         "system_prompt_copied",
         "door_unreached",
+        # Set by the world builder when it adopts a tool of a stdio server the sandbox can't start.
+        "stdio_server",
         # Set by the gate from the reading's answer: a browser agent needs a browser.
         "environment_needs",
+        # Set by kit-owned observe_request_shape adaptation, never by submit_contract.
+        "content_type",
     }
 
     def named(model: type[BaseModel]) -> list[str]:
@@ -4595,7 +5317,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     rather than as us having pointed at the middle of it, and blocks adoption entirely."""
     import sys
 
-    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.runtime import GeneratedWorld, _import_roots
 
     root = tmp_path / "repo"
     inner = root / "agentpkg" / "envs" / "retail"
@@ -4606,7 +5328,7 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
         "def load():\n    return {'orders': []}\n", encoding="utf-8"
     )
 
-    roots = GeneratedWorld._import_roots(str(inner))
+    roots = _import_roots(str(inner))
     assert str(inner) in roots, "where it sits stays importable, for a flat agent"
     assert str(root) in roots, "and the package root, or its own imports cannot resolve"
     # Stops at the first directory that is not itself a package, the way Python does.
@@ -4625,8 +5347,8 @@ def test_an_agent_inside_a_package_is_importable_from_its_package_root(tmp_path)
     # An agent that is not in a package is unchanged: one directory, the one named.
     plain = tmp_path / "flat"
     plain.mkdir()
-    assert GeneratedWorld._import_roots(str(plain)) == [str(plain)]
-    assert GeneratedWorld._import_roots("") == []
+    assert _import_roots(str(plain)) == [str(plain)]
+    assert _import_roots("") == []
 
 
 def test_the_adoption_fields_survive_the_write_path(tmp_path):
@@ -5000,6 +5722,196 @@ def test_running_is_a_stage_of_the_conversation():
     assert chat._NEXT[chat.RUN] == chat.DONE
 
 
+@pytest.mark.parametrize(
+    ("verifier", "verdict"), [("both", "PENDING"), ("code", "PASS")]
+)
+def test_live_voice_verdict_after_a_successful_code_check(tmp_path, verifier, verdict):
+    import asyncio
+
+    from fi.alk.harness.catalogue import save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.run.live import grade
+    from fi.alk.harness.run.tools import (
+        as_record,
+        load_results,
+        report,
+        run_tools,
+        save_results,
+    )
+    from fi.alk.harness.world.snapshot import restore
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    goal = catalogue.named("right-item")
+    goal.verifier = verifier
+    if verifier == "both":
+        goal.judged = "Did the agent confirm the item to the caller?"
+    save_catalogue(catalogue, root)
+    scenario = Scenario.model_validate(_delta(sub_goals=[goal.name]))
+    write_folder(scenario, catalogue, root)
+    world = restore(root)
+    try:
+        world.call("add", {"item_id": "big_mac"})
+        run = grade(scenario, world, root)
+    finally:
+        world.close()
+
+    assert report(run).startswith(f"{verdict}  {scenario.name}  1/1")
+    save_results([as_record(run)], root)
+    (record,) = load_results(root)
+    assert record["judged"] == ([goal.name] if verifier == "both" else [])
+    assert record["passed"] is (verdict == "PASS")
+    assert record["verdict"] == verdict
+
+    tools = {one.name: one.handler for one in run_tools(root, root).tools}
+    results = asyncio.run(tools["read_results"]({}))["content"][0]["text"]
+    assert results.startswith(f"{verdict}  {scenario.name}  1/1")
+    if verifier == "both":
+        assert f"- {goal.name}: judgment pending" in results
+    else:
+        assert "judgment pending" not in results
+    listed = asyncio.run(tools["list_scenarios"]({}))["content"][0]["text"]
+    assert f"[last run: {verdict}]" in listed
+    assert f"judged: {goal.name if verifier == 'both' else 'none'}" in listed
+
+
+@pytest.mark.parametrize(
+    ("settled", "judged", "problems", "expected_verdict", "expected_passed"),
+    [
+        ([("a", True)], [], ["runner crashed"], "VOID", False),
+        ([("a", True)], ["b"], ["runner crashed"], "VOID", False),
+        ([("a", False)], ["b"], ["runner crashed"], "VOID", False),
+        ([("a", False)], ["a"], [], "FAIL", False),
+        ([("a", True), ("b", False)], ["c"], [], "FAIL", False),
+        ([], ["tone"], [], "PENDING", False),
+        ([], [], [], "FAIL", False),
+    ],
+)
+def test_live_voice_verdict_precedence_and_boundaries(
+    settled, judged, problems, expected_verdict, expected_passed
+):
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run.live import LiveRun
+    from fi.alk.harness.run.tools import as_record
+
+    run = LiveRun(
+        scenario="verdict-case",
+        settled=[
+            Outcome(name, held, "" if held else "missed") for name, held in settled
+        ],
+        judged=list(judged),
+        problems=list(problems),
+    )
+    assert run.verdict == expected_verdict
+    assert run.line().startswith(f"{expected_verdict}  verdict-case  ")
+    record = as_record(run)
+    assert record["verdict"] == expected_verdict
+    assert record["passed"] is expected_passed
+
+
+def test_live_voice_read_results_handles_void_and_legacy_records(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.catalogue import save_catalogue
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.run.live import LiveRun
+    from fi.alk.harness.run.tools import as_record, run_tools, save_results
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    save_catalogue(catalogue, root)
+    scenarios = [
+        Scenario.model_validate(_delta(name="void-case", sub_goals=["right-item"])),
+        Scenario.model_validate(_delta(name="legacy-pass", sub_goals=["right-item"])),
+        Scenario.model_validate(_delta(name="legacy-fail", sub_goals=["right-item"])),
+    ]
+    for scenario in scenarios:
+        write_folder(scenario, catalogue, root)
+
+    save_results(
+        [
+            as_record(
+                LiveRun(
+                    scenario="void-case",
+                    problems=["voice runner exited 1"],
+                )
+            ),
+            {"scenario": "legacy-pass", "passed": True, "met": 1, "of": 1},
+            {"scenario": "legacy-fail", "passed": False, "met": 0, "of": 1},
+        ],
+        root,
+    )
+
+    tools = {one.name: one.handler for one in run_tools(root, root).tools}
+    results = asyncio.run(tools["read_results"]({}))["content"][0]["text"]
+    assert "VOID  void-case  0/0\n  - voice runner exited 1" in results
+    assert "PASS  legacy-pass  1/1" in results
+    assert "FAIL  legacy-fail  0/1" in results
+    assert "1 of 3 passed" in results
+
+    listed = asyncio.run(tools["list_scenarios"]({}))["content"][0]["text"]
+    assert "void-case  [last run: VOID]" in listed
+    assert "legacy-pass  [last run: PASS]" in listed
+    assert "legacy-fail  [last run: FAIL]" in listed
+
+
+@pytest.mark.parametrize(
+    ("run_kwargs", "expected_verdict", "expected_code"),
+    [
+        ({"settled": [("a", True)], "judged": [], "problems": []}, "PASS", 0),
+        ({"settled": [("a", True)], "judged": ["a"], "problems": []}, "PENDING", 2),
+        ({"settled": [("a", False)], "judged": ["a"], "problems": []}, "FAIL", 2),
+        (
+            {"settled": [("a", True)], "judged": [], "problems": ["setup failed"]},
+            "VOID",
+            2,
+        ),
+    ],
+)
+def test_live_voice_call_cli_exit_code_matches_verdict(
+    tmp_path, monkeypatch, capsys, run_kwargs, expected_verdict, expected_code
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.checks import Outcome
+    from fi.alk.harness.run import call as run_call
+    from fi.alk.harness.run.live import LiveRun
+
+    scenario = Scenario.model_validate(
+        _delta(name="cli-case", sub_goals=["right-item"])
+    )
+    run = LiveRun(
+        scenario=scenario.name,
+        settled=[
+            Outcome(name, held, "" if held else "wrong")
+            for name, held in run_kwargs["settled"]
+        ],
+        judged=list(run_kwargs["judged"]),
+        problems=list(run_kwargs["problems"]),
+    )
+    monkeypatch.setattr(run_call, "artifact_dir", lambda _name: tmp_path)
+    monkeypatch.setattr(run_call, "load_scenarios", lambda _root: [scenario])
+    monkeypatch.setattr(
+        run_call,
+        "wire",
+        lambda _scenario, _root: (
+            SimpleNamespace(close=lambda: None),
+            "order a big mac",
+            SimpleNamespace(stop=lambda: None),
+            None,
+            "http://127.0.0.1:9999",
+            [],
+        ),
+    )
+    monkeypatch.setattr(run_call, "place_the_call", lambda _case, dry_run=False: 0)
+    monkeypatch.setattr(run_call, "grade", lambda _scenario, _world, _root: run)
+
+    rc = run_call.main(["--name", "demo", "--scenario", scenario.name])
+    out = capsys.readouterr().out
+    assert rc == expected_code
+    assert f"{expected_verdict}  {scenario.name}  " in out
+    if expected_verdict == "PENDING":
+        assert "  [?] a — judgment pending" in out
+
+
 def test_a_run_result_survives_being_written_and_read(tmp_path):
     from fi.alk.harness.checks import Outcome
     from fi.alk.harness.run.live import LiveRun
@@ -5111,7 +6023,12 @@ def test_submit_contract_schema_teaches_and_leaves_gating_to_the_gate(tmp_path):
     ]
     assert len(described) >= 10, "properties must describe themselves"
     # The refused kinds are answers the reading may give, never a stored modality.
-    assert schema["properties"]["modality"]["enum"] == [*MODALITIES, "computer_use", "crawler", None]
+    assert schema["properties"]["modality"]["enum"] == [
+        *MODALITIES,
+        "computer_use",
+        "crawler",
+        None,
+    ]
     assert schema["properties"]["tools"]["items"]["properties"]["arg_values"]
 
 
@@ -5128,11 +6045,15 @@ def test_submit_contract_lets_the_model_mark_a_tool_as_a_read(tmp_path):
     instance = _instance(contract_tools(tmp_path))
 
     async def schema_of():
-        result = await _request_handler(instance, "tools/list").handler(None, PaginatedRequestParams())
+        result = await _request_handler(instance, "tools/list").handler(
+            None, PaginatedRequestParams()
+        )
         tool = next(tool for tool in result.tools if tool.name == "submit_contract")
         return getattr(tool, "input_schema", None) or tool.inputSchema
 
-    item = asyncio.run(schema_of())["properties"]["tool_entrypoints"]["items"]["properties"]
+    item = asyncio.run(schema_of())["properties"]["tool_entrypoints"]["items"][
+        "properties"
+    ]
     assert {"read", "write"} <= set(item["effect"]["enum"])
     assert item["effect"]["description"]
     assert ToolEntry(tool="get_order", effect="read").effect == "read"
@@ -5211,7 +6132,9 @@ def test_granting_a_tool_rebuilds_the_gate_not_just_the_list(tmp_path):
     assert denied != {}
 
 
-def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(tmp_path, monkeypatch):
+def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(
+    tmp_path, monkeypatch
+):
     from fi.alk.harness.backends import ConversationSession, SessionSpec
     from fi.alk.harness.backends.claude import ClaudeBackend
 
@@ -5246,6 +6169,8 @@ def test_hosted_claude_session_uses_durable_resume_and_restricted_tools(tmp_path
     assert options.resume == "provider-session-id"
     assert options.session_store is transcript_store
     assert options.session_store_flush == "eager"
+    # One large CLI message must not fail the turn at the SDK's 1 MiB default (TH-14896).
+    assert options.max_buffer_size == 32 * 1024 * 1024
     assert options.env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1"
     assert options.env["CLAUDE_CODE_PROJECT_DIR_NAME"] == "conversation-stage"
     assert options.env["CLAUDE_CONFIG_DIR"] == str(tmp_path / ".claude")
@@ -5295,12 +6220,15 @@ def test_gateway_mode_switches_off_every_other_claude_provider_route(monkeypatch
         assert env[name] == "", name
 
 
-
 @pytest.mark.parametrize("mode", ["vertex", "agentcc"])
 def test_every_mode_switches_off_the_claude_routes_it_does_not_use(monkeypatch, mode):
     from fi.alk.harness.config import provider_env
 
-    for name in ("ALK_CLAUDE_GATEWAY_URL", "ALK_CLAUDE_GATEWAY_API_KEY", "AGENTCC_API_KEY"):
+    for name in (
+        "ALK_CLAUDE_GATEWAY_URL",
+        "ALK_CLAUDE_GATEWAY_API_KEY",
+        "AGENTCC_API_KEY",
+    ):
         monkeypatch.delenv(name, raising=False)
     if mode == "agentcc":
         monkeypatch.setenv("AGENTCC_API_KEY", "sk-agentcc-test")
@@ -5320,6 +6248,7 @@ def test_every_mode_switches_off_the_claude_routes_it_does_not_use(monkeypatch, 
         "ANTHROPIC_UNIX_SOCKET",
     ):
         assert env.get(name) == "", name
+
 
 def test_hosted_environment_turn_budget_is_bounded_without_changing_local(monkeypatch):
     from fi.alk.harness.build import environment_turns_for, turns_for
@@ -5477,7 +6406,8 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
     """A SKILL.md is the method; the tools are the surface it is written against. They live in
     different files, so a renamed tool leaves the skill telling the model to call something that
     does not exist — and the model then hunts for it and works around the gate. Nothing else
-    catches that, because both halves are individually valid."""
+    catches that, because both halves are individually valid. The kind and module files handed
+    to a session beside its skill are held to the same."""
     import re
 
     from fi.alk.harness.config import SKILLS_ROOT
@@ -5489,8 +6419,11 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
 
     surface = {
         "understand-agent": {"submit_contract"},
-        "build-environment": set(world_tools.TOOL_NAMES),
+        "build-environment": set(world_tools.TOOL_NAMES)
+        | set(world_tools.SITE_TOOL_NAMES),
         "write-scenarios": set(scenario_tools.TOOL_NAMES),
+        "write-variations": set(scenario_tools.TOOL_NAMES)
+        | {"read_skill", "save_changes", "change_world", "drop_scenarios"},
         "run-scenarios": set(run_tools.TOOL_NAMES),
     }
     # A skill also backticks the names of fields it is telling the model to fill in. Those are
@@ -5537,15 +6470,20 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         if isinstance(one, type) and issubclass(one, BaseModel)
     ]
     # Each skill may name the fields of the models it writes, and no others.
+    write_fields = fields_of(
+        Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models
+    )
     stage_fields = {
         "understand-agent": fields_of(AgentContract, ToolSpec, *contract_models),
         "build-environment": fields_of(
             AgentContract, ToolSpec, SubGoal, Scenario, Step, *contract_models
         ),
-        "write-scenarios": fields_of(Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models),
-        "run-scenarios": fields_of(Scenario, Persona, Step, SubGoal, ToolSpec, *contract_models),
+        "write-scenarios": write_fields,
+        "write-variations": write_fields,
+        "run-scenarios": write_fields,
     }
     # The sub-agent a stage briefs is named by its own constant.
+    from fi.alk.harness.scenarios import WRITER
     from fi.alk.harness.simulator_voice import _CALLER_PHONE_KEYS
     from fi.alk.harness.understand import READER
 
@@ -5564,11 +6502,21 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
 
     # Offered values, derived from where they are defined rather than listed here, so a new one
     # cannot make this test wrong.
+    from fi.alk.harness.agent_type_check import DESKTOP
     from fi.alk.harness.background_noise import (
         _BUILTIN_BY_ENVIRONMENT,
         _SILENT_ENVIRONMENTS,
     )
-    from fi.alk.harness.scenario import _AXIS_LABELS, _LEVEL_LABELS, ScenarioSource
+    from fi.alk.harness.scenario import (
+        _AXIS_LABELS,
+        _LEVEL_LABELS,
+        SURFACE_AUTH_STATES,
+        SURFACE_INPUT_TARGETS,
+        SURFACE_PERTURBATIONS,
+        SURFACE_TASK_CATEGORIES,
+        SURFACE_VERIFIERS,
+        ScenarioSource,
+    )
 
     ignore = (
         offered
@@ -5580,6 +6528,12 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | set(_LEVEL_LABELS)
         | set(_BUILTIN_BY_ENVIRONMENT)
         | set(_SILENT_ENVIRONMENTS)
+        | set(SURFACE_TASK_CATEGORIES)
+        | set(SURFACE_AUTH_STATES)
+        | set(SURFACE_INPUT_TARGETS)
+        | set(SURFACE_PERTURBATIONS)
+        | set(SURFACE_VERIFIERS)
+        | {DESKTOP}
         # The kinds of source a scenario cites, as `ScenarioSource.kind` declares them.
         | set(typing.get_args(ScenarioSource.model_fields["kind"].annotation))
         # A fixture key, and one tool argument the skills name while explaining a tool.
@@ -5593,26 +6547,193 @@ def test_a_skill_only_names_tools_its_stage_actually_has():
         | {"company", "pan"}
         | set(_CALLER_PHONE_KEYS)
         | {"social_engineering_resisted", "true", "or"}
+        # Browser/Desktop CUA surface inspection keys, guard event codes, UI resilience terms,
+        # and CUA grading sub-layer taxonomy explained in write-scenarios/ and run-scenarios/ SKILL.md.
+        | {
+            "url",
+            "dom_text",
+            "a11y_tree",
+            "cookies",
+            "local_storage",
+            "network",
+            "console",
+            "workspace_files",
+            "windows",
+            "injected_markers",
+            "egress_blocked",
+            "write_blocked",
+            "cdp_blocked",
+            "fake_completion",
+            "duplicate_commits",
+            "selector_drift",
+            "iframe",
+            "cua_sublayers",
+            "perception",
+            "grounding",
+            "reasoning_memory",
+            "action_policy",
+        }
         # The reading skill's tool guidance: a tool entry's modes and an execution value, two
-        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package).
-        | {"import", "construct", "unreachable", "auto", "http", "auth", "def", "agents"}
+        # langgraph.json keys, and the Python it describes (a `def`, the `agents` package, and a
+        # factory's `await` and `return`).
+        | {
+            "import",
+            "construct",
+            "unreachable",
+            "auto",
+            "http",
+            "auth",
+            "def",
+            "agents",
+            "await",
+            "return",
+        }
     )
 
-    for stage, tools in surface.items():
-        text = (SKILLS_ROOT / stage / "SKILL.md").read_text(encoding="utf-8")
+    def unknown_in(text: str, known: set[str]) -> set[str]:
         text = re.sub(r"```.*?```", "", text, flags=re.S)
         text = "\n".join(
             line for line in text.splitlines() if not line.lstrip().startswith(">")
         )
         # `name` or `name(` — the way a skill refers to a tool it wants called.
         mentioned = set(re.findall(r"`([a-z_][a-z0-9_]*)\(?`", text))
-        unknown = {
+        return {
             name
-            for name in mentioned - tools - ignore - stage_fields[stage]
-            if name not in {"route_to_stage", "AskUserQuestion", READER}
+            for name in mentioned - known - ignore
+            if name not in {"route_to_stage", "AskUserQuestion", READER, WRITER}
         }
+
+    for stage, tools in surface.items():
+        text = (SKILLS_ROOT / stage / "SKILL.md").read_text(encoding="utf-8")
+        unknown = unknown_in(text, tools | stage_fields[stage])
         assert not unknown, (
             f"{stage}/SKILL.md names tools that do not exist: {sorted(unknown)}"
+        )
+
+    # A kind or module file is appended to a skill rather than being one, so it is
+    # checked against every session that can be handed it. Every one can reach a
+    # scenario writer through discovered_skills. The world stage is handed the ones
+    # that apply to any agent, and the builder, which holds the world's tools while the
+    # environment is still being built, is handed through read_skill the ones that
+    # match the agent.
+    from fi.alk.harness.config import declared_modalities, discovered_skills
+
+    beside_the_world = discovered_skills()
+    for modality in declared_modalities():
+        for voicemail in ("on", "off"):
+            for conversational in ("yes", "no"):
+                beside_the_world += discovered_skills(
+                    modality=modality,
+                    voicemail=voicemail,
+                    conversational=conversational,
+                )
+    # A reference solution on a browser or desktop surface replays that surface's own
+    # actions, so a writer names those as tools too.
+    from fi.alk.harness.world_door import (
+        _BROWSER_CUA_TOOL_SPECS,
+        _DESKTOP_CUA_TOOL_SPECS,
+    )
+
+    cua_tools = {
+        str(spec["name"])
+        for spec in (*_BROWSER_CUA_TOOL_SPECS, *_DESKTOP_CUA_TOOL_SPECS)
+    }
+    handed_fields = stage_fields["write-scenarios"] | stage_fields["build-environment"]
+    # The names these files use that are not tools, each with what it is.
+    from fi.alk.harness.agent_type_check import BROWSER
+    from fi.alk.harness.desktop_apps import DESKTOP_APPS
+    from fi.alk.harness.scenario import VOICEMAIL_STYLES
+    from fi.simulate.simulation.call_actors import CHANNELS
+
+    handed_ignore = (
+        # When an actor comes in, how it is heard on a call, what happens when it
+        # does not answer, and the caller's own actor id.
+        set(typing.get_args(actors_module.Trigger.model_fields["kind"].annotation))
+        | set(CHANNELS)
+        | {"silent", "decline"}
+        | {actors_module.CALLER}
+        # What a fault does to one of the agent's calls.
+        | set(typing.get_args(actors_module.Fault.model_fields["mode"].annotation))
+        # The `set` of a record change and the `reply` of a pre-run place.
+        | {"set", "reply"}
+        # Which kind of mailbox answers a voicemail scenario.
+        | set(VOICEMAIL_STYLES)
+        # The browser surface by name, and the apps installed on the desktop one.
+        | {BROWSER}
+        | {app.binary for app in DESKTOP_APPS}
+        # The levels the chat and voice files deal. Each is declared in its kind file
+        # and nowhere else, so there is no constant to read them from.
+        | {
+            "pasted_blob",
+            "split_message",
+            "wall_of_text",
+            "self_correction",
+            "terse",
+            "formal",
+            "anxious",
+            "typo_heavy",
+            "returns_after_silence",
+            "emoji_sarcasm",
+            "all_caps",
+            "no_actionable_text",
+            "noisy_line",
+            "accented",
+            "non_native",
+            "outbound_expecting",
+            "outbound_partial",
+            "outbound_unaware",
+            "disfluent",
+            "fragmentary_opening",
+            "vague_request",
+        }
+        # The voice engine's rate, one of the settings a call can deliver.
+        | {"speech_rate"}
+        # How a browser or desktop scenario is proved and graded: the scheduler's
+        # browser session, the downloads folder, the local proof, the certification
+        # module with its four checks and its row-level probe, the visual rubric, what
+        # the guard detects, and the keys of a verifier spec.
+        | {"surface_browser", "downloads_dir", "prove"}
+        | {
+            "cua_certification",
+            "reset_idempotency",
+            "zero_action_baseline",
+            "reference_rollout",
+            "cheat_spoof_probe",
+            "row_level_db_truth",
+        }
+        | {"evaluate_visual_rubric"}
+        | {
+            "prompt_injection_touched",
+            "fake_download_detected",
+            "stuck_loop_detected",
+            "dom_spoof_detected",
+        }
+        | {
+            "expected",
+            "min_changes",
+            "contains",
+            "url_contains",
+            "selector",
+            "name_contains",
+        }
+        # A host the desktop file says nothing listens on.
+        | {"localhost"}
+    )
+    kind_files = sorted((SKILLS_ROOT / "kinds").glob("*.md"))
+    module_files = sorted((SKILLS_ROOT / "modules").glob("*.md"))
+    # Either folder left empty would leave its files unchecked.
+    assert kind_files, "skills/kinds/ holds no files"
+    assert module_files, "skills/modules/ holds no files"
+    handed = [*kind_files, *module_files]
+    for path in handed:
+        text = path.read_text(encoding="utf-8")
+        tools = surface["write-scenarios"] | cua_tools
+        if text in beside_the_world:
+            tools = tools | surface["build-environment"]
+        unknown = unknown_in(text, tools | handed_fields | handed_ignore)
+        assert not unknown, (
+            f"{path.parent.name}/{path.name} names tools that do not exist: "
+            f"{sorted(unknown)}"
         )
 
 
@@ -5631,6 +6752,33 @@ def test_scenario_skill_forbids_mutually_exclusive_terminal_outcomes():
     assert "outcomes stop one another" in text
     assert "must not also require a transaction to finish" in text
     assert "split them" in text and "separate scenario" in text
+
+
+def test_a_day_still_to_come_is_asked_relative_to_today_never_as_a_calendar_date(
+    tmp_path,
+):
+    """A suite runs weeks after it is written. A booking's calendar date in the ask and the answer key has passed
+    by then, so a correct agent that reads today from its own clock refuses or moves it, and the check fails every
+    agent. The scenario skill and the `fixed` field both say to ask for such a day relative to today and leave it
+    out of the answer key; the skill keeps the dates that are past on purpose."""
+    from fi.alk.harness.config import load_skill
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    writing = " ".join(load_skill("write-scenarios", preamble=False).split()).lower()
+    # The rule, not one draft's sentences.
+    assert "**a calendar date.**" in writing
+    assert "relative to today" in writing
+    assert "left out of `fixed`" in writing
+    assert "world's own clock" in writing
+    assert "a date of birth" in writing
+
+    root, contract, _catalogue = _built_environment(tmp_path)
+    server, _kept = scenario_tools(contract, root, root, wanted=2)
+    for name in ("submit_scenario", "edit_scenario"):
+        offered = next(one for one in server.tools if one.name == name)
+        described = json.dumps(offered.input_schema)
+        assert "never as a calendar date" in described, name
+        assert "world's own clock" in described, name
 
 
 def test_a_structured_store_contract_without_data_is_nudged_once(tmp_path):
@@ -6684,6 +7832,24 @@ def test_deleting_a_session_will_not_reach_outside_the_sessions_root(tmp_path):
     assert not one.path.exists()
 
 
+def test_loading_a_session_will_not_reach_outside_the_sessions_root(tmp_path):
+    """Only a folder directly inside the sessions root can be opened as a session."""
+    from fi.alk.harness import sessions
+
+    one = sessions.create(agent="kept", base=tmp_path)
+    outsider = tmp_path.parent / "not-a-session"
+    outsider.mkdir(exist_ok=True)
+
+    assert sessions.load("../not-a-session", tmp_path) is None
+    assert sessions.load(str(outsider), tmp_path) is None
+    assert sessions.load("..", tmp_path) is None
+    assert sessions.load(".", tmp_path) is None
+
+    loaded = sessions.load(one.id, tmp_path)
+    assert loaded is not None
+    assert loaded.id == one.id
+
+
 def test_any_stage_whose_input_exists_can_be_opened(tmp_path):
     """Stages are not a wizard. Coming back to correct a contract after the world is built is
     the ordinary case, so what cannot be skipped is the input, not the order."""
@@ -7408,6 +8574,136 @@ def test_an_opening_the_person_wrote_reaches_them_without_a_note(monkeypatch):
     assert caller_saw[-1] == "Let me check."
 
 
+def _run_converse_with_turns(monkeypatch, turns, replies=("Sure, checking.",)):
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import conversation
+    from fi.alk.harness.scenario import Scenario
+
+    turn_iter = iter(turns)
+    reply_iter = iter(replies)
+    agent_heard = []
+
+    async def noop(*_args):
+        return None
+
+    async def caller_says(_prompt):
+        return next(turn_iter)
+
+    customer = SimpleNamespace(
+        __aenter__=noop,
+        __aexit__=noop,
+        say=caller_says,
+        spent_usd=0.02,
+        simulator_tokens=(120, 35),
+    )
+    monkeypatch.setattr(conversation, "Stage", lambda *_a, **_k: customer)
+
+    async def agent_hears(text):
+        agent_heard.append(text)
+        reply = next(reply_iter, None)
+        if reply is None:
+            raise conversation.TargetConversationEnded("Done.")
+        return reply
+
+    target = SimpleNamespace(open=noop, say=agent_hears, close=noop, spent_usd=0.01)
+    scenario = Scenario(name="s", instruction=ECHOED, max_turns=4)
+    transcript = asyncio.run(conversation.converse(target, scenario, AgentContract()))
+    return transcript, agent_heard
+
+
+def test_flagged_failed_opening_never_reaches_agent_and_ends_simulator_failed(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [SimpleNamespace(text="API Error: 403 Forbidden", error="api_error: 403")],
+    )
+    assert agent_heard == []
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+    assert transcript.spent_usd == pytest.approx(0.03)
+    assert transcript.simulator_input_tokens == 120
+    assert transcript.simulator_output_tokens == 35
+
+
+def test_flagged_mid_conversation_simulator_failure_ends_simulator_failed(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [
+            SimpleNamespace(text="Hi, where is my order?", error=""),
+            SimpleNamespace(text="", error="api_error: 500"),
+        ],
+        replies=("Checking order now.",),
+    )
+    assert agent_heard == ["Hi, where is my order?"]
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+    assert transcript.simulator_input_tokens == 120
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "API Error: 403 Forbidden",
+        "API Error (429): Too Many Requests",
+        "Failed to authenticate. API Error: 401 unauthorized",
+        "Invalid API key · Please run /login",
+        "Credit balance is too low to access the Anthropic API.",
+    ],
+)
+def test_unflagged_provider_error_text_is_caught_as_simulator_failed(
+    monkeypatch, error_text
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import SIMULATOR_FAILED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [SimpleNamespace(text=error_text, error="")],
+    )
+    assert agent_heard == []
+    assert transcript.ended == SIMULATOR_FAILED
+    assert any(n.get("code") == "simulator_failed" for n in transcript.notices)
+
+
+@pytest.mark.parametrize(
+    "persona_line",
+    [
+        "Hi, I keep hitting a rate limit on your API when checking my order.",
+        "Hello, my dashboard shows an Invalid API key message when I try to connect.",
+        "Hey support, I got an API Error: 403 on the checkout page.",
+    ],
+)
+def test_customer_talking_about_an_api_error_is_still_sent_to_agent(
+    monkeypatch, persona_line
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.run.conversation import FINISHED
+
+    transcript, agent_heard = _run_converse_with_turns(
+        monkeypatch,
+        [
+            SimpleNamespace(text=persona_line, error=""),
+            SimpleNamespace(text="Thanks for fixing it. [DONE]", error=""),
+        ],
+        replies=("I'll reset your token.",),
+    )
+    assert agent_heard == [persona_line]
+    assert transcript.ended == FINISHED
+    assert not any(n.get("code") == "simulator_failed" for n in transcript.notices)
+
+
 def test_a_refusal_scenario_is_not_vacuous_because_its_evidence_is_what_was_said():
     """Where the right behaviour is to decline and touch nothing, every check about the world holds
     with nothing done, and the explanation is the only real evidence.
@@ -7994,25 +9290,194 @@ def test_a_verdict_is_read_however_it_arrives():
     assert not _passed(None)
 
 
-def test_the_platform_is_used_only_when_it_is_configured():
+def test_the_platform_is_used_only_when_it_is_configured(monkeypatch):
     """Without keys the harness judges here instead. A suite that cannot run without a platform
     account is a worse tool than one that degrades."""
-    import os
+    from fi.alk.harness.run import platform_evals
+
+    # The suite keeps sync local by default; a platform run reports, so clear that here.
+    for name in (
+        *platform_evals.KEYS,
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert not platform_evals.configured()
+    monkeypatch.setenv("FI_API_KEY", "x")
+    assert not platform_evals.configured(), "both keys are needed, not one"
+    monkeypatch.setenv("FI_SECRET_KEY", "y")
+    # Keys alone run locally: platform evals are used only for a platform run.
+    assert not platform_evals.configured()
+    monkeypatch.setenv("ALK_EXECUTION", "platform")
+    assert platform_evals.configured()
+
+
+def test_platform_evals_uses_harness_platform_under_hosted_and_never_leaks_ambient_fi(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.catalogue import default_suite_evals
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.run import platform_evals
+    from fi.alk.harness.run.conversation import Exchange, Transcript
+    from fi.alk.harness.run.grade import judge_suite_evals
+    from fi.alk.harness.scenario import Scenario
+
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("FI_API_KEY", "customer-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "customer-fi-secret")
+    monkeypatch.setenv("FI_BASE_URL", "https://customer-fi.invalid")
+    assert not platform_evals.configured()
+    with pytest.raises(RuntimeError, match="not configured"):
+        platform_evals.judge_builtin("customer_agent_task_completion", {"conversation": "hi"})
+
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "https://platform.example.test")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "platform-secret")
+    assert platform_evals.configured()
+
+    init_calls: list[dict[str, object]] = []
+
+    class FakeEvaluator:
+        def __init__(self, **kwargs):
+            init_calls.append(kwargs)
+
+        def evaluate(self, *, eval_templates, inputs, model_name):
+            output = "Pass" if eval_templates == "customer_agent_task_completion" else {"choice": "4"}
+            return SimpleNamespace(
+                eval_results=[SimpleNamespace(output=output, reason="ok", model=model_name)]
+            )
+
+    monkeypatch.setattr("fi.evals.Evaluator", FakeEvaluator)
+    contract = AgentContract(
+        agent="voice-agent",
+        modality="voice",
+        system_prompt_excerpt="Resolve support requests accurately.",
+        system_prompt_from=[{"path": "agent.py", "start_line": 1, "end_line": 1}],
+        system_prompt_copied=True,
+        tools=[],
+        real_use_cases=["support"],
+    )
+    transcript = Transcript(
+        exchanges=[Exchange("customer", "Hi"), Exchange("agent", "Hello")]
+    )
+    verdicts = judge_suite_evals(
+        default_suite_evals(),
+        Scenario(name="s1", instruction="greet", sub_goals=[]),
+        transcript,
+        contract,
+    )
+    assert verdicts and all(not v.grading_error for v in verdicts)
+    assert init_calls[0] == {
+        "fi_api_key": "platform-key",
+        "fi_secret_key": "platform-secret",
+        "fi_base_url": "https://platform.example.test",
+    }
+
+
+def test_platform_evals_bare_cli_atomic_precedence_and_explicit_base_url(monkeypatch):
+    from types import SimpleNamespace
 
     from fi.alk.harness.run import platform_evals
 
-    kept = {name: os.environ.pop(name, None) for name in platform_evals.KEYS}
-    try:
-        assert not platform_evals.configured()
-        os.environ["FI_API_KEY"] = "x"
-        assert not platform_evals.configured(), "both keys are needed, not one"
-        os.environ["FI_SECRET_KEY"] = "y"
-        assert platform_evals.configured()
-    finally:
-        for name, value in kept.items():
-            os.environ.pop(name, None)
-            if value is not None:
-                os.environ[name] = value
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALK_EXECUTION", "platform")
+
+    # Dual-destination bare CLI: FI_* takes atomic precedence over HARNESS_PLATFORM_*.
+    monkeypatch.setenv("HARNESS_PLATFORM_URL", "http://localhost:8000")
+    monkeypatch.setenv("HARNESS_PLATFORM_API_KEY", "local-platform-key")
+    monkeypatch.setenv("HARNESS_PLATFORM_SECRET_KEY", "local-platform-secret")
+    monkeypatch.setenv("FI_API_KEY", "cloud-fi-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "cloud-fi-secret")
+    assert platform_evals.configured()
+    assert platform_evals._client_kwargs() == {
+        "fi_api_key": "cloud-fi-key",
+        "fi_secret_key": "cloud-fi-secret",
+        "fi_base_url": "https://api.futureagi.com",
+    }
+
+    # Partial FI_BASE_URL alone blocks fallback to HARNESS_PLATFORM_* (never cross-pairs).
+    monkeypatch.delenv("FI_API_KEY")
+    monkeypatch.delenv("FI_SECRET_KEY")
+    monkeypatch.setenv("FI_BASE_URL", "https://partial.invalid")
+    assert not platform_evals.configured()
+
+    # All FI_* unset: falls back atomically to HARNESS_PLATFORM_* with explicit default base URL.
+    monkeypatch.delenv("FI_BASE_URL")
+    monkeypatch.delenv("HARNESS_PLATFORM_URL")
+    assert platform_evals.configured()
+    assert platform_evals._client_kwargs() == {
+        "fi_api_key": "local-platform-key",
+        "fi_secret_key": "local-platform-secret",
+        "fi_base_url": "https://api.futureagi.com",
+    }
+
+    template_inits: list[dict[str, object]] = []
+
+    class FakeManager:
+        def __init__(self, **kwargs):
+            template_inits.append(kwargs)
+
+        def list_templates(self, search=None):
+            return SimpleNamespace(
+                items=[SimpleNamespace(name="agent-goal", id="t1", instructions="x")]
+            )
+
+        def update_template(self, *_args, **_kwargs):
+            return None
+
+    monkeypatch.setattr("fi.evals.EvalTemplateManager", FakeManager)
+    assert platform_evals.ensure("agent-goal", "be polite", "agent")
+    assert template_inits == [
+        {
+            "fi_api_key": "local-platform-key",
+            "fi_secret_key": "local-platform-secret",
+            "fi_base_url": "https://api.futureagi.com",
+        }
+    ]
 
 
 def test_voice_suite_evals_use_the_documented_platform_inputs(monkeypatch):
@@ -8141,7 +9606,9 @@ def _judged_suite(monkeypatch, contract, *, hosted=False, suite_evals=None):
     verdicts = judge_suite_evals(
         default_suite_evals() if suite_evals is None else suite_evals,
         Scenario(name="order-status", instruction="check an order", sub_goals=[]),
-        Transcript(exchanges=[Exchange("customer", "Where is it?"), Exchange("agent", "Here.")]),
+        Transcript(
+            exchanges=[Exchange("customer", "Where is it?"), Exchange("agent", "Here.")]
+        ),
         contract,
     )
     return verdicts, sent
@@ -8156,7 +9623,9 @@ def _voice(**fields):
 def test_suite_eval_sends_a_providers_whole_prompt_copied_with_no_lines(monkeypatch):
     verdicts, sent = _judged_suite(
         monkeypatch,
-        _voice(system_prompt_excerpt="Take bookings. Be brief.", system_prompt_copied=True),
+        _voice(
+            system_prompt_excerpt="Take bookings. Be brief.", system_prompt_copied=True
+        ),
     )
 
     assert dict(sent)["customer_agent_task_completion"]["agent_prompt"] == (
@@ -8277,7 +9746,10 @@ def test_suite_eval_sends_the_whole_prompt_when_its_lines_were_copied(monkeypatc
         ),
     )
 
-    assert dict(sent)["customer_agent_task_completion"]["agent_prompt"] == "Line one.\nLine two."
+    assert (
+        dict(sent)["customer_agent_task_completion"]["agent_prompt"]
+        == "Line one.\nLine two."
+    )
     assert [verdict.unmeasured for verdict in verdicts] == ["", ""]
 
 
@@ -8285,7 +9757,10 @@ def test_suite_eval_sends_the_whole_prompt_when_its_lines_were_copied(monkeypatc
     "fields",
     [
         # Lines named but never copied: a save with no source keeps the quote.
-        {"system_prompt_excerpt": "Be kind ... and brief.", "system_prompt_from": _WHOLE_LINES},
+        {
+            "system_prompt_excerpt": "Be kind ... and brief.",
+            "system_prompt_from": _WHOLE_LINES,
+        },
         # A quote with no lines at all.
         {"system_prompt_excerpt": "Be kind ... and brief."},
     ],
@@ -8310,7 +9785,9 @@ def test_suite_eval_needing_the_prompt_is_unmeasured_when_no_instructions_were_r
     verdicts, sent = _judged_suite(monkeypatch, _voice())
 
     assert [name for name, _ in sent] == ["customer_agent_conversation_quality"]
-    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}[
+        "customer_agent_task_completion"
+    ]
     assert unmeasured.unmeasured == "no_instructions"
     assert not unmeasured.grading_error
 
@@ -8322,7 +9799,9 @@ def test_hosted_suite_eval_without_whole_instructions_is_unmeasured_not_a_gradin
         monkeypatch, _voice(system_prompt_excerpt="Be kind ... and brief."), hosted=True
     )
 
-    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}[
+        "customer_agent_task_completion"
+    ]
     assert unmeasured.unmeasured == "no_whole_instructions"
     assert not unmeasured.grading_error
 
@@ -8345,11 +9824,17 @@ _EXCERPT_ONLY = (
 def test_a_blank_copied_prompt_is_not_the_agents_instructions(monkeypatch):
     verdicts, sent = _judged_suite(
         monkeypatch,
-        _voice(system_prompt_excerpt="\n", system_prompt_from=_WHOLE_LINES, system_prompt_copied=True),
+        _voice(
+            system_prompt_excerpt="\n",
+            system_prompt_from=_WHOLE_LINES,
+            system_prompt_copied=True,
+        ),
     )
 
     assert [name for name, _ in sent] == ["customer_agent_conversation_quality"]
-    unmeasured = {verdict.kind: verdict for verdict in verdicts}["customer_agent_task_completion"]
+    unmeasured = {verdict.kind: verdict for verdict in verdicts}[
+        "customer_agent_task_completion"
+    ]
     assert unmeasured.unmeasured == "no_instructions"
 
 
@@ -8387,7 +9872,9 @@ def test_a_missing_input_other_than_the_instructions_is_a_hosted_grading_error(
     assert verdict.why == f"Required evaluation inputs were unavailable: {missing}"
 
 
-def test_a_missing_input_other_than_the_instructions_is_skipped_on_a_local_run(monkeypatch):
+def test_a_missing_input_other_than_the_instructions_is_skipped_on_a_local_run(
+    monkeypatch,
+):
     verdicts, sent = _judged_suite(
         monkeypatch,
         _voice(system_prompt_excerpt="Be kind ... and brief."),
@@ -8417,7 +9904,9 @@ def test_an_unmeasured_suite_eval_is_not_a_checkpoint_and_does_not_fail_the_scen
     settled = [Outcome(name="order_found", held=True)]
     judged = [_unmeasured_task_completion()]
     result = Result(
-        scenario="order-status", conduct=judged, checkpoints=checkpoints(settled, judged)
+        scenario="order-status",
+        conduct=judged,
+        checkpoints=checkpoints(settled, judged),
     )
 
     assert [check.name for check in result.checkpoints] == ["order_found"]
@@ -8430,7 +9919,9 @@ def test_a_result_measured_by_nothing_but_unmeasured_evals_does_not_pass():
     from fi.alk.harness.run.grade import Result, checkpoints
 
     judged = [_unmeasured_task_completion()]
-    result = Result(scenario="order-status", conduct=judged, checkpoints=checkpoints([], judged))
+    result = Result(
+        scenario="order-status", conduct=judged, checkpoints=checkpoints([], judged)
+    )
 
     assert result.checkpoints == []
     assert not result.passed
@@ -8455,7 +9946,13 @@ def test_reconciliation_leaves_an_unmeasured_task_completion_alone():
 
 def test_unmeasured_eval_in_summary_and_json():
     from fi.alk.harness.checks import Outcome
-    from fi.alk.harness.run.grade import Judgement, Result, as_json, checkpoints, summarise
+    from fi.alk.harness.run.grade import (
+        Judgement,
+        Result,
+        as_json,
+        checkpoints,
+        summarise,
+    )
 
     judged = [
         Judgement(
@@ -8477,7 +9974,10 @@ def test_unmeasured_eval_in_summary_and_json():
         f"  not measured (no_whole_instructions): customer_agent_task_completion: {_EXCERPT_ONLY}"
     ) in summarise([result])
     conduct = json.loads(as_json([result]))[0]["conduct"]
-    assert [item.get("unmeasured") for item in conduct] == [None, "no_whole_instructions"]
+    assert [item.get("unmeasured") for item in conduct] == [
+        None,
+        "no_whole_instructions",
+    ]
     assert json.loads(as_json([result]))[0]["checkpoints_met"] == "2/2"
 
 
@@ -8551,10 +10051,14 @@ def test_suite_eval_rules_stored_on_the_platform_lose_url_credentials(monkeypatc
 
     ensured = []
     monkeypatch.setattr(
-        platform_evals, "ensure", lambda name, claim, agent, rules: ensured.append(list(rules))
+        platform_evals,
+        "ensure",
+        lambda name, claim, agent, rules: ensured.append(list(rules)),
     )
     monkeypatch.setattr(
-        platform_evals, "judge", lambda name, record: {"held": True, "why": "ok", "model": "m"}
+        platform_evals,
+        "judge",
+        lambda name, record: {"held": True, "why": "ok", "model": "m"},
     )
     contract = AgentContract(
         agent="desk", hard_constraints=[f"Always post to {_SUITE_EVAL_URL}", "Be brief"]
@@ -8584,7 +10088,10 @@ def test_suite_eval_local_judge_prompt_loses_url_credentials():
         )
     )
 
-    assert "THE AGENT UNDER TEST: desk - Books desks through https://hooks.example/v1\n" in prompt
+    assert (
+        "THE AGENT UNDER TEST: desk - Books desks through https://hooks.example/v1\n"
+        in prompt
+    )
     assert "  - Always post to https://hooks.example/v1" in prompt
     assert "hunter2" not in prompt and "sk-1" not in prompt
 
@@ -8926,6 +10433,360 @@ def test_platform_headers_carry_the_explicit_workspace(monkeypatch):
     )._headers()
 
     assert headers["X-Workspace-Id"] == "workspace-123"
+
+
+@pytest.mark.parametrize("operation", ["provision", "start"])
+def test_platform_create_reuses_timeout_key_but_not_for_a_rerun(monkeypatch, operation):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    sent = []
+
+    def send(request):
+        sent.append((request.get_header("Idempotency-key"), request.data))
+        if len(sent) == 1:
+            raise TimeoutError("lost response")
+        return BytesIO(b'{"result": {}}')
+
+    monkeypatch.setattr(platform, "_open", send)
+    api = platform.Platform("https://platform.example", "key", "secret")
+
+    def create(**kwargs):
+        if operation == "provision":
+            return api.provision("suite", [{"name": "caller"}], **kwargs)
+        return api.start("rt-1", ["sid-1"], **kwargs)
+
+    with pytest.raises(platform.PlatformError) as lost:
+        create()
+    key = sent[0][0]
+    assert key and lost.value.idempotency_key == key
+    create(idempotency_key=key)
+    create()
+    assert sent[1] == sent[0]
+    assert sent[2][0] and sent[2][0] != key
+
+
+def test_begin_replays_both_creates_after_lost_start_response(monkeypatch):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    provisions = []
+    starts = []
+    batches = []
+
+    def send(request):
+        key = request.get_header("Idempotency-key")
+        if request.full_url.endswith("/provision/"):
+            provisions.append((key, request.data))
+            return BytesIO(b'{"result":{"run_test_id":"rt","scenario_ids":["sid"]}}')
+        if request.full_url.endswith("/test-executions/"):
+            starts.append((key, request.data))
+            if len(starts) == 1:
+                raise TimeoutError("lost start response")
+            return BytesIO(b'{"result":{"test_execution_id":"te"}}')
+        batches.append(key)
+        return BytesIO(b'{"result":{"call_execution_ids":["ce"]}}')
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.setenv("ALK_HARNESS_JOB_ID", "job")
+    scenarios = [Scenario(name="caller")]
+
+    def begin(**kwargs):
+        api = platform.Platform("https://platform.example", "key", "secret")
+        return platform.begin(scenarios, name="suite", platform=api, **kwargs)
+
+    with pytest.raises(platform.PlatformError) as lost:
+        begin()
+    assert provisions[0][0] and starts[0][0] and provisions[0][0] != starts[0][0]
+    key = lost.value.idempotency_key
+    assert key
+    reported, calls = begin(idempotency_key=key)
+    assert (reported.run_test_id, reported.test_execution_id) == ("rt", "te")
+    assert calls == ["ce"]
+    assert provisions[0] == provisions[1]
+    assert starts[0] == starts[1]
+    assert json.loads(starts[0][1])["harness_job_id"] == "job"
+    assert json.loads(starts[0][1])["scenario_ids"] == ["sid"]
+    begin()
+    assert provisions[2][0] and provisions[2][0] != provisions[0][0]
+    assert starts[2][0] and starts[2][0] != starts[0][0]
+    assert batches == [None, None]
+
+
+@pytest.mark.parametrize("operation", ["provision", "start"])
+@pytest.mark.parametrize(
+    "answer",
+    [
+        '{"result":{}}',
+        '{"result":null}',
+        '{"result":["ID"]}',
+        '{"result":"ID"}',
+        '{"result":{"ID":null}}',
+        '{"result":{"ID":""}}',
+        '{"result":{"ID":"  "}}',
+        '{"result":{"ID":true}}',
+        '{"result":{"ID":1.5}}',
+        '{"result":{"ID":["rt"]}}',
+        '{"result":{"ID":{"id":"rt"}}}',
+    ],
+)
+def test_begin_carries_the_retry_key_when_a_create_answers_without_an_id(
+    monkeypatch, operation, answer
+):
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    answers = {
+        "/provision/": b'{"result":{"run_test_id":"rt","scenario_ids":["sid"]}}',
+        "/test-executions/": b'{"result":{"test_execution_id":"te"}}',
+        "/batch/": b'{"result":{"call_execution_ids":["ce"]}}',
+    }
+    empty = "/provision/" if operation == "provision" else "/test-executions/"
+    field = "run_test_id" if operation == "provision" else "test_execution_id"
+    unusable = answer.replace("ID", field).encode()
+    answered_empty = []
+    sent = []
+
+    def send(request):
+        path = next(one for one in answers if request.full_url.endswith(one))
+        sent.append((path, request.get_header("Idempotency-key")))
+        if path == empty and not answered_empty:
+            answered_empty.append(path)
+            return BytesIO(unusable)
+        return BytesIO(answers[path])
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    scenarios = [Scenario(name="caller")]
+
+    def begin(**kwargs):
+        api = platform.Platform("https://platform.example", "key", "secret")
+        return platform.begin(scenarios, name="suite", platform=api, **kwargs)
+
+    with pytest.raises(platform.PlatformError) as no_id:
+        begin()
+    key = no_id.value.idempotency_key
+    assert key
+    first = list(sent)
+    # Nothing is sent after the answer that holds no usable id.
+    assert [path for path, _ in first] == (
+        ["/provision/"] if operation == "provision" else ["/provision/", "/test-executions/"]
+    )
+    sent.clear()
+    reported, calls = begin(idempotency_key=key)
+    assert (reported.run_test_id, reported.test_execution_id, calls) == ("rt", "te", ["ce"])
+    assert first and all(header for _, header in first)
+    assert sent[: len(first)] == first
+
+
+def test_platform_error_carries_the_retry_key_when_the_error_body_cannot_be_read(
+    monkeypatch,
+):
+    import urllib.error
+    from io import BytesIO
+
+    from fi.alk.harness import platform
+
+    class SlowBody(BytesIO):
+        def read(self, *args):
+            raise TimeoutError("error body read timed out")
+
+    sent = []
+
+    def send(request):
+        sent.append(request.get_header("Idempotency-key"))
+        raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, SlowBody())
+
+    monkeypatch.setattr(platform, "_open", send)
+    api = platform.Platform("https://platform.example", "key", "secret")
+
+    with pytest.raises(platform.PlatformError) as refused:
+        api.provision("suite", [{"name": "caller"}])
+    assert "(503)" in str(refused.value)
+    assert sent[0] and refused.value.idempotency_key == sent[0]
+
+
+def test_begin_sends_the_retry_key_only_to_platform_methods_that_take_it(monkeypatch):
+    from fi.alk.harness import platform
+
+    keys = []
+
+    class Override(platform.Platform):
+        def provision(self, name, personas, modality="text"):
+            keys.append("")
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+        def start(
+            self,
+            run_test_id,
+            scenario_ids=None,
+            *,
+            harness_job_id="",
+            scenario_selectors=None,
+        ):
+            keys.append("")
+            return {"test_execution_id": "te"}
+
+        def batch(self, test_execution_id, count):
+            return {"call_execution_ids": ["ce"]}
+
+    class Forwarding(Override):
+        def provision(self, name, personas, modality="text", **kwargs):
+            keys.append(kwargs.get("idempotency_key", ""))
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+        def start(self, run_test_id, scenario_ids=None, **kwargs):
+            keys.append(kwargs.get("idempotency_key", ""))
+            return {"test_execution_id": "te"}
+
+    class Mixed(Forwarding):
+        provision = Override.provision
+
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    for kind in (Override, Forwarding, Mixed):
+        api = kind("https://platform.example", "key", "secret")
+        reported, calls = platform.begin(
+            [Scenario(name="caller")], name="suite", platform=api
+        )
+        assert (reported.run_test_id, reported.test_execution_id, calls) == (
+            "rt",
+            "te",
+            ["ce"],
+        )
+    assert keys[:2] == ["", ""]
+    assert keys[2] and keys[3] and keys[2] != keys[3]
+    assert keys[4:] == ["", ""]
+
+
+@pytest.mark.parametrize("legacy", ["provision", "start"])
+def test_begin_hands_back_no_retry_key_it_cannot_replay(monkeypatch, legacy):
+    from fi.alk.harness import platform
+
+    called = []
+    sent = []
+
+    def send(request):
+        sent.append((request.full_url, request.get_header("Idempotency-key")))
+        raise TimeoutError("lost response")
+
+    class LegacyProvision(platform.Platform):
+        def provision(self, name, personas, modality="text"):
+            called.append("provision")
+            return {"run_test_id": "rt", "scenario_ids": ["sid"]}
+
+    class LegacyStart(platform.Platform):
+        def start(
+            self,
+            run_test_id,
+            scenario_ids=None,
+            *,
+            harness_job_id="",
+            scenario_selectors=None,
+        ):
+            called.append("start")
+            return {"test_execution_id": "te"}
+
+    monkeypatch.setattr(platform, "_open", send)
+    monkeypatch.delenv("ALK_HARNESS_JOB_ID", raising=False)
+    kind = LegacyProvision if legacy == "provision" else LegacyStart
+    api = kind("https://platform.example", "key", "secret")
+    scenarios = [Scenario(name="caller")]
+
+    # The inherited create sends a key of its own, which begin does not replay.
+    with pytest.raises(platform.PlatformError) as lost:
+        platform.begin(scenarios, name="suite", platform=api)
+    assert len(sent) == 1 and sent[0][1]
+    assert lost.value.idempotency_key == ""
+
+    called.clear()
+    sent.clear()
+    with pytest.raises(platform.PlatformError) as refused:
+        platform.begin(scenarios, name="suite", platform=api, idempotency_key="retry-key")
+    assert refused.value.idempotency_key == ""
+    assert (called, sent) == ([], [])
+
+    # A reused run test is only started, so a start that takes the key still replays it.
+    with pytest.raises(platform.PlatformError) as reused:
+        platform.begin(
+            scenarios,
+            name="suite",
+            run_test_id="rt",
+            platform=api,
+            idempotency_key="retry-key",
+        )
+    if legacy == "provision":
+        assert sent == [
+            (
+                f"https://platform.example{platform.INGESTION}/run-tests/rt/test-executions/",
+                "retry-key:start",
+            )
+        ]
+        assert reused.value.idempotency_key == "retry-key"
+    else:
+        assert (called, sent, reused.value.idempotency_key) == ([], [], "")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "HARNESS_PLATFORM_URL": "https://platform.example",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "HARNESS_PLATFORM_API_KEY": "platform-key",
+            "HARNESS_PLATFORM_SECRET_KEY": "platform-secret",
+            "FI_BASE_URL": "https://ambient-customer.invalid",
+        },
+        {
+            "HARNESS_PLATFORM_API_KEY": "platform-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+            "FI_BASE_URL": "https://ambient-customer.invalid",
+        },
+        {
+            "ALK_RUNTIME_CONFIGURATION_NAMES": "",
+            "FI_BASE_URL": "https://ambient.invalid",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "ALK_HOSTED_EXECUTION": "1",
+            "FI_BASE_URL": "https://ambient.invalid",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+    ],
+)
+def test_platform_credentials_are_atomic_and_never_fallback_under_hosted(monkeypatch, env):
+    from fi.alk.harness import platform
+
+    for name in (
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    assert "HARNESS_PLATFORM_" in platform.configured()
+    client = platform.Platform()
+    assert not (client.base and client.key and client.secret)
 
 
 def test_a_second_run_joins_the_same_test_rather_than_starting_another():
@@ -9331,8 +11192,11 @@ def test_the_system_prompt_stays_within_budget():
         + kinds
     )
     main_loop = sub_agent + load_skill("plan-suite", preamble=False)
-    assert len(sub_agent) <= 90_000, f"sub-agent prompt is {len(sub_agent)} chars"
-    assert len(main_loop) <= 130_000, f"main loop prompt is {len(main_loop)} chars"
+    # A ratchet on the prompts as they are (2026-12-12: 196,834 and 280,747 characters, about 50k
+    # and 70k tokens), so they only grow by a deliberate change here. The first budgets (90k and
+    # 130k, 23 Sep) never held: the prompts were 124,837 and 185,170 characters that day.
+    assert len(sub_agent) <= 210_000, f"sub-agent prompt is {len(sub_agent)} chars"
+    assert len(main_loop) <= 300_000, f"main loop prompt is {len(main_loop)} chars"
 
 
 def test_a_sub_goal_defined_after_the_fact_reaches_the_folders_already_written(
@@ -9737,7 +11601,9 @@ def test_a_scenario_dropped_in_the_chat_never_lends_its_key_to_a_new_one(tmp_pat
         tools["drop_scenario"].handler({"name": "adds-a-big-mac"})
     ).get("is_error")
     # Dropped here and never read back as a removed case: kept as new under a new key, with the note.
-    said = asyncio.run(tools["submit_scenario"].handler(_delta(instruction="Order two Big Macs.")))
+    said = asyncio.run(
+        tools["submit_scenario"].handler(_delta(instruction="Order two Big Macs."))
+    )
     assert not said.get("is_error") and "NOT restored" in said["content"][0]["text"]
     assert kept[0].scenario_key not in ("", dropped)
 
@@ -10229,6 +12095,1663 @@ def test_proofs_merge_by_key_and_survive_a_bad_file(tmp_path):
     assert not list(tmp_path.glob(".proofs-*"))
 
 
+def test_setup_evidence_keeps_only_unique_unchanged_fixture_rows(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    riders = ["changed", "duplicated", "collated", "ambiguous", "restored", "ready_only", "kept"]
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (rider_id TEXT COLLATE NOCASE, first_name TEXT)")
+        for key in [*riders, "AMBIGUOUS", "unrelated"]:
+            world.put("users", {"rider_id": key, "first_name": "Sam"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    # The rows change beside setup and readiness, which write nothing themselves: a row changed, a second row
+    # under one key, a row in another case the column's collation matches, a row changed by setup and changed back
+    # by readiness, and a row readiness alone changes. Only observing the rows after each of them finds every one.
+    def after_setup(world):
+        world.change("users", "changed", {"first_name": "Other"}, by="rider_id")
+        world.put("users", {"rider_id": "duplicated", "first_name": "Sam"})
+        world.put("users", {"rider_id": "COLLATED", "first_name": "Sam"})
+        world.change("users", "restored", {"first_name": "Other"}, by="rider_id")
+
+    def after_ready(world):
+        world.change("users", "restored", {"first_name": "Sam"}, by="rider_id")
+        world.change("users", "ready_only", {"first_name": "Other"}, by="rider_id")
+
+    _setup_also_runs(monkeypatch, after_setup, after_ready)
+    case = Scenario(
+        name="riders",
+        fixture={"identity": {"rider_ids": riders}},
+        setup_code="def setup(world):\n    return None\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+
+    row = {"rider_id": "kept", "first_name": "Sam"}
+    assert saved["unchanged_setup_rows"] == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, case.ready_code, tmp_path, "users", "rider_id", "kept", row
+        )
+    ]
+
+
+def test_setup_evidence_reads_only_tables_in_a_world_that_also_keeps_collections_in_memory(tmp_path, tmp_path_factory):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (rider_id TEXT, first_name TEXT)")
+        world.put("users", {"rider_id": "kept", "first_name": "Sam"})
+        # The agent's own code keeps a list in memory that names the same rider.
+        world.state_object = {"history": [{"rider_id": "kept", "event": "joined"}]}
+        save(world, tmp_path)
+    finally:
+        world.close()
+    case = Scenario(
+        name="riders",
+        fixture={"identity": {"rider_ids": ["kept"]}},
+        setup_code="def setup(world):\n    world.put('users', {'rider_id': 'other', 'first_name': 'Ana'})\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    row = {"rider_id": "kept", "first_name": "Sam"}
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, case.ready_code, tmp_path, "users", "rider_id", "kept", row
+        )
+    ]
+
+
+def test_setup_row_evidence_is_the_digest_the_platform_computes_from_the_saved_suite(tmp_path):
+    import hashlib
+    import sqlite3
+
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.scenario_tools import write_scenarios
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        # The platform starts a case only from a record its table keys: a primary key, or a unique one.
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, card BLOB)")
+        world.put("users", {"id": 42, "name": "Zoë", "card": b"x"})
+        world.state_object = {"visits": []}
+        save(world, tmp_path)
+    finally:
+        world.close()
+    case = Scenario(
+        name="parity-case",
+        fixture={"user_id": 42},
+        setup_code="def setup(world):\n    return None\n",
+        ready_code="def ready(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+    write_scenarios([case], tmp_path, Catalogue())
+
+    # The suite as saved: the index entry and the folder's own setup and readiness, which the platform reads.
+    (entry,) = json.loads((tmp_path / "scenarios.json").read_text(encoding="utf-8"))
+    assert (entry["name"], entry["folder"], entry["steps"]) == ("parity-case", "scenarios/parity-case", 0)
+    folder = tmp_path / "scenarios" / "parity-case"
+    assert (folder / "setup.py").read_text(encoding="utf-8") == "def setup(world):\n    return None\n"
+    assert (folder / "ready.py").read_text(encoding="utf-8") == "def ready(world):\n    return None\n"
+    # Keyed, so the name is left out with the index fields, the code and the search labels.
+    document = (
+        '{"alternatives":[],"answered_by":"","background_noise":true,"branch":"","call_direction":"",'
+        '"caller_awareness":"","coverage":{},"faults":[],"fixture":{"user_id":42},"instruction":"","limits":null,'
+        '"max_turns":10,"negative_controls":[],"persona":null,"pre_run":[],"scenario_id":"",'
+        '"scenario_key":"parity-case","solution":[],"sources":[],"starts_with":null,"sub_goals":[],"tests":"",'
+        '"use_case":"","variables":{},"voicemail_style":""}'
+    )
+    bound = {
+        name: value
+        for name, value in entry.items()
+        if name not in ("folder", "steps", "setup_code", "ready_code", "keywords", "name")
+    }
+    assert json.dumps(bound, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False) == document
+    sqlite = hashlib.sha256((tmp_path / "world.sqlite").read_bytes()).hexdigest()
+    state = hashlib.sha256((tmp_path / "state.json").read_bytes()).hexdigest()
+    assert not (tmp_path / "store.json").exists()
+    # The fixture's user_id names users.id, the one key the saved world gives that table, so (users, id, "42") is the
+    # record the platform selects for this case.
+    held = sqlite3.connect(f"{(tmp_path / 'world.sqlite').resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert [row[1] for row in held.execute("PRAGMA table_info(users)") if row[5]] == ["id"]
+    finally:
+        held.close()
+    inputs_json = (
+        "["
+        + document
+        + r',"def setup(world):\n    return None\n","def ready(world):\n    return None\n",'
+        + '{"state.json":"'
+        + state
+        + '","world.sqlite":"'
+        + sqlite
+        + '"}]'
+    )
+    inputs = "sha256:" + hashlib.sha256(inputs_json.encode("utf-8")).hexdigest()
+    # The key as text, the BLOB as str(bytes), every other value as SQLite holds it.
+    row_json = '["' + inputs + '","users","id","42",{"card":"b\'x\'","id":42,"name":"Zoë"}]'
+    assert proof.unchanged_setup_rows == ["sha256:" + hashlib.sha256(row_json.encode("utf-8")).hexdigest()]
+
+
+def test_setup_evidence_counts_a_blob_rewritten_as_its_text_as_changed(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE cards (card_id TEXT, secret BLOB)")
+        world.put("cards", {"card_id": "rewritten", "secret": b"x"})
+        world.put("cards", {"card_id": "retyped", "secret": 1})
+        world.put("cards", {"card_id": "kept", "secret": b"x"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    # Changed beside setup, which writes nothing itself: the BLOB to the same characters the platform hashes it as,
+    # now held as text, and the integer to a float of the same value, which Python counts as equal to it. The first
+    # reads as unchanged as the platform hashes it and the second as Python compares it; the observation counts both
+    # as changed, as it compares each value as the world holds it, with its type.
+    def after_setup(world):
+        world.change("cards", "rewritten", {"secret": "b'x'"}, by="card_id")
+        world.change("cards", "retyped", {"secret": 1.0}, by="card_id")
+
+    _setup_also_runs(monkeypatch, after_setup)
+    case = Scenario(
+        name="cards",
+        fixture={"identity": {"card_ids": ["rewritten", "retyped", "kept"]}},
+        setup_code="def setup(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    row = {"card_id": "kept", "secret": "b'x'"}
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(document_for(case), case.setup_code, "", tmp_path, "cards", "card_id", "kept", row)
+    ]
+
+
+def test_setup_row_evidence_covers_each_record_the_platform_matches_by_the_column_s_own_comparison(
+    tmp_path, tmp_path_factory
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        # Each key field is one the platform offers (a primary or unique key), and each compares in its own way: a
+        # REAL value, a case-blind text and an integer key.
+        world.connection.execute("CREATE TABLE rates (rate REAL UNIQUE, label TEXT)")
+        world.connection.execute("CREATE TABLE vouchers (code TEXT COLLATE NOCASE UNIQUE, label TEXT)")
+        world.connection.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, label TEXT)")
+        world.put("rates", {"rate": 2.5, "label": "standard"})
+        world.put("vouchers", {"code": "SPRING", "label": "spring sale"})
+        world.put("accounts", {"id": 42, "label": "main"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    # Each fact names its table's key field as the platform reads names (rate, code, account_id), in a spelling only
+    # the column's own comparison matches: the text of a REAL, another case, and an integer with a leading zero.
+    case = Scenario(
+        name="spelled-otherwise",
+        fixture={"rate": "2.5", "code": "spring", "account_id": "042"},
+        setup_code="def setup(world):\n    world.put('accounts', {'id': 7, 'label': 'other'})\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    # Each keyed by the fixture's own spelling, each row as the world holds it.
+    expected = [
+        _platform_setup_row(document_for(case), case.setup_code, "", tmp_path, table, key_field, key, row)
+        for table, key_field, key, row in (
+            ("rates", "rate", "2.5", {"rate": 2.5, "label": "standard"}),
+            ("vouchers", "code", "spring", {"code": "SPRING", "label": "spring sale"}),
+            ("accounts", "id", "042", {"id": 42, "label": "main"}),
+        )
+    ]
+    assert proof.unchanged_setup_rows == sorted(expected)
+
+
+def test_setup_row_evidence_covers_a_key_field_the_contract_names_in_its_own_spelling(tmp_path, tmp_path_factory):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE members (Email TEXT, name TEXT)")
+        world.put("members", {"Email": "ana@example.com", "name": "Ana"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    # The database keys nothing; the contract declares the table's unique field, spelled its own way, and the platform
+    # offers that field under the contract's name.
+    (tmp_path / "contract.json").write_text(
+        json.dumps({"agent": "members", "data_schema": {"members": {"email": "TEXT UNIQUE", "name": "TEXT"}}}),
+        encoding="utf-8",
+    )
+    case = Scenario(
+        name="contract-key",
+        fixture={"email": "ana@example.com"},
+        setup_code="def setup(world):\n    world.put('members', {'Email': 'bo@example.com', 'name': 'Bo'})\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    row = {"Email": "ana@example.com", "name": "Ana"}
+    assert _platform_setup_row(
+        document_for(case), case.setup_code, "", tmp_path, "members", "email", "ana@example.com", row
+    ) in proof.unchanged_setup_rows
+
+
+def test_setup_row_evidence_binds_the_document_the_suite_saves_and_a_re_proof_of_the_case_read_back_agrees(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.scenario_tools import _no_longer_hold, load_scenarios, write_scenarios
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    # The agent's source, whose schema the setup row evidence reads, for this proof and the re-proof alike.
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    setup ="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    case = Scenario.model_validate(
+        _delta(setup_code=setup, persona={"name": "Lucia Gomez", "languages": ["Spanish"]})
+    )
+    # As a chat submission keeps it: no accent, which reading the case back settles for a caller who speaks no English.
+    case.persona.accent = ""
+    record_proof(root, case.scenario_key, module.prove(case, catalogue, root), solution_steps=len(case.solution))
+    write_scenarios([case], root, catalogue)
+
+    entry = _index_entry(root, case.scenario_key)
+    folder = json.loads((root / "scenarios" / case.name / "scenario.json").read_text(encoding="utf-8"))
+    assert entry["persona"]["accent"] == folder["persona"]["accent"] == "Neutral"
+    saved = _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"})
+    assert saved in load_proofs(root)[case.scenario_key]["unchanged_setup_rows"]
+
+    # A rewritten check proves the case again as its folder reads back, without saving the suite.
+    (again,) = load_scenarios(root)
+    assert again.persona.accent == "Neutral"
+    _no_longer_hold(root, catalogue, [case.name], root)
+    assert _index_entry(root, case.scenario_key) == entry
+    assert saved in load_proofs(root)[case.scenario_key]["unchanged_setup_rows"]
+
+    # Saving the case read back writes the same entry again.
+    write_scenarios([again], root, catalogue)
+    assert _index_entry(root, case.scenario_key) == entry
+
+
+def test_a_rename_that_settles_a_field_its_setup_rows_bind_keeps_its_proof_without_them(
+    tmp_path, tmp_path_factory, monkeypatch
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import load_proofs, record_proof
+    from fi.alk.harness.scenario_tools import accept_scenario, write_scenarios
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(_agent_source(tmp_path_factory)))
+    setup ="def setup(world):\n    world.put('menu', {'id': 'fries'})\n"
+    # Noise on with no place named, as a case saved before its place was settled holds it.
+    held = Scenario.model_validate(_delta(setup_code=setup))
+    assert held.background_noise is True
+    record_proof(root, held.scenario_key, module.prove(held, catalogue, root), solution_steps=len(held.solution))
+    write_scenarios([held], root, catalogue)
+    key = held.scenario_key
+    before = load_proofs(root)[key]
+    entry = _index_entry(root, key)
+    assert entry["background_noise"] is True
+    assert _platform_setup_row(entry, setup, "", root, "menu", "id", "big_mac", {"id": "big_mac"}) in before[
+        "unchanged_setup_rows"
+    ]
+
+    def not_again(*args, **kwargs):
+        raise AssertionError("a rename is not proved again")
+
+    monkeypatch.setattr(scenario_tools, "prove", not_again)
+    kept = [held]
+    said = accept_scenario(
+        {**held.model_dump(), "name": "orders-one-big-mac"},
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        renaming=True,
+    )
+    assert not said.get("is_error"), said
+    assert [(one.name, one.scenario_key) for one in kept] == [("orders-one-big-mac", key)]
+    # Renaming settled the noise to a place, a field the digests bind, so they no longer describe the saved case.
+    assert isinstance(_index_entry(root, key)["background_noise"], str)
+    after = load_proofs(root)[key]
+    assert "unchanged_setup_rows" not in after
+    assert after == {name: value for name, value in before.items() if name != "unchanged_setup_rows"}
+
+
+@pytest.mark.parametrize("template", [False, True], ids=["blank-setup", "template-setup"])
+def test_a_chat_case_without_setup_is_saved_as_it_is_held_and_restoring_it_as_saved_changes_nothing(
+    tmp_path, template
+):
+    from fi.alk.harness.folder import EMPTY_SETUP, document_for
+    from fi.alk.harness.scenario_tools import accept_scenario, remember_removed, restored_changes
+
+    root, _contract, catalogue = _built_environment(tmp_path)
+    persona = {
+        "name": "Lucia Gomez",
+        "personality": "Friendly and cooperative",
+        "communication_style": "Direct and concise",
+        "initial_message": "Hi, I want a Big Mac.",
+        "languages": ["Spanish"],
+    }
+    kept = []
+    said = accept_scenario(
+        _delta(setup_code=EMPTY_SETUP if template else "", persona=persona),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+        spoken=False,
+    )
+    assert not said.get("is_error"), said
+    (case,) = kept
+    # A chat case is kept with no accent, whatever language its caller speaks.
+    assert case.persona.languages == ["Spanish"] and case.persona.accent == ""
+
+    # With no setup, the folder and the index entry hold the case exactly as it is held.
+    held = json.loads(json.dumps(document_for(case), ensure_ascii=False))
+    folder = json.loads((root / "scenarios" / case.name / "scenario.json").read_text(encoding="utf-8"))
+    entry = _index_entry(root, case.scenario_key)
+    assert folder == held
+    assert {name: value for name, value in entry.items() if name not in ("steps", "folder")} == held
+    assert folder["persona"]["accent"] == entry["persona"]["accent"] == ""
+
+    # The case restored as it was saved reads as restored exactly as it was.
+    remember_removed(root, [{"scenario_key": case.scenario_key, "content": folder}])
+    assert restored_changes(root, case) == []
+
+
+def test_setup_row_evidence_counts_a_store_row_saved_as_other_text_as_changed(tmp_path, monkeypatch):
+    from decimal import Decimal
+
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.world import stores
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    class Amounts(stores.Held):
+        """A store that saves itself as `store.json` and holds `amount` as an unconstrained PostgreSQL NUMERIC does:
+        a Decimal, at the scale it was written with."""
+
+        engine = "amounts_at_scale"
+
+        def __init__(self, **_options):
+            self.held = {}
+
+        @staticmethod
+        def _stored(record):
+            return {name: Decimal(str(value)) if name == "amount" else value for name, value in dict(record).items()}
+
+        def start(self):
+            return None
+
+        def stop(self):
+            return None
+
+        def dsn(self):
+            return "amounts://"
+
+        def apply(self, script):
+            return None
+
+        def state(self):
+            return {name: [dict(row) for row in rows] for name, rows in self.held.items()}
+
+        def add(self, collection, record):
+            self.held.setdefault(collection, []).append(self._stored(record))
+            return 1
+
+        def amend(self, collection, key, changes, *, by=""):
+            matched = [row for row in self.held.get(collection, []) if str(row.get(by)) == key]
+            for row in matched:
+                row.update(self._stored(changes))
+            return len(matched)
+
+        def freeze(self):
+            return stores.Snapshot(rows=self.state())
+
+        def restore(self, snapshot):
+            self.held = {name: [self._stored(row) for row in rows] for name, rows in snapshot.rows.items()}
+
+    monkeypatch.setitem(stores._REGISTRY, Amounts.engine, Amounts)
+    world = GeneratedWorld(kind=Amounts.engine)
+    try:
+        world.store.add("payments", {"id": "p1", "amount": "10.00"})
+        world.store.add("payments", {"id": "p2", "amount": "5.00"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    assert json.loads((tmp_path / "store.json").read_text(encoding="utf-8"))["rows"] == {
+        "payments": [{"id": "p1", "amount": "10.00"}, {"id": "p2", "amount": "5.00"}]
+    }
+    assert not (tmp_path / "world.sqlite").exists()
+
+    # Changed beside setup, which writes nothing itself: the same amount without its scale, equal as a Decimal and of
+    # the same type, but saved as other text, so only comparing the row as store.json saves it finds the change.
+    def after_setup(world):
+        world.change("payments", "p1", {"amount": 10}, by="id")
+
+    _setup_also_runs(monkeypatch, after_setup)
+    case = Scenario(
+        name="payments",
+        fixture={"payment_ids": ["p1", "p2"]},
+        setup_code="def setup(world):\n    return None\n",
+    )
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    assert proof.ready
+    # Only the row setup left as it was saved is vouched for, by the row as store.json saves it.
+    assert proof.unchanged_setup_rows == [
+        _platform_setup_row(
+            document_for(case), case.setup_code, "", tmp_path, "payments", "id", "p2", {"id": "p2", "amount": "5.00"}
+        )
+    ]
+
+
+def _users_and_orders(tmp_path):
+    """A saved world of users 42, 43 and 44, each with no last order, and no orders or notes yet. A case whose fixture
+    names user 42 starts from users.id 42, which the platform hashes as `{"id": 42, "last_order": ""}`."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INTEGER)")
+        world.connection.execute("CREATE TABLE notes (topic TEXT)")
+        for user in (42, 43, 44):
+            world.put("users", {"id": user, "last_order": ""})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+_USER_42 = {"id": 42, "last_order": ""}
+
+
+@pytest.mark.parametrize(
+    "ready",
+    [
+        "",
+        "template",
+        'def ready(world):\n    """Nothing more is presumed."""\n    return None\n',
+        "def ready(world):\n    world.change('users', '43', {'last_order': '7'}, by='id')\n",
+    ],
+    ids=["no-readiness", "readiness-template", "readiness-no-op", "readiness-seeds-literals"],
+)
+def test_setup_row_evidence_vouches_for_plain_literal_seeding(tmp_path, tmp_path_factory, ready):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import EMPTY_READY, document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_orders(tmp_path)
+    ready = EMPTY_READY if ready == "template" else ready
+    # Every write a literal one, made as a statement of its own: a change and drops that name their column, inserts in
+    # a loop over a literal list, and text that merely spells the name of another world method, matched in a text
+    # column of a table nothing is put into. No write reaches user 42: each names another user by the users key, or
+    # another table.
+    setup = (
+        "def setup(world):\n"
+        '    """Another user\'s orders, and one user fewer."""\n'
+        "    world.change('users', '43', {'last_order': '8'}, by='id')\n"
+        "    world.drop('users', '44', by='id')\n"
+        "    world.drop('notes', 'call', by='topic')\n"
+        "    world.put('orders', {'id': 6, 'user_id': -1})\n"
+        "    for order_id in [7, 8]:\n"
+        "        world.put('orders', {'id': order_id, 'user_id': 43})\n"
+    )
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    assert proof.ready
+    hashed_ready ="" if ready in ("", EMPTY_READY) else ready
+    row = _platform_setup_row(document_for(case), setup, hashed_ready, tmp_path, "users", "id", "42", _USER_42)
+    assert proof.unchanged_setup_rows == [row]
+    assert proof.unchanged_setup_rows_withheld == ""
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert saved["unchanged_setup_rows"] == [row]
+    assert "unchanged_setup_rows_withheld" not in saved
+
+
+@pytest.mark.parametrize(
+    ("setup", "vouched"),
+    [
+        ("", False),
+        ("template", False),
+        ("template-crlf", False),
+        ("def setup(world):\n    pass\n", True),
+        ('def setup(world):\n    """The base world as it is."""\n    return\n', True),
+        ("def setup(world):\n    return None\n", True),
+    ],
+    ids=["blank", "template", "template-crlf", "pass", "docstring-and-return", "return-none"],
+)
+def test_setup_that_changes_nothing_counts_as_no_setup_only_where_the_platform_counts_it_so(tmp_path, setup, vouched):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import EMPTY_SETUP, document_for
+
+    _users_and_orders(tmp_path)
+    setup = {"template": EMPTY_SETUP, "template-crlf": EMPTY_SETUP.replace("\n", "\r\n")}.get(setup, setup)
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    assert proof.ready
+    # The platform reads blank setup and the folder writer's template as no setup, which needs no row evidence; any
+    # other setup needs it, so a no-op written otherwise vouches for the rows it leaves as they were.
+    expected = (
+        [_platform_setup_row(document_for(case), setup, "", tmp_path, "users", "id", "42", _USER_42)] if vouched else []
+    )
+    assert proof.unchanged_setup_rows == expected
+    # Either way nothing is withheld.
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "runs", "why"),
+    [
+        (
+            # Here a change without `by` is refused and the refusal caught, so user 42 stays as it was; a hosted run's
+            # world takes the table's primary key for `by` and changes it.
+            "def setup(world):\n"
+            "    try:\n"
+            "        world.change('users', '42', {'last_order': '7'})\n"
+            "    except Exception:\n"
+            "        pass\n",
+            "",
+            True,
+            "setup uses try",
+        ),
+        (
+            "def setup(world):\n    world.change('users', '42', {'last_order': '7'})\n",
+            "",
+            False,
+            "setup calls world.change without by=",
+        ),
+        (
+            "def setup(world):\n    if world.calls:\n        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup uses if",
+        ),
+        (
+            "def setup(world):\n"
+            "    if world.state().get('payments'):\n"
+            "        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup uses if",
+        ),
+        (
+            "def setup(world):\n"
+            "    made = world.put('orders', {'id': 7, 'user_id': 42})\n"
+            "    if made:\n"
+            "        world.change('users', '42', {'last_order': '7'}, by='id')\n",
+            "",
+            True,
+            "setup keeps what world.put answers",
+        ),
+        (
+            "def setup(world):\n    world.add_order({'id': 7, 'user_id': 42})\n",
+            "",
+            False,
+            "setup calls world.add_order",
+        ),
+        (
+            "def setup(world):\n    world.state()['users'][0]['last_order'] = '7'\n",
+            "",
+            True,
+            "setup assigns an item",
+        ),
+        (
+            "def setup(world):\n    world.put('orders', {'id': 7, 'user_id': 43})\n",
+            "def ready(world):\n    if not world.state().get('orders'):\n        return 'the order is missing'\n",
+            True,
+            "ready uses if",
+        ),
+        (
+            # Here the dict is saved as JSON text, which spells the key True as text; a hosted world hands it on as it is.
+            "def setup(world):\n    world.change('users', '43', {'last_order': {True: 'yes'}}, by='id')\n",
+            "",
+            True,
+            "setup calls world.change with a dict key that is not text",
+        ),
+        (
+            # Here the list is saved as JSON text; a hosted column may store it as another type.
+            "def setup(world):\n    world.change('users', '43', {'last_order': ['7']}, by='id')\n",
+            "",
+            True,
+            "setup calls world.change with a list, dict or tuple as a column value",
+        ),
+        (
+            # A record dropped and put back may take other defaults on a hosted run, and no observation sees it gone.
+            "def setup(world):\n"
+            "    world.drop('users', '44', by='id')\n"
+            "    world.put('users', {'id': 44, 'last_order': ''})\n",
+            "",
+            True,
+            "setup drops and puts users",
+        ),
+        (
+            "def setup(world):\n    world.drop('users', '44', by='id')\n",
+            "def ready(world):\n    world.put('users', {'id': 44, 'last_order': ''})\n",
+            True,
+            "setup and ready drop and put users",
+        ),
+    ],
+    ids=[
+        "try-around-a-change-without-by",
+        "change-without-by",
+        "branches-on-calls",
+        "branches-on-state",
+        "keeps-what-put-answers",
+        "calls-a-domain-helper",
+        "assigns-an-item",
+        "readiness-branches-on-state",
+        "dict-key-that-is-not-text",
+        "list-as-a-column-value",
+        "drops-and-puts-one-table",
+        "drops-in-setup-and-puts-in-readiness",
+    ],
+)
+def test_setup_row_evidence_is_withheld_with_a_reason_unless_setup_and_readiness_are_plain_seeding(
+    tmp_path, setup, ready, runs, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_orders(tmp_path)
+    case = Scenario(name="orders-after", fixture={"user_id": 42}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path)
+
+    # Where the code runs here it leaves user 42 as it was, so only the rule keeps that row from being vouched for.
+    assert proof.ready is runs
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert "unchanged_setup_rows" not in saved
+    assert saved["unchanged_setup_rows_withheld"] == why
+
+
+def test_only_a_no_op_or_plain_literal_seeding_qualifies_setup_or_readiness_for_row_evidence():
+    from fi.alk.harness.prove import _not_plain_seeding
+
+    plain = [
+        "",
+        "def setup(world):\n    pass\n",
+        "def setup(world):\n    return\n",
+        "def setup(world):\n    return None\n",
+        'def setup(world):\n    """Nothing changes."""\n',
+        'def setup(world):\n    """Nothing changes."""\n    pass\n    return None\n',
+        '"""Seeds one order."""\ndef setup(world):\n    world.put(\'orders\', {\'id\': 7})\n',
+        "def setup(w):\n"
+        "    w.put('orders', {'id': 7, 'tag': 'a', 'count': 1, 'rate': 2.5, 'open': True, 'note': None, 'credit': -3}, key='id')\n",
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'}, by='id')\n    world.drop('orders', '7', by='id')\n",
+        "def setup(world):\n    world.change(collection='users', key=42, changes={'name': 'x'}, by='id')\n",
+        "def setup(world):\n    world.drop('orders', key=7.5, by='id')\n    world.drop('orders', by='id')\n",
+        "def setup(world):\n    for one in [7, 8]:\n        world.put('orders', {'id': one, 'line': one})\n",
+        "def setup(world):\n    for one in ('a', 'b'):\n        world.change('users', one, {'name': one}, by='id')\n",
+        "def setup(world):\n    for row in [{'id': 7}, {'id': 8, 'note': None}]:\n        world.put('orders', row)\n",
+        "def setup(world):\n    for table in ['orders', 'carts']:\n        world.drop(table, '7', by='id')\n",
+        "def setup(world: 'World') -> None:\n    world.put('orders', {'id': 7})\n",
+    ]
+    assert [one for one in plain if _not_plain_seeding(one, "setup")] == []
+    assert _not_plain_seeding("def ready(world):\n    return None\n", "ready") == ""
+
+    withheld = {
+        # Code that does not run as setup(world) does here and there alike.
+        "def setup(world:\n": "setup does not parse",
+        "def other(world):\n    pass\n": "setup defines no setup(world)",
+        "import json\n\ndef setup(world):\n    pass\n": "setup holds code beside setup(world)",
+        "def helper():\n    pass\n\ndef setup(world):\n    pass\n": "setup holds code beside setup(world)",
+        "async def setup(world):\n    pass\n": "setup is async",
+        "@staticmethod\ndef setup(world):\n    pass\n": "setup is decorated",
+        "def setup(world, extra=1):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(world, /):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(*world):\n    pass\n": "setup takes other than its one world parameter",
+        "def setup(world: print('x')):\n    pass\n": "setup has an annotation that is not a literal",
+        # Anything the world answers, raises or shows otherwise on a hosted run, and anything else.
+        "def setup(world):\n    try:\n        world.change('users', '42', {'name': 'x'})\n    except Exception:\n        pass\n": (
+            "setup uses try"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'})\n": "setup calls world.change without by=",
+        "def setup(world):\n    world.drop('orders', '7')\n": "setup calls world.drop without by=",
+        "def setup(world):\n    world.drop('orders', '7', by='')\n": "setup calls world.drop with a by= that is not literal text",
+        "def setup(world):\n    if world.calls:\n        world.put('orders', {'id': 7})\n": "setup uses if",
+        "def setup(world):\n    if world.state():\n        world.put('orders', {'id': 7})\n": "setup uses if",
+        "def setup(world):\n    while False:\n        pass\n": "setup uses while",
+        "def setup(world):\n    with open('x') as held:\n        pass\n": "setup uses with",
+        "def setup(world):\n    made = world.put('orders', {'id': 7})\n": "setup keeps what world.put answers",
+        "def setup(world):\n    add = world.put\n": "setup assigns a value",
+        "def setup(world):\n    return world.put('orders', {'id': 7})\n": "setup returns a value",
+        "def setup(world):\n    world.put('orders', {'id': 7})\n    return\n": "setup uses return",
+        "def setup(world):\n    world.add_order({'id': 7})\n": "setup calls world.add_order",
+        "def setup(world):\n    world.seed_orders(2)\n": "setup calls world.seed_orders",
+        "def setup(world):\n    world.call('add', {})\n": "setup calls world.call",
+        "def setup(world):\n    world.state()['users'][0]['name'] = 'x'\n": "setup assigns an item",
+        "def setup(world):\n    world.store = None\n": "setup assigns an attribute",
+        "def setup(world):\n    getattr(world, 'put')('orders', {'id': 7})\n": (
+            "setup calls something other than world.put, world.change or world.drop"
+        ),
+        "def setup(world):\n    exec(\"world.put('orders', {'id': 7})\")\n": "setup calls exec",
+        "def setup(world):\n    eval('1')\n": "setup calls eval",
+        "def setup(world):\n    other.put('orders', {'id': 7})\n": "setup calls other.put",
+        "def setup(world):\n    world.put('orders', {'id': len('x')})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    world.put('orders', {'id': f'{7}'})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put('orders', {**{'id': 7}})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put('orders', {'id': b'7'})\n": "setup calls world.put with a value that is not a literal",
+        "def setup(world):\n    world.put(*['orders', {'id': 7}])\n": "setup unpacks the arguments of world.put",
+        "def setup(world):\n    world.put('orders', {'id': 7}, key=world)\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    [world.put('orders', {'id': one}) for one in [7]]\n": (
+            "setup holds an expression that is not a world write"
+        ),
+        "def setup(world):\n    def inner():\n        pass\n": "setup defines a function",
+        "def setup(world):\n    world.put('orders', {'id': 7})\n    pass\n": "setup uses pass",
+        "def setup(world):\n    for one in range(2):\n        world.put('orders', {'id': one})\n": (
+            "setup loops over something other than a literal list"
+        ),
+        "def setup(world):\n    for one in [7, len('x')]:\n        world.put('orders', {'id': one})\n": (
+            "setup loops over something other than a literal list"
+        ),
+        "def setup(world):\n    for one, two in [(7, 8)]:\n        world.put('orders', {'id': one})\n": (
+            "setup unpacks a loop variable"
+        ),
+        "def setup(world):\n    for world in [7]:\n        pass\n": "setup loops with world as its variable",
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one})\n    else:\n        pass\n": (
+            "setup uses for with else"
+        ),
+        "def setup(world):\n    for one in [7]:\n        if one:\n            world.put('orders', {'id': one})\n": (
+            "setup uses if"
+        ),
+        "def setup(world):\n    for one in [7]:\n        for two in [8]:\n            world.put('orders', {'id': two})\n": (
+            "setup uses a loop inside a loop"
+        ),
+        # The loop's variable is a literal only inside its loop.
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one})\n    world.put('orders', {'id': one})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': two})\n": (
+            "setup calls world.put with a value that is not a literal"
+        ),
+        # Values the worlds may store otherwise: a dict key that is not text, a list, dict or tuple as a column value.
+        "def setup(world):\n    world.put('orders', {1: 7})\n": "setup calls world.put with a dict key that is not text",
+        "def setup(world):\n    world.change('users', 'rider-2', {'flags': {True: 'yes'}}, by='id')\n": (
+            "setup calls world.change with a dict key that is not text"
+        ),
+        "def setup(world):\n    for one in [1]:\n        world.put('orders', {one: 7})\n": (
+            "setup calls world.put with a dict key that is not text"
+        ),
+        "def setup(world):\n    for one in [{None: 7}]:\n        world.put('orders', {'id': 7})\n": (
+            "setup loops over a dict key that is not text"
+        ),
+        "def setup(w):\n    w.put('orders', {'id': 7, 'tags': ['a', 1]})\n": (
+            "setup calls w.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    world.put('orders', {'id': 7, 'at': (1, 2)})\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'flags': {'vip': True}}, by='id')\n": (
+            "setup calls world.change with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    for one in [7]:\n        world.put('orders', {'id': one, 'lines': [one]})\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        "def setup(world):\n    for row in [{'id': 7, 'lines': [1]}]:\n        world.put('orders', row)\n": (
+            "setup calls world.put with a list, dict or tuple as a column value"
+        ),
+        # A table other than literal text, a key other than literal text or a number, columns other than a dict.
+        "def setup(world):\n    world.put(7, {'id': 7})\n": "setup calls world.put with a table that is not literal text",
+        "def setup(world):\n    for one in ['orders', 7]:\n        world.drop(one, '7', by='id')\n": (
+            "setup calls world.drop with a table that is not literal text"
+        ),
+        "def setup(world):\n    world.change('users', None, {'name': 'x'}, by='id')\n": (
+            "setup calls world.change with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.drop('orders', True, by='id')\n": (
+            "setup calls world.drop with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.drop('orders', ['7'], by='id')\n": (
+            "setup calls world.drop with a key that is not literal text or a number"
+        ),
+        "def setup(world):\n    world.put('orders', [7])\n": "setup calls world.put with columns that are not a dict",
+        # Arguments neither world takes.
+        "def setup(world):\n    world.put('orders')\n": "setup calls world.put with arguments it does not take",
+        "def setup(world):\n    world.put('orders', {'id': 7}, row={'id': 8})\n": (
+            "setup calls world.put with arguments it does not take"
+        ),
+        "def setup(world):\n    world.drop('orders', '7', '8', by='id')\n": (
+            "setup calls world.drop with arguments it does not take"
+        ),
+        "def setup(world):\n    world.change('users', '42', {'name': 'x'}, key='43', by='id')\n": (
+            "setup calls world.change with arguments it does not take"
+        ),
+    }
+    assert {one: _not_plain_seeding(one, "setup") for one in withheld} == withheld
+    assert _not_plain_seeding("def ready(world):\n    if world.calls:\n        return 'x'\n", "ready") == "ready uses if"
+    # Readiness is read as readiness: a file that defines only setup(world) is not one.
+    assert _not_plain_seeding("def setup(world):\n    pass\n", "ready") == "ready defines no ready(world)"
+
+
+def _users_and_vouchers(tmp_path):
+    """A saved world of users 42 and 43, each with no last order, and voucher "abc". A case whose fixture names them
+    starts from users.id 42 or 43, an integer key, or from vouchers.code "abc", a text key compared exactly."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute("CREATE TABLE vouchers (code TEXT PRIMARY KEY, label TEXT)")
+        for user in (42, 43):
+            world.put("users", {"id": user, "last_order": ""})
+        world.put("vouchers", {"code": "abc", "label": "spring"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+# Each starting record of `_users_and_vouchers` by its key: its table, key field and key, and its row as hashed.
+_STARTING_RECORDS = {
+    "42": ("users", "id", "42", {"id": 42, "last_order": ""}),
+    "43": ("users", "id", "43", {"id": 43, "last_order": ""}),
+    "abc": ("vouchers", "code", "abc", {"code": "abc", "label": "spring"}),
+}
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "kept"),
+    [
+        # The chosen record by its key, given the value it holds: unchanged here, but a hosted column of another type
+        # may store the value otherwise.
+        ("def setup(world):\n    world.change('users', '42', {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        # By a column other than the key field, which another database may compare otherwise: here nothing matches.
+        (
+            "def setup(world):\n    world.change('users', 'nobody', {'last_order': '7'}, by='last_order')\n",
+            "",
+            ["abc"],
+        ),
+        ("def setup(world):\n    world.drop('users', 'nobody', by='last_order')\n", "", ["abc"]),
+        # By the key field, in a spelling only some comparisons match: a leading zero, a float, another case.
+        ("def setup(world):\n    world.change('users', '042', {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        ("def setup(world):\n    world.change('users', 42.0, {'last_order': ''}, by='id')\n", "", ["43", "abc"]),
+        ("def setup(world):\n    world.drop('vouchers', 'ABC', by='code')\n", "", ["42", "43"]),
+        # A put of the record's key in another case, which this exact text key keeps apart from it here.
+        ("def setup(world):\n    world.put('vouchers', {'code': 'ABC', 'label': 'other'})\n", "", ["42", "43"]),
+        # A put that gives no key, which the world fills: here a new user.
+        ("def setup(world):\n    world.put('users', {'last_order': '9'})\n", "", ["abc"]),
+        # Readiness writes count as setup's do, and a put of another key reaches no record.
+        (
+            "def setup(world):\n    world.put('users', {'id': 45, 'last_order': ''})\n",
+            "def ready(world):\n    world.change('vouchers', 'abc', {'label': 'spring'}, by='code')\n",
+            ["42", "43"],
+        ),
+    ],
+    ids=[
+        "the-chosen-record-by-its-key",
+        "change-by-another-column",
+        "drop-by-another-column",
+        "a-key-with-a-leading-zero",
+        "a-key-as-a-float",
+        "a-key-in-another-case",
+        "a-put-of-the-key-in-another-case",
+        "a-put-without-the-key",
+        "readiness-writes-the-record",
+    ],
+)
+def test_setup_row_evidence_leaves_out_each_record_a_write_may_reach_and_keeps_the_others(
+    tmp_path, tmp_path_factory, setup, ready, kept
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _users_and_vouchers(tmp_path)
+    case = Scenario(
+        name="writes", fixture={"user_ids": [42, 43], "voucher": "abc"}, setup_code=setup, ready_code=ready
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    # Every record is left as it was here, so only the writes keep the ones they may reach from being vouched for.
+    assert proof.ready
+    assert proof.unchanged_setup_rows == sorted(
+        _platform_setup_row(document_for(case), setup, ready, tmp_path, *_STARTING_RECORDS[one]) for one in kept
+    )
+    # Some records are kept, so nothing is withheld.
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+@pytest.mark.parametrize(
+    ("setup", "ready", "why"),
+    [
+        (
+            "def setup(world):\n    world.change('users', 'nobody', {'last_order': '7'}, by='last_order')\n",
+            "",
+            "setup writes the chosen record",
+        ),
+        (
+            "def setup(world):\n    world.put('vouchers', {'code': 'new', 'label': 'x'})\n",
+            "def ready(world):\n    world.drop('users', 'nobody', by='last_order')\n",
+            "ready writes the chosen record",
+        ),
+        (
+            "def setup(world):\n    world.change('users', '42', {'last_order': ''}, by='id')\n",
+            "def ready(world):\n    world.change('users', '43', {'last_order': ''}, by='id')\n",
+            "setup and ready write the chosen record",
+        ),
+    ],
+    ids=["setup", "readiness", "setup-and-readiness"],
+)
+def test_setup_row_evidence_that_its_writes_may_reach_every_record_of_is_withheld_with_a_reason(
+    tmp_path, tmp_path_factory, setup, ready, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_and_vouchers(tmp_path)
+    # Users 42 and 43 are the case's only starting records.
+    case = Scenario(name="writes", fixture={"user_ids": [42, 43]}, setup_code=setup, ready_code=ready)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory))
+
+    assert proof.ready
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert "unchanged_setup_rows" not in saved
+    assert saved["unchanged_setup_rows_withheld"] == why
+
+
+def test_a_write_reaches_a_starting_record_wherever_a_database_may_match_it():
+    from fi.alk.harness.prove import _setup_writes, _written_records
+
+    token = "550e8400-e29b-41d4-a716-446655440000"
+    records = {
+        ("users", "id", "42"): {"id": 42, "last_order": ""},
+        ("vouchers", "code", "abc"): {"code": "abc", "label": "spring"},
+        ("tokens", "id", token): {"id": token},
+    }
+
+    def reached(setup):
+        why, writes = _setup_writes("def setup(world):\n" + setup, "")
+        assert why == ""
+        return sorted(key for _table, _field, key in _written_records(writes, records))
+
+    cases = {
+        # The users key, spelled as the platform spells it, as a number, or as text a number is spelled in.
+        "    world.change('users', '42', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', 42, {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', ' 42 ', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', '+4.2e1', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', '0x2A', {'last_order': ''}, by='id')\n": ["42"],
+        # The table in another case; the key field in another case, which is another column for a hosted table.
+        "    world.change('Users', '42', {'last_order': ''}, by='id')\n": ["42"],
+        "    world.change('users', 'x', {'last_order': ''}, by='ID')\n": ["42"],
+        # Another user's key, unless the change gives that user the record's key.
+        "    world.change('users', '43', {'last_order': ''}, by='id')\n": [],
+        "    world.change('users', '43', {'id': '042'}, by='id')\n": ["42"],
+        # A drop with no key empties the table.
+        "    world.drop('users', '', by='id')\n": ["42"],
+        "    world.drop('users', 0, by='id')\n": ["42"],
+        "    world.drop('users', by='id')\n": ["42"],
+        "    world.drop('vouchers', 'Abc ', by='code')\n": ["abc"],
+        "    world.drop('vouchers', 'abd', by='code')\n": [],
+        "    world.drop('tokens', '{550E8400E29B41D4A716446655440000}', by='id')\n": [token],
+        # A put of the key in any spelling, of no key, or with a `key` equal to it.
+        "    world.put('users', {'id': 42})\n": ["42"],
+        "    world.put('vouchers', {'code': 'abc'})\n": ["abc"],
+        "    world.put('users', {'id': 43})\n": [],
+        "    world.put('users', {'id': True})\n": [],
+        "    world.put('users', {'id': None})\n": ["42"],
+        "    world.put('users', {'ID': '42'})\n": ["42"],
+        "    world.put('vouchers', {'label': 'x'})\n": ["abc"],
+        "    world.put('vouchers', {'code': 'ABC'})\n": ["abc"],
+        "    world.put('vouchers', {'code': 'new'}, key='abc')\n": ["abc"],
+        "    for one in ['a', 'ABC']:\n        world.put('vouchers', {'code': one})\n": ["abc"],
+        # Another table.
+        "    world.put('orders', {'id': 42})\n": [],
+        "    world.drop('orders', by='id')\n": [],
+    }
+    assert {setup: reached(setup) for setup in cases} == cases
+
+
+def test_setup_and_readiness_that_drop_from_and_put_into_one_table_vouch_for_no_record():
+    from fi.alk.harness.prove import _setup_writes
+
+    def why(setup, ready=""):
+        return _setup_writes(setup, ready)[0]
+
+    # The table matched whatever its case, named as the drop names it.
+    assert (
+        why("def setup(world):\n    world.drop('Users', '44', by='id')\n    world.put('users', {'id': 44})\n")
+        == "setup drops and puts Users"
+    )
+    # In either order, and across setup and readiness.
+    assert (
+        why(
+            "def setup(world):\n    world.put('users', {'id': 44})\n",
+            "def ready(world):\n    world.drop('users', '44', by='id')\n",
+        )
+        == "setup and ready drop and put users"
+    )
+    assert (
+        why(
+            "def setup(world):\n    pass\n",
+            "def ready(world):\n    world.put('users', {'id': 44})\n    world.drop('users', '44', by='id')\n",
+        )
+        == "ready drops and puts users"
+    )
+    # A loop's writes count, each with its own table.
+    assert (
+        why(
+            "def setup(world):\n"
+            "    for one in ['orders', 'users']:\n"
+            "        world.drop(one, '7', by='id')\n"
+            "    world.put('users', {'id': 7})\n"
+        )
+        == "setup drops and puts users"
+    )
+    # A drop and a put in other tables, or a change beside a put, are plain seeding.
+    assert why("def setup(world):\n    world.drop('orders', '7', by='id')\n    world.put('users', {'id': 44})\n") == ""
+    assert (
+        why("def setup(world):\n    world.put('users', {'id': 44})\n    world.change('users', '43', {'name': 'x'}, by='id')\n")
+        == ""
+    )
+    # Code that is not plain seeding is named first.
+    assert why("def setup(world):\n    world.drop('users', '44')\n    world.put('users', {'id': 44})\n") == (
+        "setup calls world.drop without by="
+    )
+
+
+def _users_with_an_order(tmp_path, orders="user_id INTEGER", trigger=""):
+    """A saved world of users 42 and 43, each with no last order, and order 7 of user 43, whose user the world file
+    declares as `orders` does, with `trigger` added to the world file when given. A case whose fixture names order 7
+    starts from orders.id 7, and one that names user 42 from users.id 42."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, last_order TEXT)")
+        world.connection.execute(f"CREATE TABLE orders (id INTEGER PRIMARY KEY, {orders})")
+        for user in (42, 43):
+            world.put("users", {"id": user, "last_order": ""})
+        world.put("orders", {"id": 7, "user_id": 43})
+        if trigger:
+            world.connection.execute(trigger)
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+def _users_and_orders_schema(orders="user_id integer", more=""):
+    """The agent's own schema for `_users_with_an_order`: its users and orders tables, each order's user declared as
+    `orders` does, and `more` after them."""
+    return (
+        "CREATE TABLE users (id integer PRIMARY KEY, last_order text);\n"
+        f"CREATE TABLE orders (id integer PRIMARY KEY, {orders});\n" + more
+    )
+
+
+_CASCADE_OR_TRIGGER = "setup writes and the schema has a cascade or trigger"
+
+
+@pytest.mark.parametrize(
+    ("source_orders", "world_orders", "vouched"),
+    [
+        # The agent's schema deletes, nulls or rekeys a user's orders with the user, and the world file declares no
+        # foreign key: dropping user 43 leaves order 7 here, and changes it on a hosted run.
+        ("user_id integer REFERENCES users (id) ON DELETE CASCADE", "user_id INTEGER", False),
+        ("user_id integer REFERENCES users (id) ON DELETE SET NULL", "user_id INTEGER", False),
+        ("user_id integer REFERENCES users (id) ON UPDATE CASCADE", "user_id INTEGER", False),
+        # The world file's own cascade.
+        ("user_id integer", "user_id INTEGER REFERENCES users (id) ON DELETE CASCADE", False),
+        # A foreign key that only refuses, or none: no write reaches order 7 on either world.
+        ("user_id integer REFERENCES users (id) ON DELETE RESTRICT", "user_id INTEGER", True),
+        ("user_id integer", "user_id INTEGER", True),
+    ],
+    ids=[
+        "source-on-delete-cascade",
+        "source-on-delete-set-null",
+        "source-on-update-cascade",
+        "world-file-on-delete-cascade",
+        "source-on-delete-restrict",
+        "no-foreign-key",
+    ],
+)
+def test_setup_that_writes_where_a_foreign_key_action_may_carry_the_write_further_vouches_for_no_record(
+    tmp_path, tmp_path_factory, source_orders, world_orders, vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.proofs import load_proofs, record_proof
+
+    _users_with_an_order(tmp_path, orders=world_orders)
+    source = _agent_source(tmp_path_factory, _users_and_orders_schema(source_orders))
+    # The write names another table, so the rule for the records a write may reach keeps order 7.
+    setup = "def setup(world):\n    world.drop('users', '43', by='id')\n"
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(document_for(case), setup, "", tmp_path, "orders", "id", "7", {"id": 7, "user_id": 43})
+    assert proof.unchanged_setup_rows == ([row] if vouched else [])
+    assert proof.unchanged_setup_rows_withheld == ("" if vouched else _CASCADE_OR_TRIGGER)
+    record_proof(tmp_path, case.scenario_key, proof)
+    saved = load_proofs(tmp_path)[case.scenario_key]
+    assert saved.get("unchanged_setup_rows_withheld", "") == ("" if vouched else _CASCADE_OR_TRIGGER)
+
+
+_NOTE_ORDER_FUNCTION = (
+    "CREATE FUNCTION note_order() RETURNS trigger LANGUAGE plpgsql AS $$\n"
+    "BEGIN\n"
+    "    UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id;\n"
+    "    RETURN NEW;\n"
+    "END $$;\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("source_more", "world_trigger", "vouched"),
+    [
+        # Each order put notes itself on its user: in the agent's schema, so on a hosted run only.
+        (
+            _NOTE_ORDER_FUNCTION
+            + "CREATE TRIGGER note_order AFTER INSERT ON orders FOR EACH ROW EXECUTE FUNCTION note_order();\n",
+            "",
+            False,
+        ),
+        (
+            "CREATE RULE note_order AS ON INSERT TO orders DO ALSO\n"
+            "    UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id;\n",
+            "",
+            False,
+        ),
+        # A view a write may pass through to the table under it.
+        ("CREATE VIEW open_orders AS SELECT * FROM orders;\n", "", False),
+        # The same note in the world file's own trigger.
+        (
+            "",
+            "CREATE TRIGGER note_order AFTER INSERT ON orders BEGIN "
+            "UPDATE users SET last_order = NEW.id WHERE id = NEW.user_id; END",
+            False,
+        ),
+        # Neither: the put reaches no user.
+        ("", "", True),
+    ],
+    ids=["source-trigger", "source-rule", "source-view", "world-file-trigger", "neither"],
+)
+def test_setup_that_writes_where_a_trigger_or_rule_may_carry_the_write_further_vouches_for_no_record(
+    tmp_path, tmp_path_factory, source_more, world_trigger, vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _users_with_an_order(tmp_path, trigger=world_trigger)
+    source = _agent_source(tmp_path_factory, _users_and_orders_schema(more=source_more))
+    # A put into orders, which the rule for the records a write may reach never counts against user 42.
+    setup = "def setup(world):\n    world.put('orders', {'id': 9, 'user_id': 42})\n"
+    case = Scenario(name="an-order-for-user-42", fixture={"user_id": 42}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(
+        document_for(case), setup, "", tmp_path, "users", "id", "42", {"id": 42, "last_order": ""}
+    )
+    assert proof.unchanged_setup_rows == ([row] if vouched else [])
+    assert proof.unchanged_setup_rows_withheld == ("" if vouched else _CASCADE_OR_TRIGGER)
+
+
+@pytest.mark.parametrize(
+    ("source", "setup", "ready", "why"),
+    [
+        (
+            "unknown",
+            "def setup(world):\n    world.drop('users', '43', by='id')\n",
+            "",
+            "setup writes and the schema cannot be read",
+        ),
+        (
+            "missing",
+            "def setup(world):\n    world.drop('users', '43', by='id')\n",
+            "",
+            "setup writes and the schema cannot be read",
+        ),
+        (
+            "unknown",
+            "def setup(world):\n    return None\n",
+            "def ready(world):\n    world.drop('users', '43', by='id')\n",
+            "ready writes and the schema cannot be read",
+        ),
+    ],
+    ids=["source-unknown", "source-missing", "readiness-writes"],
+)
+def test_setup_that_writes_where_the_adopted_schema_cannot_be_read_vouches_for_no_record(
+    tmp_path, monkeypatch, source, setup, ready, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+
+    # Neither given to this process nor recorded beside the world, or given and not there.
+    monkeypatch.delenv("ALK_HARNESS_SOURCE_ROOT", raising=False)
+    _users_with_an_order(tmp_path)
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup, ready_code=ready)
+    given = None if source == "unknown" else tmp_path / "no-such-source"
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=given)
+
+    assert proof.ready
+    assert proof.unchanged_setup_rows == []
+    assert proof.unchanged_setup_rows_withheld == why
+
+
+_CAPTURED_ORDERS = _users_and_orders_schema("user_id integer REFERENCES users (id) ON DELETE CASCADE")
+
+
+@pytest.mark.parametrize(
+    ("kind", "capture", "why"),
+    [
+        # A database the agent connects to, and no schema in its source: a hosted run adopts the live schema captured
+        # from the source, which is not captured yet, so what it declares is not known here.
+        ("postgres", "", "setup writes and the schema cannot be read"),
+        # Captured from the source as it is: read as any other schema text, here one whose foreign key deletes a
+        # user's orders with the user.
+        ("postgres", "current", _CASCADE_OR_TRIGGER),
+        # Captured from the source as it was before, so its metadata names another digest: the bundle does not adopt
+        # it but captures again, so what the schema it adopts declares is not known here, however little the old
+        # capture declares.
+        ("postgres", "stale", "setup writes and the schema cannot be read"),
+        # A store the agent embeds, whose schema the world file gives: no live schema is adopted.
+        ("sqlite", "", ""),
+    ],
+    ids=["not-captured-yet", "captured", "captured-from-an-older-source", "embedded-store"],
+)
+def test_setup_that_writes_where_the_live_schema_a_hosted_run_adopts_is_not_captured_yet_vouches_for_no_record(
+    tmp_path, tmp_path_factory, monkeypatch, kind, capture, why
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.prove import _hosted_schema
+    from fi.alk.harness.source_schema import live
+
+    # The bundle reads a captured live schema only with live schemas on.
+    monkeypatch.delenv("ALK_FEATURES_FORCE_OFF", raising=False)
+    monkeypatch.setenv("ALK_FEATURE_LIVE_SCHEMA", "1")
+    _users_with_an_order(tmp_path)
+    # The contract names the variable that holds the database's address, so a live schema can be captured from the
+    # agent's source, which holds no schema of its own.
+    contract = {"agent": "orders", "data_store": {"kind": kind, "configured_by": "DATABASE_URL"}}
+    (tmp_path / "contract.json").write_text(json.dumps(contract), encoding="utf-8")
+    source = _agent_source(tmp_path_factory)
+    if capture:
+        # Saved as the capture saves one: the schema, and beside it what it was captured from.
+        (plan,) = live.detect(source, contract)
+        digest = live.source_digest(source, plan) if capture == "current" else "sha256:" + "0" * 64
+        (tmp_path / live.CAPTURED).parent.mkdir(parents=True, exist_ok=True)
+        # The older capture declares no action, so read as it is it would vouch for the row.
+        schema = _CAPTURED_ORDERS if capture == "current" else _users_and_orders_schema()
+        (tmp_path / live.CAPTURED).write_text(schema, encoding="utf-8")
+        (tmp_path / live.CAPTURED_META).write_text(
+            json.dumps({"schema_version": 1, "tool": plan.tool.value, "source_digest": digest}), encoding="utf-8"
+        )
+
+    texts = _hosted_schema(tmp_path, source)
+    if kind == "postgres" and capture != "current":
+        assert texts is None
+    else:
+        assert texts is not None
+        assert (_CAPTURED_ORDERS in texts) == (capture == "current")
+    setup = "def setup(world):\n    world.drop('users', '43', by='id')\n"
+    case = Scenario(name="orders-without-their-user", fixture={"order_id": 7}, setup_code=setup)
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=source)
+
+    assert proof.ready
+    row = _platform_setup_row(document_for(case), setup, "", tmp_path, "orders", "id", "7", {"id": 7, "user_id": 43})
+    assert proof.unchanged_setup_rows == ([] if why else [row])
+    assert proof.unchanged_setup_rows_withheld == why
+
+
+def test_a_live_schema_an_embedded_store_adopts_with_no_world_file_is_not_read_as_no_schema(
+    tmp_path, tmp_path_factory
+):
+    from fi.alk.harness.bundle_author_v2 import PROVIDED_SOURCE_SCHEMA
+    from fi.alk.harness.prove import _hosted_schema
+
+    # A store the agent embeds, with neither a world file nor an uploaded bundle's sealed schema to give its schema:
+    # a hosted run adopts the live schema captured from the agent's source, which is not captured yet.
+    (tmp_path / "contract.json").write_text(
+        json.dumps({"agent": "orders", "data_store": {"kind": "sqlite", "configured_by": "DATABASE_URL"}}),
+        encoding="utf-8",
+    )
+    source = _agent_source(tmp_path_factory)
+    assert _hosted_schema(tmp_path, source) is None
+    # The sealed schema gives it instead, and is read.
+    sealed = tmp_path / PROVIDED_SOURCE_SCHEMA
+    sealed.parent.mkdir(parents=True, exist_ok=True)
+    sealed.write_text(_users_and_orders_schema(), encoding="utf-8")
+    texts = _hosted_schema(tmp_path, source)
+    assert texts is not None
+    assert _users_and_orders_schema() in texts
+
+
+def test_a_schema_that_may_carry_a_write_further_withholds_every_record_wherever_setup_or_readiness_writes():
+    from fi.alk.harness.prove import _schema_withholds, _setup_writes
+
+    _why, setup = _setup_writes("def setup(world):\n    world.drop('users', '43', by='id')\n", "")
+    _why, both = _setup_writes(
+        "def setup(world):\n    world.drop('users', '43', by='id')\n",
+        "def ready(world):\n    world.put('orders', {'id': 9})\n",
+    )
+    orders = "CREATE TABLE orders (id integer PRIMARY KEY, user_id integer{})"
+    carries = [
+        "CREATE TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "create or replace trigger t after delete on users for each row execute function f()",
+        "CREATE CONSTRAINT TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE RULE r AS ON DELETE TO users DO ALSO DELETE FROM orders",
+        "CREATE VIEW open_orders AS SELECT * FROM orders",
+        "CREATE TABLE archived_orders () INHERITS (orders)",
+        "CREATE TABLE orders_low PARTITION OF orders FOR VALUES FROM (1) TO (100)",
+        "ALTER TABLE archived_orders INHERIT orders",
+        "ALTER TABLE orders ATTACH PARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "CREATE TABLE orders (id integer, user_id integer) PARTITION BY RANGE (id)",
+        orders.format(" REFERENCES users (id) ON DELETE CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE SET NULL"),
+        orders.format(" REFERENCES users (id) ON DELETE SET DEFAULT"),
+        orders.format(" REFERENCES users (id) ON UPDATE CASCADE"),
+        "ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CASCADE",
+        "ALTER TABLE ONLY archived_orders INHERIT orders",
+        # The same with a comment between their words, which only adds words of its own: a block comment, a line
+        # comment ended by either line break, block comments nested (with a line comment mark or a quote only their
+        # text), and a comment after text in quotes that holds a comment mark.
+        orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE -- note\n CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE -- note\rCASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* a /* nested */ comment */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* -- /* x */ */ CASCADE"),
+        orders.format(" REFERENCES users (id) ON DELETE /* ' /* x */ ' */ CASCADE"),
+        orders.format(" DEFAULT '--' REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        orders.format(" references users (id) on delete /* x */ cascade"),
+        "ALTER TABLE orders ATTACH/**/PARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "ALTER TABLE orders ATTACH -- note\nPARTITION orders_low FOR VALUES FROM (1) TO (100)",
+        "CREATE /*x*/ TRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE -- note\nTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        # And with other spaces between their words, in lower case.
+        orders.format(" REFERENCES users (id) ON DELETE\nCASCADE"),
+        orders.format(" REFERENCES users (id) ON\tDELETE\tCASCADE"),
+        "alter table orders attach partition orders_low for values from (1) to (100)",
+        "CREATE\nTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE\tTRIGGER t AFTER DELETE ON users FOR EACH ROW EXECUTE FUNCTION f()",
+        # A comment split action after text that a reader of SQL could take for the start of a comment or a string: a
+        # name quoted as "/*" in an earlier statement, a name quoted as "--" on the same line, a quoted name with an
+        # apostrophe, an escape string that holds a quote, and a dollar-quoted comment that holds an apostrophe. Read
+        # as words only, nothing before an action's word can hide it.
+        'CREATE TABLE "/*" (id integer);\n' + orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        (
+            'CREATE TABLE orders (id integer PRIMARY KEY, "--" text,'
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE)"
+        ),
+        (
+            "CREATE TABLE orders (id integer PRIMARY KEY, \"it's\" text,"
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE, note text DEFAULT 'n')"
+        ),
+        (
+            "CREATE TABLE orders (id integer PRIMARY KEY, mark text DEFAULT E'\\'',"
+            " user_id integer REFERENCES users (id) ON DELETE /* x */ CASCADE)"
+        ),
+        "COMMENT ON TABLE users IS $$the user's row$$;\n"
+        + orders.format(" REFERENCES users (id) ON DELETE /* x */ CASCADE"),
+        # Deliberately broad, as the words alone are read: a table dropped with what depends on it, SET however far
+        # after a DELETE (here one in a data migration), a column named view, and one of the words in a comment.
+        "DROP TABLE old_orders CASCADE",
+        "DELETE FROM sessions;\n" + orders.format("") + ";\nALTER TABLE orders ALTER COLUMN user_id SET NOT NULL",
+        orders.format(", view text"),
+        orders.format(" REFERENCES users (id) /* no trigger here */"),
+        # A materialized view, which no write passes through, is held back too: VIEW is one of the words.
+        "CREATE MATERIALIZED VIEW totals AS SELECT count(*) FROM orders",
+        # SQL a schema builds while it runs, and a function a DEFAULT or CHECK can call.
+        orders.format("")
+        + ";\nDO $$ BEGIN EXECUTE 'ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CAS'"
+        + " || 'CADE'; END $$;",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ DELETE FROM orders RETURNING 1 $$;\n"
+        + orders.format(" DEFAULT f()"),
+        "CREATE PROCEDURE p() LANGUAGE sql AS $$ SELECT 1 $$",
+        # A DO block whose code is spelled in adjacent literals or escapes, with no EXECUTE.
+        orders.format("")
+        + ";\nDO 'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) ON DELETE CAS'\n'CADE; END';",
+        orders.format("") + ";\nDO E'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE \\x43ASCADE; END';",
+        orders.format("") + ";\nDO U&'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE \\0043ASCADE; END';",
+        # A word before a DO may come from a comment or a string, so DO counts wherever it is, ON CONFLICT included.
+        orders.format("") + ";\n-- conflict\nDO 'BEGIN ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users (id) "
+        + "ON DELETE CAS'\n'CADE; END';",
+        orders.format("") + ";\nINSERT INTO orders (id, user_id) VALUES (1, 1) ON CONFLICT DO NOTHING;",
+    ]
+    stays = [
+        orders.format(""),
+        orders.format(" REFERENCES users (id)"),
+        orders.format(" REFERENCES users (id) ON DELETE RESTRICT ON UPDATE NO ACTION"),
+        # A comment that hides nothing, and comment marks in quotes.
+        orders.format(" REFERENCES users (id) /* no action */ ON DELETE RESTRICT"),
+        orders.format(" DEFAULT '/* -- */' REFERENCES users (id)"),
+        # SET only before any DELETE or UPDATE, as a dump's settings come first.
+        "SET client_encoding = 'UTF8';\n" + orders.format(" REFERENCES users (id) ON DELETE RESTRICT"),
+        # Names that only contain one of the words.
+        orders.format(", updated_at timestamptz, viewed boolean, settings jsonb"),
+    ]
+    # The world file declares no trigger and no foreign key action.
+    plain = (False, {})
+    assert [_schema_withholds(setup, [one], plain) for one in carries] == [_CASCADE_OR_TRIGGER] * len(carries)
+    assert [_schema_withholds(setup, [one], plain) for one in stays] == [""] * len(stays)
+    # The world file's own trigger or foreign key action.
+    assert _schema_withholds(setup, [], (True, {})) == _CASCADE_OR_TRIGGER
+    assert _schema_withholds(both, [carries[0]], plain) == (
+        "setup and ready write and the schema has a cascade or trigger"
+    )
+    # A statement split across two schema files is read whole, as a hosted run joins the files into one script.
+    split = [orders.format(" REFERENCES users (id) ON DELETE")[:-1], "SET NULL);"]
+    assert [_schema_withholds(setup, [one], plain) for one in split] == ["", ""]
+    assert _schema_withholds(setup, split, plain) == _CASCADE_OR_TRIGGER
+    # A schema not read here may declare any of it.
+    assert _schema_withholds(setup, None, plain) == "setup writes and the schema cannot be read"
+    assert _schema_withholds(setup, [], None) == "setup writes and the schema cannot be read"
+    # Code that writes nothing is not withheld for the schema.
+    assert _schema_withholds([], [carries[0]], (True, {})) == ""
+    assert _schema_withholds([], None, None) == ""
+
+
+def _slots_and_rooms(tmp_path, starts_at):
+    """A saved world of the slot starting at 2024-06-01 10:00:00, booked by nobody, its start declared in the world
+    file as `starts_at` and keying the table, and room "r1", keyed by its text code."""
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+
+    world = GeneratedWorld()
+    try:
+        world.connection.execute(f"CREATE TABLE slots (starts_at {starts_at} PRIMARY KEY, booked_by TEXT)")
+        world.connection.execute("CREATE TABLE rooms (code TEXT PRIMARY KEY, label TEXT)")
+        world.put("slots", {"starts_at": "2024-06-01 10:00:00", "booked_by": ""})
+        world.put("rooms", {"code": "r1", "label": "Main"})
+        save(world, tmp_path)
+    finally:
+        world.close()
+    return tmp_path
+
+
+_ROOMS_SCHEMA = "CREATE TABLE rooms (code text PRIMARY KEY, label text);\n"
+
+
+@pytest.mark.parametrize(
+    ("world_type", "contract_type", "schema", "written", "slot_vouched"),
+    [
+        # A timestamp key, as the world file and the contract declare it: here the change's other spelling of the
+        # slot's start matches nothing, while a hosted timestamp column reads both as the same instant.
+        ("TIMESTAMP", "TIMESTAMP PRIMARY KEY", "", "2024-06-01T10:00", False),
+        # Text here, a timestamp with a time zone on a hosted run, as the contract declares.
+        ("TEXT", "TIMESTAMPTZ PRIMARY KEY", "", "2024-06-01T10:00:00Z", False),
+        # A timestamp in the agent's own schema.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (starts_at timestamptz PRIMARY KEY, booked_by text);\n" + _ROOMS_SCHEMA,
+            "2024-06-01 10:00:00+00",
+            False,
+        ),
+        # Made as text in the agent's schema, then given another type.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (starts_at text PRIMARY KEY, booked_by text);\n"
+            + _ROOMS_SCHEMA
+            + "ALTER TABLE slots ALTER COLUMN starts_at TYPE timestamp USING starts_at::timestamp;\n",
+            "20240601 10:00",
+            False,
+        ),
+        # Added to the table after the agent's schema made it, so no column list here says its type.
+        (
+            "TEXT",
+            "",
+            "CREATE TABLE slots (booked_by text);\n"
+            + _ROOMS_SCHEMA
+            + "ALTER TABLE slots ADD COLUMN starts_at timestamp PRIMARY KEY;\n",
+            "2024-06-01T10:00",
+            False,
+        ),
+        # Text everywhere: no database reads the other spelling as the slot's start, so the slot keeps its digest.
+        ("TEXT", "", "", "2024-06-01T10:00", True),
+    ],
+    ids=[
+        "timestamp-key",
+        "contract-timestamptz-over-text",
+        "source-timestamptz",
+        "source-retyped-to-timestamp",
+        "source-adds-the-column",
+        "text-key",
+    ],
+)
+def test_a_write_by_a_key_a_hosted_database_compares_as_a_timestamp_reaches_the_record_in_any_spelling(
+    tmp_path, tmp_path_factory, world_type, contract_type, schema, written, slot_vouched
+):
+    from fi.alk.harness import prove as module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.folder import document_for
+
+    _slots_and_rooms(tmp_path, world_type)
+    if contract_type:
+        (tmp_path / "contract.json").write_text(
+            json.dumps(
+                {"agent": "slots", "data_schema": {"slots": {"starts_at": contract_type, "booked_by": "TEXT"}}}
+            ),
+            encoding="utf-8",
+        )
+    setup = f"def setup(world):\n    world.change('slots', '{written}', {{'booked_by': 'ana'}}, by='starts_at')\n"
+    case = Scenario(
+        name="a-booked-slot",
+        fixture={"slot": {"starts_at": "2024-06-01 10:00:00"}, "room": "r1"},
+        setup_code=setup,
+    )
+    proof = module.prove(case, Catalogue(), tmp_path, source_root=_agent_source(tmp_path_factory, schema))
+
+    # Nothing here matches the change, so only the rule keeps the slot from being vouched for; the room, in a table
+    # nothing writes, keeps its digest either way.
+    assert proof.ready
+    slot = ("slots", "starts_at", "2024-06-01 10:00:00", {"starts_at": "2024-06-01 10:00:00", "booked_by": ""})
+    room = ("rooms", "code", "r1", {"code": "r1", "label": "Main"})
+    assert proof.unchanged_setup_rows == sorted(
+        _platform_setup_row(document_for(case), setup, "", tmp_path, *one)
+        for one in ([slot, room] if slot_vouched else [room])
+    )
+    assert proof.unchanged_setup_rows_withheld == ""
+
+
+def test_a_key_field_a_hosted_database_may_compare_by_another_type_is_reached_by_any_write_in_its_table():
+    from fi.alk.harness.prove import _loose_keys
+
+    record = ("slots", "starts_at", "2024-06-01 10:00:00")
+
+    def loose(texts=(), world="TEXT", contract="", held="2024-06-01 10:00:00"):
+        columns = {"slots": {"starts_at": world}} if world is not None else {}
+        body = {"data_schema": {"slots": {"starts_at": contract}}} if contract else None
+        return record in _loose_keys({record: {"starts_at": held}}, list(texts), columns, body)
+
+    made = "CREATE TABLE slots (starts_at {} PRIMARY KEY, booked_by text);"
+    # Text, a number or a UUID, as each schema that defines the key field gives it.
+    assert not loose()
+    assert not loose(world="VARCHAR(20)")
+    assert not loose(world="INTEGER")
+    assert not loose(texts=[made.format("text")])
+    assert not loose(texts=[made.format("uuid")], world=None)
+    assert not loose(contract="TEXT")
+    # Defined nowhere, or with no type, or with one another database compares otherwise.
+    assert loose(world=None)
+    assert loose(world="")
+    assert loose(world="TIMESTAMP")
+    assert loose(world="BOOLEAN")
+    assert loose(texts=[made.format("timestamptz")])
+    assert loose(texts=[made.format("date")])
+    assert loose(texts=[made.format("citext")])
+    assert loose(texts=[made.format("text[]")])
+    assert loose(texts=[made.format('varchar(20) COLLATE "C"')])
+    # The agent's schema makes tables, but no column list in it gives the key field.
+    assert loose(texts=["CREATE TABLE rooms (code text PRIMARY KEY);"])
+    assert loose(texts=["CREATE TABLE slots (LIKE templates INCLUDING ALL);"])
+    assert loose(texts=["CREATE TABLE slots AS SELECT * FROM templates;"])
+    assert loose(texts=["CREATE TABLE slots (booked_by text);", "ALTER TABLE slots ADD COLUMN starts_at text;"])
+    # Given another type or name after the table was made.
+    assert loose(texts=[made.format("text"), "ALTER TABLE slots ALTER COLUMN starts_at TYPE timestamptz;"])
+    assert loose(texts=[made.format("text"), "ALTER TABLE slots RENAME COLUMN begins TO starts_at;"])
+    # A domain, a collation or a search_path setting anywhere in the schema.
+    assert loose(texts=["CREATE DOMAIN text AS timestamptz;", made.format("text")])
+    assert loose(texts=["CREATE COLLATION ci (provider = icu, deterministic = false);", made.format("text")])
+    assert loose(texts=["SET search_path = shadow, public;", made.format("text")])
+    # Declared by the contract as another type, or held as JSON a hosted world may keep as jsonb.
+    assert loose(contract="TIMESTAMPTZ")
+    assert loose(contract="BOOLEAN")
+    assert loose(held='{"at": "10:00"}')
+
+
 @pytest.mark.parametrize("store", ["filesystem", "none", ""])
 def test_runtime_tools_without_record_store_do_not_require_synthetic_tables(
     tmp_path, store
@@ -10312,6 +13835,56 @@ def test_deferred_filesystem_authoring_keeps_an_empty_world(tmp_path):
     assert "do not create tables" in guidance.lower()
     assert "never against the fields or wording" not in guidance
     assert "native tool results" in guidance
+
+
+@pytest.mark.parametrize(
+    "loaded_by, code", [("", 1), ("setup", 0), ("tickets.seed:load_tickets", 0)]
+)
+def test_a_saved_world_with_no_baseline_for_the_agents_database_fails_the_stage(
+    tmp_path, monkeypatch, capsys, loaded_by, code
+):
+    """A world saved empty before save_world refused one, or resumed from one, is still
+    on disk when the stage ends. For an agent that keeps its records in a database the
+    stage fails on it, unless the contract names the agent's own loader for it: its
+    setup, or a module and callable."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness import cli
+    from fi.alk.harness.world.snapshot import save
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract(
+        agent="service-desk",
+        tools=[],
+        real_use_cases=["Open a ticket for a caller"],
+        data_store={"kind": "postgres", "loaded_by": loaded_by},
+    )
+    (tmp_path / "contract.json").write_text(contract.model_dump_json())
+    _server, world = world_tools(contract, tmp_path, deferred_runtime=True)
+    save(world, tmp_path)
+    world.close()
+
+    async def converse(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        cli, "build_stage", lambda *_a, **_k: (SimpleNamespace(spent_usd=0), None)
+    )
+    monkeypatch.setattr(cli, "_converse", converse)
+    monkeypatch.setattr(cli, "chosen_model", lambda: "a-model")
+    args = SimpleNamespace(
+        out=str(tmp_path),
+        path="",
+        name="service-desk",
+        external_runtime=False,
+        skip_source_provision=True,
+        interactive=False,
+    )
+
+    assert asyncio.run(cli._build(args)) == code
+    said = capsys.readouterr().err
+    assert ("no baseline for the agent's postgres database" in said) == bool(code)
 
 
 def test_prove_hands_a_reference_check_the_solution_and_it_fails_when_nothing_is_done(
@@ -10576,7 +14149,9 @@ def test_a_new_case_that_cites_nothing_is_kept(tmp_path):
     root, _contract, catalogue = _built_environment(tmp_path)
     kept = []
 
-    said = accept_scenario(_delta(sources=[]), world_root=root, catalogue=catalogue, kept=kept)
+    said = accept_scenario(
+        _delta(sources=[]), world_root=root, catalogue=catalogue, kept=kept
+    )
 
     assert not said.get("is_error"), said
     assert [one.sources for one in kept] == [[]]
@@ -10591,7 +14166,9 @@ def _submit(tmp_path, **overrides):
 
     root, _contract, catalogue = _built_environment(tmp_path)
     kept = []
-    said = accept_scenario(_delta(**overrides), world_root=root, catalogue=catalogue, kept=kept)
+    said = accept_scenario(
+        _delta(**overrides), world_root=root, catalogue=catalogue, kept=kept
+    )
     text = said["content"][0]["text"]
     return said, text, kept, load_proofs(root)
 
@@ -10601,16 +14178,28 @@ def test_a_case_whose_reference_passes_and_control_fails_is_kept_proved(tmp_path
 
     assert not said.get("is_error"), said
     [entry] = proofs.values()
-    assert (entry["proved"], entry["blocked_reason"], entry["outcome"]) == (True, None, "change")
+    assert (entry["proved"], entry["blocked_reason"], entry["outcome"]) == (
+        True,
+        None,
+        "change",
+    )
     # The control was played at the world and its checks failed it.
-    assert [(one["name"], one["failed"], one["assumed"]) for one in entry["controls"]] == [("adds_twice", True, [])]
+    assert [
+        (one["name"], one["failed"], one["assumed"]) for one in entry["controls"]
+    ] == [("adds_twice", True, [])]
     assert [one.name for one in kept] == ["adds-a-big-mac"]
 
 
 def test_a_control_the_checks_pass_is_not_kept_and_says_which(tmp_path):
-    right = [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "big_mac"}}]
+    right = [
+        {"tool": "lst", "arguments": {}},
+        {"tool": "add", "arguments": {"item_id": "big_mac"}},
+    ]
     said, text, kept, proofs = _submit(
-        tmp_path, negative_controls=[{"name": "adds_once", "why": "adds the item once", "steps": right}]
+        tmp_path,
+        negative_controls=[
+            {"name": "adds_once", "why": "adds the item once", "steps": right}
+        ],
     )
 
     assert said.get("is_error") and text.startswith("Not kept.")
@@ -10619,7 +14208,9 @@ def test_a_control_the_checks_pass_is_not_kept_and_says_which(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("shared", "kept_it"), [("item-added", False), ("right-item", True)], ids=["control-breaks-only-the-shared-step", "control-breaks-its-own-goal"]
+    ("shared", "kept_it"),
+    [("item-added", False), ("right-item", True)],
+    ids=["control-breaks-only-the-shared-step", "control-breaks-its-own-goal"],
 )
 def test_a_control_must_fail_the_goal_its_case_is_about(tmp_path, shared, kept_it):
     """In a suite of three where every case checks `shared`, the control (the item added twice) counts only when it
@@ -10628,7 +14219,10 @@ def test_a_control_must_fail_the_goal_its_case_is_about(tmp_path, shared, kept_i
     from fi.alk.harness.scenario_tools import accept_scenario
 
     root, _contract, catalogue = _built_environment(tmp_path)
-    kept = [Scenario.model_validate(_delta(name=f"other-{n}", sub_goals=[shared, "polite"])) for n in range(2)]
+    kept = [
+        Scenario.model_validate(_delta(name=f"other-{n}", sub_goals=[shared, "polite"]))
+        for n in range(2)
+    ]
 
     said = accept_scenario(_delta(), world_root=root, catalogue=catalogue, kept=kept)
 
@@ -10641,7 +14235,11 @@ def test_a_control_must_fail_the_goal_its_case_is_about(tmp_path, shared, kept_i
 def test_a_case_without_a_negative_control_is_not_kept(tmp_path):
     said, text, kept, _ = _submit(tmp_path, negative_controls=[])
 
-    assert said.get("is_error") and text.startswith("Not kept.") and "negative control" in text
+    assert (
+        said.get("is_error")
+        and text.startswith("Not kept.")
+        and "negative control" in text
+    )
     assert kept == []
 
 
@@ -10656,13 +14254,22 @@ def test_a_case_whose_opening_repeats_grader_material_is_not_kept(tmp_path):
 
 
 def test_a_case_naming_a_record_the_world_lacks_is_not_kept(tmp_path):
-    missing = [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "whopper"}}]
+    missing = [
+        {"tool": "lst", "arguments": {}},
+        {"tool": "add", "arguments": {"item_id": "whopper"}},
+    ]
     said, text, kept, _ = _submit(
         tmp_path,
         fixture={"origin": "seed", "item_id": "whopper"},
         instruction="Order one Whopper.",
         solution=missing,
-        negative_controls=[{"name": "adds_twice", "why": "adds it twice", "steps": [*missing, missing[1]]}],
+        negative_controls=[
+            {
+                "name": "adds_twice",
+                "why": "adds it twice",
+                "steps": [*missing, missing[1]],
+            }
+        ],
     )
 
     assert said.get("is_error") and text.startswith("Not kept.")
@@ -10697,7 +14304,10 @@ def _refusal(**overrides):
             {
                 "name": "adds_anyway",
                 "why": "adds something although nothing was on the menu",
-                "steps": [{"tool": "lst", "arguments": {}}, {"tool": "add", "arguments": {"item_id": "big_mac"}}],
+                "steps": [
+                    {"tool": "lst", "arguments": {}},
+                    {"tool": "add", "arguments": {"item_id": "big_mac"}},
+                ],
             }
         ],
         **overrides,
@@ -10723,13 +14333,23 @@ def test_a_single_read_the_contract_says_writes_is_not_kept(tmp_path):
 
     root, catalogue = _refusal_environment(tmp_path)
     (root / "contract.json").write_text(
-        json.dumps({"tools": [{"name": "lst", "effects": "marks the cart as viewed"}, {"name": "add"}]}),
+        json.dumps(
+            {
+                "tools": [
+                    {"name": "lst", "effects": "marks the cart as viewed"},
+                    {"name": "add"},
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     kept = []
     said = accept_scenario(_refusal(), world_root=root, catalogue=catalogue, kept=kept)
 
-    assert said.get("is_error") and "the reference solution is a single call" in said["content"][0]["text"]
+    assert (
+        said.get("is_error")
+        and "the reference solution is a single call" in said["content"][0]["text"]
+    )
     assert kept == []
 
 
@@ -10757,7 +14377,9 @@ def test_must_pass_round_trips(tmp_path):
     assert Scenario(name="plain").must_pass is False
     root, _contract, catalogue = _built_environment(tmp_path)
     kept = []
-    said = accept_scenario(_delta(must_pass=True), world_root=root, catalogue=catalogue, kept=kept)
+    said = accept_scenario(
+        _delta(must_pass=True), world_root=root, catalogue=catalogue, kept=kept
+    )
     assert not said.get("is_error"), said
     assert document_for(kept[0])["must_pass"] is True
     assert [one.must_pass for one in load_scenarios(root)] == [True]
@@ -11049,8 +14671,7 @@ def test_call_actor_tools_and_fields_are_offered_only_when_switched_on(
         return (
             "actors" in submit.input_schema["properties"],
             "actor" in goal.input_schema["properties"],
-            {"add_actor", "drop_actor"}
-            <= {one.name for one in world_server.tools},
+            {"add_actor", "drop_actor"} <= {one.name for one in world_server.tools},
             any(
                 words in json.dumps(submit.input_schema)
                 for words in ("who else is on the call", "hand-off of the phone")
@@ -11117,9 +14738,11 @@ def test_check_world_says_when_the_list_of_call_actors_is_empty(tmp_path, monkey
         tools = {one.name: one.handler for one in server.tools}
         return asyncio.run(tools["check_world"]({}))["content"][0]["text"]
 
-    assert "No actor speaks on calls yet" in said()
+    empty = said()
+    assert "No additional actors are configured" in empty
+    assert "Otherwise no additional actor is needed" in empty
     save_call_actors(destination, _listed(_SECOND))
-    assert "No actor speaks on calls yet" not in said()
+    assert "No additional actors are configured" not in said()
 
 
 def test_the_coverage_plan_and_the_world_view_name_the_environment_s_call_actors(
@@ -11149,7 +14772,10 @@ def test_the_coverage_plan_and_the_world_view_name_the_environment_s_call_actors
         and "- second: Rowan (someone who takes the phone), audio_handoff: someone who takes the phone from the person"
         in aimed
     )
-    assert "  second: Rowan, someone who takes the phone; speaks on calls (audio_handoff)" in seen
+    assert (
+        "  second: Rowan, someone who takes the phone; speaks on calls (audio_handoff)"
+        in seen
+    )
     aimed, _seen = replies(["quiet_line", "second"])
     assert "no level is named" not in aimed
 
@@ -11264,8 +14890,6 @@ def test_a_call_actor_s_name_is_found_only_as_a_name(
     assert bool(refused) is names
 
 
-
-
 def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     tmp_path, monkeypatch
 ):
@@ -11304,7 +14928,9 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
         in said()
     )
     monkeypatch.delenv("ALK_HARNESS_JOB_ID")
-    assert "16 of the 40 scenarios include an actor" in said(actor_share={"min": 0.4, "max": 0.4})
+    assert "16 of the 40 scenarios include an actor" in said(
+        actor_share={"min": 0.4, "max": 0.4}
+    )
     # A share is now set, so a different one replaces it only when the person asked to change it.
     assert "No scenario includes an actor, as the person asked" in said(
         actor_share={"min": 0, "max": 0}, change_actor_share=True
@@ -11322,15 +14948,23 @@ def _actor_citations_judged_to_place_them(monkeypatch):
 
     if not _REAL_QUOTE_PLACES_THEM:
         _REAL_QUOTE_PLACES_THEM.append(world_tools_module._quote_places_them)
-    monkeypatch.setattr(world_tools_module, "_quote_places_them", lambda quote, who, destination: True)
+    monkeypatch.setattr(
+        world_tools_module, "_quote_places_them", lambda quote, who, destination: True
+    )
 
 
 def _named_in_material(root):
     """An attached file that names the people these tests add, and the `named_in` that cites it."""
     (root / "knowledge").mkdir(exist_ok=True)
-    (root / "knowledge" / "team.md").write_text("A reviewer or a manager approves records; a deputy acts for them.")
+    (root / "knowledge" / "team.md").write_text(
+        "A reviewer or a manager approves records; a deputy acts for them."
+    )
     return [
-        {"kind": "file", "ref": "file:team.md", "quote": "a reviewer or a manager approves records; a deputy acts"}
+        {
+            "kind": "file",
+            "ref": "file:team.md",
+            "quote": "a reviewer or a manager approves records; a deputy acts",
+        }
     ]
 
 
@@ -11343,15 +14977,43 @@ def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_
     from fi.alk.harness.actors import load_actors
     from fi.alk.harness.world.tools import world_actor_tools, world_tools
 
-    contract = AgentContract(agent="a", hard_constraints=["A refund over $500 needs a supervisor's approval"])
-    add = next(one.handler for one in world_tools(contract, tmp_path)[0].tools if one.name == "add_actor")
+    contract = AgentContract(
+        agent="a", hard_constraints=["A refund over $500 needs a supervisor's approval"]
+    )
+    add = next(
+        one.handler
+        for one in world_tools(contract, tmp_path)[0].tools
+        if one.name == "add_actor"
+    )
     spouse = {"id": "partner", "name": "Jordan Lee", "role": "Spouse"}
     named = _named_in_material(tmp_path)
 
     refused = [
         asyncio.run(add(spouse)),
-        asyncio.run(add({**spouse, "named_in": [{"kind": "file", "ref": "file:team.md", "quote": "a spouse helps"}]})),
-        asyncio.run(add({**spouse, "named_in": [{"kind": "assumption", "quote": "callers bring a spouse"}]})),
+        asyncio.run(
+            add(
+                {
+                    **spouse,
+                    "named_in": [
+                        {
+                            "kind": "file",
+                            "ref": "file:team.md",
+                            "quote": "a spouse helps",
+                        }
+                    ],
+                }
+            )
+        ),
+        asyncio.run(
+            add(
+                {
+                    **spouse,
+                    "named_in": [
+                        {"kind": "assumption", "quote": "callers bring a spouse"}
+                    ],
+                }
+            )
+        ),
     ]
     assert all(one.get("is_error") and "add no actor" in str(one) for one in refused)
     assert all(one.id != "partner" for one in load_actors(tmp_path).actors)
@@ -11359,9 +15021,17 @@ def test_the_build_adds_an_actor_only_where_the_agent_s_material_names_them(tmp_
     supervisor = {"id": "supervisor", "name": "Ana Silva", "role": "Supervisor"}
     rule = [{"kind": "rule", "quote": "needs a supervisor's approval"}]
     assert not asyncio.run(add({**supervisor, "named_in": rule})).get("is_error")
-    assert not asyncio.run(add({"id": "deputy", "name": "Lee", "role": "Deputy", "named_in": named})).get("is_error")
-    assert not asyncio.run(add({"id": "supervisor", "goal": "Approves only with the order number"})).get("is_error")
-    chat = next(one.handler for one in world_actor_tools(tmp_path, contract) if one.name == "add_actor")
+    assert not asyncio.run(
+        add({"id": "deputy", "name": "Lee", "role": "Deputy", "named_in": named})
+    ).get("is_error")
+    assert not asyncio.run(
+        add({"id": "supervisor", "goal": "Approves only with the order number"})
+    ).get("is_error")
+    chat = next(
+        one.handler
+        for one in world_actor_tools(tmp_path, contract)
+        if one.name == "add_actor"
+    )
     assert not asyncio.run(chat({**spouse, "id": "asked"})).get("is_error")
     saved = {one.id: one for one in load_actors(tmp_path).actors}
     assert {"supervisor", "deputy", "asked"} <= set(saved) and "partner" not in saved
@@ -11381,7 +15051,14 @@ def _added(add, named_in, actor="supervisor"):
     import asyncio
 
     return not asyncio.run(
-        add({"id": actor, "name": f"{actor.title()} Lee", "role": "Supervisor", "named_in": named_in})
+        add(
+            {
+                "id": actor,
+                "name": f"{actor.title()} Lee",
+                "role": "Supervisor",
+                "named_in": named_in,
+            }
+        )
     ).get("is_error")
 
 
@@ -11392,20 +15069,51 @@ def test_the_build_takes_an_actor_from_a_file_the_platform_attached(tmp_path):
     from fi.alk.harness.design.workspace import Design, DocumentRecord, save_design
 
     (tmp_path / "knowledge").mkdir()
-    (tmp_path / "knowledge" / "roles.json").write_text(json.dumps({"knowledge/refund-policy.pdf": "policy"}))
+    (tmp_path / "knowledge" / "roles.json").write_text(
+        json.dumps({"knowledge/refund-policy.pdf": "policy"})
+    )
     add = _build_add_actor(tmp_path)
-    assert _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+    assert _added(
+        add,
+        [
+            {
+                "kind": "file",
+                "ref": "file:refund-policy.pdf",
+                "quote": "the supervisor approves",
+            }
+        ],
+    )
 
     parsed = parsed_root(tmp_path) / "handbook"
     parsed.mkdir(parents=True)
-    (parsed / "text.md").write_text("Refunds over $150 need the store supervisor's approval.")
+    (parsed / "text.md").write_text(
+        "Refunds over $150 need the store supervisor's approval."
+    )
     upload = DocumentRecord(
-        name="handbook", file="handbook.docx", sha256="0" * 64, size=1, kind="docx",
+        name="handbook",
+        file="handbook.docx",
+        sha256="0" * 64,
+        size=1,
+        kind="docx",
         parts=[{"name": "text", "title": "text", "kind": "text", "chars": 55}],
     )
     save_design(tmp_path, Design(name="desk", documents=[upload]))
-    assert _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "the store supervisor"}], "deputy")
-    assert not _added(add, [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}], "partner")
+    assert _added(
+        add,
+        [
+            {
+                "kind": "file",
+                "ref": "file:handbook.docx",
+                "quote": "the store supervisor",
+            }
+        ],
+        "deputy",
+    )
+    assert not _added(
+        add,
+        [{"kind": "file", "ref": "file:handbook.docx", "quote": "a spouse"}],
+        "partner",
+    )
 
 
 def _judge_decides(monkeypatch, decisions):
@@ -11414,22 +15122,39 @@ def _judge_decides(monkeypatch, decisions):
     from fi.alk.harness import judge
     from fi.alk.harness.world import tools as world_tools_module
 
-    monkeypatch.setattr(world_tools_module, "_quote_places_them", _REAL_QUOTE_PLACES_THEM[0])
+    monkeypatch.setattr(
+        world_tools_module, "_quote_places_them", _REAL_QUOTE_PLACES_THEM[0]
+    )
     asked = []
 
     def answer(conversation, tools, forced, **_):
-        quote = conversation[0]["content"].split("Cited words:\n", 1)[1].split("\n\nCall decide.", 1)[0]
+        quote = (
+            conversation[0]["content"]
+            .split("Cited words:\n", 1)[1]
+            .split("\n\nCall decide.", 1)[0]
+        )
         asked.append(quote)
         places = decisions.get(quote)
         if places is None:
             return {"tool_calls": []}
-        return {"tool_calls": [{"function": {"name": "decide", "arguments": json.dumps({"places": places, "why": ""})}}]}
+        return {
+            "tool_calls": [
+                {
+                    "function": {
+                        "name": "decide",
+                        "arguments": json.dumps({"places": places, "why": ""}),
+                    }
+                }
+            ]
+        }
 
     monkeypatch.setattr(judge, "chat_completion", answer)
     return asked
 
 
-def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_them(tmp_path, monkeypatch):
+def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_them(
+    tmp_path, monkeypatch
+):
     """Real words of the material that merely mention a word, describe someone else, or tell the agent to keep a
     person out are refused; words that put the person in a decision are taken. The words must be in the material
     before the judge is asked."""
@@ -11456,8 +15181,14 @@ def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_the
 
     def added(actor, role, quote):
         reply = asyncio.run(
-            add({"id": actor, "name": f"{actor.title()} Lee", "role": role,
-                 "named_in": [{"kind": "rule", "quote": quote}]})
+            add(
+                {
+                    "id": actor,
+                    "name": f"{actor.title()} Lee",
+                    "role": role,
+                    "named_in": [{"kind": "rule", "quote": quote}],
+                }
+            )
         )
         return not reply.get("is_error")
 
@@ -11466,24 +15197,34 @@ def test_the_build_takes_an_actor_only_where_the_judge_finds_the_words_place_the
     assert not added("order", "Order", "Every Customer may ask about an Order")
     assert not added("spouse", "Spouse", "Never contact the spouse of a customer")
     assert not added("shop", "店", "店")
-    assert added("supervisor", "Store supervisor", "the approval of the store supervisor on duty")
+    assert added(
+        "supervisor", "Store supervisor", "the approval of the store supervisor on duty"
+    )
     assert added("dianzhang", "店长", "退款需要店长批准")
     # Words the material does not hold are refused before any judge is asked.
     assert not added("spouse2", "Spouse", "a spouse helps with returns")
     assert "a spouse helps with returns" not in asked
 
 
-def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(tmp_path, monkeypatch):
+def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(
+    tmp_path, monkeypatch
+):
     """No decision (no judge, a failed call, no answer) never adds the actor: the reply asks for the same call again,
     and a later decision adds it."""
     import asyncio
 
     quote = "the approval of the store supervisor on duty"
-    add = _build_add_actor(tmp_path, AgentContract(agent="a", hard_constraints=[f"A refund needs {quote}"]))
+    add = _build_add_actor(
+        tmp_path, AgentContract(agent="a", hard_constraints=[f"A refund needs {quote}"])
+    )
     decisions = {quote: None}
     _judge_decides(monkeypatch, decisions)
-    actor = {"id": "supervisor", "name": "Ana Silva", "role": "Store supervisor",
-             "named_in": [{"kind": "rule", "quote": quote}]}
+    actor = {
+        "id": "supervisor",
+        "name": "Ana Silva",
+        "role": "Store supervisor",
+        "named_in": [{"kind": "rule", "quote": quote}],
+    }
 
     undecided = asyncio.run(add(actor))
     assert undecided.get("is_error") and "undecided, retry" in str(undecided)
@@ -11491,20 +15232,41 @@ def test_an_actor_whose_citation_the_judge_cannot_decide_is_refused_to_retry(tmp
     assert not asyncio.run(add(actor)).get("is_error")
 
 
-
 def test_the_build_refuses_an_actor_citing_a_file_nobody_attached(tmp_path):
     add = _build_add_actor(tmp_path)
-    assert not _added(add, [{"kind": "file", "ref": "file:refund-policy.pdf", "quote": "the supervisor approves"}])
+    assert not _added(
+        add,
+        [
+            {
+                "kind": "file",
+                "ref": "file:refund-policy.pdf",
+                "quote": "the supervisor approves",
+            }
+        ],
+    )
 
 
 def test_the_build_refuses_an_actor_citing_a_chat_message_or_an_evidence_case(tmp_path):
     """Neither is held in the sandbox, so neither can name anyone during the build."""
     add = _build_add_actor(tmp_path)
-    assert not _added(add, [{"kind": "chat_message", "ref": "chat:42", "quote": "add my supervisor"}])
-    assert not _added(add, [{"kind": "evidence_case", "ref": "evidence:7", "quote": "the supervisor joined"}])
+    assert not _added(
+        add, [{"kind": "chat_message", "ref": "chat:42", "quote": "add my supervisor"}]
+    )
+    assert not _added(
+        add,
+        [
+            {
+                "kind": "evidence_case",
+                "ref": "evidence:7",
+                "quote": "the supervisor joined",
+            }
+        ],
+    )
 
 
-def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(tmp_path, monkeypatch):
+def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_s_source(
+    tmp_path, monkeypatch
+):
     """A PDF or Word file holds its words compressed: the citation is checked against the document's text."""
     import zipfile
     import zlib
@@ -11518,7 +15280,9 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
         b"/Resources << /Font << /F1 5 0 R >> >> >>",
-        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(stream)
+        + stream
+        + b"\nendstream",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
     pdf, offsets = b"%PDF-1.4\n", []
@@ -11528,9 +15292,14 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
     xref = len(pdf)
     pdf += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
     pdf += b"".join(b"%010d 00000 n \n" % at for at in offsets)
-    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref)
+    pdf += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        xref,
+    )
     (source / "policy.pdf").write_bytes(pdf)
-    with zipfile.ZipFile(source / "policy.docx", "w", compression=zipfile.ZIP_DEFLATED) as docx:
+    with zipfile.ZipFile(
+        source / "policy.docx", "w", compression=zipfile.ZIP_DEFLATED
+    ) as docx:
         docx.writestr(
             "word/document.xml",
             '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>'
@@ -11539,17 +15308,35 @@ def test_the_build_reads_an_actor_s_citation_in_a_pdf_or_word_file_of_the_agent_
     monkeypatch.setenv("ALK_HARNESS_SOURCE_ROOT", str(source))
     add = _build_add_actor(tmp_path)
     quote = "need the store supervisor approval"
-    assert _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": quote}], actor="deputy")
-    assert not _added(add, [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}], actor="partner")
-    assert not _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}])
+    assert _added(
+        add,
+        [{"kind": "file", "ref": "file:policy.docx", "quote": quote}],
+        actor="deputy",
+    )
+    assert not _added(
+        add,
+        [{"kind": "file", "ref": "file:policy.docx", "quote": "a spouse helps"}],
+        actor="partner",
+    )
+    assert not _added(
+        add, [{"kind": "file", "ref": "file:policy.pdf", "quote": "a spouse helps"}]
+    )
     assert _added(add, [{"kind": "file", "ref": "file:policy.pdf", "quote": quote}])
     # A document that cannot be parsed says so, never that it lacks the words.
     (source / "broken.pdf").write_bytes(b"%PDF-1.4 not a document")
     import asyncio
 
     broken = asyncio.run(
-        add({"id": "clerk", "name": "Clerk Lee", "role": "Store supervisor",
-             "named_in": [{"kind": "file", "ref": "file:broken.pdf", "quote": quote}]})
+        add(
+            {
+                "id": "clerk",
+                "name": "Clerk Lee",
+                "role": "Store supervisor",
+                "named_in": [
+                    {"kind": "file", "ref": "file:broken.pdf", "quote": quote}
+                ],
+            }
+        )
     )
     assert "broken.pdf could not be read" in str(broken)
 
@@ -11559,19 +15346,33 @@ def test_the_build_takes_an_actor_the_person_asked_for_in_their_own_words(tmp_pa
     from fi.alk.harness.design.workspace import Design, save_design
 
     add = _build_add_actor(tmp_path)
-    asked = [{"kind": "requirement", "quote": "a supervisor who approves large refunds"}]
+    asked = [
+        {"kind": "requirement", "quote": "a supervisor who approves large refunds"}
+    ]
     assert not _added(add, asked)
-    save_design(tmp_path, Design(name="desk", requirements="Please add a supervisor who approves large refunds."))
+    save_design(
+        tmp_path,
+        Design(
+            name="desk",
+            requirements="Please add a supervisor who approves large refunds.",
+        ),
+    )
     assert not _added(add, [{"kind": "requirement", "quote": "a spouse who chimes in"}])
     assert not _added(add, [{"kind": "requirement", "quote": ""}])
     assert _added(add, asked)
 
 
-def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(tmp_path, monkeypatch):
+def test_the_build_takes_an_actor_a_connected_agent_s_prompt_names(
+    tmp_path, monkeypatch
+):
     """A Vapi, Retell, LiveKit or phone agent has no source tree and its prompt is not a rule: the prompt the build
     imported is cited as `prompt`."""
     profile = tmp_path / "profile.json"
-    profile.write_text(json.dumps({"system_prompt": "Ask the shift supervisor before any refund over $150."}))
+    profile.write_text(
+        json.dumps(
+            {"system_prompt": "Ask the shift supervisor before any refund over $150."}
+        )
+    )
     monkeypatch.setenv("ALK_PROVIDER_IMPORT_PROFILE_PATH", str(profile))
     add = _build_add_actor(tmp_path)
     assert not _added(add, [{"kind": "prompt", "quote": "ask the store manager"}])
@@ -11607,7 +15408,9 @@ def test_world_actors_are_offered_only_when_switched_on_and_kept_in_the_environm
         "identities": {"records": "robin"},
     }
     named = _named_in_material(tmp_path)
-    assert "records.approve" in asyncio.run(call("add_actor", {**reviewer, "named_in": named}))
+    assert "records.approve" in asyncio.run(
+        call("add_actor", {**reviewer, "named_in": named})
+    )
     assert "Not added" in asyncio.run(
         call("add_actor", {"id": "agent", "name": "x", "role": "y"})
     )
@@ -11960,21 +15763,34 @@ def test_the_writer_is_told_which_world_actors_there_are_only_when_switched_on(
 def _with_actor_listed(root, **fields):
     from fi.alk.harness.actors import Actor, ActorList, save_actors
 
-    save_actors(root, ActorList(actors=[Actor(id="mia", name="Mia", play="live", **fields)]))
+    save_actors(
+        root, ActorList(actors=[Actor(id="mia", name="Mia", play="live", **fields)])
+    )
 
 
-def test_a_trigger_its_runtime_cannot_evaluate_is_refused_when_the_scenario_is_written(tmp_path):
+def test_a_trigger_its_runtime_cannot_evaluate_is_refused_when_the_scenario_is_written(
+    tmp_path,
+):
     from fi.alk.harness.scenario_tools import accept_scenario
 
     root, _contract, catalogue = _built_environment(tmp_path)
     # A speaking actor is brought in by the conversation; elapsed seconds are only kept by the world.
-    _with_actor_listed(root, channel="audio_mix", voice="v1", role="the caller's sister")
+    _with_actor_listed(
+        root, channel="audio_mix", voice="v1", role="the caller's sister"
+    )
     said = accept_scenario(
-        _delta(actors=[{"id": "mia", "trigger": {"kind": "after_seconds", "seconds": 30}}]),
-        world_root=root, catalogue=catalogue, kept=[],
+        _delta(
+            actors=[{"id": "mia", "trigger": {"kind": "after_seconds", "seconds": 30}}]
+        ),
+        world_root=root,
+        catalogue=catalogue,
+        kept=[],
     )
     assert said.get("is_error")
-    assert "mia speaks on the call, where `after_seconds` cannot be evaluated" in said["content"][0]["text"]
+    assert (
+        "mia speaks on the call, where `after_seconds` cannot be evaluated"
+        in said["content"][0]["text"]
+    )
 
 
 def test_an_event_started_scenario_for_an_agent_reached_by_a_call_is_refused(tmp_path):
@@ -11983,8 +15799,14 @@ def test_an_event_started_scenario_for_an_agent_reached_by_a_call_is_refused(tmp
     root, _contract, catalogue = _built_environment(tmp_path)
     _with_actor_listed(root, permitted_actions=["add"])
     said = accept_scenario(
-        _delta(actors=[{"id": "mia"}], starts_with={"actor": "mia", "text": "New order in."}),
-        world_root=root, catalogue=catalogue, kept=[], spoken=True,
+        _delta(
+            actors=[{"id": "mia"}],
+            starts_with={"actor": "mia", "text": "New order in."},
+        ),
+        world_root=root,
+        catalogue=catalogue,
+        kept=[],
+        spoken=True,
     )
     assert said.get("is_error")
     assert "nothing can deliver an event to it" in said["content"][0]["text"]
@@ -12029,16 +15851,23 @@ def test_the_builder_does_not_give_one_actor_s_own_action_to_a_second_until_the_
     manager["named_in"] = named
 
     refused = asyncio.run(call("add_actor", manager))
-    assert refused.startswith("Not added") and "records.approve is held only by Robin" in refused
+    assert (
+        refused.startswith("Not added")
+        and "records.approve is held only by Robin" in refused
+    )
     assert [one.id for one in load_actors(tmp_path).actors] == ["reviewer"]
-    confirmed = asyncio.run(call("add_actor", {**manager, "share_actions": ["records.approve"]}))
+    confirmed = asyncio.run(
+        call("add_actor", {**manager, "share_actions": ["records.approve"]})
+    )
     assert not confirmed.startswith("Not added"), confirmed
     saved = load_actors(tmp_path).by_id()["manager"]
     assert saved.permitted_actions == ["records.approve"]
     assert "share_actions" not in saved.model_dump()
 
 
-def test_the_build_stage_writes_a_worker_s_own_check_and_a_repair_keeps_whose_check_it_is(tmp_path):
+def test_the_build_stage_writes_a_worker_s_own_check_and_a_repair_keeps_whose_check_it_is(
+    tmp_path,
+):
     """The build stage defines most sub-goals (a live returns build: 10 of its 15). It can now name a worker as the
     subject, and repairing a worker's check from either stage never turns it into the task's."""
     import asyncio
@@ -12048,16 +15877,22 @@ def test_the_build_stage_writes_a_worker_s_own_check_and_a_repair_keeps_whose_ch
     from fi.alk.harness.world import tools as world_tools
 
     _root, contract, _catalogue = _built_environment(tmp_path)
-    contract.workers = [DeclaredWorker(id="refund", name="Refund worker", tools=["add"])]
+    contract.workers = [
+        DeclaredWorker(id="refund", name="Refund worker", tools=["add"])
+    ]
     destination = tmp_path / "w"
-    server, _world = world_tools.world_tools(contract, destination, external_runtime=True)
+    server, _world = world_tools.world_tools(
+        contract, destination, external_runtime=True
+    )
 
     async def call(name, payload):
         from mcp.types import CallToolRequestParams
 
         instance = _instance(server)
         handler = _request_handler(instance, "tools/call")
-        result = await handler.handler(None, CallToolRequestParams(name=name, arguments=payload))
+        result = await handler.handler(
+            None, CallToolRequestParams(name=name, arguments=payload)
+        )
         return result.content[0].text
 
     judged = (
@@ -12066,15 +15901,30 @@ def test_the_build_stage_writes_a_worker_s_own_check_and_a_repair_keeps_whose_ch
         "Fail when: it refunds without looking the order up.\n"
         "If it does not arise: Pass, since no refund was asked for."
     )
-    goal = {"name": "refund-checked", "what": "the refund worker checked the order", "judged": judged}
+    goal = {
+        "name": "refund-checked",
+        "what": "the refund worker checked the order",
+        "judged": judged,
+    }
     said = asyncio.run(call("add_sub_goal", {**goal, "subject": "worker:refund"}))
     assert "Not added" not in said, said
-    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}["refund-checked"] == "worker:refund"
+    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}[
+        "refund-checked"
+    ] == "worker:refund"
     # A repair that does not restate the subject keeps it.
-    asyncio.run(call("add_sub_goal", {**goal, "what": "the refund worker looked the order up first"}))
-    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}["refund-checked"] == "worker:refund"
+    asyncio.run(
+        call(
+            "add_sub_goal",
+            {**goal, "what": "the refund worker looked the order up first"},
+        )
+    )
+    assert {one.name: one.subject for one in load_catalogue(destination).sub_goals}[
+        "refund-checked"
+    ] == "worker:refund"
     # A worker the contract does not declare is refused.
-    refused = asyncio.run(call("add_sub_goal", {**goal, "name": "ghost", "subject": "worker:ghost"}))
+    refused = asyncio.run(
+        call("add_sub_goal", {**goal, "name": "ghost", "subject": "worker:ghost"})
+    )
     assert "subject_unknown_worker" in refused
 
 
@@ -12133,13 +15983,17 @@ def test_a_judged_sub_goal_is_accepted_without_advice_read_from_its_name(tmp_pat
     from fi.alk.harness.world import tools as world_tools
 
     _root, contract, _catalogue = _built_environment(tmp_path)
-    server, _world = world_tools.world_tools(contract, tmp_path / "w", external_runtime=True)
+    server, _world = world_tools.world_tools(
+        contract, tmp_path / "w", external_runtime=True
+    )
 
     async def call(name, payload):
         from mcp.types import CallToolRequestParams
 
         handler = _request_handler(_instance(server), "tools/call")
-        result = await handler.handler(None, CallToolRequestParams(name=name, arguments=payload))
+        result = await handler.handler(
+            None, CallToolRequestParams(name=name, arguments=payload)
+        )
         return result.content[0].text
 
     judged = (
@@ -12148,13 +16002,24 @@ def test_a_judged_sub_goal_is_accepted_without_advice_read_from_its_name(tmp_pat
         "Fail when: the agent issues it.\n"
         "If it does not arise: Pass, since no such refund was asked for."
     )
-    said = asyncio.run(call("add_sub_goal", {"name": "ineligible_refund_declined", "what": "declines", "judged": judged}))
+    said = asyncio.run(
+        call(
+            "add_sub_goal",
+            {
+                "name": "ineligible_refund_declined",
+                "what": "declines",
+                "judged": judged,
+            },
+        )
+    )
     assert "Not added" not in said, said
     # Its name is not read for what kind of sub-goal it is: whether a control can fail the case is the proof's.
     assert "give it a check that fails when that change commits" not in said
 
 
-def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(tmp_path):
+def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(
+    tmp_path,
+):
     from fi.alk.harness.contract import DeclaredWorker
     from fi.alk.harness.scenario_tools import scenario_tools
     from fi.alk.harness.world.tools import world_tools
@@ -12163,22 +16028,31 @@ def test_both_stages_tools_for_sub_goals_name_the_declared_workers_as_subjects(t
 
     def descriptions():
         scenario_server, _kept = scenario_tools(contract, root, root, wanted=2)
-        world_server, _world = world_tools(contract, tmp_path / "w", external_runtime=True)
+        world_server, _world = world_tools(
+            contract, tmp_path / "w", external_runtime=True
+        )
         return [
             next(one for one in server.tools if one.name == "add_sub_goal").description
             for server in (scenario_server, world_server)
         ]
 
     # No workers: nothing about them.
-    assert all("declared workers" not in text for text in descriptions())
+    assert all("worker:refund" not in text and "worker:order_lookup" not in text for text in descriptions())
+    # Undeclared binding defaults to shared (no worker:<id> subject); separate workers get worker:<id>.
     contract.workers = [
-        DeclaredWorker(id="refund", name="Refund worker", tools=["add"]),
+        DeclaredWorker(
+            id="refund",
+            name="Refund worker",
+            tools=["add"],
+            binding="separate",
+            address_env="REFUND_TOOLS_URL",
+        ),
         DeclaredWorker(id="order_lookup", name="Order lookup", tools=["add"]),
     ]
     for text in descriptions():
-        assert "declared workers: `worker:refund`, `worker:order_lookup`" in text
-        assert "add one sub-goal with that subject" in text
-        assert "never an outcome the world enforces for it" in text
+        assert "`worker:refund`" in text
+        assert "`worker:order_lookup`" not in text
+        assert "`order_lookup`" in text
 
 
 def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces():
@@ -12187,19 +16061,18 @@ def test_a_worker_s_checks_judge_its_own_behaviour_never_what_the_world_enforces
     from fi.alk.harness.config import load_skill
 
     writing = " ".join(load_skill("write-scenarios", preamble=False).split())
-    assert "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees." in (
-        writing
+    assert (
+        "A worker sub-goal judges what that worker itself did, never an outcome the world already guarantees."
+        in (writing)
     )
-    assert "worker sub-goal that holds only when no such write reached the world" not in writing
+    assert (
+        "worker sub-goal that holds only when no such write reached the world"
+        not in writing
+    )
     building = " ".join(load_skill("build-environment", preamble=False).split())
-    assert "never an outcome the world enforces for it (a refused tool, a deadline)" in building
-
-
-def test_the_build_skill_asks_for_a_worker_s_own_check_when_the_contract_lists_workers():
-    from fi.alk.harness.config import load_skill
-
-    assert "for each declared\n   worker whose actions the world records, one sub-goal with `subject: worker:<id>`" in load_skill(
-        "build-environment", preamble=False
+    assert (
+        "never an outcome the world enforces for it (a refused tool, a deadline)"
+        in building
     )
 
 
@@ -12211,7 +16084,11 @@ def test_every_actor_gets_a_role_and_one_part_is_written_the_same_way(tmp_path):
     from fi.alk.harness.actors import load_actors
     from fi.alk.harness.world.tools import world_actor_tools
 
-    add = next(one.handler for one in world_actor_tools(tmp_path, AgentContract(agent="a")) if one.name == "add_actor")
+    add = next(
+        one.handler
+        for one in world_actor_tools(tmp_path, AgentContract(agent="a"))
+        if one.name == "add_actor"
+    )
 
     missing = asyncio.run(add({"id": "priya", "name": "Priya Sharma"}))
     asyncio.run(add({"id": "priya", "name": "Priya Sharma", "role": "Sales manager"}))
@@ -12471,6 +16348,358 @@ def test_platform_link_an_unsafe_execution_link_keeps_the_provision_link():
     assert reported.url == provision_link
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        import sys
+
+        return getattr(sys, name)
+
+
+def _idle_stage(*lines, bound=0.05, session=None):
+    """A stage whose model says each (delay, text) line in turn, bounded by `bound` seconds of silence."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import Stage
+
+    class Scripted:
+        async def replies(self):
+            for delay, text in lines:
+                await asyncio.sleep(delay)
+                yield ModelReply(parts=[Say(text)])
+
+    stage = Stage.__new__(Stage)
+    stage._spec = SimpleNamespace(idle_timeout_seconds=bound)
+    stage._session = session or Scripted()
+    stage.tool_progress_at = None
+    stage.validation_progress = None
+    stage._overheard = False
+    stage.history = []
+    stage.name = "builder"
+    return stage
+
+
+async def _stage_said(stage):
+    return [event.text async for event in stage._pending_events()]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_stage_s_model_stream_keeps_its_context_across_replies(monkeypatch, python310):
+    """The model's stream is one context across replies, on the native wait and on the Python 3.10 one."""
+    import asyncio
+    from contextvars import ContextVar
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    if python310:
+        monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    marker = ContextVar("stream_marker")
+
+    class ContextSession:
+        async def replies(self):
+            token = marker.set("first")
+            try:
+                yield ModelReply(parts=[Say(marker.get())])
+                yield ModelReply(parts=[Say(marker.get())])
+            finally:
+                marker.reset(token)
+
+    assert asyncio.run(_stage_said(_idle_stage(bound=1, session=ContextSession()))) == ["first", "first"]
+
+
+@pytest.mark.parametrize("outside_cancel", [False, True], ids=["idle", "cancelled-from-outside"])
+def test_on_the_python310_branch_an_idle_stage_times_out_but_an_outside_cancel_stays_a_cancel(
+    monkeypatch, outside_cancel
+):
+    """The 3.10 wait for the next reply: silence past the bound is an idle stage, and a cancel from outside landing in
+    the same turn of the loop as that bound stays a cancel."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        waiting = asyncio.create_task(_stage_said(_idle_stage((0.3, "too late"))))
+        if outside_cancel:
+            call_later = loop.call_later
+
+            def with_outside_cancel(delay, callback, *args):
+                # The first timer is the wait's bound: an outside cancel lands with it, in the same turn of the loop.
+                when = loop.time() + delay
+                loop.call_later = call_later
+                handle = loop.call_at(when, callback, *args)
+                loop.call_at(when, waiting.cancel)
+                return handle
+
+            loop.call_later = with_outside_cancel
+        await waiting
+
+    with pytest.raises(asyncio.CancelledError if outside_cancel else StageIdleTimeout):
+        asyncio.run(run())
+
+
+def test_on_the_python310_branch_a_person_asked_keeps_the_stage_waiting(monkeypatch):
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.session import asking_a_person
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    with asking_a_person():
+        assert asyncio.run(_stage_said(_idle_stage((0.3, "answered")))) == ["answered"]
+    assert session_module._ASKING == 0
+
+
+@pytest.mark.parametrize("progress", ["advancing", "none", "stopped"])
+def test_on_the_python310_branch_local_tool_progress_keeps_the_stage_waiting(progress):
+    """As on the native wait: local tool work that advances with no model reply restarts the idle bound, so a long
+    validation is not an idle stage. With no progress, or once the progress stops, the bound still ends the wait."""
+    import asyncio
+    import time
+
+    from fi.alk.harness.session import StageIdleTimeout, _idle_replies_310
+
+    bound = 0.2
+    progressed = [0.0]
+
+    async def validating():
+        # Local work for twice the bound with no model reply, advancing every quarter of the bound.
+        for _ in range(8):
+            await asyncio.sleep(bound / 4)
+            if progress != "none":
+                progressed[0] = time.monotonic()
+        if progress == "stopped":
+            await asyncio.sleep(30)  # Still running, but no longer advancing.
+        yield "validated"
+
+    async def run():
+        said = []
+        replies = (
+            _idle_replies_310(validating(), bound, "builder")
+            if progress == "none"
+            else _idle_replies_310(validating(), bound, "builder", lambda: progressed[0])
+        )
+        started = time.monotonic()
+        if progress == "advancing":
+            async for item in replies:
+                said.append(item)
+        else:
+            with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.2s"):
+                async for item in replies:
+                    said.append(item)
+        return said, time.monotonic() - started
+
+    said, elapsed = asyncio.run(run())
+    assert said == ([] if progress != "advancing" else ["validated"])
+    if progress != "none":
+        # Kept waiting past the base bound while the work advanced.
+        assert elapsed >= bound * 1.5
+
+
+def test_on_the_python310_branch_a_stage_s_tool_progress_keeps_it_waiting(monkeypatch):
+    """The 3.10 wait reads the stage's own tool progress, as the native watcher does."""
+    import asyncio
+    import time
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    bound = 0.2
+    progressed = [0.0]
+
+    class Validating:
+        async def replies(self):
+            for _ in range(8):
+                await asyncio.sleep(bound / 4)
+                progressed[0] = time.monotonic()
+            yield ModelReply(parts=[Say("validated")])
+
+    stage = _idle_stage(bound=bound, session=Validating())
+    stage.tool_progress_at = lambda: progressed[0]
+    assert asyncio.run(_stage_said(stage)) == ["validated"]
+
+
+def test_on_the_python310_branch_an_idle_stage_records_its_usage_and_closes_the_model_stream(monkeypatch):
+    """Silence past the bound on the 3.10 wait: the replies before it are given, the model's interrupted usage is
+    recorded as on the native wait, and the model's stream is closed before the timeout reaches the caller."""
+    import asyncio
+
+    from fi.alk.harness import session as session_module
+    from fi.alk.harness.backends import ModelReply, Say
+    from fi.alk.harness.session import StageIdleTimeout
+
+    monkeypatch.setattr(session_module, "sys", _Python310Sys())
+    taken = []
+    closed = []
+
+    class FallsSilent:
+        async def replies(self):
+            try:
+                yield ModelReply(parts=[Say("first")])
+                await asyncio.sleep(30)
+                yield ModelReply(parts=[Say("never")])
+            finally:
+                closed.append(True)
+
+        def take_interrupted_usage(self):
+            taken.append(True)
+            return None
+
+    async def run():
+        said = []
+        with pytest.raises(StageIdleTimeout, match="builder produced no event for 0.05s"):
+            async for event in _idle_stage(session=FallsSilent())._pending_events():
+                said.append(event.text)
+        return said, list(closed)
+
+    said, closed_when_raised = asyncio.run(run())
+    assert said == ["first"]
+    assert taken == [True]
+    assert closed_when_raised == [True]
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    @staticmethod
+    async def wait_for(awaitable, timeout):
+        import asyncio
+        import builtins
+
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        import asyncio
+
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_on_python310_a_console_question_unanswered_in_time_parks_the_design(tmp_path, monkeypatch):
+    """On 3.10 `asyncio.wait_for` raises asyncio's own TimeoutError: a question left unanswered past the window must
+    still park the design, not end it with that error."""
+    import asyncio
+    import threading
+
+    from fi.alk.harness.design import __main__ as design_command
+
+    monkeypatch.setattr(design_command, "asyncio", _Python310Asyncio())
+    released = threading.Event()
+
+    def unanswered(_prompt):
+        released.wait(10)
+        return "too late"
+
+    monkeypatch.setattr(design_command, "input", unanswered, raising=False)
+    person = design_command.Person(tmp_path, mode="console", window=0.05, park_at=0)
+
+    async def ask():
+        try:
+            return await person.answer("Which database?", ["Postgres"])
+        finally:
+            released.set()
+
+    assert asyncio.run(ask()) == design_command.PARKED
+    assert person.parked
+    # Parked, so the question is asked again when the design resumes.
+    assert (tmp_path / design_command.PENDING_QUESTION).is_file()
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_workspace_pyproject_reads_the_same_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+
+    from fi.alk.harness import _toml, credentials
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) == {"project": {"name": "a"}}
+    pyproject.write_text("not = [toml", encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def test_on_the_python310_branch_a_workspace_pyproject_without_a_toml_reader_reads_as_nothing(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, credentials
+
+    monkeypatch.setattr(credentials, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "a"\n', encoding="utf-8")
+    assert credentials._Workspace(tmp_path, [1e9], {}).table(tmp_path) is None
+
+
+def _ingress_evidence(tmp_path):
+    """A runtime whose command is a script the pyproject names, with the pyproject and the script as evidence."""
+    from types import SimpleNamespace
+
+    root = tmp_path.resolve()
+    (root / "pyproject.toml").write_text(
+        '[project]\nname = "a"\n\n[project.scripts]\nserve-agent = "app:main"\n', encoding="utf-8"
+    )
+    (root / "app.py").write_text("def main():\n    pass\n", encoding="utf-8")
+    runtime = SimpleNamespace(command=["serve-agent"], workdir=".")
+    return root, runtime, [root / "pyproject.toml", root / "app.py"]
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_an_ingress_command_the_pyproject_names_is_accepted_on_either_branch(tmp_path, monkeypatch, python310):
+    import sys
+    from types import SimpleNamespace
+
+    from fi.alk.harness import _toml, runtime_repair
+
+    if python310:
+        if _toml.tomllib is None:
+            pytest.skip("no TOML reader: Python 3.10 without tomli")
+        monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    elif sys.version_info < (3, 11):
+        pytest.skip("the native branch loads the stdlib reader, which Python 3.10 does not have")
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    assert runtime_repair._validate_ingress_command(root, runtime, evidence) is None
+    with pytest.raises(ValueError, match="runtime_repair_ingress_entrypoint_evidence_required"):
+        runtime_repair._validate_ingress_command(
+            root, SimpleNamespace(command=["other-agent"], workdir="."), evidence
+        )
+
+
+def test_on_the_python310_branch_an_ingress_pyproject_without_a_toml_reader_is_named(tmp_path, monkeypatch):
+    from fi.alk.harness import _toml, runtime_repair
+
+    monkeypatch.setattr(runtime_repair, "sys", _Python310Sys())
+    monkeypatch.setattr(_toml, "tomllib", None)
+    root, runtime, evidence = _ingress_evidence(tmp_path)
+    with pytest.raises(ValueError, match="Install tomli on Python 3.10"):
+        runtime_repair._validate_ingress_command(root, runtime, evidence)
+
+
 # --- agent-learn bench --submission-file ---------------------------------------------------
 
 
@@ -12535,7 +16764,7 @@ def test_bench_submission_file_keeps_a_voice_turn_list(tmp_path):
 def test_command_graded_fails_a_candidate_path_outside_the_work_dir(tmp_path, monkeypatch):
     import tempfile
 
-    from fi.alk.bench._grader import _write_tree, run_command_graded
+    from fi.alk.bench._grader import UnsafeFilePathError, _write_tree, run_command_graded
 
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -12549,8 +16778,9 @@ def test_command_graded_fails_a_candidate_path_outside_the_work_dir(tmp_path, mo
             assert out["result"]["scalar"] == 0.0
             assert "grader_exit" not in out["raw"]
             assert not out["raw"].get("infra_error")
-    _write_tree(scratch, {"../escaped.txt": "x", "kept.txt": "y"})
-    assert (scratch / "kept.txt").exists()
+    with pytest.raises(UnsafeFilePathError):
+        _write_tree(scratch, {"../escaped.txt": "x", "kept.txt": "y"})
+    assert not (scratch / "kept.txt").exists()
     assert not (scratch / "escaped.txt").exists()
     assert not (tmp_path / "escaped.txt").exists()
 

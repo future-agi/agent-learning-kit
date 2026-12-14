@@ -27,6 +27,8 @@ from fi.alk.harness.releases import (
     POLICY,
     POLICY_TABLE,
     SERVERS,
+    SITE,
+    SITE_MANIFEST,
     TOOLS,
     WORLD,
     WORLD_IMPLEMENTATION,
@@ -58,6 +60,10 @@ def build_environment(here: Path, destination: Path) -> str:
         shutil.copyfile(here / SERVERS, destination / SERVERS)
     if (here / ATTACHED).is_dir():
         shutil.copytree(here / ATTACHED, destination / ATTACHED)
+    if (here / SITE_MANIFEST).is_file():
+        shutil.copyfile(here / SITE_MANIFEST, destination / SITE_MANIFEST)
+    if (here / SITE).is_dir():
+        shutil.copytree(here / SITE, destination / SITE)
     world = GeneratedWorld(":memory:", kind="sqlite")
     world.name = spec["name"]
     world.store.apply((here / "world.sql").read_text(encoding="utf-8"))

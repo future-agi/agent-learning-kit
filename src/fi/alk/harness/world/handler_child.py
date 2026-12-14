@@ -7,22 +7,44 @@ request to the parent. Messages are JSON lines in both directions, with the code
 never unpickles anything this process sends.
 
 The codec is also what the parent imports, so both sides encode values the same way.
+
+The same program runs an agent's sealed handlers (`fi.alk.harness.handler_child`), started with the agent's own
+interpreter: then it is given a socket's descriptor as its argument and the agent's import paths on stdin, talks over
+that socket, and stands in for `fi.alk.harness.world.runtime`, which the sealed handlers import and which the agent's
+interpreter does not have.
+
+A LiveKit agent's tools are methods of its `Agent` subclass that LiveKit calls during a live call, with `self` a running
+agent and a `RunContext`. An episode has no live call, so a sealed handler gets stand-ins (`_Episode`, `_RunContext`):
+constructing the tool-owning class gives one instance per episode, its constructor's userdata parameter filled; a
+context parameter gets `.userdata` (the agent's declared userdata type, built with no arguments or by a zero-argument
+function of its module returning one), `.session` (`.userdata`, no-op `say()` and `generate_reply()`),
+`.speech_handle` (never interrupted) and a no-op `disallow_interruptions()`. The instance's attributes and the userdata
+ride in the world's session between calls, so they persist within an episode, start fresh in the next and go back with
+the world's checkpoints. Nothing else of a live call exists here (audio, the room, the job context, a running session
+or workflow task): a tool that reaches for it fails the call as `OfflineUnsupported`, the world's failure, never the
+model's.
 """
 
 from __future__ import annotations
 
-import re
 import base64
+import builtins
 import contextlib
+import contextvars
 import datetime
 import decimal
+import functools
 import inspect
 import json
 import os
 import random
+import re
+import signal
+import socket
 import sys
+import threading
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,13 +72,17 @@ _TAGS = (
     "$tuple",
     "$dict",
 )
+_PROTOCOL_IN = sys.stdin
 _PROTOCOL_OUT = sys.stdout
+# The most one message to the parent may hold, when the parent says (an agent's child): a longer one is refused here, so
+# the two ends stay in step. None: no bound of this side's.
+_MOST_BYTES = None
 
 
 def encode(value: Any) -> Any:
-    if value is None or isinstance(value, bool | int | float | str):
+    if value is None or isinstance(value, (bool, int, float, str)):
         return value
-    if isinstance(value, bytes | bytearray | memoryview):
+    if isinstance(value, (bytes, bytearray, memoryview)):
         return {"$bytes": base64.b64encode(bytes(value)).decode("ascii")}
     if isinstance(value, decimal.Decimal):
         return {"$decimal": str(value)}
@@ -70,7 +96,7 @@ def encode(value: Any) -> Any:
         return {"$uuid": str(value)}
     if isinstance(value, tuple):
         return {"$tuple": [encode(item) for item in value]}
-    if isinstance(value, list | set | frozenset):
+    if isinstance(value, (list, set, frozenset)):
         return [encode(item) for item in value]
     if isinstance(value, dict):
         encoded = {str(key): encode(item) for key, item in value.items()}
@@ -109,23 +135,688 @@ def decode(value: Any) -> Any:
     return {key: decode(item) for key, item in value.items()}
 
 
+class MessageTooLarge(Exception):
+    """A message over the parent's limit, never sent. Not named like an error a refusal signature could claim."""
+
+
 def _send(message: dict[str, Any]) -> None:
-    _PROTOCOL_OUT.write(json.dumps(message) + "\n")
+    line = json.dumps(message) + "\n"
+    if _MOST_BYTES is not None and len(line) > _MOST_BYTES:
+        raise MessageTooLarge(f"a message of {len(line)} bytes is over the handler message limit of {_MOST_BYTES}")
+    _PROTOCOL_OUT.write(line)
     _PROTOCOL_OUT.flush()
 
 
 def _receive() -> dict[str, Any] | None:
-    line = sys.stdin.readline()
+    line = _PROTOCOL_IN.readline()
     return json.loads(line) if line else None
+
+
+class _ParentClosed(BaseException):
+    """Raised internally when the parent process closes the child protocol stream."""
+
+
+class AuthoredExit(Exception):
+    """Raised when authored handler code invokes SystemExit, KeyboardInterrupt, or GeneratorExit."""
+
+
+AUTHORED_EXCEPTIONS = (Exception, SystemExit, KeyboardInterrupt, GeneratorExit)
+BLOCKED_AUTHORED_IMPORTS = ("fi.alk.harness",)
+HANDLER_ALLOWED_IMPORTS = ("fi.alk.harness.world",)
+
+
+def _matches_module_prefix(module: str, prefixes: tuple[str, ...]) -> bool:
+    return any(module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes)
+
+
+def _is_blocked_module(
+    module: str,
+    *,
+    blocked: tuple[str, ...],
+    allowed: tuple[str, ...],
+) -> bool:
+    return _matches_module_prefix(module, blocked) and not _matches_module_prefix(
+        module, allowed
+    )
+
+
+def _blocked_import_target(
+    name: str,
+    globals_dict: Any,
+    fromlist: Any,
+    level: int,
+    *,
+    blocked: tuple[str, ...],
+    allowed: tuple[str, ...],
+) -> str | None:
+    if not isinstance(name, str):
+        return None
+    base = name
+    if isinstance(level, int) and level > 0 and isinstance(globals_dict, Mapping):
+        package = str(globals_dict.get("__package__") or "")
+        if package:
+            parts = package.split(".")
+            prefix_parts = parts[: len(parts) - (level - 1)] if level <= len(parts) else []
+            base = ".".join([*prefix_parts, *([name] if name else [])])
+    items: list[str] = []
+    if fromlist and not isinstance(fromlist, (str, bytes)):
+        try:
+            items = [item for item in fromlist if isinstance(item, str) and item != "*"]
+        except TypeError:
+            items = []
+    if base and _is_blocked_module(base, blocked=blocked, allowed=allowed):
+        if "__main__" in items:
+            return f"{base}.__main__"
+        return base
+    for item in items:
+        candidate = f"{base}.{item}" if base else item
+        if _is_blocked_module(candidate, blocked=blocked, allowed=allowed):
+            return candidate
+    return None
+
+
+def guarded_builtins(
+    *,
+    blocked: tuple[str, ...] = BLOCKED_AUTHORED_IMPORTS,
+    allowed: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Builtins dict for authored code with an import hook blocking forbidden modules."""
+    real_import = builtins.__import__
+
+    def _guarded_import(
+        name: str,
+        globals: Any = None,
+        locals: Any = None,
+        fromlist: Any = (),
+        level: int = 0,
+    ) -> Any:
+        target = _blocked_import_target(
+            name, globals, fromlist, level, blocked=blocked, allowed=allowed
+        )
+        if target is not None:
+            raise ImportError(
+                f"importing {target!r} is not allowed in authored code",
+                name=target,
+            )
+        return real_import(name, globals, locals, fromlist, level)
+
+    return {**builtins.__dict__, "__import__": _guarded_import}
+
+
+@contextlib.contextmanager
+def track_interrupt() -> Iterator[Callable[[], bool]]:
+    """Distinguish a real process SIGINT from authored code raising KeyboardInterrupt."""
+    interrupted = False
+    if threading.current_thread() is not threading.main_thread():
+        yield lambda: False
+        return
+    try:
+        previous = signal.getsignal(signal.SIGINT)
+    except (ValueError, OSError):
+        yield lambda: False
+        return
+    if not callable(previous):
+        yield lambda: False
+        return
+
+    def _on_sigint(signum: int, frame: Any) -> Any:
+        nonlocal interrupted
+        interrupted = True
+        return previous(signum, frame)
+
+    try:
+        signal.signal(signal.SIGINT, _on_sigint)
+    except (ValueError, OSError):
+        yield lambda: False
+        return
+    try:
+        yield lambda: interrupted
+    finally:
+        try:
+            signal.signal(signal.SIGINT, previous)
+        except (ValueError, OSError):
+            pass
+
+
+def should_propagate_authored_exception(
+    exc: BaseException, *, interrupted: bool
+) -> bool:
+    """True when an exception reflects real interpreter shutdown rather than authored code."""
+    return sys.is_finalizing() or (isinstance(exc, KeyboardInterrupt) and interrupted)
+
+
+def _wrap_authored_exit(exc: BaseException) -> AuthoredExit:
+    kind = type(type(exc).__name__, (AuthoredExit,), {})
+    return kind(str(exc))
+
+
+def _format_authored_failure(
+    failed: BaseException, *, kind: str, name: str, phase: str
+) -> str:
+    is_check = kind in {"check", "world-check"}
+    if isinstance(failed, SystemExit):
+        code = "" if failed.code is None else f" {str(failed.code)[:200]}"
+        if is_check:
+            return f"check called exit (SystemExit{code}) - treated as a failed check"
+        return f"{name} called exit (SystemExit{code}) - treated as failed"
+    if isinstance(failed, (KeyboardInterrupt, GeneratorExit)):
+        detail = str(failed)[:200]
+        suffix = f": {detail}" if detail else ""
+        if is_check:
+            return f"the check raised {type(failed).__name__}{suffix}"
+        return f"{name} raised {type(failed).__name__}{suffix}"
+    if phase == "compile":
+        return (
+            f"the check would not compile: {failed}"
+            if is_check
+            else f"{name} would not compile: {failed}"
+        )
+    return (
+        f"the check raised {type(failed).__name__}: {str(failed)[:200]}"
+        if is_check
+        else f"{name} raised {type(failed).__name__}: {failed}"
+    )
 
 
 class ToolError(Exception):
     """A refusal. The parent rebuilds the world's own ToolError from it, category included."""
 
     def __init__(self, message: str, category: str | None = None) -> None:
-        super().__init__(message)
+        # Read as the world's own ToolError reads, category first, wherever it is raised.
+        super().__init__(f"{category}: {message}" if category else message)
         self.message = message
         self.category = category
+
+
+def settled(value: Any) -> Any:
+    """The value, with a coroutine run to completion first.
+
+    A tool the agent wrote may well be async: every framework-decorated tool is. Handlers here
+    are synchronous, and the build stage is itself inside a running event loop, so ``asyncio.run``
+    cannot be called directly. Running it on a worker thread gives it a loop of its own and keeps
+    the handler contract unchanged.
+    """
+    import asyncio
+    import inspect
+
+    if not inspect.isawaitable(value):
+        return value
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, value).result()
+
+
+_ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data", "request", "input", "kwargs_dict"}
+
+
+def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
+    """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
+    ``(db, args)``, or the arguments dict alone. A framework's tool object is called the way its framework calls it.
+
+    Arguments the function, or its framework's schema, will not take are the caller's mistake, refused as
+    `invalid_input` before the tool runs; whatever the tool's own body raises is its own outcome."""
+    import inspect
+    from types import SimpleNamespace
+
+    arguments = dict(args)
+    # A handler naming the tool's own `invoke` (a factory-built toolkit tool) means the tool.
+    owner = getattr(fn, "__self__", None)
+    if getattr(fn, "__name__", "") in {"invoke", "ainvoke"} and hasattr(owner, "args_schema"):
+        fn = owner
+    # A LangChain tool is an object run through its own invoke, which checks the arguments against its schema;
+    # one written async-only has no sync path, so its coroutine is settled by the handler.
+    if callable(getattr(fn, "invoke", None)) and hasattr(fn, "args_schema"):
+        # The check invoke makes first, made here, so its rejection is told apart from the body's own errors.
+        schema = getattr(fn, "args_schema", None)
+        check = getattr(schema, "model_validate", None) or getattr(schema, "parse_obj", None)
+        if callable(check):
+            try:
+                check(arguments)
+            except Exception as rejected:  # noqa: BLE001 - only the schema's own rejection is the caller's mistake
+                if not any(base.__name__ == "ValidationError" for base in type(rejected).__mro__):
+                    raise  # a validator that is itself broken is the tool falling over
+                raise ToolError(f"the arguments do not fit the tool: {rejected}", category="invalid_input") from None
+        if getattr(fn, "func", None) is None and getattr(fn, "coroutine", None) is not None:
+            return fn.ainvoke(arguments)
+        return fn.invoke(arguments)
+    # An object that cannot be called but carries the function it wraps (ADK's FunctionTool).
+    if not callable(fn) and callable(getattr(fn, "func", None)):
+        fn = fn.func
+    episode = _EPISODE.get() or _Episode("", {})
+    registered = getattr(getattr(fn, "__self__", None), "tools", None)
+    if not _is_livekit_tool(fn) and isinstance(registered, (list, tuple)):
+        # A method that builds a tool (`build_order_tool(items)`) is bound in place of the tool its agent registered.
+        fn = next((one for one in registered if _is_livekit_tool(one) and _tool_name(one) == episode.tool), fn)
+    if _is_livekit_tool(fn):
+        return _bound_call(fn, **_with_context(fn, arguments, episode))
+    if state:
+        return _bound_call(fn, db.state, **arguments)
+    try:
+        # As the function was written, past its decorators: what its arguments are called, and how it takes them.
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return _bound_call(fn, **arguments)
+    if "tool_context" in signature.parameters and "tool_context" not in arguments:
+        # ADK hands its ToolContext to a parameter of that name; its state is the world's session. A minimal stand-in:
+        # it has `.state` and nothing else of ADK's ToolContext.
+        arguments["tool_context"] = SimpleNamespace(state=db.session)
+    try:
+        signature.bind(**arguments)
+    except TypeError:
+        positional = [
+            one
+            for one in signature.parameters.values()
+            if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
+        ]
+        if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
+            # The store's own connection when it has one, which is what such a function was written against.
+            return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
+        if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
+            return fn(arguments)
+        # A decorator may take less than the function it wraps (it fills `user` itself): what is called decides.
+    return _bound_call(fn, **arguments)
+
+
+def _bound_call(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """`fn` called once with these, refused as `invalid_input` when the callable itself (not the function its decorator
+    wraps) will not take them. A TypeError from inside its body is its own."""
+    import inspect
+
+    try:
+        signature = inspect.signature(fn, follow_wrapped=False)
+    except (TypeError, ValueError):
+        signature = None
+    if signature is not None:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError as unbound:
+            raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs)
+    except TypeError as unbound:
+        # shortcut: with no signature to read, a TypeError raised before any frame of the callable's ran is taken as
+        # its arguments not binding; a C callable's own TypeError reads the same, upgrade if one is ever a tool.
+        if unbound.__traceback__ is not None and unbound.__traceback__.tb_next is None:
+            raise ToolError(f"the arguments do not fit the tool: {unbound}", category="invalid_input") from None
+        raise
+
+
+# -- a LiveKit agent's tools without a live call (see the module's docstring) ----------------------------------------
+
+# Where the episode's framework objects ride in the world's session: pickled here, carried by the parent as bytes.
+_AGENT_KEY = "__alk_agent_episode__"
+_UNSET = object()
+
+
+class OfflineUnsupported(Exception):
+    """A tool reached for what only a live call has. The world's failure, never the model's; named without `Error` so
+    no refusal signature can claim it (`runtime._is_refusal`)."""
+
+
+@functools.lru_cache(maxsize=4096)
+def _compile_source(source: str, filename: str) -> Any:
+    return compile(source, filename, "exec")
+
+
+@functools.lru_cache(maxsize=4096)
+def _source_takes_reference(source: str, entry: str) -> bool:
+    import ast
+
+    try:
+        body = ast.parse(source).body
+    except SyntaxError:
+        return False
+    for node in body:
+        if (
+            isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.name == entry
+        ):
+            return len(node.args.args) >= 3
+    return False
+
+
+def run_handler(source: str, name: str, args: Any, db: Any, *, refusal: type[Exception] = ToolError) -> Any:
+    """`handle(args, db)` of a handler's source, with `refusal` its `ToolError`. A class whose LiveKit tools it calls is
+    constructed once per episode (`_Episode`), which the world's session carries from call to call."""
+    import pickle
+
+    namespace: dict[str, Any] = {
+        "__builtins__": guarded_builtins(allowed=HANDLER_ALLOWED_IMPORTS),
+        "ToolError": refusal,
+        "json": json,
+    }
+    with track_interrupt() as interrupted:
+        try:
+            exec(_compile_source(source, f"<handler:{name}>"), namespace)  # noqa: S102 - running it is what this is for
+        except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+            if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                raise
+            raise _wrap_authored_exit(exc) from exc
+    handle = namespace.get("handle")
+    if not callable(handle):
+        # The same error the world raises in process, so the outcome reads the same.
+        raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
+    held = db.session.get(_AGENT_KEY)
+    episode = _Episode(name, pickle.loads(held) if isinstance(held, bytes) else {})  # noqa: S301 - our own
+    for key, value in list(namespace.items()):
+        if isinstance(value, type) and any(_is_livekit_tool(one) for kind in value.__mro__ for one in vars(kind).values()):
+            namespace[key] = _Constructed(value, episode)
+    current = _EPISODE.set(episode)
+    closed = False
+    try:
+        with track_interrupt() as interrupted:
+            try:
+                return handle(args, db)
+            except (SystemExit, KeyboardInterrupt, GeneratorExit) as exc:
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise _wrap_authored_exit(exc) from exc
+    except _ParentClosed:
+        closed = True
+        raise
+    finally:
+        _EPISODE.reset(current)
+        if episode.used and not closed:
+            db.session[_AGENT_KEY] = episode.dump()
+
+
+class _Episode:
+    """What a LiveKit session keeps for its agent between tool calls: the userdata, and each tool-owning instance's
+    attributes (those that pickle; the rest are as its constructor makes them)."""
+
+    def __init__(self, tool: str, held: Mapping[str, Any]) -> None:
+        self.tool = tool
+        self.userdata = held.get("userdata", _UNSET)
+        self.attributes: dict[str, dict[str, Any]] = dict(held.get("attributes") or {})
+        # Each class a factory built this episode, with what its constructor was given (`agent_instance`).
+        self.made: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = dict(held.get("made") or {})
+        self.instances: dict[str, Any] = {}
+        # The userdata type the constructed classes' tools declare, for a context annotated without one.
+        self.kind: type | None = None
+        self.used = bool(held)
+
+    def build(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
+        key = _key(kind)
+        if key not in self.instances:
+            self.kind = self.kind or _userdata_type(kind)
+            instance = kind(*args, **self._constructor_arguments(kind, args, kwargs))
+            instance.__dict__.update(self.attributes.get(key, {}))
+            self.instances[key], self.used = instance, True
+            if (args or kwargs) and _pickles((args, kwargs)):
+                self.made[key] = (args, kwargs)
+        return self.instances[key]
+
+    def _constructor_arguments(self, kind: type, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The handler's arguments, with a userdata parameter it left out filled: LiveKit agents are built in the
+        session's entrypoint, from what it holds."""
+        try:
+            signature = inspect.signature(kind)
+            given = signature.bind_partial(*args, **kwargs).arguments
+        except (TypeError, ValueError):
+            return kwargs
+        userdata = self.kind
+        filled = dict(kwargs)
+        left = []
+        for one in signature.parameters.values():
+            if one.name in given or one.default is not one.empty or one.kind in (one.VAR_POSITIONAL, one.VAR_KEYWORD):
+                continue
+            if one.name == "userdata" or (userdata is not None and _resolved(one.annotation, kind.__init__) is userdata):
+                filled[one.name] = self.userdata_of(userdata)
+            else:
+                left.append(one.name)
+        if left:
+            raise OfflineUnsupported(
+                f"{kind.__name__} cannot be constructed without a live call: it needs {', '.join(left)}, which the "
+                "binding does not give and no userdata provides"
+            )
+        return filled
+
+    def userdata_of(self, kind: type | None) -> Any:
+        if self.userdata is _UNSET:
+            built = _new_userdata(kind)
+            if isinstance(built, _Offline):
+                return built  # nothing to keep: every use of it fails
+            self.userdata, self.used = built, True
+        return self.userdata
+
+    def dump(self) -> bytes:
+        import pickle
+
+        attributes = dict(self.attributes)
+        for key, instance in self.instances.items():
+            attributes[key] = {name: value for name, value in vars(instance).items() if _pickles(value)}
+        held: dict[str, Any] = {"attributes": attributes, "made": self.made}
+        if self.userdata is not _UNSET:
+            held["userdata"] = self.userdata
+        try:
+            return pickle.dumps(held)
+        except Exception as exc:  # noqa: BLE001 - whatever the agent's userdata holds
+            raise OfflineUnsupported(
+                f"the agent's userdata ({type(self.userdata).__name__}) cannot be kept between calls: {exc}"
+            ) from None
+
+
+# The episode of the handler running now on this thread (`run_handler`); None outside one.
+_EPISODE: contextvars.ContextVar[_Episode | None] = contextvars.ContextVar("alk_episode", default=None)
+
+
+def _key(kind: type) -> str:
+    return f"{kind.__module__}.{kind.__qualname__}"
+
+
+def agent_instance(kind: Any, factory: Any) -> Any:
+    """The object a construct handler calls a tool on, from the builder's factory: the steps the agent's entrypoint takes
+    before its session starts, returning the agent, or the agent and the userdata its session is given. The steps run
+    once per episode: a later call builds the class again from the arguments its constructor was given then (they ride
+    in the world's session), so a session the factory opened with the agent's tools service is opened once. Arguments
+    that do not pickle cannot ride: the factory then runs again on each call."""
+    episode = _EPISODE.get()
+    if isinstance(kind, _Constructed) and episode is not None and (held := episode.made.get(_key(kind._kind))):
+        return episode.build(kind._kind, *held)
+    built = settled(factory())
+    if isinstance(built, tuple) and len(built) == 2:
+        built, userdata = built
+        if episode is not None:
+            episode.userdata, episode.used = userdata, True
+    return built
+
+
+class _Constructed:
+    """A tool-owning class as a sealed handler names it: calling it gives the episode's instance."""
+
+    def __init__(self, kind: type, episode: _Episode) -> None:
+        self._kind, self._episode = kind, episode
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._episode.build(self._kind, args, kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._kind, name)
+
+
+class _Offline:
+    """Something of a live call's: reading what is not stood in for fails the call as ours."""
+
+    def __init__(self, what: str, why: str = "needs a live call, which an RL episode does not have") -> None:
+        self._what, self._why = what, why
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        raise OfflineUnsupported(f"{self._what}.{name} {self._why}")
+
+
+class _SpeechHandle(_Offline):
+    interrupted = False
+    allow_interruptions = False
+
+    def done(self) -> bool:
+        return True
+
+    async def wait_for_playout(self) -> None:
+        return None
+
+
+class _Session(_Offline):
+    def __init__(self, userdata: Any) -> None:
+        super().__init__("session")
+        self.userdata = userdata
+
+    def say(self, *_args: Any, **_kwargs: Any) -> _SpeechHandle:
+        return _SpeechHandle("session.say()")
+
+    def generate_reply(self, *_args: Any, **_kwargs: Any) -> _SpeechHandle:
+        return _SpeechHandle("session.generate_reply()")
+
+
+class _RunContext(_Offline):
+    def __init__(self, userdata: Any) -> None:
+        super().__init__("ctx")
+        self.session = _Session(userdata)
+        self.speech_handle = _SpeechHandle("ctx.speech_handle")
+
+    @property
+    def userdata(self) -> Any:
+        return self.session.userdata
+
+    def disallow_interruptions(self) -> None:
+        return None
+
+    async def wait_for_playout(self) -> None:
+        return None
+
+
+def _is_livekit_tool(value: Any) -> bool:
+    return hasattr(value, "__livekit_tool_info") or hasattr(value, "__livekit_raw_tool_info")
+
+
+def _tool_name(tool: Any) -> str | None:
+    info = getattr(tool, "info", None) or getattr(tool, "__livekit_tool_info", None) or getattr(tool, "__livekit_raw_tool_info", None)
+    return getattr(info, "name", None)
+
+
+def _resolved(annotation: Any, owner: Any) -> Any:
+    """An annotation as its module reads it: a string one (`from __future__ import annotations`) evaluated there."""
+    if not isinstance(annotation, str):
+        return annotation
+    try:
+        return eval(annotation, getattr(inspect.unwrap(owner), "__globals__", {}))  # noqa: S307 - the agent's own
+    except Exception:  # noqa: BLE001 - a name its module imports only for type checking
+        return None
+
+
+def _is_context(annotation: Any) -> bool:
+    shown = annotation if isinstance(annotation, str) else getattr(annotation, "__name__", None) or repr(annotation)
+    return "RunContext" in shown
+
+
+def _context_userdata(annotation: Any, owner: Any) -> type | None:
+    """`Userdata` of a `RunContext[Userdata]` annotation."""
+    import typing
+
+    if not _is_context(annotation):
+        return None
+    found = typing.get_args(_resolved(annotation, owner))
+    return found[0] if found and isinstance(found[0], type) else None
+
+
+def _userdata_type(kind: type) -> type | None:
+    """The userdata type the class's tools declare on their context."""
+    for owner in kind.__mro__:
+        for one in vars(owner).values():
+            if not _is_livekit_tool(one):
+                continue
+            function = inspect.unwrap(one)
+            try:
+                parameters = inspect.signature(function).parameters.values()
+            except (TypeError, ValueError):
+                continue
+            for parameter in parameters:
+                if (found := _context_userdata(parameter.annotation, function)) is not None:
+                    return found
+    return None
+
+
+def _new_userdata(kind: type | None) -> Any:
+    """A fresh userdata: of no declared type a bag the tools fill; else the type built with no arguments, or by a
+    zero-argument function of its module that returns one."""
+    from types import SimpleNamespace
+
+    if kind is None:
+        return SimpleNamespace()
+    try:
+        return kind()
+    except TypeError:
+        pass
+    module = sys.modules.get(kind.__module__)
+    for value in vars(module).values() if module is not None else ():
+        if not inspect.isfunction(value) or value.__module__ != kind.__module__:
+            continue
+        signature = inspect.signature(value)
+        required = [one for one in signature.parameters.values() if one.default is one.empty]
+        if not required and _resolved(signature.return_annotation, value) is kind:
+            return settled(value())
+    return _Offline(
+        "ctx.userdata",
+        f"is unavailable: the agent's userdata {kind.__name__} needs arguments to be built, and its module has no "
+        "zero-argument function returning one",
+    )
+
+
+def _with_context(tool: Any, arguments: dict[str, Any], episode: _Episode) -> dict[str, Any]:
+    """The arguments as LiveKit passes them: a raw-schema tool's under `raw_arguments`, and a context stand-in for its
+    `RunContext` parameter."""
+    raw = hasattr(tool, "__livekit_raw_tool_info")
+    try:
+        parameters = [one for one in inspect.signature(tool).parameters.values() if one.name not in ("self", "cls")]
+    except (TypeError, ValueError):
+        return {"raw_arguments": arguments} if raw else arguments
+    contexts = [one for one in parameters if one.name not in arguments and (_is_context(one.annotation) or one.name in ("ctx", "context"))]
+    arguments = {"raw_arguments": arguments} if raw else _validated(tool, arguments, [one for one in parameters if one not in contexts])
+    for one in contexts:
+        kind = _context_userdata(one.annotation, tool) or episode.kind
+        arguments[one.name] = _RunContext(episode.userdata_of(kind))
+    return arguments
+
+
+def _validated(tool: Any, arguments: dict[str, Any], parameters: list[inspect.Parameter]) -> dict[str, Any]:
+    """The arguments checked and coerced against the tool's signature as LiveKit does before a call (a pydantic model of
+    its parameters): one that does not fit is the caller's mistake, refused as `invalid_input`. Names the signature does
+    not have are left for `_bound_call` to refuse."""
+    import typing
+
+    try:
+        import pydantic
+
+        hints = typing.get_type_hints(inspect.unwrap(tool), include_extras=True)
+    except Exception:  # noqa: BLE001 - no pydantic, or a hint only a type checker resolves: LiveKit could not check either
+        return arguments
+    fields = {
+        one.name: (hints.get(one.name, Any), ... if one.default is one.empty else one.default)
+        for one in parameters
+        if one.kind not in (one.VAR_POSITIONAL, one.VAR_KEYWORD)
+    }
+    try:
+        model = pydantic.create_model(f"{_tool_name(tool) or 'tool'}_arguments", **fields)
+    except Exception:  # noqa: BLE001 - a type pydantic cannot model: nothing to check against
+        return arguments
+    try:
+        checked = model.model_validate(arguments)
+    except pydantic.ValidationError as rejected:
+        raise ToolError(f"the arguments do not fit the tool: {rejected}", category="invalid_input") from None
+    return {name: getattr(checked, name) if name in fields else value for name, value in arguments.items()}
+
+
+def _pickles(value: Any) -> bool:
+    import pickle
+
+    try:
+        pickle.dumps(value)
+    except Exception:  # noqa: BLE001 - a lambda, a lock, a client: rebuilt by the constructor each call
+        return False
+    return True
 
 
 class _DatabaseError(Exception):
@@ -428,24 +1119,12 @@ LOG_HELPERS = {
 
 def takes_reference(checker: object) -> bool:
     """Whether a check, or its source, is written `check(world, calls, reference)`."""
-    import ast
-
     source = (
         checker if isinstance(checker, str) else getattr(checker, "_alk_source", None)
     )
     if source:
         entry = getattr(checker, "_alk_entry", "check")
-        try:
-            body = ast.parse(source).body
-        except SyntaxError:
-            return False
-        for node in body:
-            if (
-                isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-                and node.name == entry
-            ):
-                return len(node.args.args) >= 3
-        return False
+        return _source_takes_reference(source, entry)
     try:
         return len(inspect.signature(checker).parameters) >= 3
     except (TypeError, ValueError):
@@ -470,7 +1149,12 @@ def evaluate_authored(
     # proves while authoring never fails here on a helper such as `same_id`. In process the caller
     # passes them all; this child, which imports nothing from the kit but `world_door` (handed to it
     # as source), has the same ones.
-    namespace: dict[str, Any] = {**PURE_HELPERS, **LOG_HELPERS, **(helpers or {})}
+    namespace: dict[str, Any] = {
+        **PURE_HELPERS,
+        **LOG_HELPERS,
+        **(helpers or {}),
+        "__builtins__": guarded_builtins(),
+    }
     filename = (
         f"<check:{name}>"
         if kind == "check"
@@ -478,15 +1162,17 @@ def evaluate_authored(
         if kind == "world-check"
         else f"<{name}>"
     )
-    try:
-        exec(compile(source, filename, "exec"), namespace)  # noqa: S102
-    except Exception as failed:  # noqa: BLE001 - model-written code is reported as broken
-        said = (
-            f"the check would not compile: {failed}"
-            if kind in {"check", "world-check"}
-            else f"{name} would not compile: {failed}"
-        )
-        return AuthoredOutcome(False, said, broken=True)
+    with track_interrupt() as interrupted:
+        try:
+            exec(_compile_source(source, filename), namespace)  # noqa: S102
+        except AUTHORED_EXCEPTIONS as failed:  # noqa: BLE001 - model-written code is reported as broken
+            if should_propagate_authored_exception(failed, interrupted=interrupted()):
+                raise
+            return AuthoredOutcome(
+                False,
+                _format_authored_failure(failed, kind=kind, name=name, phase="compile"),
+                broken=True,
+            )
 
     entry = "check" if kind in {"check", "world-check"} else kind
     function = namespace.get(entry)
@@ -500,28 +1186,30 @@ def evaluate_authored(
         )
         return AuthoredOutcome(False, said, broken=True)
 
-    try:
-        if kind == "check":
-            value = (
-                function(world, list(calls), list(reference))
-                if takes_reference(function)
-                else function(world, list(calls))
+    with track_interrupt() as interrupted:
+        try:
+            if kind == "check":
+                value = (
+                    function(world, list(calls), list(reference))
+                    if takes_reference(function)
+                    else function(world, list(calls))
+                )
+            elif kind == "world-check":
+                try:
+                    wants = len(inspect.signature(function).parameters)
+                except (TypeError, ValueError):
+                    wants = 1
+                value = function(world) if wants < 2 else function(world, [])
+            else:
+                value = function(world)
+        except AUTHORED_EXCEPTIONS as failed:  # noqa: BLE001 - model-written code is reported as broken
+            if should_propagate_authored_exception(failed, interrupted=interrupted()):
+                raise
+            return AuthoredOutcome(
+                False,
+                _format_authored_failure(failed, kind=kind, name=name, phase="call"),
+                broken=True,
             )
-        elif kind == "world-check":
-            try:
-                wants = len(inspect.signature(function).parameters)
-            except (TypeError, ValueError):
-                wants = 1
-            value = function(world) if wants < 2 else function(world, [])
-        else:
-            value = function(world)
-    except Exception as failed:  # noqa: BLE001 - model-written code is reported as broken
-        said = (
-            f"the check raised {type(failed).__name__}: {str(failed)[:200]}"
-            if kind in {"check", "world-check"}
-            else f"{name} raised {type(failed).__name__}: {failed}"
-        )
-        return AuthoredOutcome(False, said, broken=True)
 
     if kind == "world-check":
         return AuthoredOutcome(value is None, "" if value is None else str(value))
@@ -556,8 +1244,10 @@ def evaluate_authored(
 class _Db:
     """The handler's `db`: the same methods as the world's, each answered by the parent."""
 
-    def __init__(self) -> None:
+    def __init__(self, session: dict[str, Any] | None = None) -> None:
         self.state = None
+        # The world's per-episode session (ADK's `tool_context.state`), sent with each call and sent back after it.
+        self.session = {} if session is None else session
 
     def _ask(self, method: str, *args: Any, **kwargs: Any) -> Any:
         _send(
@@ -571,7 +1261,7 @@ class _Db:
         )
         reply = _receive()
         if reply is None:
-            raise SystemExit(0)
+            raise _ParentClosed()
         if "error" in reply:
             raised = type(reply["error"]["type"], (_DatabaseError,), {})
             raise raised(reply["error"]["message"])
@@ -654,7 +1344,7 @@ class _World:
         )
         reply = _receive()
         if reply is None:
-            raise SystemExit(0)
+            raise _ParentClosed()
         if "error" in reply:
             raised = type(str(reply["error"]["type"]), (Exception,), {})
             raise raised(str(reply["error"]["message"]))
@@ -691,12 +1381,15 @@ class _World:
 
 
 def _raised(exc: BaseException) -> dict[str, Any]:
+    category = getattr(exc, "category", None)
     return {
         "mro": [base.__name__ for base in type(exc).__mro__],
         "message": getattr(exc, "message", None)
         if isinstance(exc, ToolError)
         else str(exc),
-        "category": getattr(exc, "category", None),
+        # The world's own ToolError (this module's) as against one of the agent's that shares its name.
+        "own": isinstance(exc, ToolError),
+        "category": category if isinstance(category, str) else None,
         "keep_writes": bool(getattr(exc, "keep_writes", False)),
     }
 
@@ -713,73 +1406,101 @@ def _limit_memory() -> None:
         pass
 
 
+def _serve_agent(descriptor: int) -> None:
+    """Talk over the socket the parent handed down, with the agent's code importable as the parent's world would have it."""
+    global _PROTOCOL_IN, _PROTOCOL_OUT, _MOST_BYTES
+    init = json.load(sys.stdin)
+    _MOST_BYTES = init.get("most_bytes")
+    sys.path[:0] = [path for path in init.get("import_paths") or [] if path not in sys.path]
+    # A sealed handler imports `call_agent_tool` and `settled` from the world's runtime; they are defined here.
+    sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
+    channel = socket.socket(fileno=descriptor)
+    _PROTOCOL_IN = channel.makefile("r", encoding="utf-8")
+    _PROTOCOL_OUT = channel.makefile("w", encoding="utf-8")
+
+
 def main() -> None:
-    _limit_memory()
-    while (request := _receive()) is not None:
-        if "authored" in request:
-            authored = request["authored"]
-            calls = [_call(decode(one)) for one in authored.get("calls") or []]
-            world = _World(authored)
-            with (
-                open(os.devnull, "w", encoding="utf-8") as discarded,
-                contextlib.redirect_stdout(discarded),
-            ):
-                outcome = evaluate_authored(
-                    str(authored.get("source") or ""),
-                    world,
-                    kind=str(authored.get("kind") or ""),
-                    name=str(authored.get("name") or ""),
-                    calls=calls,
-                    reference=decode(authored.get("reference") or []),
-                )
-            result: dict[str, Any] = {
-                "ok": outcome.ok,
-                "said": outcome.said,
-                "broken": outcome.broken,
-            }
-            if hasattr(world, "rng"):
-                result["rng"] = encode(world.rng.getstate())
-            _send({"outcome": result})
-            continue
-        call = request["call"]
-        namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-        try:
-            with (
-                open(os.devnull, "w", encoding="utf-8") as discarded,
-                contextlib.redirect_stdout(discarded),
-            ):
-                code = compile(call["source"], f"<handler:{call['name']}>", "exec")
-                exec(code, namespace)  # noqa: S102 - the isolated child exists to run it
-                handle = namespace.get("handle")
-                if not callable(handle):
-                    # The same error the world raises in process, so the outcome reads the same.
-                    raise RuntimeError("handler defines no handle(args, db)")  # noqa: TRY004
-                value = handle(decode(call["args"]), _Db())
-        except Exception as exc:  # noqa: BLE001 - every failure is reported to the parent
-            _send({"raised": _raised(exc)})
-            continue
-        try:
-            _send({"result": encode(value)})
-        except (TypeError, ValueError) as exc:
-            _send({"raised": _raised(exc)})
+    if _AGENT_SOCKET is not None:
+        # The agent's own code runs here as it does in its own process: no address-space cap of ours.
+        _serve_agent(_AGENT_SOCKET)
+    else:
+        _limit_memory()
+    try:
+        while (request := _receive()) is not None:
+            if "authored" in request:
+                authored = request["authored"]
+                calls = [_call(decode(one)) for one in authored.get("calls") or []]
+                world = _World(authored)
+                # One `with` per manager: grouping them in parentheses is a syntax error before Python 3.9.
+                with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
+                    outcome = evaluate_authored(
+                        str(authored.get("source") or ""),
+                        world,
+                        kind=str(authored.get("kind") or ""),
+                        name=str(authored.get("name") or ""),
+                        calls=calls,
+                        reference=decode(authored.get("reference") or []),
+                    )
+                result: dict[str, Any] = {
+                    "ok": outcome.ok,
+                    "said": outcome.said,
+                    "broken": outcome.broken,
+                }
+                if hasattr(world, "rng"):
+                    result["rng"] = encode(world.rng.getstate())
+                _send({"outcome": result})
+                continue
+            call = request["call"]
+            db = _Db(decode(call["session"]) if "session" in call else None)
+            with track_interrupt() as interrupted:
+                try:
+                    with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
+                        value = run_handler(call["source"], call["name"], decode(call["args"]), db)
+                except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - every failure is reported to the parent
+                    if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                        raise
+                    _reply({"raised": _raised(exc)}, call, db)
+                    continue
+            try:
+                _reply({"result": encode(value)}, call, db)
+            except (TypeError, ValueError) as exc:
+                _reply({"raised": _raised(exc)}, call, db)
+    except _ParentClosed:
+        return
+
+
+def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
+    """The call's answer, with the session as the handler left it for a call that brought one; an answer over the
+    parent's limit fails as this call's alone."""
+    try:
+        _send({**answer, **({"session": encode(db.session)} if "session" in call else {})})
+    except MessageTooLarge as exc:
+        _send({"raised": _raised(exc)})
+
+
+# An agent's child is given only its socket's descriptor (`fi.alk.harness.handler_child`); a world's, world_door's source.
+_AGENT_SOCKET = int(sys.argv[1]) if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1].isdigit() else None
 
 
 if __name__ == "__main__":
-    # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in.
-    from types import ModuleType
+    if _AGENT_SOCKET is None:
+        # Run as `-c` with nothing on disk visible: the parent hands world_door's (stdlib-only) source in. An agent's
+        # child runs handlers, never the checks that read the action log, so it goes without: world_door does not
+        # import on the oldest Pythons an agent may use.
+        from types import ModuleType
 
-    _door = ModuleType("world_door")
-    sys.modules["world_door"] = _door
-    exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
-    from world_door import (  # noqa: E402
-        AGENT,
-        is_committed,
-        is_pre_run,
-        is_read,
-        logged_as,
-        named_alike,
-        row_arguments,
-        same_write,
-    )
+        _door = ModuleType("world_door")
+        sys.modules["world_door"] = _door
+        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        from world_door import (  # noqa: E402
+            AGENT,
+            is_committed,
+            is_pre_run,
+            is_read,
+            logged_as,
+            named_alike,
+            row_arguments,
+            same_write,
+        )
 
     main()

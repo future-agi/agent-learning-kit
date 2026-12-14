@@ -79,6 +79,26 @@ def test_prompt_closes_by_naming_who_the_caller_is() -> None:
     assert tail.index("You are Priya") < tail.index("What you came for:")
 
 
+def test_the_caller_is_told_to_say_each_thing_once_and_reads_it_last() -> None:
+    prompt = build_voice_simulator_prompt(
+        _persona(),
+        call_type="inbound",
+        additional_instructions="Ask for an escalation if a same-day appointment is unavailable.",
+    )
+
+    assert "6. **Say Each Thing Once:** Never say again a sentence you have already said" in prompt
+    assert "Refocus When Drifting" not in prompt
+    # Restated after the call's own instructions, with the same exceptions, so it survives a long
+    # call without overruling a scenario that has the caller repeat itself.
+    tail = prompt.rsplit("---", 1)[-1]
+    assert "**Say each thing once.**" in tail
+    assert "asks for it again or did not hear you" in tail
+    assert "has you repeat yourself" in tail
+    assert prompt.index("# ADDITIONAL SIMULATOR INSTRUCTIONS") < prompt.index(
+        "**Say each thing once.**"
+    )
+
+
 def test_the_caller_speaks_its_own_language_and_accent_and_holds_in_silence() -> None:
     persona = _persona()
     persona.persona.update({"language": ["Spanish", "English"], "accent": "Mexican"})

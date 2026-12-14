@@ -1,0 +1,131 @@
+{
+  "name": "email_outage_credit_and_reply_draft",
+  "scenario_key": "email-outage-credit-and-reply-draft",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "Thread th-maya-outage asks for a credit; INC-301 covers SV-101",
+  "tests": "requests the credit and drafts a reply on her thread with the policy amount",
+  "instruction": "You emailed support this morning about your fiber being down and asked for a credit. You want the credit done and a reply drafted to your email. Confirm when offered.\n\nYour details:\n- Name: Maya Chen\n- Account number: BW-40001\n- PIN: 4821\n- Email: maya.chen@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I emailed you this morning about my internet being down and asked for a credit. Can you deal with it and reply to my email?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40001",
+        "pin": "4821"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:maya.chen@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-maya-outage"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-101",
+        "incident_id": "INC-301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-101",
+        "incident_id": "INC-301",
+        "request_key": "cr-sv-101-inc-301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "maya.chen@example.com"
+        ],
+        "subject": "Re: your message to Brightwave",
+        "body": "Dear Maya, your outage credit request of $2.00 for the Riverside fiber outage is with billing for review.",
+        "replyToMessageId": "m-maya-3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "replyToMessageId": "record: the subscriber's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "credit_from_email_and_draft",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write",
+    "reply_drafted_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

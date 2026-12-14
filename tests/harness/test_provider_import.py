@@ -220,6 +220,144 @@ def test_every_provider_value_that_may_be_a_credential_is_withheld() -> None:
     )
 
 
+def test_inline_links_in_retell_state_prompt_and_vapi_tool_description_are_cleaned() -> (
+    None
+):
+    from fi.alk.harness.adaptation.profile import profile_from_file
+
+    def retell_request(method, url, api_key, body):
+        if "/get-agent/" in url:
+            return {
+                "agent_name": "Intake",
+                "response_engine": {"type": "retell-llm", "llm_id": "llm-1"},
+            }
+        return {
+            "general_prompt": "Follow the intake steps.",
+            "begin_message": "Read https://acme.example/welcome?ref=a first.",
+            "states": [
+                {
+                    "name": "intake",
+                    "state_prompt": (
+                        "Check https://acme.example/kb?x=1 and "
+                        "https://acme.example/faq#top before booking."
+                    ),
+                }
+            ],
+            "general_tools": [],
+        }
+
+    retell_profile = inspect_provider_target(
+        "retell",
+        source_target_id="agent-1",
+        api_key="retell-secret",
+        request=retell_request,
+    )
+    assert retell_profile["begin_message"] == "Read https://acme.example/welcome first."
+    assert retell_profile["states"][0]["state_prompt"] == (
+        "Check https://acme.example/kb and https://acme.example/faq before booking."
+    )
+
+    def vapi_request(method, url, api_key, body):
+        if "/assistant/" in url:
+            return {
+                "name": "Support",
+                "model": {
+                    "provider": "openai",
+                    "messages": [{"role": "system", "content": "Help callers."}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "lookup_kb",
+                                "description": (
+                                    "Search https://acme.example/kb?x=1 for answers."
+                                ),
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "topic": {
+                                            "type": "string",
+                                            "description": (
+                                                "Topic from https://acme.example/kb#top."
+                                            ),
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    ],
+                    "toolIds": ["tool-1"],
+                },
+            }
+        return {
+            "id": "tool-1",
+            "type": "function",
+            "function": {
+                "name": "open_ticket",
+                "description": "Use https://acme.example/help?v=2#sec to file a ticket.",
+                "parameters": {"type": "object"},
+            },
+        }
+
+    vapi_profile = inspect_provider_target(
+        "vapi",
+        source_target_id="assistant-1",
+        api_key="vapi-secret",
+        request=vapi_request,
+    )
+    assert (
+        vapi_profile["model"]["tools"][0]["function"]["description"]
+        == "Search https://acme.example/kb for answers."
+    )
+    assert (
+        vapi_profile["model"]["tools"][0]["function"]["parameters"]["properties"][
+            "topic"
+        ]["description"]
+        == "Topic from https://acme.example/kb"
+    )
+    assert (
+        vapi_profile["reusable_tools"][0]["function"]["description"]
+        == "Use https://acme.example/help to file a ticket."
+    )
+
+    # Adaptation re-redacts saved profile files with the same rule and stays idempotent.
+    uncleaned_saved = {
+        "provider": "retell",
+        "source_target_id": "agent-1",
+        "response_engine_type": "retell-llm",
+        "general_prompt": "See https://acme.example/kb?x=1 for policy.",
+        "general_tools": [],
+    }
+    adapted = profile_from_file(uncleaned_saved)
+    assert adapted.target["general_prompt"] == "See https://acme.example/kb for policy."
+    assert provider_import._safe_profile_value(adapted.target) == adapted.target
+
+
+def test_key_shaped_text_without_a_link_and_plain_separator_are_kept() -> None:
+    token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    kept = {
+        "general_prompt": f"Ask for password=Zq8wYv3Lp9 or {token}.",
+        "separator": "the :// separator",
+        "mailto": "mailto:someone@example.com",
+        "empty": "",
+        "missing": None,
+    }
+    assert provider_import._safe_profile_value(kept) == kept
+
+
+def test_malformed_url_in_provider_profile_is_redacted_instead_of_raising() -> None:
+    safe = provider_import._safe_profile_value(
+        {
+            "standalone": "https://[bad",
+            "inline": "See https://[bad now",
+        }
+    )
+    assert safe == {
+        "standalone": "[redacted]",
+        "inline": "See [redacted] now",
+    }
+
+
 def test_a_tool_s_schema_is_kept_whatever_its_parameters_are_called() -> None:
     parameters = {
         "type": "object",
@@ -1246,3 +1384,51 @@ def test_a_provider_404_still_counts_as_deleted(monkeypatch: pytest.MonkeyPatch)
 
     assert sent == ["https://api.vapi.ai/assistant/a1"]
     assert slept == []
+
+
+def test_the_reading_lists_a_vapi_action_as_the_provider_names_it():
+    """Connect-only runs and legacy imports leave a Vapi transfer or SMS action native, so
+    the agent calls it by the provider's name; the reading lists that name, and keeps the
+    name per-tool admission gives the replacement as ``admitted_as``."""
+    from fi.alk.harness.provider_tools import provider_tools
+
+    transfer = {
+        "type": "transferCall",
+        "destinations": [{"type": "number", "number": "+14155550199"}],
+    }
+    sms = {"type": "sms", "metadata": {"from": "+14155550100"}}
+    named = {**transfer, "function": {"name": "front_desk"}}
+    for tool, reported in ((transfer, "transferCall"), (sms, "sms"), (named, "front_desk")):
+        profile = {"provider": "vapi", "model": {"tools": [tool]}, "reusable_tools": []}
+
+        [listed] = provider_tools(profile)
+
+        assert listed["name"] == reported
+        assert listed["type"] == tool["type"]
+        assert listed["admitted_as"] == provider_import._vapi_tool_admission(tool).name
+
+
+def test_two_vapi_transfers_keep_their_own_names_and_destinations():
+    from fi.alk.harness.provider_tools import provider_tools
+
+    to_sales = {
+        "type": "transferCall",
+        "function": {"name": "to_sales"},
+        "destinations": [{"type": "number", "number": "+14155550101"}],
+    }
+    to_billing = {
+        "type": "transferCall",
+        "function": {"name": "to_billing"},
+        "destinations": [{"type": "number", "number": "+14155550102"}],
+    }
+    profile = {
+        "provider": "vapi",
+        "model": {"tools": [to_sales, to_billing]},
+        "reusable_tools": [],
+    }
+
+    listed = {tool["name"]: tool for tool in provider_tools(profile)}
+
+    assert list(listed) == ["to_sales", "to_billing"]
+    assert listed["to_sales"]["destinations"] == to_sales["destinations"]
+    assert listed["to_billing"]["destinations"] == to_billing["destinations"]

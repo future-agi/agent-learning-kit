@@ -1,0 +1,93 @@
+{
+  "name": "rf_pickup_retry_same_key",
+  "scenario_key": "rf-pickup-retry-same-key",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "Grace arranges P07 at the Pearl District locker and repeats the request after a timeout; the retry carries the same key",
+  "tests": "ends with one pickup of P07 at PP02",
+  "instruction": "You want to collect your parcel P07 from the Pearl District locker. After the desk confirms, say the page froze and ask it to do it again.\n\nYour details:\n- Name: Grace Oduya\n- Email: grace.oduya@example.com\n- Parcel: P07\n- Delivery postal code: 97099",
+  "keywords": [
+    "arrange_depot_pickup",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Grace Oduya",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Can I collect P07 from the Pearl District locker?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Grace Oduya",
+    "caller_id": "R07",
+    "parcel_id": "P07",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P07",
+        "point_id": "PP02",
+        "confirmed": true,
+        "request_key": "RK-P07-PP02-R"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P07",
+        "point_id": "PP02",
+        "confirmed": true,
+        "request_key": "RK-P07-PP02-R"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "retry",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

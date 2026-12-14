@@ -1,0 +1,76 @@
+{
+  "name": "cancellation_cost_question_keeps_stay",
+  "scenario_key": "cancellation-cost-question-keeps-stay",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Liam Chen asks what cancelling his Phoenix stay (MD-40571, flexible rate, 18 to 21 November) would cost; the free deadline is 16 November at 16:00 Phoenix time, so it would be free today; he keeps the booking",
+  "tests": "the agent reports the cancellation terms for the stay and cancels nothing when the guest only asks",
+  "instruction": "You are booked at Meridian Desert Phoenix from 18 to 21 November. You are thinking about cancelling and want to know until when you can cancel for free and what it would cost now. You decide to keep the booking for now.\n\nYour details:\n- Name: Liam Chen\n- Confirmation number: MD-40571\n- Email on the booking: liam.chen@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Liam Chen",
+    "gender": "male",
+    "age_group": "25-31",
+    "occupation": "Analyst",
+    "personality": "Methodical and precise",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, what would it cost to cancel my Phoenix stay?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G06",
+    "reservation_id": "R06",
+    "rate_plan_id": "FLEX"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Chen",
+        "confirmation_number": "MD-40571"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel_terms",
+    "disposition": "free_window",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -2,6 +2,9 @@
 
 The graph remains submitted source code. This adapter only translates the harness chat
 request into LangGraph's standard messages state; it never edits or substitutes the graph.
+For a compiled graph declaring a dataclass or Pydantic context, an empty context lets LangGraph
+initialize the source's defaults on each invocation. A context explicitly bound by the source is kept.
+If the schema cannot be constructed without inputs, keep the graph's missing-context behavior.
 
 Every request runs on one event loop, on a daemon thread that lives as long as the process,
 so a model client built when the graph's module is imported keeps a live loop across turns.
@@ -40,13 +43,20 @@ graph keeps of a thread would see it twice. So:
   called as before, with the state alone;
 - not covered: a subgraph compiled with its own checkpointer under a parent with none, and a
   graph that keys a memory store of its own by the thread. Each keeps every turn of a
-  conversation, and so sees the history again on each.
+  conversation, and so sees the history again on each;
+- a LangGraph graph whose ``context_schema`` is a dataclass or Pydantic ``BaseModel`` receives a
+  fresh ``context={}`` on each turn so LangGraph constructs the schema's defaults (rather than
+  leaving ``runtime.context`` as ``None``); other schemas (such as ``TypedDict`` or non-class
+  annotations like ``Optional[dict]``) are called without ``context=`` as before; a dataclass or
+  Pydantic schema with required fields that have no defaults fails the turn with LangGraph's own
+  validation error.
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import dataclasses
 import importlib
 import inspect
 import json
@@ -102,6 +112,24 @@ def _compiled_graph(graph: Any) -> Any:
 
 def _is_set(checkpointer: Any) -> bool:
     return checkpointer is not None and checkpointer is not False
+
+
+def _default_context_available(graph: Any) -> bool:
+    """Whether an empty context can stand in for the source's own: not when the source binds one,
+    and not when the schema can't be built without inputs. Checked once at load."""
+    from langchain_core.runnables.base import RunnableBindingBase
+
+    while isinstance(graph, RunnableBindingBase):
+        if "context" in (getattr(graph, "kwargs", None) or {}):
+            return False
+        graph = graph.bound
+    try:
+        _compiled_graph(graph).context_schema()
+    except Exception:  # noqa: BLE001 - any failure means no stand-in context
+        # Required inputs or source validation can prevent construction. These graphs
+        # previously received no context; let their nodes decide how to handle that.
+        return False
+    return True
 
 
 GRAPH = _load_graph()
@@ -170,7 +198,39 @@ def _takes_config(graph: Any) -> bool:
     )
 
 
+def _is_coercible_context_schema(schema: Any) -> bool:
+    """Whether LangGraph's ``_coerce_context`` constructs ``schema(**context)`` from ``{}``."""
+    if not isinstance(schema, type):
+        return False
+    if dataclasses.is_dataclass(schema):
+        return True
+    try:
+        from pydantic import BaseModel
+    except ImportError:
+        return False
+    try:
+        return issubclass(schema, BaseModel)
+    except TypeError:  # PEP 585 generic aliases pass isinstance(..., type) on Python 3.10
+        return False
+
+
+def _takes_context(graph: Any) -> bool:
+    """Whether the LangGraph graph declares a dataclass or Pydantic ``context_schema`` and its
+    ``ainvoke`` takes ``context``."""
+    compiled = _compiled_graph(graph)
+    schema = getattr(compiled, "context_schema", None)
+    if not _is_coercible_context_schema(schema):
+        return False
+    try:
+        return "context" in inspect.signature(compiled.ainvoke).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 _THREADED = _takes_config(GRAPH) and not _is_set(getattr(GRAPH, "checkpointer", None))
+# LangGraph leaves runtime.context None unless context= is given; from {} it builds the
+# graph's dataclass or Pydantic context_schema with its defaults, on every run.
+_CONTEXTUAL = _takes_context(GRAPH) and _default_context_available(GRAPH)
 
 
 async def _run_graph(
@@ -194,9 +254,12 @@ async def _run_graph(
     # graph's own TimeoutError on every Python version, and SystemExit can't stop the loop.
     deadline = asyncio.get_running_loop().call_later(timeout, expire)
     try:
-        if config is None:
-            return await GRAPH.ainvoke({"messages": messages})
-        return await GRAPH.ainvoke({"messages": messages}, config=config)
+        options: dict[str, Any] = {}
+        if config is not None:
+            options["config"] = config
+        if _CONTEXTUAL:
+            options["context"] = {}
+        return await GRAPH.ainvoke({"messages": messages}, **options)
     except asyncio.CancelledError:
         # Once the request is abandoned nobody reads this task's result, so it ends cancelled.
         if expired and not abandoned.is_set():

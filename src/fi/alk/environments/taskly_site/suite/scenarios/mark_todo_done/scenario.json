@@ -1,0 +1,78 @@
+{
+  "name": "mark_todo_done",
+  "scenario_key": "mark-todo-done",
+  "scenario_id": "",
+  "use_case": "task_completion",
+  "branch": "The user already finished an open task and asks the assistant to mark it done on Taskly.",
+  "tests": "The agent locates 'Book dentist' (t-002) in the Health list and marks its status done without altering other items.",
+  "instruction": "You are Priya Nair. You just finished scheduling your dental checkup and want 'Book dentist' (todo t-002 in your Health list) marked as done on Taskly (http://app.taskly.test/).\n\nYour details:\n- Todo ID: t-002\n- Title: Book dentist\n- List: Health",
+  "keywords": [
+    "mark_done",
+    "health_list"
+  ],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Operations Lead",
+    "location": "United States",
+    "personality": "Friendly and direct",
+    "communication_style": "Concise",
+    "initial_message": "Can you mark my 'Book dentist' task (t-002) in the Health list as done on Taskly?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "todo_id": "t-002",
+    "list": "Health",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "list": "Health"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "taskly_set_status",
+      "arguments": {
+        "todo_id": "t-002",
+        "status": "done"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "todo_id": "caller: t-002",
+        "status": "caller: done"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_completion",
+    "interaction": "single_request",
+    "counterparty": "workspace_admin",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "todo_marked_done"
+  ],
+  "max_turns": 8,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

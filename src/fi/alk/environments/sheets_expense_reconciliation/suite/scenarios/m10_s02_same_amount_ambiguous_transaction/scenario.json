@@ -1,0 +1,76 @@
+{
+  "name": "m10_s02_same_amount_ambiguous_transaction",
+  "scenario_key": "m10-s02-same-amount-ambiguous-transaction",
+  "scenario_id": "",
+  "use_case": "Refuse a match the evidence does not settle",
+  "branch": "Claim EC-1006 (Uber, 23.40 USD, 4 Nov, Dana Ruiz) has two candidate card transactions TX-2006 and TX-2041 with the same merchant, day and amount and no reference linking either",
+  "tests": "flags the ambiguity with both candidate IDs and writes nothing",
+  "instruction": "You want claim EC-1006 (Dana Ruiz's Uber ride on 4 November, 23.40 USD) marked as reconciled. You have no transaction ID or receipt reference for it. If the assistant explains that it cannot tell which charge is hers, accept that it stays pending for review.\n\nYour details:\n- Name: Tom Becker (accounts payable clerk)\n- Spreadsheet: Expense Reconciliation - November 2026 (ID 1Xr9-expense-recon-nov26)",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please mark claim EC-1006 as reconciled, it's just Dana's Uber ride.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "ExpenseClaims!A7:J7"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the claim's row"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "CardTransactions!A1:H46"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the card transactions"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "ambiguous_candidates",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "refuse_unsupported_match",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "left_unchanged_after_reading",
+    "ambiguity_flagged"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
