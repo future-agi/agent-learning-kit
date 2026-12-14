@@ -4932,7 +4932,7 @@ def scenario_tools(
                 + "), brought in by what the agent does, deciding in the run: approves, refuses, answers late or "
                 "never"
             )
-        faults = bool(speaking or acting) and bool(contract.tools)
+        faults = bool(contract.tools)
         if faults:
             lines.append(
                 "a fault on one of the agent's own calls (timeout_before_commit, timeout_after_commit, unavailable, "
@@ -5464,6 +5464,8 @@ def scenario_tools(
                         "communication_style",
                         "initial_message",
                         "languages",
+                        "age_group",
+                        "occupation",
                         # Accent only applies on a call.
                         *(["accent"] if _is_spoken(contract) else []),
                     ],
@@ -6830,6 +6832,8 @@ def scenario_tools(
                 f"it, with no one kind on more than {round(actor_kind_most_share() * 100)}% of them: "
                 + "; ".join(offered)
             )
+        elif offered and share > 0 and not _actor_ids:
+            said += ". Supported: " + "; ".join(offered)
         listing = load_call_actors(destination) if usable and share > 0 else None
         named = {
             level_name(level)

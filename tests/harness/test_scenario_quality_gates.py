@@ -390,6 +390,7 @@ def test_chat_persona_omits_accent_from_schema_and_accepts_no_accent_while_spoke
             "name": caller,
             "gender": "female",
             "age_group": "25-34",
+            "occupation": "Engineer",
             "location": "Bengaluru",
             "personality": "calm",
             "communication_style": "direct",

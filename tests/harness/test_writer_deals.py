@@ -359,6 +359,8 @@ def _real_case(writer: int, index: int) -> dict[str, Any]:
             "communication_style": "Direct and concise",
             "initial_message": "Hello, I would like some help with a note please.",
             "languages": ["English"],
+            "age_group": "30-39",
+            "occupation": "Teacher",
         },
         "sub_goals": ["stored_under_given_id"],
         "solution": [

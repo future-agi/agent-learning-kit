@@ -203,13 +203,14 @@ class Persona(BaseModel):
             ("personality", self.personality),
             ("communication_style", self.communication_style),
             ("initial_message", self.initial_message),
+            ("age_group", self.age_group),
+            ("occupation", self.occupation),
         ]
         if spoken:
             wanted.extend(
                 (
                     ("accent", self.accent),
                     ("gender", self.gender),
-                    ("age_group", self.age_group),
                 )
             )
         missing = [name for name, value in wanted if not value.strip()]
