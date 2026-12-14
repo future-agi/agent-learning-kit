@@ -80,11 +80,8 @@ def test_extends_from_a_file_outside_the_job_is_refused(tmp_path):
     other = tmp_path / "other"
     other.mkdir()
     (other / "compose.yml").write_text(_SLEEPER)
-    source = _source(
-        tmp_path,
-        "services:\n  agent:\n"
-        "    extends: {file: ../other/compose.yml, service: agent}\n",
-    )
+    extends = "    extends: {file: ../other/compose.yml, service: agent}\n"
+    source = _source(tmp_path, _SLEEPER + extends)
     _refused(tmp_path, source, "extends outside the project")
 
 
