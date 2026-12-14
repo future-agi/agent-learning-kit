@@ -50,6 +50,7 @@ def _persona() -> Persona:
         name="Asha Rao",
         gender="female",
         age_group="30s",
+        occupation="Product manager",
         personality="Impatient and direct",
         communication_style="Direct and concise",
         initial_message="Hello, I need help.",
