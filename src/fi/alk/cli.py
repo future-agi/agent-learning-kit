@@ -7077,7 +7077,7 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
         targets = [
             row
             for row in _runs_rows(telemetry, ledger)
-            if str(row.get("run_id")) not in synced_map
+            if synced_map.get(str(row.get("run_id"))) not in _sync.ROW_SENT_STATES
         ]
         if not targets:
             print("nothing queued — every row is already synced (no-op).")
@@ -7180,7 +7180,10 @@ def _runs_sync_dry_run(
             "content would be REFUSED: capture_contract_missing)"
         )
     elif parsed.content:
-        print("\nchannel: metadata+content")
+        print(
+            "\nchannel: metadata        (the sync payload is the metadata row "
+            "below — no content is sent)"
+        )
     else:
         print("\nchannel: metadata")
     payload = _sync.encode_metadata_row(row)
@@ -7240,9 +7243,9 @@ def _runs_forget(telemetry: Any, ledger: Any, parsed: Any) -> int:
     )
     print(f"  redacted_fields: {redacted_fields}")
     synced_map = ledger.read_cursor()["synced"]
-    if synced_map.get(run_id) == "metadata+content":
+    if run_id in synced_map:
         print(
-            "  this run was content-synced — queue a content-forget with "
+            "  this run was synced to your account — queue a forget with "
             "your account admin (account-side erasure is owner-keyed)."
         )
     print(
