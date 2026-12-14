@@ -64,7 +64,7 @@ def _denial(status: int, completed: int) -> tuple[int, dict]:
 class _FakeBackend:
     """Serves a scripted reply per POST to the eval route; repeats the last one."""
 
-    def __init__(self, replies: list[tuple[int, dict]]) -> None:
+    def __init__(self, replies: list[tuple]) -> None:
         self.replies = replies
         self.posts: list[dict] = []
         backend = self
@@ -80,11 +80,13 @@ class _FakeBackend:
                 index = min(len(backend.posts), len(backend.replies)) - 1
                 self._send(*backend.replies[index])
 
-            def _send(self, status: int, payload: dict) -> None:
+            def _send(self, status: int, payload: dict, headers: dict | None = None) -> None:
                 data = json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -150,12 +152,13 @@ def test_batch_denied_at_first_item_marks_every_item_refused_without_resending()
     assert all("rate limit" in r.reason for r in result.eval_results)
 
 
-def test_server_error_is_still_retried():
-    # Ordinary failures keep the existing retry behaviour.
+def test_server_error_is_not_resent():
+    # The server may have finished (and billed) the eval before answering 5xx,
+    # so an answered eval POST is never sent again.
     with _FakeBackend([(500, {"status": False, "message": "boom"})]) as backend:
         result = _evaluate(backend, ["a"])
 
-    assert len(backend.posts) == 3
+    assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
 
