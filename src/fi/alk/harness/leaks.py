@@ -23,6 +23,8 @@ from .proof_records import LeakRecord
 from .scenario import Scenario
 
 SHINGLE = 8
+INSTRUCTION_SHINGLE = 20
+INSTRUCTION_OVERLAP_RATIO = 0.5
 EXCERPT = 120
 
 
@@ -334,10 +336,6 @@ def leaks(
         if not tokens:
             continue
         sources = grader_tokenized
-        if who == "tested agent" and conversational and field_name == "persona.initial_message":
-            # On a conversational agent the instruction is the simulated person's; repeating it as the
-            # opening message hands the whole hidden instruction to the tested agent.
-            sources = [*grader_tokenized, ("instruction", instruction_tokens)]
         if len(tokens) >= SHINGLE:
             visible_shingles = {tuple(tokens[i : i + SHINGLE]) for i in range(len(tokens) - SHINGLE + 1)}
             for grader_field, grader_tokens in sources:
@@ -346,6 +344,39 @@ def leaks(
                     if tuple(span) in visible_shingles:
                         add(who, field_name, grader_field, _excerpt(span))
                         break
+            if (
+                who == "tested agent"
+                and conversational
+                and field_name == "persona.initial_message"
+                and len(instruction_tokens) >= SHINGLE
+            ):
+                # On a conversational agent the caller naturally opens with their request, so an 8-word
+                # phrase shared with instruction is expected. Flag only a long verbatim paste or when
+                # matching shingles cover at least half of the hidden instruction.
+                long_excerpt: str | None = None
+                if len(tokens) >= INSTRUCTION_SHINGLE and len(instruction_tokens) >= INSTRUCTION_SHINGLE:
+                    long_shingles = {
+                        tuple(tokens[i : i + INSTRUCTION_SHINGLE])
+                        for i in range(len(tokens) - INSTRUCTION_SHINGLE + 1)
+                    }
+                    for at in range(len(instruction_tokens) - INSTRUCTION_SHINGLE + 1):
+                        span = instruction_tokens[at : at + INSTRUCTION_SHINGLE]
+                        if tuple(span) in long_shingles:
+                            long_excerpt = _excerpt(span[:SHINGLE])
+                            break
+                if long_excerpt is not None:
+                    add(who, field_name, "instruction", long_excerpt)
+                else:
+                    covered = bytearray(len(instruction_tokens))
+                    first_span: list[str] | None = None
+                    for at in range(len(instruction_tokens) - SHINGLE + 1):
+                        span = instruction_tokens[at : at + SHINGLE]
+                        if tuple(span) in visible_shingles:
+                            if first_span is None:
+                                first_span = span
+                            covered[at : at + SHINGLE] = b"\x01" * SHINGLE
+                    if first_span is not None and (sum(covered) / len(instruction_tokens)) >= INSTRUCTION_OVERLAP_RATIO:
+                        add(who, field_name, "instruction", _excerpt(first_span))
         for needle in literal_needles:
             if _contains(tokens, needle) >= 0:
                 add(who, field_name, "check literal", _excerpt(needle))

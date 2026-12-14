@@ -208,3 +208,37 @@ def test_shared_world_index_matches_unindexed_leaks():
         expected = leaks(case, catalogue, None, world_state)
         indexed = leaks(case, catalogue, None, world_state, world_index=index)
         assert indexed == expected
+
+
+def test_initial_message_sharing_short_request_phrase_with_long_instruction_is_not_a_leak():
+    instruction = (
+        "You are visiting the bookshop for the first time to buy a gift for your cousin. "
+        "You want to order 2 copies of The Great Gatsby, ISBN 9780743273565, under your name "
+        "Priya Sharma. If the assistant asks you to confirm the ISBN, quantity, and name before "
+        "placing the order, confirm all three details and ask for the order code and total price."
+    )
+    persona = {
+        "name": "Priya Sharma",
+        "initial_message": "Hi, I want to order 2 copies of The Great Gatsby, ISBN 9780743273565.",
+    }
+    case = _case(instruction, persona=persona, sub_goals=())
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") not in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+
+def test_initial_message_pasting_long_verbatim_block_of_instruction_still_leaks():
+    verbatim = (
+        "you are visiting the bookshop for the first time to buy a gift for your cousin "
+        "and if the assistant asks you to confirm all three details you agree immediately"
+    )
+    instruction = (
+        f"{verbatim}. Afterwards ask whether they carry science fiction titles and thank them."
+    )
+    persona = {"name": "Priya Sharma", "initial_message": f"Hello, {verbatim}."}
+    case = _case(instruction, persona=persona, sub_goals=())
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]

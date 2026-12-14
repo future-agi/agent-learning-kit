@@ -1156,7 +1156,7 @@ def _classify_check(value: object) -> _Verdict:
     if value is True:
         return _Verdict(True, None, False, silent=False)
     if value is None:
-        return _Verdict(True, None, False, silent=True)
+        return _Verdict(True, None, False, silent=False)
     if isinstance(value, str):
         if value.strip() == "":
             return _Verdict(True, None, False, silent=True)
@@ -1171,8 +1171,8 @@ def _classify_check(value: object) -> _Verdict:
 def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
     """What to show a reader for this sub-goal, on a pass as much as on a failure.
 
-    A check returning ``None`` or ``""`` returned no evidence; distinguish that honestly from
-    an explicit ``True`` return so silent checks do not masquerade as verified evidence.
+    A check returning ``None`` or ``True`` is the documented pass return; only an empty
+    string ``""`` is treated as silent so standard ``return None`` checks do not read as missing evidence.
     """
     what = str(getattr(goal, "what", "") or "").strip().rstrip(".")
     if verdict.held:

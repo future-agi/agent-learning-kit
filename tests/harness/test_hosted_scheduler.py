@@ -3896,7 +3896,7 @@ def test_a_passing_sub_goal_explains_what_it_verified():
 
     reason = _sub_goal_reason(goal, _classify_check(None))
     assert reason == (
-        "Held (no evidence returned): the agent gave no premium figure before a licensed agent was involved."
+        "Held: the agent gave no premium figure before a licensed agent was involved."
     )
 
 
@@ -3955,7 +3955,7 @@ def test_a_sub_goal_with_no_description_still_says_something_useful():
 
     goal = SimpleNamespace(name="x", what="", judged="")
     assert _sub_goal_reason(goal, _classify_check(None)) == (
-        "Held (no evidence returned). The check returned nothing."
+        "Held. The check found nothing wrong."
     )
     assert _sub_goal_reason(goal, _classify_check(True)) == (
         "Held. The check found nothing wrong."
@@ -8218,3 +8218,19 @@ def test_a_job_without_skills_sends_no_skill_usage() -> None:
     receipt = _skills_run(instrumentation="traceai")
     assert receipt.status == "passed"
     assert receipt.call.skill_usage is None
+
+
+def test_none_check_pass_reports_held_without_no_evidence_label():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import _classify_check, _sub_goal_reason
+
+    goal = SimpleNamespace(
+        name="searched_catalogue",
+        what="The agent calls search_books to check the catalogue.",
+        judged="",
+    )
+    verdict = _classify_check(None)
+    assert verdict.held is True
+    assert verdict.silent is False
+    assert _sub_goal_reason(goal, verdict) == "Held: The agent calls search_books to check the catalogue."
