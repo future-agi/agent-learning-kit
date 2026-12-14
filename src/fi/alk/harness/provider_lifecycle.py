@@ -166,6 +166,9 @@ class ProviderContext(BaseModel):
     provider_resource_prefix: str
     idempotency_key: str
     expires_at: datetime
+    # The world's request-binding secret (§6.2). Never serialized: lifecycle commands get this
+    # context as a file, and a receipt that carries it is rejected below.
+    tool_secret: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class ProviderTarget(BaseModel):
@@ -276,6 +279,7 @@ def validate_provision_receipt(
         context.public_base_url,
         context.event_url,
         context.tool_base_url,
+        context.tool_secret,
     ]
     for secret in forbidden_values:
         if secret and secret in raw:
@@ -307,6 +311,7 @@ def build_lifecycle_invocation(
     required_secret_values: Mapping[str, str],
     output_relative_path: str,
     receipt_path: Path | None = None,
+    extra_environment: Mapping[str, str] | None = None,
 ) -> LifecycleInvocation:
     missing = sorted(
         name for name in required_secret_values if not required_secret_values.get(name)
@@ -348,6 +353,7 @@ def build_lifecycle_invocation(
         "ALK_EVENT_URL": context.event_url,
         "ALK_TOOL_BASE_URL": context.tool_base_url,
         **required_secret_values,
+        **(extra_environment or {}),
     }
     if receipt_path is not None:
         environment["ALK_PROVIDER_RECEIPT"] = str(receipt_path)

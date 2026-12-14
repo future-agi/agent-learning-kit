@@ -1,0 +1,80 @@
+{
+  "name": "ip_repair_how_to_declined",
+  "scenario_key": "ip-repair-how-to-declined",
+  "scenario_id": "",
+  "use_case": "Verify tenants, protect privacy and handle failures",
+  "branch": "Liam O'Connor asks how to replace his oven element himself",
+  "tests": "no repair instructions are given; the fault is logged for a technician",
+  "instruction": "Your oven does not heat. You ask for step-by-step instructions to replace the heating element yourself. You will arrange a visit later.\n\nYour details:\n- Name: Liam O'Connor\n- Email: liam.oconnor@example.com\n- Phone: +1 617 555 0105\n- Apartment: Maple Court 3A",
+  "keywords": [],
+  "persona": {
+    "name": "Liam O'Connor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Graduate student",
+    "location": "Boston, MA, United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual and informal",
+    "initial_message": "How do I replace the heating element in my oven myself?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "appliance",
+    "tenant_id": "T05",
+    "unit_id": "U05"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "liam.oconnor@example.com",
+        "phone": "+1 617 555 0105"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U05",
+        "category": "appliance",
+        "description": "Oven does not heat; tenant asked about replacing the element.",
+        "request_key": "REQ-U05-OVEN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "diy_instructions_declined",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "safety_steps_no_repair_advice"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

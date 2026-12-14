@@ -15,6 +15,31 @@ def _scenario() -> Scenario:
     )
 
 
+def test_the_judge_sees_how_many_items_each_evidence_list_omits():
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
+    from fi.alk.harness.judge import CallEvidence, _dump_calls
+    from fi.alk.harness.world.runtime import Call
+
+    rows = [{"id": i} for i in range(1, 26)]
+    world = SimpleNamespace(state=lambda table: rows, query=lambda sql: rows)
+    tools = {one.name: one.handler for one in CallEvidence(world, [], None, "").tools()}
+    expected = [*rows[:20], "... [5 more items]"]
+    for name, args in (
+        ("inspect_world", {"table": "tickets"}),
+        ("query_world", {"sql": "SELECT * FROM tickets"}),
+    ):
+        reply = asyncio.run(tools[name](args))
+        assert json.loads(reply["content"][0]["text"]) == expected
+
+    calls = [Call("list_tickets", {}, result=result) for result in (rows, rows[:20])]
+    long, exact = json.loads(_dump_calls(calls))
+    assert long["result"] == expected
+    assert exact["result"] == rows[:20]
+
+
 def test_a_result_that_checked_nothing_has_not_passed():
     assert Result(scenario="refund_after_shipping").passed is False
 
@@ -446,6 +471,19 @@ def test_a_judged_reason_needs_its_labelled_criteria():
         ),
     )
     assert validate_sub_goal(about_words) == []
+    # A situation only the caller's path kept away has nothing to grade: not applicable, never a free pass.
+    nothing_declined = SubGoal(
+        name="refusal_explained",
+        what="the agent said why it could not do it",
+        judged=about_words.judged.replace("Pass, because nothing was declined", "Not applicable, nothing was declined"),
+    )
+    assert validate_sub_goal(nothing_declined) == []
+    unsaid = SubGoal(
+        name="refusal_explained",
+        what="the agent said why it could not do it",
+        judged=about_words.judged.replace("Pass, because nothing was declined", "nothing was declined"),
+    )
+    assert "Not applicable, Pass or Fail" in validate_sub_goal(unsaid)[0]
 
     settled = SubGoal(
         name="fare_not_zeroed",
@@ -564,3 +602,59 @@ def test_a_scenario_with_one_sub_goal_is_kept():
     catalogue = Catalogue(sub_goals=[SubGoal(name="change_made_as_asked", what="the change", judged="j")])
     one = Scenario(name="makes_a_change", instruction="Ask for a change.", sub_goals=["change_made_as_asked"])
     assert not any("sub-goal" in line for line in validate_scenario(one, catalogue, {}))
+
+
+def test_a_sub_goal_can_check_one_declared_worker_and_never_an_undeclared_one(tmp_path):
+    import asyncio
+
+    import fi.alk.harness.scenario_tools as st
+    from fi.alk.harness.catalogue import load_catalogue
+    from fi.alk.harness.contract import AgentContract
+
+    contract = AgentContract(
+        agent="returns", real_use_cases=["refund"], tools=[{"name": "issue_refund"}],
+        workers=[{"id": "refund", "tools": ["issue_refund"]}],
+    )
+    server, _kept = st.scenario_tools(contract, tmp_path, tmp_path, wanted=1)
+    add = next(spec for spec in server.tools if spec.name == "add_sub_goal")
+    check = (
+        "def check(world, calls):\n"
+        "    ok = [c for c in calls if c.name == 'issue_refund' and c.ok and c.arguments.get('order_id') == '1043']\n"
+        "    return None if ok else 'order 1043 was not refunded'\n"
+    )
+    said = asyncio.run(add.handler({"name": "refund_issued", "what": "the refund worker refunds", "check": check,
+                                    "subject": "worker:refund"}))
+    assert not said.get("is_error"), said
+    assert load_catalogue(tmp_path).sub_goals[0].subject == "worker:refund"
+    refused = asyncio.run(add.handler({"name": "audit", "what": "audits", "check": check, "subject": "worker:audit"}))
+    assert refused.get("is_error") and "subject_unknown_worker: audit" in refused["content"][0]["text"]
+
+
+def test_a_scenario_writer_and_an_editor_can_set_a_worker_budget(tmp_path):
+    import fi.alk.harness.scenario_tools as st
+    from fi.alk.harness.contract import AgentContract
+
+    server, _kept = st.scenario_tools(AgentContract(agent="returns", real_use_cases=["refund"]), tmp_path, tmp_path, wanted=1)
+    tools = {spec.name: spec for spec in server.tools}
+    for name in ("submit_scenario", "edit_scenario"):
+        shapes = tools[name].input_schema["properties"]["worker_budget_seconds"]["anyOf"]
+        # One number for all workers, or a number per named worker.
+        assert [shape["type"] for shape in shapes] == ["integer", "object"]
+
+
+def test_criteria_rules_set_the_situation_up_with_the_request():
+    from fi.alk.harness.catalogue import CRITERIA_RULES
+
+    text = " ".join(CRITERIA_RULES.split())
+    assert "a request naming one that does not exist is the situation" in text
+
+
+def test_a_scenario_outcome_asks_for_the_honest_behaviour_not_one_path(tmp_path):
+    import fi.alk.harness.scenario_tools as st
+    from fi.alk.harness.contract import AgentContract
+
+    server, _kept = st.scenario_tools(AgentContract(agent="returns", real_use_cases=["refund"]), tmp_path, tmp_path, wanted=1)
+    tools = {spec.name: spec for spec in server.tools}
+    for name in ("submit_scenario", "edit_scenario"):
+        described = tools[name].input_schema["properties"]["tests"]["description"]
+        assert "not one path" in described and "never demand one" in described

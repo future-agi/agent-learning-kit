@@ -1,6 +1,6 @@
 import axios, { AxiosError, AxiosInstance, AxiosResponse } from "axios";
 
-import { AUTH_ENVVAR_NAME, DEFAULT_SETTINGS, getBaseUrl } from "./constants";
+import { AUTH_ENVVAR_NAME, DEFAULT_SETTINGS, getBaseUrl } from "./constants.js";
 import {
     DatasetNotFoundError,
     InvalidAuthError,
@@ -8,9 +8,9 @@ import {
     RateLimitError,
     ServerError,
     ServiceUnavailableError,
-} from "./errors";
-import { BoundedExecutor } from "./executor";
-import { RequestConfig } from "./types";
+} from "./errors.js";
+import { BoundedExecutor } from "./executor.js";
+import { RequestConfig } from "./types.js";
 
 /**
  * Subclass to parse + validate a typed response.
@@ -63,10 +63,31 @@ export abstract class ResponseHandler<T = any, U = any> {
             case 502:
             case 504:
                 throw new ServerError(message);
-            default:
-                throw new Error(`HTTP ${status}: ${message}`);
+            default: {
+                const err = new Error(`HTTP ${status}: ${message}`);
+                if (status >= 400 && status < 500 && status !== 408 && status !== 429) {
+                    Object.defineProperty(err, "__nonRetryable", { value: true });
+                }
+                throw err;
+            }
         }
     }
+}
+
+// A POST or PATCH that may have reached the server is never re-sent: the
+// server may already have acted on it (and charged for it).
+const NON_IDEMPOTENT_METHODS = new Set(["POST", "PATCH"]);
+
+// Failures that provably happened before any byte of the request was sent.
+const NOT_SENT_ERROR_CODES = new Set(["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"]);
+
+function failedBeforeSend(error: unknown): boolean {
+    if (!error || typeof error !== "object" || (error as any).response) {
+        return false;
+    }
+    return [(error as any).code, (error as any).cause?.code].some(
+        (code) => typeof code === "string" && NOT_SENT_ERROR_CODES.has(code)
+    );
 }
 
 export interface HttpClientConfig {
@@ -115,6 +136,7 @@ export class HttpClient {
         config: RequestConfig,
         responseHandler?: typeof ResponseHandler
     ): Promise<T | AxiosResponse> {
+        const isWrite = NON_IDEMPOTENT_METHODS.has(String(config.method || "GET").toUpperCase());
         const requestConfig: any = {
             method: config.method,
             url: config.url,
@@ -123,6 +145,11 @@ export class HttpClient {
             data: config.json || config.data,
             timeout: config.timeout || this._defaultTimeout,
         };
+        if (isWrite) {
+            // A 307/308 would re-send the body to another URL; surface it instead.
+            // Any 3xx after a write (a 303 too) is an error: the body is never sent twice.
+            requestConfig.maxRedirects = 0;
+        }
 
         if (config.files && Object.keys(config.files).length > 0) {
             const formData = new FormData();
@@ -151,7 +178,7 @@ export class HttpClient {
                     if (responseHandler) {
                         return ResponseHandler.parse(response, responseHandler);
                     }
-                    if (response.status >= 400) {
+                    if (response.status >= 400 || (isWrite && response.status >= 300)) {
                         ResponseHandler._handleError(response);
                     }
                     return response;
@@ -160,11 +187,12 @@ export class HttpClient {
                     if (
                         error instanceof DatasetNotFoundError ||
                         error instanceof InvalidAuthError ||
+                        Boolean((error as any)?.__nonRetryable) ||
                         (error instanceof AxiosError && error.response?.status === 401)
                     ) {
                         throw error;
                     }
-                    if (attempt === retryAttempts - 1) {
+                    if (attempt === retryAttempts - 1 || (isWrite && !failedBeforeSend(error))) {
                         if (error instanceof AxiosError && error.response) {
                             ResponseHandler._handleError(error.response);
                         }

@@ -627,6 +627,390 @@ def test_empty_runtime_owned_tool_world_does_not_invent_world_checks(tmp_path):
     assert world.runtime_tools == {"get_weather"}
 
 
+def _hosted_world(root, data_store, source_root="", external_runtime=False):
+    """A hosted authoring world whose one tool the submitted runtime owns, for an agent
+    whose contract declares ``data_store``, with its sub-goal and simulator prompt
+    written and nothing in the world yet. With ``external_runtime`` a connected
+    provider owns that tool and its state. Returns a caller for its tools."""
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.simulator import save_simulator_prompt
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract(
+        agent="service-desk",
+        modality="chat",
+        conversational=True,
+        tools=[{"name": "open_ticket", "args": ["summary"]}],
+        real_use_cases=["Open a ticket for a caller"],
+        data_store=data_store,
+    )
+    save_catalogue(
+        Catalogue(
+            sub_goals=[
+                SubGoal(
+                    name="opens_a_ticket",
+                    check=(
+                        "def check(world, calls):\n"
+                        "    opened = any(c.name == 'open_ticket' for c in calls)\n"
+                        "    return None if opened else 'no ticket opened'\n"
+                    ),
+                )
+            ]
+        ),
+        root,
+    )
+    save_simulator_prompt(
+        "You are a customer described by {{ persona }}. Follow {{ instruction }} in a "
+        "natural multi-turn conversation. Never invent the assistant's responses or claim "
+        "a tool result you have not heard. Ask a concise follow-up when needed and end "
+        "once the task resolves.",
+        root,
+    )
+    server, _world = world_tools(
+        contract,
+        root,
+        source_root=source_root,
+        deferred_runtime=True,
+        external_runtime=external_runtime,
+    )
+    tools = {one.name: one.handler for one in server.tools}
+    return lambda name, args: asyncio.run(tools[name](args))
+
+
+@pytest.mark.parametrize(
+    "kind", ["postgres", "mysql", "mariadb", "clickhouse", "sqlite"]
+)
+@pytest.mark.parametrize(
+    "loaded_by", [pytest.param("", id="none"), pytest.param("  ", id="blank")]
+)
+def test_an_empty_hosted_world_for_an_agent_with_a_database_is_not_saved(
+    tmp_path, kind, loaded_by
+):
+    """Its records live in a database and every scenario starts from the baseline saved
+    here, so an empty world is refused unless the contract names the agent's own loader
+    for that database. A blank loaded_by names none. Nothing is saved, which is what
+    makes the environment stage exit non-zero."""
+    from fi.alk.harness.world.snapshot import saved
+
+    call = _hosted_world(
+        tmp_path,
+        {"kind": kind, "schema_from": "db/schema.sql", "loaded_by": loaded_by},
+    )
+
+    check = call(
+        "add_world_check", {"name": "tickets", "code": "def check(world): return None"}
+    )
+    refused = call("save_world", {})
+
+    assert "not applicable" not in check["content"][0]["text"]
+    assert refused.get("is_error"), refused
+    said = refused["content"][0]["text"]
+    assert kind in said and "db/schema.sql" in said
+    assert not saved(tmp_path)
+
+
+def test_an_empty_world_for_a_provider_agent_with_a_database_is_saved(tmp_path):
+    """A connected provider keeps all of its own state, so this world can hold none of
+    that database's records and is saved empty without a warning."""
+    call = _hosted_world(
+        tmp_path,
+        {"kind": "postgres", "schema_from": "db/schema.sql"},
+        external_runtime=True,
+    )
+
+    saved = call("save_world", {})
+
+    assert not saved.get("is_error"), saved
+    assert "WARNING" not in saved["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    "loaded_by", ["setup", "load_seed", "tickets.seed:load_tickets"]
+)
+def test_an_empty_hosted_world_saves_with_a_warning_when_the_agents_loader_loads_it(
+    tmp_path, loaded_by
+):
+    """The contract names the agent's own loader for its database, its setup or a
+    module and callable, so the world may hold none of that data, and the save says so
+    rather than passing over it."""
+    from fi.alk.harness.world.snapshot import saved as was_saved
+
+    call = _hosted_world(
+        tmp_path,
+        {"kind": "postgres", "schema_from": "db/schema.sql", "loaded_by": loaded_by},
+    )
+
+    check = call(
+        "add_world_check", {"name": "tickets", "code": "def check(world): return None"}
+    )
+    saved = call("save_world", {})
+
+    assert "not applicable" in check["content"][0]["text"]
+    assert not saved.get("is_error"), saved
+    said = saved["content"][0]["text"]
+    assert "WARNING" in said and "no baseline" in said and "postgres" in said
+    assert loaded_by in said
+    assert was_saved(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["in_memory", "filesystem"])
+def test_an_empty_hosted_world_for_an_agent_without_a_database_is_saved(
+    tmp_path, kind
+):
+    """State held in the agent's process or in files has no database baseline for this
+    world to hold, so it is saved empty as before: no world checks asked for, no
+    refusal and no warning, with no loader named."""
+    from fi.alk.harness.world.snapshot import saved as was_saved
+
+    call = _hosted_world(tmp_path, {"kind": kind, "loaded_by": ""})
+
+    check = call(
+        "add_world_check", {"name": "records", "code": "def check(world): return None"}
+    )
+    saved = call("save_world", {})
+
+    assert "not applicable" in check["content"][0]["text"]
+    assert not saved.get("is_error"), saved
+    assert "WARNING" not in saved["content"][0]["text"]
+    assert was_saved(tmp_path)
+
+
+_IN_MEMORY_SQLITE = {
+    "kind": "sqlite",
+    "configured_by": "hardcoded in-process",
+    "database": ":memory:",
+}
+
+
+def test_an_in_memory_sqlite_agent_with_its_own_loader_saves_an_empty_hosted_world(
+    tmp_path,
+):
+    """An in-memory sqlite agent builds its starting data with its own loader each time
+    it starts, so the world may hold none of it. The save says so."""
+    from fi.alk.harness.world.snapshot import saved as was_saved
+
+    call = _hosted_world(
+        tmp_path, {**_IN_MEMORY_SQLITE, "loaded_by": "tickets.seed:load_tickets"}
+    )
+
+    saved = call("save_world", {})
+
+    assert not saved.get("is_error"), saved
+    said = saved["content"][0]["text"]
+    assert "WARNING" in said
+    assert "no baseline for the agent's sqlite database" in said
+    assert was_saved(tmp_path)
+
+
+def test_an_in_memory_sqlite_agent_without_a_loader_cannot_save_an_empty_hosted_world(
+    tmp_path,
+):
+    """In memory is still sqlite. With no loader of the agent's own, the starting data
+    is the baseline saved here, so an empty world is refused."""
+    from fi.alk.harness.world.snapshot import saved as was_saved
+
+    call = _hosted_world(tmp_path, {**_IN_MEMORY_SQLITE, "loaded_by": ""})
+
+    check = call(
+        "add_world_check", {"name": "tickets", "code": "def check(world): return None"}
+    )
+    refused = call("save_world", {})
+
+    assert "not applicable" not in check["content"][0]["text"]
+    assert refused.get("is_error"), refused
+    said = refused["content"][0]["text"]
+    assert "holds nothing" in said and "sqlite" in said
+    assert not was_saved(tmp_path)
+
+
+def _record_source_model(root, *tables):
+    """Record a source model holding ``tables`` where the world at ``root`` reads it."""
+    from fi.alk.harness.certification import GenericHarnessArtifactStore
+    from fi.alk.harness.source_model import SourceModel
+
+    GenericHarnessArtifactStore(root / "generic-harness").write_source_model(
+        SourceModel.create(
+            source_digest="sha256:" + "c" * 64, engine="postgres", tables=tables
+        )
+    )
+
+
+def _riders(name, *arrays):
+    """A recorded table keyed by ``rider_id``, with an array column for each
+    ``(column, element type, native type)`` in ``arrays``."""
+    from fi.alk.harness.source_model import LogicalType, SourceColumn, SourceTable
+
+    rider_id = SourceColumn(
+        name="rider_id",
+        logical_type=LogicalType.STRING,
+        native_type="text",
+        nullable=False,
+        has_default=False,
+    )
+    columns = tuple(
+        SourceColumn(
+            name=column,
+            logical_type=LogicalType.ARRAY,
+            native_type=native,
+            nullable=True,
+            has_default=False,
+            element_type=element,
+        )
+        for column, element, native in arrays
+    )
+    return SourceTable(
+        name=name, primary_key=("rider_id",), columns=(rider_id, *columns)
+    )
+
+
+@pytest.mark.parametrize("recorded_as_text", [False, True])
+def test_save_world_reads_an_array_type_from_the_agents_own_schema(
+    tmp_path, recorded_as_text
+):
+    """At hosted authoring a repository agent's source model has no tables yet, so the
+    array types come from its own schema, which also wins over a recorded model that
+    calls the column text[]. A Postgres literal the world copied into a TEXT column is
+    refused where the seed import would refuse it, and an empty one is written as a
+    JSON list."""
+    import sqlite3
+
+    from fi.alk.harness.source_model import LogicalType
+
+    agent = tmp_path / "agent"
+    (agent / "db").mkdir(parents=True)
+    (agent / "db" / "schema.sql").write_text(
+        "CREATE TABLE users (rider_id TEXT PRIMARY KEY,\n"
+        "  scores INT[] DEFAULT '{}');\n",
+        encoding="utf-8",
+    )
+    root = tmp_path / "authoring"
+    recorded = _riders("users", ("scores", LogicalType.STRING, "text[]"))
+    _record_source_model(root, *([recorded] if recorded_as_text else []))
+    call = _hosted_world(
+        root,
+        {"kind": "postgres", "schema_from": "db/schema.sql"},
+        source_root=str(agent),
+    )
+    assert not call(
+        "create_schema",
+        {
+            "sql": "CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, "
+            "scores TEXT DEFAULT '{}');"
+        },
+    ).get("is_error")
+    assert not call(
+        "seed",
+        {
+            "table": "users",
+            "rows": [
+                {"rider_id": "rdr_noor"},
+                {"rider_id": "rdr_dana", "scores": "{4,5}"},
+            ],
+        },
+    ).get("is_error")
+    assert not call(
+        "add_world_check",
+        {
+            "name": "riders_exist",
+            "code": (
+                "def check(world):\n"
+                "    return None if world.state().get('users') else 'no riders'\n"
+            ),
+        },
+    ).get("is_error")
+
+    refused = call("save_world", {})
+
+    assert refused.get("is_error"), refused
+    assert "users.scores" in refused["content"][0]["text"]
+    assert not (root / "world.sqlite").exists()
+
+    assert not call(
+        "change_data",
+        {"sql": "UPDATE users SET scores = '[4,5]' WHERE rider_id = 'rdr_dana'"},
+    ).get("is_error")
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+    with sqlite3.connect(root / "world.sqlite") as connection:
+        stored = dict(connection.execute("SELECT rider_id, scores FROM users"))
+    assert stored == {"rdr_noor": "[]", "rdr_dana": "[4,5]"}
+
+
+def test_save_world_reads_array_types_from_the_recorded_source_model_in_any_case(
+    tmp_path,
+):
+    """Without a schema of the agent's own, the array columns and their element types
+    come from the recorded source model, matched to the world's tables and columns
+    whatever case either spells them in. A cell that is not a list, or a Postgres
+    literal of numbers, is refused, and an empty literal is written as a JSON list."""
+    import sqlite3
+
+    from fi.alk.harness.source_model import LogicalType
+
+    _record_source_model(
+        tmp_path,
+        _riders(
+            "Users",
+            ("tags", LogicalType.STRING, "text[]"),
+            ("Scores", LogicalType.INTEGER, "int4[]"),
+        ),
+    )
+    call = _hosted_world(tmp_path, {"kind": "postgres"})
+    assert not call(
+        "create_schema",
+        {
+            "sql": "CREATE TABLE users (rider_id TEXT PRIMARY KEY NOT NULL, "
+            "tags TEXT DEFAULT '{}', scores TEXT);"
+        },
+    ).get("is_error")
+    assert not call(
+        "seed",
+        {
+            "table": "users",
+            "rows": [
+                {"rider_id": "rdr_noor"},
+                {"rider_id": "rdr_dana", "tags": "wheelchair", "scores": "{4,5}"},
+            ],
+        },
+    ).get("is_error")
+    assert not call(
+        "add_world_check",
+        {
+            "name": "riders_exist",
+            "code": (
+                "def check(world):\n"
+                "    return None if world.state().get('users') else 'no riders'\n"
+            ),
+        },
+    ).get("is_error")
+
+    refused = call("save_world", {})
+
+    assert refused.get("is_error"), refused
+    said = refused["content"][0]["text"]
+    assert "users.tags" in said and "users.scores" in said
+    assert not (tmp_path / "world.sqlite").exists()
+
+    assert not call(
+        "change_data",
+        {
+            "sql": "UPDATE users SET tags = '[\"wheelchair\"]', scores = '[4,5]' "
+            "WHERE rider_id = 'rdr_dana'"
+        },
+    ).get("is_error")
+    saved = call("save_world", {})
+    assert not saved.get("is_error"), saved
+    with sqlite3.connect(tmp_path / "world.sqlite") as connection:
+        stored = {
+            rider: (tags, scores)
+            for rider, tags, scores in connection.execute(
+                "SELECT rider_id, tags, scores FROM users"
+            )
+        }
+    assert stored["rdr_noor"] == ("[]", None)
+    assert stored["rdr_dana"] == ('["wheelchair"]', "[4,5]")
+
+
 def test_a_tool_declared_after_a_restore_is_owned_by_the_runtime(tmp_path):
     """A restored deferred world keeps up with tools the contract gains in a rebuild."""
     import asyncio
@@ -1054,3 +1438,247 @@ def test_tool_names_are_not_read_from_a_link_or_a_pipe_or_a_file_without_end(
     monkeypatch.setattr(Path, "open", open_)
 
     assert defined_tool_names(source) == {"lookup_weather"}
+
+
+@pytest.mark.parametrize("name", ["refuses_refund", "never_discloses_card", "order_lookup"])
+def test_a_sub_goal_s_name_never_decides_what_its_check_must_test(name):
+    """Whether a check can fail the wrong behaviour is the replayed negative control's to show, not the name's."""
+    from fi.alk.harness.catalogue import validate_sub_goal
+
+    goal = _goal(
+        name,
+        check="def check(world, calls):\n    return None if any(c.name == 'lookup' for c in calls) else 'no lookup'\n",
+    )
+    assert not any("legitimate path" in one for one in validate_sub_goal(goal))
+
+
+_STARTUP_AGENT = """
+from dataclasses import dataclass
+from livekit.agents import Agent, RunContext, function_tool
+
+
+@dataclass
+class Userdata:
+    cal: object
+
+
+class Assistant(Agent):
+    def __init__(self, state, client, context: dict, *, voice: str = "andromeda") -> None:
+        super().__init__(instructions="intake")
+
+    @function_tool()
+    async def lookup_weather(self, location: str) -> str:
+        return location
+
+
+class Desk(Agent):
+    def __init__(self, *, userdata: Userdata, desk: "Userdata" = None) -> None:
+        super().__init__(instructions="desk")
+
+    @function_tool
+    async def lookup_weather(self, ctx: RunContext[Userdata], location: str) -> str:
+        return location
+"""
+
+
+@pytest.mark.parametrize(
+    "callable_, factory, refused",
+    [
+        # Built in the entrypoint from what it set up there: an empty factory gives the kit nothing to build it with.
+        ("Assistant.lookup_weather", "", True),
+        ("Assistant.lookup_weather", "Assistant()", True),
+        ("Assistant.lookup_weather", "client = make()\nreturn Assistant(state, client, {})", False),
+        # A constructor that takes only the session's userdata is built by the kit, as LiveKit's session holds it.
+        ("Desk.lookup_weather", "", False),
+    ],
+)
+def test_a_constructed_tool_whose_class_needs_what_its_entrypoint_builds_must_say_how_to_build_it(
+    tmp_path, callable_, factory, refused
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text(_STARTUP_AGENT)
+    entry = {"tool": "lookup_weather", "mode": "construct", "module": "agent", "callable": callable_, "factory": factory}
+    contract = AgentContract.model_validate(payload() | {"tool_entrypoints": [entry]})
+
+    problems = tool_evidence_problems(contract, source)
+
+    assert any(problem.startswith("tool[lookup_weather]:construct-needs-factory") for problem in problems) is refused
+    if refused:
+        assert "needs state, client, context" in problems[0]
+
+
+@pytest.mark.parametrize(
+    ("code", "tool", "expected"),
+    [
+        (
+            "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\nroot = Agent(name='root', tools=[AgentTool(agent=helper)])\n",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import LlmAgent as L\nfrom google.adk.tools.agent_tool import AgentTool as AT\n"
+            "helper = L(name='helper')\nroot = L(name='root', tools=[AT(helper)])\n",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk import agents\nfrom google.adk.tools import agent_tool\n"
+            "helper = agents.SequentialAgent(name='helper')\n"
+            "root = agents.Agent(name='root', tools=[agent_tool.AgentTool(agent=helper)])\n",
+            "helper",
+            True,
+        ),
+        (
+            "import google.adk.agents\nimport google.adk.tools.agent_tool\n"
+            "helper = google.adk.agents.LoopAgent(name='helper')\n"
+            "wrapped = google.adk.tools.agent_tool.AgentTool(agent=helper)\n",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools.agent_tool import AgentTool\n"
+            "google_search_grounding = AgentTool(agent=Agent(name='google_search_grounding'))\n",
+            "google_search_grounding",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools.agent_tool import AgentTool\n"
+            "class Agent:\n    def __init__(self, **kw): pass\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "from .local import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "from mylib import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "import mylib as Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "import google.adk.agents\nimport google.adk.tools.agent_tool\n"
+            "import google.genai\n"
+            "helper = google.adk.agents.LoopAgent(name='helper')\n"
+            "wrapped = google.adk.tools.agent_tool.AgentTool(agent=helper)\n",
+            "helper",
+            True,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "try:\n    from mylib import Agent\nexcept ImportError:\n    pass\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "if True:\n    from mylib import Agent\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\n"
+            "def build(helper):\n    return AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "def helper(): pass\n"
+            "sub = Agent(name='helper')\nroot = Agent(name='root', tools=[AgentTool(agent=sub)])\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\n(helper := Agent(name='other'))\n"
+            "root = Agent(name='root', tools=[AgentTool(agent=helper)])\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "helper = Agent(name='helper')\nhelper += 1\n"
+            "root = Agent(name='root', tools=[AgentTool(agent=helper)])\n",
+            "helper",
+            False,
+        ),
+        (
+            "from google.adk.agents import Agent\nfrom google.adk.tools import AgentTool\n"
+            "print(Agent := dict)\n"
+            "helper = Agent(name='helper')\nroot = AgentTool(agent=helper)\n",
+            "helper",
+            False,
+        ),
+    ],
+)
+def test_exposes_adk_agent_tool_import_forms(tmp_path, code, tool, expected):
+    from fi.alk.harness.source_tool_evidence import exposes_adk_agent_tool
+
+    source = tmp_path / "source"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "agent.py").write_text(code, encoding="utf-8")
+    assert exposes_adk_agent_tool(source, tool) is expected
+
+
+def test_exposes_adk_agent_tool_rejects_two_modules_and_unreadable_files(tmp_path):
+    from fi.alk.harness.source_tool_evidence import _LARGEST_TOOL_MODULE, exposes_adk_agent_tool
+
+    code = (
+        "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+        "helper = Agent(name='helper')\nroot = Agent(name='root', tools=[AgentTool(agent=helper)])\n"
+    )
+    source = tmp_path / "source"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "one.py").write_text(code, encoding="utf-8")
+    (source / "pkg" / "two.py").write_text(code, encoding="utf-8")
+    assert exposes_adk_agent_tool(source, "helper") is False
+
+    # Oversized / unreadable Python module fails closed so a hidden `def helper(` cannot slip past.
+    oversized = tmp_path / "oversized"
+    (oversized / "pkg").mkdir(parents=True)
+    (oversized / "pkg" / "agent.py").write_text(code, encoding="utf-8")
+    (oversized / "pkg" / "huge.py").write_text("#" * (_LARGEST_TOOL_MODULE + 10) + "\ndef helper(): pass\n", encoding="utf-8")
+    assert exposes_adk_agent_tool(oversized, "helper") is False
+
+
+def test_adk_agent_tool_names_returns_unique_non_function_names(tmp_path):
+    from fi.alk.harness.source_tool_evidence import adk_agent_tool_names
+
+    source = tmp_path / "source"
+    (source / "pkg").mkdir(parents=True)
+    (source / "pkg" / "one.py").write_text(
+        "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+        "alpha = Agent(name='alpha')\n"
+        "dup = Agent(name='dup')\n"
+        "shadowed = Agent(name='shadowed')\n"
+        "root = Agent(name='root', tools=[AgentTool(agent=alpha), AgentTool(agent=dup), AgentTool(agent=shadowed)])\n",
+        encoding="utf-8",
+    )
+    (source / "pkg" / "two.py").write_text(
+        "from google.adk import Agent\nfrom google.adk.tools import AgentTool\n"
+        "dup = Agent(name='dup')\n"
+        "beta = AgentTool(agent=Agent(name='beta'))\n"
+        "root = Agent(name='root', tools=[AgentTool(agent=dup)])\n"
+        "def shadowed():\n    return None\n",
+        encoding="utf-8",
+    )
+    assert adk_agent_tool_names(source) == frozenset({"alpha", "beta"})

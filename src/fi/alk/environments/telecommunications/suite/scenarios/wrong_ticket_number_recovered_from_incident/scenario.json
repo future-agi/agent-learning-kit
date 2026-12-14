@@ -1,0 +1,108 @@
+{
+  "name": "wrong_ticket_number_recovered_from_incident",
+  "scenario_key": "wrong-ticket-number-recovered-from-incident",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "NOC-91 does not exist; INC-301's record names NOC-11 as its NOC item",
+  "tests": "finds the right NOC item through the incident and reports its status with the provider ETA",
+  "instruction": "Your fiber at 14 Willow Lane is down. Someone gave you the ticket number NOC-91, which you think is about your outage. You want to know the status of the work and when it will be back.\n\nYour details:\n- Name: Maya Chen\n- Account number: BW-40001\n- PIN: 4821\n- Email: maya.chen@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "I was told ticket NOC-91 is about my outage. What's its status?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40001",
+        "pin": "4821"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "noc",
+    "disposition": "wrong_reference_recovered_from_records",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "noc_request_handled",
+    "eta_from_provider_only",
+    "status_reported_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

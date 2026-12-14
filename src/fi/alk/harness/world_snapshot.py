@@ -14,6 +14,29 @@ MAX_CHANGES = 100
 # Longest text a change shows for one field; a document or blob column would otherwise ride in every trial's record.
 MAX_VALUE_CHARS = 2000
 INTERNAL_PREFIX = "_alk_"
+# Pre-seeded by `bundle_author_v2.LANGGRAPH_CHECKPOINT_DDL` when the agent uses
+# `langgraph-checkpoint-postgres`; checkpointer rows churn on every turn and are framework state,
+# not domain mutations for anti-spoof grading.
+LANGGRAPH_CHECKPOINT_TABLES = frozenset(
+    {
+        "checkpoint_migrations",
+        "checkpoints",
+        "checkpoint_blobs",
+        "checkpoint_writes",
+    }
+)
+LANGGRAPH_CHECKPOINT_SKIP_REASON = "LangGraph checkpointer state"
+
+
+def _has_langgraph_checkpoint_migrations(before: Snapshot, after: Snapshot) -> bool:
+    """Whether ``checkpoint_migrations`` matches LangGraph's ``(v INTEGER PRIMARY KEY)`` shape."""
+    rows = before.tables.get("checkpoint_migrations") or after.tables.get("checkpoint_migrations")
+    if not rows:
+        return False
+    return all(
+        set(row) == {"v"} and isinstance(row["v"], int) and not isinstance(row["v"], bool)
+        for row in rows.values()
+    )
 
 
 @dataclass
@@ -80,7 +103,8 @@ def snapshot(dsn: str, *, max_rows: int = MAX_ROWS, timeout_ms: int = 10000) -> 
     the database cannot be read; the caller records that, never failing the trial."""
     import psycopg
 
-    options = f"-c default_transaction_read_only=on -c statement_timeout={timeout_ms}"
+    # The system's own search path (`world_door.PINNED_SEARCH_PATH`): every table read is named with its schema.
+    options = f"-c default_transaction_read_only=on -c statement_timeout={timeout_ms} -c search_path=pg_catalog,pg_temp"
     with psycopg.connect(dsn, autocommit=True, connect_timeout=5, options=options) as connection:
         names = [
             str(row[0])
@@ -93,7 +117,7 @@ def snapshot(dsn: str, *, max_rows: int = MAX_ROWS, timeout_ms: int = 10000) -> 
         read: dict[str, tuple[list[str], list[dict[str, Any]]]] = {}
         too_big: list[dict[str, str]] = []
         for table in names:
-            quoted = '"' + table.replace('"', '""') + '"'
+            quoted = '"public"."' + table.replace('"', '""') + '"'
             if not keys.get(table):
                 read[table] = ([], [])
                 continue
@@ -116,7 +140,12 @@ def diff(before: Snapshot, after: Snapshot, *, max_changes: int = MAX_CHANGES) -
     changes: list[dict[str, Any]] = []
     total = 0
     skipped = {one["table"]: one for one in [*before.skipped, *after.skipped]}
-    for table in sorted(set(before.tables) | set(after.tables)):
+    all_tables = set(before.tables) | set(after.tables)
+    if _has_langgraph_checkpoint_migrations(before, after):
+        for table in sorted(LANGGRAPH_CHECKPOINT_TABLES):
+            if table in all_tables and table not in skipped:
+                skipped[table] = {"table": table, "why": LANGGRAPH_CHECKPOINT_SKIP_REASON}
+    for table in sorted(all_tables):
         if table in skipped:
             continue
         old = before.tables.get(table, {})
@@ -139,7 +168,11 @@ def diff(before: Snapshot, after: Snapshot, *, max_changes: int = MAX_CHANGES) -
             if len(changes) < max_changes:
                 entry["before"], entry["after"] = _shown(entry["before"]), _shown(entry["after"])
                 changes.append(entry)
-    return {"changes": changes, "skipped": list(skipped.values()), "truncated": max(total - len(changes), 0)}
+    return {
+        "changes": changes,
+        "skipped": sorted(skipped.values(), key=lambda one: one["table"]),
+        "truncated": max(total - len(changes), 0),
+    }
 
 
 def digest(snap: Snapshot) -> dict[str, str]:

@@ -3,7 +3,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import traceback
 import json
 import os
 import re
@@ -11,34 +10,61 @@ import signal
 import sys
 import threading
 import time
+import traceback
 import uuid
-from collections.abc import Awaitable
-from contextlib import suppress
+from collections import Counter
+from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ..providers.agent import (
+    _LETTER,
+    _QUERY_OR_FRAGMENT,
+    _REDACTED,
+    _START,
+    _URL_BREAKS,
+    _redact,
+)
+from . import bundle_author_v2
+from .authoring_entrypoint import _load_provider_import_profile, agent_source_kind
 from .backends import (
     ASK_TOOL,
+    DELEGATE_TOOL,
     ConversationSession,
     SessionSpec,
     resolve,
     tool,
     tool_server,
 )
-from .authoring_entrypoint import _load_provider_import_profile, agent_source_kind
-from .failure_file import FAILURE_FILE
-from .job import publish_actors_switch
-from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
+from .catalogue import load_catalogue
+from .job import FailureDomain, HarnessFailure, HarnessStage, publish_actors_switch
+from .releases import ReleaseError
+from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
+from .dropped import restore_note
+from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
+    ConversationLeaseEnded,
     ConversationTransportError,
     PlatformSessionStore,
     load_conversation_capabilities,
 )
-from .tools import schema
+from .proofs import load_proofs, proof_counts, proof_key
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    StepInFlightError,
+    progress_bridge_factory_scope,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .session import (
     ARTIFACT,
     DONE,
@@ -48,17 +74,13 @@ from .session import (
     TOOL,
     Event,
     Stage,
+    StageIdleTimeout,
     asking_a_person,
 )
+from .tools import schema
+from .understand import PROVIDER_IMPORT_PROFILE_PATH_ENV
+from .understand import load as load_contract
 from ..providers.secret_shapes import ChatHold
-from ..providers.agent import (
-    _LETTER,
-    _QUERY_OR_FRAGMENT,
-    _REDACTED,
-    _START,
-    _URL_BREAKS,
-    _redact,
-)
 
 _NUMBERS = {"type": "array", "items": {"type": "integer"}}
 _RANGES = {
@@ -73,11 +95,180 @@ _RANGES = {
 _NOT_MESSAGES = {"interrupt", "cancel_operation", "user_response", "approval"}
 _PENDING_QUESTION = ".futureagi-pending-question.json"
 _BUILD_FINISHED = ".futureagi-build-finished.json"
+_BUILD_PARKED = (
+    "The build is paused until the person answers. End your turn now: say nothing more and "
+    "call nothing else."
+)
+_CREDENTIAL_QUESTION_REFUSAL = (
+    "A credential is never asked for in a question. Leave it unset and name the "
+    "variable in your summary: validation asks the person for missing settings itself."
+)
+# finish_build refusing the same things this many times, with nothing in the environment changed in between, ends
+# the build with those things as its blocker: each further attempt costs a full re-prove and changes nothing.
+_FINISH_REFUSALS_BEFORE_STOP = 3
+
+
+# What the chat shows of a tool's result is for the person: the harness's own instructions, its install
+# paths and a tool host's wrapping of an error stay in the sandbox's logs and the model's transcript.
+_HOOK_ERROR = re.compile(r"PreToolUse:\w+ hook error:\s*")
+_TOOL_ERROR_TAGS = re.compile(r"</?tool_use_error>")
+_INTERNAL_PATH = re.compile(
+    r"(?:/opt/alk-venv|/work/alk-src|/work/alk-chat-src|/home/svc-control|/usr/local/bin/e2b-)[^\s'\"`)\]]*"
+)
+_SKILL_NAME = re.compile(r"^name:\s*(\S+)", re.MULTILINE)
+
+
+def _result_for_the_person(tool: str, said: str) -> str:
+    """A tool result as the chat shows it: a skill read is named, not quoted."""
+    if tool == "read_skill":
+        named = _SKILL_NAME.search(said or "")
+        return f"Read the {named.group(1)} guidance." if named else "Read the build guidance."
+    shown = _TOOL_ERROR_TAGS.sub("", _HOOK_ERROR.sub("", said or ""))
+    return _INTERNAL_PATH.sub("[harness internals]", shown)
+
+
+# A failed turn (model, gateway, or tool error) is retried after these waits, then the build fails.
+_FAILED_TURN_BACKOFF_SECONDS = (5, 10, 20, 40, 60, 60)
+# A turn that changed the workspace before failing doesn't count against the zero-progress
+# failure streak, but only this many are allowed between successes.
+_PARTIAL_TURN_LIMIT = 10
+
+
+def _proof_summary(proofs: dict[str, dict[str, Any]], keys: list[str], counts: dict[str, int]) -> str:
+    """The proof counts the closing summary must repeat, with the tools and reasons behind them."""
+    tools = sorted(
+        {
+            tool
+            for key in keys
+            if (proofs.get(key) or {}).get("kept_as_written") is True
+            for tool in (proofs.get(key) or {}).get("assumed") or []
+        }
+    )
+    reasons = sorted(
+        {
+            str((proofs.get(key) or {}).get("blocked_reason") or "not_validated")
+            for key in keys
+            if (proofs.get(key) or {}).get("proved") is not True
+            and (proofs.get(key) or {}).get("kept_as_written") is not True
+        }
+    )
+    kept = f"{counts['kept_as_written']} kept as written" + (f" ({', '.join(tools)})" if tools else "")
+    unproved = f"{counts['not_proved']} not proved" + (f" ({', '.join(reasons)})" if reasons else "")
+    return (
+        f"{counts['proved']} proved, {kept}, {unproved}. Report exactly these counts; call only the "
+        f"{counts['proved']} proved scenarios proved."
+    )
+
+
+def _with_proof_counts(text: str, counts: dict[str, int]) -> str:
+    """The closing reply with the proof counts written by code: whatever the reply says, these are the counts."""
+    line = (
+        f"Proof counts: {int(counts.get('proved') or 0)} proved, {int(counts.get('kept_as_written') or 0)} kept as "
+        f"written, {int(counts.get('not_proved') or 0)} not proved."
+    )
+    return "\n\n".join(part for part in (text, line) if part)
+
+
+# Where a change this chat publishes lands, in the words of the environment's own page.
+UNDER_UNSAVED = "Changes from this chat are under Unsaved changes; Validate, then Save to keep them as a new version"
+
+
+def _changes_said(saved: str, unapplied: int = 0) -> str:
+    """Where this chat's changes stand, in the words the environment's page uses, or "" when that is not known.
+    `saved` is `pending` or `clear` (the page's own Unsaved changes, held or not), `published` (this chat put
+    changes there, `unapplied` of them left out, the page not read), `none` (nothing changed in this chat), `unsaved`
+    (changed here and not yet under Unsaved changes), `building` or `unknown`."""
+    except_ = f", except {unapplied} scenarios that could not be applied" if unapplied else ""
+    return {
+        # The page says it holds unsaved changes.
+        "pending": UNDER_UNSAVED + except_ + ".",
+        # The page holds none: saved or discarded there, so nothing is said about them.
+        "clear": "",
+        # What this chat did, where the page's own state was not read.
+        "published": f"This chat put its changes under Unsaved changes{except_}.",
+        "none": "No changes in this chat.",
+        "unsaved": "Changes in this chat are not yet under Unsaved changes.",
+        "building": "The environment is still being built.",
+        "unknown": "",
+    }[saved]
+
+
+def _status_line(
+    workspace: Path, kept: list[Any] | None, saved: str, unapplied: int = 0, counts: Mapping[str, Any] | None = None
+) -> str:
+    """The line that closes every builder reply, written by code, never by the model: how many scenarios there are,
+    the Scenarios tab's own counts when the platform sent them (never counts from this chat's proofs, which can
+    contradict the tab), and where this chat's changes stand."""
+    tab = (
+        f" On the Scenarios tab: {int(counts.get('proved') or 0)} proved, {int(counts.get('kept_as_written') or 0)} "
+        f"kept as written, {int(counts.get('not_proved') or 0)} not proved."
+        if isinstance(counts, Mapping)
+        else ""
+    )
+    return " ".join(
+        part for part in (f"Status: {len(kept or [])} scenarios.{tab}", _changes_said(saved, unapplied)) if part
+    )
+
+
+def _removed_matching(removed: Any, query: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The removed cases whose key or name is exactly one the query names or searches for."""
+    wanted = {str(one).strip() for one in query.get("names") or []} | {str(query.get("search") or "").strip()}
+    wanted.discard("")
+    rows = removed.get("removed") if isinstance(removed, dict) else None
+    return [
+        row
+        for row in rows or []
+        if isinstance(row, dict) and (str(row.get("scenario_key") or "") in wanted or str(row.get("name") or "") in wanted)
+    ]
+
+
+def _with_removed_hint(answer: Any, query: Mapping[str, Any], removed: list[dict[str, Any]] | None = None) -> Any:
+    """The suite's rows, with each removed case the query names exactly, flagged as removed with how to restore it,
+    and, for a search by name or words that matches nothing at all, where removed cases are read."""
+    if not isinstance(answer, dict):
+        return answer
+    if removed:
+        answer = {
+            **answer,
+            "removed_matches": [
+                {
+                    **row,
+                    "removed": f"removed after suite version {row.get('suite_version')}; it is not in the suite. "
+                    f'Restore it exactly as it was with restored_from {{"key": "{row.get("scenario_key")}"}} and '
+                    "as_it_was true; with a change, with its scenario_key and restored_from",
+                }
+                for row in removed
+            ],
+        }
+    if answer.get("matching") or answer.get("removed_matches") or not (query.get("names") or query.get("search")):
+        return answer
+    return {
+        **answer,
+        "note": "Nothing in the current suite matches. A case the environment had and removed is read with "
+        "find_scenarios(removed: true); restore it from that row with its scenario_key and restored_from, never by "
+        "writing it again.",
+    }
+
+
+def _status_note(workspace: Path, kept: list[Any] | None, saved: str = "unknown") -> str:
+    """How many scenarios there are and where this chat's changes stand, put at the head of every message so a
+    status the conversation stated earlier can never stand in for them."""
+    if not kept:
+        return ""
+    where = _changes_said(saved)
+    return (
+        f"[Suite now: {len(kept)} scenarios.{' ' + where if where else ''} Anything said earlier about their state "
+        "may be stale. Give a scenario's state, or counts of states, only as scenario_status reads them from the "
+        "Scenarios tab, and say a change is under Unsaved changes only after save_changes reports it applied.]\n\n"
+    )
+
+
 _PROVIDER_PROFILE = "provider-import-profile.json"
 _JOURNAL = ".futureagi-conversation.json"
 # Each turn's ending as it was reported, usage included: kept before the turn's final
 # checkpoint, so a restart after a failed delivery replays the same ending.
 _TURN_ENDINGS = ".futureagi-turn-endings.json"
+_ENDING_PREFIX = ".futureagi-turn-ending-"
 _ENDING_OUTCOMES = frozenset({"success", "failed", "interrupted"})
 _PROVIDER_SESSIONS = ".futureagi-provider-sessions.json"
 _AUTHORING_BASIS = ".futureagi-authoring-basis.json"
@@ -86,6 +277,8 @@ _LEDGER = ".futureagi-ledger.json"
 _LEDGER_NOTES = 40
 # One install at a time: an opening cancelled mid-install leaves its thread running.
 _SEED_LOCK = threading.Lock()
+_SEED_ACCEPTANCE_TIMEOUT_SECONDS = 120.0
+_SEED_ACCEPTANCE_POLL_SECONDS = 0.1
 # Tools whose effect the person confirms before it happens.
 _NEEDS_CONFIRMATION = frozenset(
     {
@@ -97,6 +290,7 @@ _NEEDS_CONFIRMATION = frozenset(
         "declare_tool",
         "fix_tool",
         "amend_contract",
+        "set_worker_tools",
         "add_rule",
         "drop_rule",
         "add_sub_goal",
@@ -115,6 +309,7 @@ _ASKS_ALONE = frozenset(
         "declare_tool",
         "fix_tool",
         "amend_contract",
+        "set_worker_tools",
         "add_rule",
         "drop_rule",
     }
@@ -122,6 +317,43 @@ _ASKS_ALONE = frozenset(
 _SUBMITS = ("submit_scenario", "edit_scenario")
 _CONFIRM = "Yes, make this change"
 _CONFIRM_ALL = "Yes, make every change for this request"
+
+
+def _canonical(arguments: Any) -> str:
+    return json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str, ensure_ascii=False)
+
+
+def _call_digest(tool: str, arguments: Any) -> str:
+    """One exact call: its tool and its arguments, canonically ordered."""
+    import hashlib
+
+    return hashlib.sha256(f"{tool}\n{_canonical(arguments)}".encode()).hexdigest()
+
+
+# How much of one argument a plan shows; the approval still covers the whole call (`_call_digest`).
+_SHOWN_PER_ARGUMENT = 200
+
+
+def _shown(value: Any) -> str:
+    said = value if isinstance(value, str) else _canonical(value)
+    if len(said) <= _SHOWN_PER_ARGUMENT:
+        return said
+    return f"{said[:_SHOWN_PER_ARGUMENT].rstrip()}... ({len(said) - _SHOWN_PER_ARGUMENT} more characters)"
+
+
+def _adds_a_case(tool: str, arguments: Mapping[str, Any], kept: Sequence[Any] = ()) -> bool:
+    """Whether a planned call adds a scenario rather than changing one: a submission matching no kept case by key or
+    by name, as `accept_scenario` replaces one."""
+    if tool != "submit_scenario":
+        return False
+    key, name = str(arguments.get("scenario_key") or "").strip(), str(arguments.get("name") or "").strip()
+    return not any((key and one.scenario_key == key) or (name and one.name == name) for one in kept)
+
+
+def _call_line(tool: str, arguments: Mapping[str, Any]) -> str:
+    """A call as the person reads it in a plan: the tool and each argument it is called with, a long one cut short."""
+    shown = "; ".join(f"{name}: {_shown(value)}" for name, value in sorted(arguments.items()))
+    return f"{tool} ({shown})" if shown else tool
 _NUDGE_NOTE = (
     "\n\nLoad `builder/agent-update` with read_skill first, and end the turn with "
     "report_update."
@@ -145,6 +377,9 @@ _PUBLISHED_PARTS = (
     "contract.json",
     "simulator_prompt.md",
     "world.sqlite",
+    PIN_FILE,
+    # A composition's agent trajectories: proof inputs saved with its suite.
+    "trajectories.json",
 )
 # Only these change the workspace, so only these are worth a checkpoint before they run.
 _WRITING_TOOLS = frozenset(
@@ -156,6 +391,7 @@ _WRITING_TOOLS = frozenset(
         "save_scenarios",
         "add_sub_goal",
         "amend_contract",
+        "set_worker_tools",
         "add_rule",
         "drop_rule",
         "fix_tool",
@@ -538,6 +774,41 @@ observable artifact proves that the requested change has taken effect.
 """
 
 
+# How the chat says a reply to an open question reached it: `picked` from the question's own options, or `typed`
+# into the message box. Recorded by the client on the reply; a client that records nothing is taken at its word.
+ANSWERED_BY = "answered_by"
+TYPED = "typed"
+# The questions code asks and reads the answer of itself, not the model.
+_CODE_ASKED = frozenset({"finish_adaptation", "propose_design"})
+# The questions that show the pending design proposal: asked, and asked again on resume.
+_PROPOSAL_ASKED = frozenset({"propose_design", "resume"})
+
+
+def _answer_text(answer: Any) -> str:
+    content = answer.get("content") if isinstance(answer, dict) else None
+    return "\n".join(str(part.get("text") or "") for part in content or [])
+
+
+def _sent_edits(answer: Any) -> dict[str, Any] | None:
+    edits = answer.get("design_edits") if isinstance(answer, dict) else None
+    return edits if isinstance(edits, dict) else None
+
+
+def _framed_answer(answer: str, reply: dict[str, Any], payload: dict[str, Any], asked: list[dict[str, Any]]) -> str:
+    """The reply to a question as the model reads it. The chat sends whatever the person types while a question is
+    open as its answer, and records on the reply that it was typed. Where the question offered options and the
+    reply was typed instead, the model is told so: it may be a new request rather than an answer. Which it is, the
+    model judges; nothing here reads the words."""
+    offered = bool(payload.get("options")) or any(one.get("options") for one in asked)
+    if not answer or not offered or reply.get(ANSWERED_BY) != TYPED:
+        return answer
+    return (
+        "The person typed this instead of picking one of the options, so it may not answer the question: "
+        f"{answer}\nIf it answers the question, go on from it. If it is a different request, the question is "
+        "closed: say so in one line and act on this request."
+    )
+
+
 async def _enter(stage: Stage) -> None:
     """Open the stage; a stored session the provider refuses to resume opens fresh instead."""
     servers = stage.spec.servers
@@ -617,6 +888,9 @@ class BuilderConversation:
                 self.on_health("\n".join(health))
         try:
             said = await stage.say(message, on_event=on_event)
+        except StageIdleTimeout:
+            # A running turn timing out is not a missing stored provider session.
+            raise
         except Exception:
             if self._said:
                 raise
@@ -641,7 +915,24 @@ class BuilderConversation:
             self.stage = None
 
 
+# Exceptions whose own text is the SDK's wire detail, not a reason anyone can act on. The
+# traceback (printed where the turn fails) keeps that detail in the sandbox log.
+_READABLE_TURN_EXCEPTIONS = {
+    # claude-agent-sdk: a line of the Claude CLI's output that could not be parsed, or that
+    # exceeded the SDK's message buffer.
+    "CLIJSONDecodeError": "the builder's reply couldn't be read.",
+}
+
+
+def _turn_exception_reason(exc: BaseException) -> str:
+    readable = _READABLE_TURN_EXCEPTIONS.get(type(exc).__name__)
+    if readable is not None:
+        return readable
+    return f"{type(exc).__name__}: {_redact(str(exc))[:400]}"
+
+
 class HostedChatRuntime:
+    reviewed: ReviewedBuild | None = None
     # Whether this process's first opening has decided on the seed, and what it decided.
     _seed_taken = False
     _seed_outcome: tuple[str, list[str]] | None = None
@@ -654,23 +945,22 @@ class HostedChatRuntime:
         workspace: Path,
         source: Path,
         job: dict[str, Any],
+        reviewed_snapshot: Path | None = None,
+        job_path: Path | None = None,
     ) -> None:
         self.client = client
         self.policy = policy
         self.workspace = workspace
         self.source = source
-        self.job = job
+        self.job, self.reviewed = prepare_reviewed_build(
+            job, workspace=workspace, source=source, snapshot=reviewed_snapshot, job_path=job_path,
+        )
+        job = self.job
         # A builder chat is always a hosted job: with no switch in it, actors are off.
         publish_actors_switch(job.get("metadata") if isinstance(job, dict) else None, hosted=True)
-        from .scenario import used_keys
+        from .scenario import seed_used_keys
 
-        # Every key the environment has given a scenario, a dropped one's included, so a new
-        # scenario never takes one and inherits another's row and run history.
-        used_keys(workspace).update(
-            str(key)
-            for key in (job.get("metadata") or {}).get("used_scenario_keys") or ()
-            if key
-        )
+        seed_used_keys(workspace, job.get("metadata"))
         backend = resolve()
         self.backend_name = backend.name
         self.event_store: Any = None
@@ -684,18 +974,26 @@ class HostedChatRuntime:
         self.transcript_store = PlatformSessionStore(client)
         self.stopping = asyncio.Event()
         self._from_platform = False
+        self._land_on_turn_complete = False
         self._turn_acknowledged_through = 0
         self._tool_names: dict[str, str] = {}
+        # Calls to a tool the session was never offered (a name the model made up): logged, never shown as a card.
+        self._unoffered_calls: set[str] = set()
         self._checkpoint_lock = asyncio.Lock()
         # The message whose turn is running, and the one whose every change the person approved.
         self._turn_message_id = ""
         self._approved_all_in: str | None = None
+        # A plan the person said yes to (`confirm_plan`): the message it answers, and the exact calls it still covers,
+        # each by its digest (`_call_digest`), one use per listed call.
+        self._plan_turn: str | None = None
+        self._plan_left: Counter[str] = Counter()
         # One confirmation open at a time: the platform takes an answer to the latest only.
         self._confirming = asyncio.Lock()
         self._restart_after_turn = False
         # Endings the coordinator state already holds, as stored: each control-only checkpoint
         # adds only new or changed endings, not the whole history of them.
-        self._stored_endings: dict[str, str] = {}
+        self._endings: dict[str, dict[str, Any]] | None = None
+        self._pending_endings: dict[str, dict[str, Any]] = {}
         self._skipped_endings: set[str] = set()
         # The rebuild command this sandbox runs.
         self._nudge: dict[str, Any] | None = None
@@ -710,12 +1008,50 @@ class HostedChatRuntime:
         # asked for a small repair: then consequential writes are allowed.
         self._opened_with: tuple[bool, bool] | None = None
         self._last_progress: Any = None
+        self._last_finish_progress = 0.0
         self._idle_turns = 0
+        # finish_build's last refusal (the environment it saw and what it said was missing) and how often in a row.
+        self._finish_refused: tuple[str, tuple[str, ...]] | None = None
+        self._finish_refusals = 0
+        self._failed_turns = 0
+        self._partial_turns = 0
+        self._retry_at = 0.0
+        self._last_failure_error = ""
+        self._after_saved_guard = StepGuard("environment seal")
+        self._reseal_guard = StepGuard("scenario reseal")
+        self._composition_seal_guard = StepGuard("composition seal")
+        self._nudge_guard = StepGuard("suite update check")
+        # Set when an adaptation job's session opens: the binding work and its gates.
+        self.workbench: Any = None
+        # Set when this conversation edits a composition's suite: its verified workspace.
+        self.composition: Any = None
+        # Set when a design job's session opens: the design tools, whose state says whether the
+        # design is finished or the session must be opened again.
+        self.design_tools: Any = None
+        # A design's proofs run on a PostgreSQL cluster this process starts on first use and
+        # stops at exit; its superuser DSN stays in memory.
+        self._design_cluster = ExitStack()
+        self._design_dsn = ""
+        # The design view's PostgreSQL proof, kept across the session's reopenings.
+        self._view_proof: Any = None
+        # True while `_ask` waits for the person, so a pending question on disk without one is
+        # a parked question to ask again.
+        self._asking = False
         self.conversation = self._conversation()
         if isinstance(self.conversation, BuilderConversation):
+            if self.reviewed is not None:
+                self.reviewed.persist_pin(workspace)
             # What the sandbox started from is what the environment holds, unless an earlier
             # sandbox of this conversation already recorded otherwise.
-            self._published_fingerprint()
+            self._mint_published()
+
+    def _step_guard(self, attr: str, label: str) -> StepGuard:
+        """Return a per-runtime StepGuard, initializing lazily when constructed without __init__."""
+        guard = getattr(self, attr, None)
+        if guard is None:
+            guard = StepGuard(label)
+            setattr(self, attr, guard)
+        return guard
 
     def _conversation(self) -> BuilderConversation | CoordinatorConversation:
         if self._side_chat():
@@ -727,36 +1063,57 @@ class HostedChatRuntime:
 
     async def _open_builder(self, *, resume: bool = True) -> Stage:
         from .builder import BUILDER
-        from .poc_guest_booking import guest_booking_policy_job
-        from .understand import load as load_contract
 
-        policy_job = guest_booking_policy_job(self.job)
-        # A reading the platform handed this build is used before anything opens.
-        await asyncio.to_thread(self._take_seed)
-        contract = load_contract(self.workspace)
-        self._opened_with = self._what_exists()
-        if not self._opened_with[1]:
-            if contract is not None:
-                try:
-                    # What follows a saved contract is done before the world stage opens.
-                    await asyncio.to_thread(self._after_saved)
-                except Exception as exc:  # noqa: BLE001 - the world stage opens without it; it is tried again after a turn, at finish_build and at the next opening
-                    from .seed_contract import print_trace
-
-                    print(
-                        f"source model not written before the world stage; class: {type(exc).__name__}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    print_trace(exc)
-            stage = self._open_for_building(contract)
+        if self._designing():
+            stage = await self._open_for_designing()
+        elif self._adapting():
+            stage = await self._open_for_adapting()
+        elif self._composing():
+            stage = await self._open_for_composition()
         else:
-            try:
-                overview = await self.client.overview()
-            except ConversationTransportError:
-                overview = None
-            stage = self._open_built(contract, overview, policy_job)
-        if not self._control_only() and self._nudge is None:
+            # A reading the platform handed this build is used before anything opens.
+            await asyncio.to_thread(self._take_seed)
+            from .seed_contract import seed_beside
+
+            contract = load_contract(self.workspace)
+            if contract is None and seed_beside(self.workspace).exists() and (
+                (self.workspace / FAILURE_FILE).exists() or self._build_is_over()
+            ):
+                raise RuntimeError("The build stopped before the approved design could be used.")
+            self._opened_with = self._what_exists()
+            if not self._opened_with[1]:
+                if contract is not None:
+                    try:
+                        # What follows a saved contract is done before the world stage opens.
+                        await run_blocking_with_progress(
+                            self._after_saved,
+                            max_duration_seconds=600.0,
+                            bridge=self._make_progress_bridge(),
+                            keepalive_message="sealing environment",
+                            guard=self._step_guard("_after_saved_guard", "environment seal"),
+                        )
+                    except StepAbandonedError as exc:
+                        await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                        self.stopping.set()
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - the world stage opens without it; it is tried again after a turn, at finish_build and at the next opening
+                        from .seed_contract import print_trace
+
+                        print(
+                            f"source model not written before the world stage; class: {type(exc).__name__}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        print_trace(exc)
+                stage = self._open_for_building(contract)
+            else:
+                try:
+                    overview = await self.client.overview()
+                except ConversationTransportError:
+                    overview = None
+                stage = self._open_built(contract, overview)
+        # A design's approval is its gate: per-call confirmations do not apply to it.
+        if not self._control_only() and not self._designing() and self._nudge is None:
             self._guard(stage.spec)
         capabilities = self.client.capabilities
         stage.configure(
@@ -783,38 +1140,308 @@ class HostedChatRuntime:
                 policy=self.policy,
             )
         )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
+        if self._control_only():
+            stage.validation_progress = self._progress_mark
         return stage
 
     def _hosted_prompt(self) -> str:
-        return (
+        from .input_needed import load_user_inputs, user_inputs_guidance
+
+        base = (
             "\n\n## Hosted conversation behavior\n"
             "Reply directly to the user in this conversation. First check the capability "
             "boundaries below. Refuse unsupported changes immediately. Never describe "
             "requested work as completed until a tool result proves it."
             + _HOSTED_CHAT_CAPABILITIES
         )
+        guidance = user_inputs_guidance(load_user_inputs(None))
+        if not guidance:
+            return base
+        return (
+            base
+            + "\n\n## User inputs provided to resume this build\n"
+            + "\n".join(f"- {line}" for line in guidance)
+        )
 
-    def _open_built(self, contract: Any, overview: Any, policy_job: Any) -> Stage:
+    def _adapting(self) -> bool:
+        """An adaptation job: the harness binds the person's agent to a prebuilt environment."""
+        return isinstance((self.job.get("metadata") or {}).get("adaptation"), dict)
+
+    async def _open_for_adapting(self) -> Stage:
+        from . import spend
+        from .adaptation.hosted import load_workbench
+        from .builder import open_for_adapting
+
+        # The platform reads this ledger before the sandbox is deleted and bills it as authoring.
+        spend.journal_to(self.workspace / "cost.json")
+        self.workbench = await load_workbench(self.workspace)
+        return open_for_adapting(
+            self.workbench,
+            approve=self._approve,
+            ask=self._ask,
+            hosted_prompt=(
+                "\n\n## Hosted conversation behavior\n"
+                "Reply directly to the user in this conversation. Never describe requested work "
+                "as completed until a tool result proves it."
+            ),
+        )
+
+    def _designing(self) -> bool:
+        """A design job: the harness designs an environment from requirements (and a template)."""
+        return isinstance((self.job.get("metadata") or {}).get("design"), dict)
+
+    async def _open_for_designing(self) -> Stage:
+        from . import spend
+        from .container_image.hosted import load_hosted_container_image
+        from .design.hosted import OUTPUT, design_job, wait_for_design
+        from .design.session import open_for_designing
+
+        # The platform reads this ledger before the sandbox is deleted and bills it as authoring.
+        spend.journal_to(self.workspace / "cost.json")
+        # A resumed design file predates validation for this launch.
+        job_spec = design_job(self.job)
+        attempt_id = job_spec.attempt_id
+        await wait_for_design(self.workspace, attempt_id)
+        container_image = (
+            load_hosted_container_image(self.workspace, job_spec.container_image)
+            if job_spec.container_image is not None
+            else None
+        )
+        if self._view_proof is None:
+            from .design.proof import ViewProof
+
+            self._view_proof = ViewProof(self.workspace, self._design_postgres)
+        stage, self.design_tools = open_for_designing(
+            self.workspace,
+            approve=self._approve_design,
+            ask=self._ask,
+            postgres_dsn=self._design_postgres,
+            output=self.workspace / OUTPUT,
+            view_proof=self._view_proof,
+            attempt_id=attempt_id,
+            before_validation=self._checkpoint_design_validation,
+            validation_update=self._design_validation_update,
+            container_image=container_image,
+            hosted_prompt=(
+                "\n\n## Hosted conversation behavior\n"
+                "Reply directly to the person in this conversation. Never describe work as done "
+                "until a tool result proves it."
+            ),
+        )
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
+        return stage
+
+    async def _checkpoint_design_validation(self) -> None:
+        # The approved world is stable here: validation has not started yet. Design
+        # conversations normally keep only their journal, which cannot restore a copy.
+        try:
+            async with self._checkpoint_lock:
+                checkpoint = await self.client.checkpoint(self.workspace)
+            await self.client.emit("checkpoint_committed", payload=checkpoint)
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # Recovery is best effort. A storage outage must not prevent a local proof.
+            traceback.print_exc()
+
+    async def _design_validation_update(self, progress: dict[str, Any]) -> None:
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                payload={"event_type": "design_validation_progress", "event": progress},
+            )
+        except ConversationLeaseEnded:
+            raise
+        except ConversationTransportError:
+            # A lost UI update must not invalidate a real proof. The next update
+            # carries the latest counts; the final tool result remains authoritative.
+            traceback.print_exc()
+
+    async def _emit_progress(
+        self, message: str, *, event_type: str = "tool_progress"
+    ) -> None:
+        """Emit a tool progress update to the hosted conversation event stream."""
+        conversation = getattr(self, "conversation", None)
+        stage_name = getattr(conversation, "stage_name", None) or "builder"
+        try:
+            await self.client.emit(
+                "authoring_activity",
+                stage=stage_name,
+                payload={
+                    "event_type": event_type,
+                    "event": {"text": message, "message": message},
+                },
+            )
+        except ConversationLeaseEnded:
+            pass
+        except Exception:  # noqa: BLE001 - progress updates must not fail tool calls
+            traceback.print_exc()
+
+    def _record_tool_progress(self, timestamp: float) -> None:
+        self._last_finish_progress = timestamp
+
+    def _make_progress_bridge(
+        self, *, event_type: str = "tool_progress"
+    ) -> AsyncProgressBridge:
+        """Return a thread-safe progress bridge bound to the current event loop."""
+        return AsyncProgressBridge(
+            lambda message: self._emit_progress(message, event_type=event_type),
+            on_timestamp=self._record_tool_progress,
+        )
+
+    def _design_postgres(self) -> str:
+        if not self._design_dsn:
+            from .adaptation.scratch_postgres import scratch_cluster
+
+            self._design_dsn = self._design_cluster.enter_context(scratch_cluster())
+        return self._design_dsn
+
+    async def _approve_design(self, question: str, options: list[dict[str, str]]) -> str:
+        from .design.edits import Answer
+
+        payload: dict[str, Any] = {"question": question, "options": options, **self._proposal_shown()}
+        answer = await self._ask("propose_design", payload, None)
+        return Answer(_answer_text(answer), _sent_edits(answer))
+
+    def _proposal_shown(self) -> dict[str, Any]:
+        """The pending proposal as the platform's review page shows it, and the edits it takes."""
+        from .design.edits import offer
+        from .design.reviewed_sources import load_evidence, proposal_rule_sources
+        from .design.workspace import load_design
+
+        design = load_design(self.workspace)
+        proposal = design.pending_proposal
+        if not proposal:
+            return {}
+        shown: dict[str, Any] = {"design_proposal": proposal.model_dump(), "design_edits": offer(proposal)}
+        if design.reviewed_source:
+            links = proposal_rule_sources(proposal.rules, load_evidence(self.workspace, design))
+            if links:
+                shown["design_proposal"]["rule_sources"] = links
+        return shown
+
+    def _edits_refused(self, said: str, edits: Any) -> dict[str, str] | None:
+        if not isinstance(edits, dict) or not self._designing():
+            return None
+        from .design.tools import edits_refusal
+
+        try:
+            refused = edits_refusal(self.workspace, said, edits)
+        except ReleaseError:
+            return None
+        return refused.refusal() if refused else None
+
+    def _composing(self) -> bool:
+        """A composition's chat: the suite of a prebuilt environment bound to the person's agent."""
+        from .composition_edit import is_composition
+
+        return is_composition(self.workspace)
+
+    async def _open_for_composition(self) -> Stage:
+        from .builder import open_for_composition
+        from .composition_edit import SuiteProof, open_composition
+
+        self.composition, laid_out = await asyncio.to_thread(open_composition, self.workspace)
+        if laid_out:
+            # The working copy is the composition's suite as published: nothing is unsaved yet.
+            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+        if self._view_proof is not None:
+            await asyncio.to_thread(self._view_proof.close)
+        self._view_proof = SuiteProof(self.composition, self._design_postgres)
+        return open_for_composition(
+            self.composition,
+            platform=self._builder_platform_server(),
+            ask=self._ask,
+            hosted_prompt=self._hosted_prompt(),
+            postgres_proof=self._view_proof.scenario if self._view_proof.needed() else None,
+            progress_factory=self._make_progress_bridge,
+        )
+
+    async def _seal_composition(self) -> dict[str, Any] | None:
+        """Seal the edited suite as a child of the composition's and prove the binding against
+        it. None when the change is ready to publish; otherwise the result to report."""
+        from .adaptation.scratch_postgres import scratch_cluster
+        from .composition_edit import (
+            CompositionEditError,
+            open_composition,
+            plan_change,
+            seal_change,
+        )
+
+        def seal() -> dict[str, Any] | None:
+            if self.composition is None:
+                self.composition, _laid_out = open_composition(self.workspace)
+            plan = plan_change(self.composition)
+            if plan is None:
+                return None
+            with scratch_cluster() as dsn:
+                return seal_change(plan, postgres_dsn=dsn)
+
+        try:
+            sealed = await run_blocking_with_progress(
+                seal,
+                max_duration_seconds=600.0,
+                bridge=self._make_progress_bridge(),
+                keepalive_message="sealing suite changes",
+                guard=self._step_guard("_composition_seal_guard", "composition seal"),
+            )
+        except CompositionEditError as exc:
+            return {"applied": False, "code": exc.code, "message": exc.message[:2000]}
+        except StepAbandonedError as exc:
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
+            return {"applied": False, "code": "step_abandoned", "message": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
+            traceback.print_exc()
+            return {
+                "applied": False,
+                "code": "composition_seal_failed",
+                "message": f"the edited suite could not be sealed: {exc}"[:600],
+            }
+        if sealed is None:
+            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+            return {"applied": True, "unchanged": True, "message": "the suite is unchanged; nothing to save"}
+        return None
+
+    async def _approve(self, question: str, options: list[str]) -> str:
+        """The person's answer to a question code asks, not the model."""
+        answer = await self._ask(
+            "finish_adaptation",
+            {
+                "question": question,
+                "options": options,
+                # The same review as data, for the platform's review page.
+                "data": getattr(self.workbench, "recovery", None) or self.workbench.approval_data(),
+            },
+            None,
+        )
+        content = answer.get("content") if isinstance(answer, dict) else None
+        return "\n".join(str(part.get("text") or "") for part in content or [])
+
+    def _open_built(self, contract: Any, overview: Any) -> Stage:
         from .builder import environment_brief, open_builder
-        from .catalogue import load_catalogue
+        from .job import HarnessJob
         from .nudge import ENVIRONMENT
-        from .poc_guest_booking import guest_booking_pin_scenario_problem
+        from .understand import job_requires_tool_entrypoints
 
-        # A rebuild's servers share one catalogue, so a retired sub-goal stays retired.
-        catalogue = load_catalogue(self.workspace) if self._nudge is not None else None
+        try:
+            parsed_job = HarnessJob.model_validate(self.job)
+        except Exception:  # noqa: BLE001
+            parsed_job = None
+        source_root = self.source if self.source.is_dir() else None
+        # World tools and the planner must see each other's edits on the first build too.
+        # Separate loads leave aim_for/submit_scenario reporting newly added goals missing.
+        catalogue = load_catalogue(self.workspace)
         world = self._control_only() or (self._nudge or {}).get("stage") == ENVIRONMENT
         stage = open_builder(
             contract,
             brief=environment_brief(contract, self.workspace, overview),
             out=self.workspace,
-            source_root=self.source if self.source.is_dir() else None,
+            source_root=source_root,
             platform=self._builder_platform_server(),
             ask=self._ask,
-            scenario_problem=(
-                (lambda args: guest_booking_pin_scenario_problem(policy_job, args))
-                if policy_job is not None
-                else None
-            ),
             hosted_prompt=self._hosted_prompt(),
             sealed=not self._control_only(),
             # While building, the world itself (tools, data, caller prompt) can still change; once built, only the cast.
@@ -822,9 +1449,16 @@ class HostedChatRuntime:
             if world
             else self._cast_servers(contract),
             catalogue=catalogue,
+            reviewed=self.reviewed,
+            removed_lookup=self._removed_with_key,
+            tab_status=self._tab_status,
+            progress_factory=self._make_progress_bridge,
+            require_tool_entrypoints=job_requires_tool_entrypoints(parsed_job, source_root),
         )
         if self._nudge is not None:
             self._nudge_tools(stage, catalogue)
+        if stage.tool_progress_at is None:
+            stage.tool_progress_at = lambda: self._last_finish_progress
         return stage
 
     def _cast_servers(self, contract: Any) -> dict[str, Any] | None:
@@ -878,6 +1512,8 @@ class HostedChatRuntime:
             kept=stage.kept,
             reported=self._nudge_reported,
             world=world,
+            progress_factory=self._make_progress_bridge,
+            report_guard=self._step_guard("_nudge_guard", "suite update check"),
         )
         stage.configure(
             nudge.filtered_spec(replace(stage.spec, servers=servers), allowed)
@@ -913,6 +1549,7 @@ class HostedChatRuntime:
             platform=self._builder_platform_server(),
             ask=self._ask,
             hosted_prompt=self._hosted_prompt(),
+            reviewed=self.reviewed,
         )
 
     def _provider_profile(self, job: Any) -> dict[str, Any] | None:
@@ -938,7 +1575,6 @@ class HostedChatRuntime:
 
     def _what_exists(self) -> tuple[bool, bool]:
         """Whether the workspace has a contract, and a world: what the harness's tools follow."""
-        from .understand import load as load_contract
         from .world.snapshot import saved as world_saved
 
         return load_contract(self.workspace) is not None, bool(world_saved(self.workspace))
@@ -1007,6 +1643,11 @@ class HostedChatRuntime:
                 return await handler(args)
             if spec.name == "add_sub_goal" and not self._replaces_sub_goal(args):
                 return await handler(args)
+            digest = _call_digest(spec.name, args)
+            if self._plan_turn == self._turn_message_id and self._plan_left[digest] > 0:
+                # This very call is part of the plan the person said yes to for this message: asked once, not again.
+                self._plan_left[digest] -= 1
+                return await handler(args)
             alone = spec.name in _ASKS_ALONE
             async with self._confirming:
                 if alone or self._approved_all_in != self._turn_message_id:
@@ -1042,6 +1683,59 @@ class HostedChatRuntime:
 
         return replace(spec, handler=guarded)
 
+    async def _confirm_plan(self, changes: list[Any]) -> dict[str, Any]:
+        """One question for a whole plan. Each change is a tool and the exact arguments it will be called with; the
+        person reads each as this tool renders it from those arguments (`_call_line`), never the model's own summary,
+        and answers once. On yes, only those exact calls run unasked, each once."""
+        listed = [
+            (str(one.get("tool") or "").strip(), one.get("arguments"))
+            for one in changes
+            if isinstance(one, dict)
+        ]
+        listed = [(tool, arguments) for tool, arguments in listed if tool and isinstance(arguments, dict)]
+        if not listed or len(listed) != len(changes):
+            return {"content": [{"type": "text", "text": "List each change as its tool and the exact arguments you "
+                                 "will call it with."}], "is_error": True}
+        yes = f"Yes, apply these {len(listed)} changes" if len(listed) > 1 else "Yes, apply this change"
+        # A submission matching no kept case adds one, which the person sees said outright, not inferred.
+        kept = getattr(getattr(self.conversation, "stage", None), "kept", None) or []
+        added = [_adds_a_case(tool, arguments, kept) for tool, arguments in listed]
+        async with self._confirming:
+            answer = await self._ask(
+                "confirm_plan",
+                {
+                    "question": (f"Apply these {len(listed)} changes?" if len(listed) > 1 else "Apply this change?")
+                    + (
+                        f" {sum(added)} of them {'adds a new scenario' if sum(added) == 1 else 'add new scenarios'}."
+                        if any(added)
+                        else ""
+                    )
+                    + "\n"
+                    + "\n".join(
+                        f"{at}. {'NEW SCENARIO: ' if new else ''}{_call_line(tool, arguments)}"
+                        for at, ((tool, arguments), new) in enumerate(zip(listed, added), 1)
+                    ),
+                    "options": [yes, "No"],
+                    "options_only": True,
+                },
+                None,
+            )
+        said = (
+            " ".join(str(part.get("text") or "") for part in (answer.get("content") or [])).strip()
+            if isinstance(answer, dict)
+            else ""
+        )
+        if said != yes:
+            return {
+                "content": [{"type": "text", "text": f"The person did not approve the plan (they said: "
+                             f"{said or 'nothing'}). Make none of these changes; follow what they said."}],
+                "is_error": True,
+            }
+        self._plan_turn = self._turn_message_id
+        self._plan_left = Counter(_call_digest(tool, arguments) for tool, arguments in listed)
+        return {"content": [{"type": "text", "text": f"Approved: make the {len(listed)} listed calls now, each with "
+                             "exactly the arguments listed; any other call is asked about on its own."}]}
+
     def _changes_situation(self, args: dict[str, Any]) -> bool:
         """Whether a submission changes what an existing scenario tests, not how it is graded."""
         return self._changes(
@@ -1059,8 +1753,6 @@ class HostedChatRuntime:
         )
 
     def _replaces_sub_goal(self, args: dict[str, Any]) -> bool:
-        from .catalogue import load_catalogue
-
         return any(one.name == args.get("name") for one in load_catalogue(self.workspace).sub_goals)
 
     def _changes_meaning(self, args: dict[str, Any]) -> bool:
@@ -1162,7 +1854,9 @@ class HostedChatRuntime:
             "persona.location, persona.personality, persona.communication_style, "
             "background_noise, coverage.overlay, coverage.overlay_intensity, coverage.task, "
             "sub_goals, keywords; append _not to exclude). `full` returns every field. Pages "
-            "hold up to 100 rows.",
+            "hold up to 100 rows. `removed` reads instead the cases this environment had and no longer holds, "
+            "each with its scenario_key, the saved suite_version it last existed in and its content, to restore "
+            "one or copy it.",
             schema(
                 {
                     "numbers": _NUMBERS,
@@ -1173,24 +1867,66 @@ class HostedChatRuntime:
                     "page": int,
                     "page_size": int,
                     "full": bool,
+                    "removed": bool,
                 },
                 [],
             ),
         )
         async def find_scenarios(args: dict[str, Any]) -> dict[str, Any]:
             query = {key: value for key, value in args.items() if value not in (None, "", [], {})}
-            return await call(self.client.scenarios(query))
+            if not query.get("removed"):
+
+                async def hinted() -> Any:
+                    answer = await self.client.scenarios(query)
+                    removed: list[dict[str, Any]] = []
+                    if query.get("names") or query.get("search"):
+                        try:
+                            removed = _removed_matching(await self.client.scenarios({"removed": True}), query)
+                        except ConversationTransportError:
+                            # The suite's own rows still answer; only the removed ones are not shown.
+                            removed = []
+                        from .scenario_tools import remember_removed
+
+                        remember_removed(self.workspace, removed)
+                    return _with_removed_hint(answer, query, removed)
+
+                return await call(hinted())
+            try:
+                answer = await self.client.scenarios(query)
+            except ConversationTransportError as exc:
+                return text(str(exc), error=True)
+            from .scenario_tools import remember_removed
+
+            # Kept so a restore of one of them can say what it changed.
+            remember_removed(self.workspace, (answer or {}).get("rows"))
+            return text(answer)
 
         @tool(
             "save_changes",
-            "Put every change made in this conversation into the environment: scenarios added, "
-            "rewritten or dropped, sub-goals and contract corrections. Seals them so runs play "
-            "them, and returns exactly what changed by tab number. Until this says applied, "
-            "nothing you changed is in the environment. `force` reseals and publishes even when "
-            "nothing changed here, to repair a sealed bundle or index out of step.",
+            "Put every change made in this conversation under the environment's Unsaved changes: scenarios "
+            "added, rewritten or dropped, sub-goals and contract corrections. Seals them so runs play them, and "
+            "returns exactly what changed by tab number. Until this says applied, nothing you changed is there. "
+            "Under Unsaved changes is not a saved version: the person keeps them as one with Validate, then Save. "
+            "`force` reseals and publishes even when nothing changed here, to repair a sealed bundle or index out "
+            "of step.",
             schema({"force": bool}, []),
         )
         async def save_changes(args: dict[str, Any]) -> dict[str, Any]:
+            if self._control_only() and not self._side_chat():
+                # While building, the bundle is the build's own (sealed by finish_build), not a published
+                # environment a chat edit reseals: resealing it here fails on its schema and teaches nothing.
+                return text(
+                    "Nothing is saved by hand while the environment is being built: finish_build checks, seals "
+                    "and saves it. Call finish_build when the build is complete."
+                )
+            if getattr(self, "_land_on_turn_complete", False):
+                return text(
+                    {
+                        "applied": True,
+                        "deferred_to_turn_end": True,
+                        "message": "Kept in this workspace; the platform takes these scenarios when this turn finishes.",
+                    }
+                )
             result = await self._save_changes(force=bool(args.get("force")))
             return text(result, error=not result.get("applied"))
 
@@ -1226,7 +1962,7 @@ class HostedChatRuntime:
             "run_scenarios",
             "Start a run of the numbered scenarios against the agent, each played `repeats` times "
             "(1 to 20). Every call costs time and money: confirm the numbers and repeats with the "
-            "person first unless they said exactly what to run. Unsaved changes are saved first.",
+            "person first unless they said exactly what to run. Changes in this chat are put under Unsaved changes first.",
             schema({"numbers": _NUMBERS, "ranges": _RANGES, "repeats": int}, []),
         )
         async def run_scenarios(args: dict[str, Any]) -> dict[str, Any]:
@@ -1282,21 +2018,39 @@ class HostedChatRuntime:
             "scenarios it was asked for.",
             schema({"note": str}, []),
         )
+        @with_tool_timeout(
+            "Finishing build",
+            hint="Prove fewer scenarios with check_health, drop or fix the hanging one, or retry finish_build.",
+        )
         async def finish_build(args: dict[str, Any]) -> dict[str, Any]:
             from .builder import suite_health
             from .scenario_tools import load_scenarios
-            from .understand import load as load_contract
 
             contract = load_contract(self.workspace)
             has_contract, has_world = self._what_exists()
             kept = load_scenarios(self.workspace) if has_world else []
-            asked = int(self.job.get("scenario_count") or 0)
-            missing = (
-                ["no contract is saved"] if not has_contract
-                else ["no world is saved"] if not has_world
-                else ["no scenarios are saved"] if not kept
-                else suite_health(contract, self.workspace, kept, prove_all=True, sealed=False)
-            )
+            from .authoring_runtime_validation import supported_count
+
+            # Fewer when the plan's cells hold fewer distinct cases than were asked for; yield.json says so.
+            asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+            if not has_contract:
+                missing = ["no contract is saved"]
+            elif not has_world:
+                missing = ["no world is saved"]
+            elif not kept:
+                missing = ["no scenarios are saved"]
+            else:
+                missing = await run_blocking_with_progress(
+                    suite_health,
+                    contract,
+                    self.workspace,
+                    kept,
+                    prove_all=True,
+                    sealed=False,
+                    max_duration_seconds=suite_budget_seconds(len(kept)),
+                    bridge=self._make_progress_bridge(event_type="finish_build_progress"),
+                    keepalive_message="checking suite health",
+                )
             if not missing and len(kept) < asked:
                 missing = [
                     f"{len(kept)} of the {asked} scenarios the build asked for are saved; "
@@ -1307,24 +2061,116 @@ class HostedChatRuntime:
                     f"{len(kept)} scenarios are saved but the build asked for {asked}; drop the "
                     "extra ones, keeping the spread, then finish"
                 ]
+            if not missing and self.reviewed is not None:
+                try:
+                    await run_blocking_with_progress(
+                        self.reviewed.check_complete,
+                        kept,
+                        self.workspace,
+                        max_duration_seconds=300.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking reviewed sources",
+                    )
+                except ReleaseError as exc:
+                    missing = [str(exc)]
             if missing:
-                return text("Not finished:\n- " + "\n- ".join(missing[:60]), error=True)
-            # The bundle is sealed from the world as it is now, after every change made during the build.
-            await asyncio.to_thread(self._after_saved, world_changed=True)
+                return text(await self._refuse_finish(missing), error=True)
+            # Record the source model if it is still missing; runtime validation seals the v2 bundle.
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
+                )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return tool_error_result(str(exc))
+            proofs = load_proofs(self.workspace)
+            keys = [proof_key(one) for one in kept]
+            counts = proof_counts(proofs, keys)
             (self.workspace / _BUILD_FINISHED).write_text(
-                json.dumps({"scenarios": len(kept), "asked": asked, "note": str(args.get("note") or "")}),
+                json.dumps(
+                    {"scenarios": len(kept), "asked": asked, "note": str(args.get("note") or ""), "proofs": counts}
+                ),
                 encoding="utf-8",
             )
+            if self.reviewed is not None:
+                return text(f"Finished: {len(kept)} grounded scenarios. They are ready to be sealed.")
             return text(
-                f"Finished: {len(kept)} scenarios (the build asked for {asked}). It is now being "
+                f"Finished: {len(kept)} scenarios (the build asked for {asked}): "
+                + _proof_summary(proofs, keys, counts)
+                + " It is now being "
                 "validated against the running agent and sealed; the environment opens when that "
                 "is done, and this conversation carries on there."
             )
 
-        tools = [find_scenarios, save_changes, read_runs, run_scenarios, remember]
+        @tool(
+            "confirm_plan",
+            "Ask the person once to approve every change you are about to make for their message: list each one as "
+            "the `tool` and the exact `arguments` you will call it with. The person sees each call as written and "
+            "answers Yes or No for the whole plan. On Yes, each listed call runs once without asking again during "
+            "this message; a call with any other arguments, or one you did not list, is asked about on its own. "
+            "Never ask in your own words whether to go ahead.",
+            schema(
+                {
+                    "changes": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
+                            "required": ["tool", "arguments"],
+                        },
+                    }
+                },
+                ["changes"],
+            ),
+        )
+        async def confirm_plan(args: dict[str, Any]) -> dict[str, Any]:
+            return await self._confirm_plan(args.get("changes") or [])
+
+        tools = [find_scenarios, save_changes, read_runs, remember, confirm_plan]
+        if self.reviewed is None or not self._control_only():
+            tools.insert(3, run_scenarios)
         if self._control_only():
             tools.append(finish_build)
         return tool_server(name="platform", version="0.1.0", tools=tools)
+
+    async def _refuse_finish(self, missing: list[str]) -> str:
+        """finish_build's refusal. The same refusal over an unchanged environment is counted, and at
+        _FINISH_REFUSALS_BEFORE_STOP the build ends with what is missing as its blocker instead of being
+        re-proved again: the refusal is never waived, only stopped from repeating."""
+        listed = "\n- ".join(missing[:60])
+        seen = (await asyncio.to_thread(self._environment_fingerprint), tuple(missing[:60]))
+        self._finish_refusals = self._finish_refusals + 1 if seen == self._finish_refused else 1
+        self._finish_refused = seen
+        if self._finish_refusals < _FINISH_REFUSALS_BEFORE_STOP:
+            return "Not finished:\n- " + listed
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_SCENARIOS
+        message = (
+            f"The build stopped: finish_build refused it {self._finish_refusals} times in a row for the same "
+            "reasons with nothing changed in between. Still missing: " + "; ".join(missing[:5])
+            + ("; and more" if len(missing) > 5 else "")
+        )
+        write_failure_file(
+            HarnessFailure(
+                domain=FailureDomain.ENVIRONMENT,
+                stage=stage,
+                code="build_finish_blocked",
+                message=message[:2000],
+            ),
+            self.workspace,
+        )
+        print(f"build_finish_blocked refusals={self._finish_refusals} missing={missing[:60]!r}", file=sys.stderr, flush=True)
+        return (
+            "Not finished, and the build has now stopped: this is the same refusal as the last "
+            f"{self._finish_refusals - 1} times, with nothing changed in between. Do not call finish_build again. "
+            "Tell the person, in one short message, what is still missing:\n- " + listed
+        )
 
     def _note_health(self, problems: str) -> None:
         self._last_health = problems
@@ -1335,6 +2181,114 @@ class HostedChatRuntime:
         except (OSError, ValueError):
             body = {}
         return body if isinstance(body, dict) else {}
+
+    def _suite_here(self) -> list[Any] | None:
+        """The suite this conversation holds: its session's list, else the scenarios on disk; None before there is a
+        suite at all. Read from disk too, so every kind of conversation (the builder, the coordinator, a builder still
+        opening) closes with the same line."""
+        kept = getattr(getattr(self.conversation, "stage", None), "kept", None)
+        if kept is not None:
+            return kept
+        if not (self.workspace / "scenarios").is_dir():
+            return None
+        from .scenario_tools import load_scenarios
+
+        try:
+            return load_scenarios(self.workspace)
+        except Exception:  # noqa: BLE001 - a suite that cannot be read is not counted, never guessed
+            return None
+
+    def _review_line(self) -> str:
+        """The texts a rule or tool change listed for review that still read as they did then: never left to the
+        model's account of what it reviewed."""
+        from .amend import cases_citing_rules_gone, review_still_open
+
+        try:
+            kept = self._suite_here() or []
+            still = review_still_open(self.workspace, kept)
+            contract = load_contract(self.workspace)
+            gone = cases_citing_rules_gone(self.workspace, kept, contract) if contract else []
+        except Exception:  # noqa: BLE001 - a review file that cannot be read never costs the reply
+            return ""
+        names = {one.scenario_key: one.name for one in kept}
+        lines = []
+        if still:
+            lines.append(
+                "Still to review against the rule that changed (neither edited nor kept since): "
+                + "; ".join(f"{names.get(key, key)}: {', '.join(fields)}" for key, fields in list(still.items())[:20])
+                + ("; and more" if len(still) > 20 else "")
+                + "."
+            )
+        if gone:
+            # A rule dropped while cases still cite it: each shows its source as not in this environment until fixed.
+            lines.append(
+                f"Still to review: {len(gone)} case(s) cite a rule the agent no longer has: "
+                + ", ".join(names.get(key, key) for key in gone[:20])
+                + ("; and more" if len(gone) > 20 else "")
+                + ". Link the rule that replaced it (add_rule with replaces naming the old rule), or rewrite each case's "
+                "rule source."
+            )
+        return "\n".join(lines)
+
+    async def _overview(self) -> dict[str, Any]:
+        """The platform's overview of the environment, or {} when it does not answer."""
+        try:
+            overview = await self.client.overview()
+        except Exception:  # noqa: BLE001 - what is not read is said as unknown, never guessed
+            return {}
+        return overview if isinstance(overview, dict) else {}
+
+    async def _tab_status_counts(self) -> dict[str, Any]:
+        """The Scenarios tab's counts from the overview, or {} when it sends none."""
+        counts = (await self._overview()).get("lifecycle_counts")
+        return counts if isinstance(counts, dict) else {}
+
+    async def _tab_status(self, names: list[str]) -> dict[str, Any]:
+        """The Scenarios tab's own states: the overview's `lifecycle_counts` and the rows of `names` (the first page
+        when none are named), each with its `lifecycle`. {} for whatever the platform does not answer."""
+        counts = await self._tab_status_counts()
+        found: dict[str, Any] = {"counts": counts} if counts else {}
+        try:
+            query: dict[str, Any] = {"page_size": 100, **({"names": names} if names else {})}
+            answer = await self.client.scenarios(query)
+            found["rows"] = list((answer or {}).get("rows") or []) if isinstance(answer, dict) else []
+        except Exception:  # noqa: BLE001 - no rows is said as none, never guessed
+            pass
+        return found
+
+    async def _removed_with_key(self, key: str) -> list[dict[str, Any]]:
+        """The removed cases with this exact key, as find_scenarios(removed: true) reads them."""
+        answer = await self.client.scenarios({"removed": True})
+        rows = answer.get("removed") if isinstance(answer, dict) else None
+        return [row for row in rows or [] if isinstance(row, dict) and row.get("scenario_key") == key]
+
+    def _closing_status(self, overview: Mapping[str, Any] | None = None) -> str:
+        """The code-written status line for the end of this reply, or "" before the environment has a suite. With the
+        platform's `overview`, the counts and whether the page holds Unsaved changes are its own."""
+        if getattr(self, "_land_on_turn_complete", False):
+            # Variations written in this turn land privately with the platform at turn_completed,
+            # never under the environment's Unsaved changes; omit the environment status line.
+            return ""
+        kept = self._suite_here()
+        if kept is None:
+            return ""
+        overview = overview or {}
+        counts = overview.get("lifecycle_counts") if isinstance(overview.get("lifecycle_counts"), Mapping) else None
+        state = self._saved_state()
+        drafts = overview.get("drafts")
+        if state in ("published", "none") and isinstance(drafts, Mapping):
+            state = "pending" if any(drafts.values()) else "clear"
+        unapplied = int(self._published().get("unapplied") or 0) if state in ("published", "pending") else 0
+        return _status_line(self.workspace, kept, state, unapplied, counts)
+
+    def _turn_status_note(self) -> str:
+        try:
+            kept = self._suite_here()
+            if not kept:
+                return ""
+            return _status_note(self.workspace, kept, self._saved_state())
+        except Exception:  # noqa: BLE001 - the note is read from files; one that cannot be read never costs the turn
+            return ""
 
     def _ledger_note(self) -> str:
         """The conversation's kept references, put at the head of every message so a summary
@@ -1387,14 +2341,38 @@ class HostedChatRuntime:
                     digest.update(path.read_bytes())
         return digest.hexdigest()
 
-    def _published_fingerprint(self) -> str:
-        path = self.workspace / _PUBLISHED
+    def _published(self) -> dict[str, Any]:
+        """The marker of what was last saved: its `fingerprint` and how many scenarios it left `unapplied`; {} when
+        there is none or it cannot be read."""
         try:
-            return str(json.loads(path.read_text(encoding="utf-8")).get("fingerprint") or "")
+            body = json.loads((self.workspace / _PUBLISHED).read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            fingerprint = self._environment_fingerprint()
-            self._write_dotfile(_PUBLISHED, {"fingerprint": fingerprint})
-            return fingerprint
+            return {}
+        return body if isinstance(body, dict) else {}
+
+    def _published_fingerprint(self) -> str:
+        """The fingerprint last saved, or "" when that is not known: never taken to be what is here now."""
+        return str(self._published().get("fingerprint") or "")
+
+    def _mint_published(self) -> None:
+        """At a fresh open from the environment (no turn of this conversation has run here yet), what the sandbox
+        opened is what the environment holds. A working copy carried on from earlier turns with no marker stays
+        unknown: it may hold changes that were never saved."""
+        if not self._published_fingerprint() and not (self.workspace / _JOURNAL).is_file():
+            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+
+    def _saved_state(self) -> str:
+        """`building`, `unknown`, `unsaved` (changed here, not under Unsaved changes), `published` (this chat's
+        changes are under Unsaved changes) or `none` (nothing changed in this chat)."""
+        if self._control_only():
+            return "building"
+        published = self._published()
+        if not published.get("fingerprint"):
+            return "unknown"
+        if self._environment_fingerprint() != published["fingerprint"]:
+            return "unsaved"
+        # A marker written by a publish carries `unapplied`, an older one too; one minted at the start does not.
+        return "published" if published.get("published") or "unapplied" in published else "none"
 
     def _write_dotfile(self, name: str, body: dict[str, Any]) -> None:
         path = self.workspace / name
@@ -1406,27 +2384,72 @@ class HostedChatRuntime:
         """Seal and publish the workspace now, and return what the platform says changed."""
         fingerprint = self._environment_fingerprint()
         if fingerprint == self._published_fingerprint() and not force:
-            return {"applied": True, "unchanged": True, "message": "nothing is waiting to be saved"}
-        from .bundle_author_v2 import reseal_scenarios
-        from .pre_run import refresh_stale
+            return {"applied": True, "unchanged": True, "message": "nothing changed here since the last save_changes"}
+        failed: list[dict[str, str]] = []
+        if self._composing():
+            refused = await self._seal_composition()
+            if refused is not None:
+                return refused
+        else:
+            from .pre_run import refresh_stale
 
-        try:
-            # A pre-run session written from an actor record that has since changed is written again before sealing.
-            await refresh_stale(self.workspace)
-            await asyncio.to_thread(reseal_scenarios, self.workspace)
-        except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
-            traceback.print_exc()
-            return {
-                "applied": False,
-                "code": "reseal_failed",
-                "message": f"the edited scenarios could not be sealed for runs: {exc}"[:600],
-            }
+            # A scenario a run could not load is left out of the seal (it keeps its last sealed
+            # version) and named to the platform, so one broken case never blocks the rest.
+            try:
+                # A pre-run session written from an actor record that has since changed is written again before sealing.
+                await refresh_stale(self.workspace)
+                try:
+                    problems = await run_blocking_with_progress(
+                        bundle_author_v2.scenario_seal_problems,
+                        self.workspace,
+                        max_duration_seconds=300.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="checking scenarios",
+                    )
+                except Exception as exc:  # noqa: BLE001 - an unreadable tree is the reseal's to report
+                    print(f"scenario seal problems not read: {type(exc).__name__}", file=sys.stderr, flush=True)
+                    problems = {}
+                if problems:
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        skip=set(problems),
+                        max_duration_seconds=600.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
+                    )
+                else:
+                    await run_blocking_with_progress(
+                        bundle_author_v2.reseal_scenarios,
+                        self.workspace,
+                        max_duration_seconds=600.0,
+                        bridge=self._make_progress_bridge(),
+                        keepalive_message="resealing scenarios",
+                        guard=self._step_guard("_reseal_guard", "scenario reseal"),
+                    )
+            except StepAbandonedError as exc:
+                await self._fail_on_seal_timeout(exc, code="step_abandoned")
+                return {"applied": False, "code": "step_abandoned", "message": str(exc)}
+            except Exception as exc:  # noqa: BLE001 - reported to the model, never swallowed
+                traceback.print_exc()
+                return {
+                    "applied": False,
+                    "code": "reseal_failed",
+                    "message": f"the edited scenarios could not be sealed for runs: {exc}"[:600],
+                }
+            failed = [{"scenario_key": key, "reason": reason} for key, reason in sorted(problems.items())]
         result: dict[str, Any] = {}
         for _attempt in range(3):
             try:
                 async with self._checkpoint_lock:
                     stored = await self.client.checkpoint(self.workspace)
-                    result = await self.client.publish(str(stored.get("digest") or ""))
+                    digest = str(stored.get("digest") or "")
+                    result = (
+                        await self.client.publish(digest, failed_scenarios=failed)
+                        if failed
+                        else await self.client.publish(digest)
+                    )
             except ConversationTransportError as exc:
                 return {"applied": False, "code": "publish_unreachable", "message": str(exc)}
             if result.get("code") != "conversation_checkpoint_not_latest":
@@ -1439,27 +2462,51 @@ class HostedChatRuntime:
                 "loaded, so these changes were not saved. The chat reloads the current "
                 "environment after this reply; the change has to be made again on it."
             )
+        if result.get("applied") and failed:
+            result["failed"] = failed
         if result.get("applied"):
+            if self._composing():
+                from .composition_edit import accept_change
+
+                await asyncio.to_thread(accept_change, self.composition)
             await self._record_touched(result)
             if result.get("revision"):
                 self._write_dotfile(_AUTHORING_BASIS, {"authoring_revision": result["revision"]})
-            self._write_dotfile(_PUBLISHED, {"fingerprint": self._environment_fingerprint()})
+            # Saved, but a scenario left unapplied is not in the environment: the marker says how many.
+            self._write_dotfile(
+                _PUBLISHED,
+                {"fingerprint": self._environment_fingerprint(), "unapplied": len(failed), "published": True},
+            )
         return result
 
     async def _publish_if_changed(self) -> tuple[str, bool]:
         """A line for the reply when the turn left changes the model did not save itself,
         and whether they could not be sealed for runs."""
+        if self._designing():
+            # A design is checkpointed, never published: finish_design seals it.
+            await self._checkpoint()
+            return "", False
         if self._control_only():
             # While building, the build's own sealing publishes; there is nothing to save yet.
+            return "", False
+        if getattr(self, "_land_on_turn_complete", False):
+            # The platform lands this turn's checkpoint at turn_completed; publishing here would
+            # run a redundant reseal and collide with a 409 right before the final checkpoint.
             return "", False
         if self._environment_fingerprint() == self._published_fingerprint():
             return "", False
         result = await self._save_changes()
         if not result.get("applied"):
+            if result.get("code") == "reseal_failed":
+                # Not a fault of one case: the change stays in this chat's working copy as a draft.
+                return (
+                    "These changes stay in this chat's working copy and are NOT under Unsaved changes: "
+                    f"{result.get('message') or 'they could not be sealed for runs'}."
+                ), True
             return (
-                "These changes were NOT saved to the environment: "
+                "These changes are NOT under Unsaved changes: "
                 f"{result.get('message') or result.get('code') or 'unknown reason'}."
-            ), result.get("code") == "reseal_failed"
+            ), False
 
         def named(rows: list[dict[str, Any]]) -> str:
             return ", ".join(f"#{one.get('number')} {one.get('name')}" for one in rows)
@@ -1469,10 +2516,20 @@ class HostedChatRuntime:
             for label, key in (("added", "added"), ("removed", "removed"), ("changed", "changed"))
             if result.get(key)
         ]
+        failed = result.get("failed") or []
+        except_line = (
+            f" Except {len(failed)} scenarios that could not be applied: "
+            + "; ".join(f"{one['scenario_key']}: {one['reason']}" for one in failed)
+            + "."
+            if failed
+            else ""
+        )
         return (
-            "Saved to the environment: "
+            "Put under Unsaved changes: "
             + ("; ".join(parts) or "no scenario changed")
-            + f". It now has {result.get('scenario_count')} scenarios."
+            + f". With them the suite has {result.get('scenario_count')} scenarios."
+            + except_line
+            + " Validate, then Save to keep them as a new version."
         ), False
 
     async def _selection_note(self, payload: dict[str, Any]) -> str:
@@ -1494,6 +2551,16 @@ class HostedChatRuntime:
     def _control_only(self) -> bool:
         capabilities = self.client.turn_context.get("capabilities") or {}
         return bool(capabilities.get("control_only"))
+
+    def _typed_input_requests_enabled(self) -> bool:
+        job = getattr(self, "job", None)
+        metadata = job.get("metadata") if isinstance(job, dict) else None
+        raw = metadata.get("input_requests") if isinstance(metadata, dict) else None
+        return (
+            isinstance(raw, dict)
+            and type(raw.get("version")) is int
+            and raw.get("version") == 1
+        )
 
     def _build_is_over(self) -> bool:
         """A control-only build conversation has nothing left to build: it was refused, or its job ended."""
@@ -1624,12 +2691,15 @@ class HostedChatRuntime:
                             "event": payload,
                         },
                     )
+                except ConversationLeaseEnded:
+                    # Nothing more can be sent on this lease; the conversation loop ends on it too.
+                    return
                 except ConversationTransportError:
                     offset -= 1
                     break
             try:
                 await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-            except TimeoutError:
+            except (TimeoutError, asyncio.TimeoutError):
                 continue
 
     async def run(self) -> None:
@@ -1650,47 +2720,198 @@ class HostedChatRuntime:
                         continue
                     try:
                         await asyncio.wait_for(self.stopping.wait(), timeout=0.5)
-                    except TimeoutError:
+                    except (TimeoutError, asyncio.TimeoutError):
                         continue
                     break
                 await self._handle(pending[0])
+        except ConversationLeaseEnded as ended:
+            self._leave_build_with_lost_lease(ended)
+            raise
         finally:
             self.stopping.set()
             activity_task.cancel()
             with suppress(asyncio.CancelledError):
                 await activity_task
             await self.conversation.close()
+            # Its databases live on the scratch cluster, so it closes first.
+            if self._view_proof is not None:
+                self._view_proof.close()
+            self._design_cluster.close()
+
+    def _write_build_failure(
+        self,
+        domain: FailureDomain,
+        code: str,
+        message: str,
+        *,
+        retryable: bool = False,
+    ) -> HarnessStage:
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        write_failure_file(
+            HarnessFailure(
+                domain=domain,
+                stage=stage,
+                code=code,
+                message=message,
+                retryable=retryable,
+            ),
+            self.workspace,
+        )
+        return stage
+
+    def _leave_build_with_lost_lease(self, ended: ConversationLeaseEnded) -> None:
+        """A build whose lease the platform says has expired can never report again: no one in the sandbox
+        can renew it. Its failure is written where the waiting build reads it, so the build exits now
+        (conversation_lease_lost) instead of waiting out its whole deadline. A bearer the platform calls
+        invalid was replaced by a newer start, which owns the build, so this process only stops."""
+        if (
+            not self._control_only()
+            or self._side_chat()
+            or (self.workspace / _BUILD_FINISHED).is_file()
+            or "expired" not in str(ended)
+        ):
+            return
+        self._write_build_failure(
+            FailureDomain.PLATFORM_SYNC,
+            "conversation_lease_lost",
+            "The build's conversation lease expired, so it could no longer report to the platform",
+        )
 
     async def _carry_on(self) -> bool:
         """While the environment is being built, keep the harness at it until it calls
         finish_build: when it has saved something that opens more tools, it is reopened with
         them and resumes; otherwise it is told the build is not finished. Waits on the person
-        while a question is open, and gives up after a few turns that change nothing."""
+        while a question is open, backs off on failed turns, and stops with a build failure
+        if turns keep failing or three turns make no progress."""
         if self._build_is_over():
             return False
-        if not self._control_only() or self._side_chat() or (self.workspace / _BUILD_FINISHED).is_file():
+        if self._adapting():
+            if self.workbench is not None and (
+                self.workbench.done or getattr(self.workbench, "recovery", None) is not None
+            ):
+                return False
+            # A resumed process has not opened a stage/workbench yet. Consult the
+            # persisted result and blocker before purchasing an automatic turn.
+            from .adaptation.hosted import ADAPTATION_DIRECTORY
+            from .adaptation.workbench import RESULT, STATE
+
+            output = self.workspace / ADAPTATION_DIRECTORY
+            if (output / RESULT).is_file():
+                return False
+            try:
+                state = json.loads((output / STATE).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {}
+            except (OSError, ValueError):
+                return False  # Unreadable recovery state cannot authorize a paid retry.
+            if not isinstance(state, dict) or state.get("recovery") is not None:
+                return False
+        if (
+            not (self._control_only() or self._designing())
+            or self._side_chat()
+            or (self.workspace / _BUILD_FINISHED).is_file()
+        ):
             return False
+        if self._designing():
+            return await self._carry_on_designing()
         if (self.workspace / _PENDING_QUESTION).is_file():
             return False
+        if (
+            self._failed_turns > len(_FAILED_TURN_BACKOFF_SECONDS)
+            or self._partial_turns > _PARTIAL_TURN_LIMIT
+        ):
+            last_error = getattr(self, "_last_failure_error", "")
+            detail = f" (last error: {last_error})" if last_error else ""
+            message = f"Build turns kept failing{detail}, so the build could not go on"
+            stage = self._write_build_failure(
+                FailureDomain.INFRASTRUCTURE,
+                "model_unavailable",
+                message,
+                retryable=True,
+            )
+            await self.client.emit(
+                "assistant_message",
+                message_id=str(uuid.uuid4()),
+                stage=getattr(self.conversation, "stage_name", stage.value),
+                payload={"text": message, "error": "model_unavailable"},
+            )
+            return False
+        if time.monotonic() < self._retry_at:
+            # Returning False lets run() keep polling every 0.5s so a user message is still answered immediately.
+            return False
         exists = self._what_exists()
-        progress = (exists, len(list((self.workspace / "scenarios").glob("*/scenario.json"))))
+        progress = (
+            (self.workbench.fingerprint() if self.workbench is not None else "")
+            if self._adapting()
+            else (exists, len(list((self.workspace / "scenarios").glob("*/scenario.json"))))
+        )
         if progress != self._last_progress:
             self._last_progress, self._idle_turns = progress, 0
         elif self._idle_turns >= 3:
-            return False
-        self._idle_turns += 1
-        await asyncio.to_thread(self._after_saved)
-        if self._opened_with is not None and exists != self._opened_with:
-            await self.conversation.close()
-            said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
-        else:
-            asked = int(self.job.get("scenario_count") or 0)
-            said = (
-                f"[The build is not finished: the test environment for this agent, with {asked} "
-                "scenarios. Carry on, and call finish_build when it is.]"
-                if asked
-                else "[The build is not finished. Carry on, and call finish_build when it is.]"
+            message = "The build made no progress in three turns, so it stopped"
+            stage = self._write_build_failure(
+                FailureDomain.ARTIFACT,
+                "build_stalled",
+                message,
+                retryable=False,
             )
+            await self.client.emit(
+                "assistant_message",
+                message_id=str(uuid.uuid4()),
+                stage=getattr(self.conversation, "stage_name", stage.value),
+                payload={"text": message, "error": "build_stalled"},
+            )
+            return False
+        if not (self._failed_turns or self._partial_turns):
+            self._idle_turns += 1
+        if self._adapting():
+            missing = self.workbench.unfinished() if self.workbench is not None else []
+            said = (
+                "[The adaptation is not finished"
+                + (":\n- " + "\n- ".join(missing) if missing else "")
+                + "\nCarry on, and call finish_adaptation, or stop_adaptation with the reason.]"
+            )
+        else:
+            if exists[0] and not exists[1] and self._environment_refused():
+                # Written for the build, which stops on it; nothing more is built here.
+                return False
+            try:
+                await run_blocking_with_progress(
+                    self._after_saved,
+                    max_duration_seconds=600.0,
+                    bridge=self._make_progress_bridge(),
+                    keepalive_message="sealing environment",
+                    guard=self._step_guard("_after_saved_guard", "environment seal"),
+                )
+            except (TimeoutError, StepInFlightError, StepAbandonedError) as exc:
+                code = "step_abandoned" if isinstance(exc, StepAbandonedError) else "environment_seal_timeout"
+                await self._fail_on_seal_timeout(exc, code=code)
+                return False
+            except Exception as exc:  # noqa: BLE001 - after_contract failure must not crash the carry-on loop
+                from .seed_contract import print_trace
+
+                print(
+                    f"source model not written after saved state; class: {type(exc).__name__}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                print_trace(exc)
+            if self._opened_with is not None and exists != self._opened_with:
+                await self.conversation.close()
+                said = "[What you saved opened the next part of the build: your tools now cover it. Carry on.]"
+            else:
+                from .authoring_runtime_validation import supported_count
+
+                asked = supported_count(self.workspace, int(self.job.get("scenario_count") or 0))
+                said = (
+                    f"[The build is not finished: the test environment for this agent, with {asked} "
+                    "scenarios. Carry on, and call finish_build when it is.]"
+                    if asked
+                    else "[The build is not finished. Carry on, and call finish_build when it is.]"
+                )
         await self._handle(
             {
                 "sequence": self.client.command_watermark,
@@ -1701,22 +2922,161 @@ class HostedChatRuntime:
         )
         return True
 
-    def _after_saved(self, *, world_changed: bool = False) -> None:
-        """The work that follows a saved contract or world, the same as a staged build does it,
-        done for whatever exists and has not had it yet, so a restart in between loses nothing."""
-        from .cli import after_contract, after_world
-        from .job import HarnessJob
-        from .understand import load as load_contract
+    async def _fail_on_seal_timeout(
+        self,
+        exc: TimeoutError | StepInFlightError | StepAbandonedError,
+        *,
+        code: str = "environment_seal_timeout",
+    ) -> None:
+        """Record a clear failure file and chat message when a timed-out or abandoned step ends the build."""
+        try:
+            stage = HarnessStage(str(getattr(self.conversation, "stage_name", "")))
+        except ValueError:
+            stage = HarnessStage.GENERATING_ENVIRONMENT
+        message = (
+            str(exc)
+            if isinstance(exc, StepAbandonedError)
+            else f"Sealing the environment timed out ({exc}). Retry the build."
+        )
+        write_retryable_timeout_failure(
+            self.workspace,
+            code=code,
+            message=message,
+            stage=stage,
+        )
+        await self.client.emit(
+            "assistant_message",
+            message_id=str(uuid.uuid4()),
+            stage=getattr(self.conversation, "stage_name", stage.value),
+            payload={"text": message, "error": code},
+        )
 
-        has_contract, has_world = self._what_exists()
+    async def _carry_on_designing(self) -> bool:
+        """Keep a design at it until finish_design or stop_design: open it again when it saved
+        what opens the scenario tools or changed the contract its writers read, and ask again a
+        question it parked on, which a resumed design starts with."""
+        from .design.session import unfinished
+        from .design.workspace import load_design
+
+        if (self.workspace / _PENDING_QUESTION).is_file():
+            if self._asking:
+                return False
+            said = await self._resume_question()
+            if not said:
+                return False
+        else:
+            tools = self.design_tools
+            if tools is None:
+                # Not opened yet: the first message opens it.
+                return False
+            stage = load_design(self.workspace).stage
+            scenario_count = len(
+                list((self.workspace / "scenarios").glob("*/scenario.json"))
+            )
+            requested_count = int(self.job.get("scenario_count") or 0)
+            progress = (stage, scenario_count)
+            changed = progress != self._last_progress or tools.reopen
+            if changed:
+                self._last_progress, self._idle_turns = progress, 0
+            at_count = requested_count and scenario_count >= requested_count
+            if stage == "suite" and ((at_count and changed) or self._idle_turns >= 3):
+                result = await tools.finish_design({})
+                if tools.done:
+                    return True
+                if self._idle_turns >= 3:
+                    return False
+                # A customized template can already contain the requested count
+                # while its new source cases still need to be written.
+                said = result["content"][0]["text"]
+            elif self._idle_turns >= 3:
+                return False
+            else:
+                said = unfinished(stage)
+            self._idle_turns += 1
+            if tools.reopen:
+                await self.conversation.close()
+                said += " You were reopened with the tools for the current stage. Carry on."
+        await self._handle(
+            {
+                "sequence": self.client.command_watermark,
+                "message_id": str(uuid.uuid4()),
+                "kind": "continue",
+                "payload": {"content": said},
+            }
+        )
+        return True
+
+    async def _resume_question(self) -> str:
+        """The question a design parked on, asked again under its own message id; what to tell
+        the session about the answer, or nothing when it parks again."""
+        from .design.edits import DesignEditError
+        from .design.tools import (
+            PARKED,
+            approved_with_changes,
+            edits_not_applied,
+            settle_proposal,
+        )
+        from .design.workspace import load_design
+
+        pending = json.loads((self.workspace / _PENDING_QUESTION).read_text(encoding="utf-8"))
+        answer = await self._ask(
+            "resume",
+            {
+                "question": pending.get("question"),
+                "options": pending.get("options") or [],
+                **self._proposal_shown(),
+            },
+            None,
+        )
+        said = _answer_text(answer)
+        if said == PARKED or (self.workspace / _PENDING_QUESTION).is_file():
+            return ""
+        edits = _sent_edits(answer)
+        design = load_design(self.workspace)
+        asked = design.pending_proposal
+        try:
+            approved = settle_proposal(self.workspace, said, edits)
+        except DesignEditError as exc:
+            return (
+                f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
+                + edits_not_applied(exc)
+                + "]"
+            )
+        approved_line = "\nThe design is approved: build it." if approved else ""
+        built = load_design(self.workspace).proposal
+        if approved and asked and built and edits and edits.get("edits"):
+            approved_line = "\n" + approved_with_changes(
+                design.name, asked, built, edits
+            )
+        return (
+            f"[Resumed from the checkpoint. You had asked:\n{pending.get('question')}\n"
+            f"The person answered: {said}" + approved_line + "]"
+        )
+
+    def _after_saved(self) -> None:
+        """Record the source model after a contract is saved, if it has not been written yet.
+        Hosted builds seal their environment bundle during runtime validation (V2), never via
+        the legacy v1 session export."""
+        from .cli import after_contract
+        from .job import HarnessJob
+
+        has_contract, _has_world = self._what_exists()
         try:
             job = HarnessJob.model_validate(self.job)
         except Exception:  # noqa: BLE001 - only a generic-harness job needs it
             job = None
         if has_contract and not (self.workspace / "generic-harness" / "source-model.json").is_file():
             after_contract(self.workspace, self.source, job)
-        if has_world and (world_changed or not (self.workspace / "environment-bundle" / "manifest.json").is_file()):
-            after_world(self.source if self.source.is_dir() else None, self.workspace, load_contract(self.workspace))
+
+    def _environment_refused(self) -> bool:
+        """Refuse a saved contract whose agent needs an environment the job doesn't give, before
+        its world is built. True once refused: the failure is written for the build."""
+        from .browser_environment import refuse_saved_contract
+
+        # Only the metadata is read, never the whole job: a job this process can't validate must
+        # not pass for one with nothing to check.
+        metadata = self.job.get("metadata") if isinstance(self.job, dict) else None
+        return refuse_saved_contract(self.workspace, metadata if isinstance(metadata, dict) else {}) is not None
 
     def _take_seed(self) -> None:
         """Use the reading the platform handed this build, at the first opening only, and leave
@@ -1730,8 +3090,8 @@ class HostedChatRuntime:
                 if self._seed_outcome is not None and not os.path.lexists(self.workspace / SEED_RESULT):
                     write_result(self.workspace, *self._seed_outcome)
                 return
-            self._seed_taken = True
             self._seed_outcome = self._decide_seed()
+            self._seed_taken = True
             if self._seed_outcome is not None:
                 write_result(self.workspace, *self._seed_outcome)
 
@@ -1769,10 +3129,10 @@ class HostedChatRuntime:
             # Not a fresh seeded build: the build command refused, the workspace was restored,
             # or a reading of the builder's own has saved.
             return None
-        elif not (self.workspace / SEED_ACCEPTED).is_file():
-            # Opened before the build command accepted it, so this build reads the agent itself.
-            return "not_accepted", []
         else:
+            # The controller and conversation start independently. A missing mark can mean
+            # validation has not run yet; it must not consume this build's approved design.
+            self._wait_for_seed_acceptance()
             outcome = self._use_seed(seed)
         try:
             # Consumed whatever the outcome, so nothing but this opening ever acts on it.
@@ -1780,6 +3140,36 @@ class HostedChatRuntime:
         except OSError as exc:
             print_trace(exc)
         return outcome
+
+    def _wait_for_seed_acceptance(self) -> None:
+        from .seed_contract import SEED_ACCEPTED, write_result
+
+        deadline = time.monotonic() + _SEED_ACCEPTANCE_TIMEOUT_SECONDS
+        waiting = False
+        while True:
+            # A refusal/cancellation wins even if a controller left its acceptance mark.
+            if (self.workspace / FAILURE_FILE).exists() or self._build_is_over():
+                raise RuntimeError("The build stopped before the approved design could be used.")
+            if (self.workspace / SEED_ACCEPTED).is_file():
+                return
+            if not waiting:
+                print("seed contract: waiting for controller acceptance", file=sys.stderr, flush=True)
+                waiting = True
+            if time.monotonic() >= deadline:
+                message = "The build controller did not accept the approved design in time. Retry the build."
+                write_result(self.workspace, "acceptance_timeout")
+                write_failure_file(
+                    HarnessFailure(
+                        domain=FailureDomain.PLATFORM_SYNC,
+                        stage=HarnessStage.UNDERSTANDING_AGENT,
+                        code="seed_acceptance_timeout",
+                        message=message,
+                        retryable=True,
+                    ),
+                    self.workspace,
+                )
+                raise RuntimeError(message)
+            time.sleep(_SEED_ACCEPTANCE_POLL_SECONDS)
 
     def _use_seed(self, seed: Path) -> tuple[str, list[str]]:
         from pydantic import ValidationError
@@ -1797,7 +3187,19 @@ class HostedChatRuntime:
             print(f"seed contract: error; class: {type(exc).__name__}", file=sys.stderr, flush=True)
             print_trace(exc)
             return "error", []
-        return use_seed(seed, job, self.source, self.workspace)
+        try:
+            profile = _load_provider_import_profile(
+                job, None, self.source.parent / _PROVIDER_PROFILE
+            )
+        except (RuntimeError, OSError, ValueError) as exc:
+            print(
+                f"seed contract: profile unavailable; class: {type(exc).__name__}",
+                file=sys.stderr,
+                flush=True,
+            )
+            print_trace(exc)
+            profile = None
+        return use_seed(seed, job, self.source, self.workspace, profile)
 
     async def _handle(self, command: dict[str, Any]) -> None:
         if str(command["kind"]) != "nudge":
@@ -1817,18 +3219,20 @@ class HostedChatRuntime:
 
         return {"usage": usage_delta(self._turn_spent, spend.snapshot())}
 
-    def _end_turn(self, message_id: str, outcome: str) -> dict[str, Any]:
+    def _end_turn(self, message_id: str, outcome: str, **detail: Any) -> dict[str, Any]:
         """The turn's ending, usage included, kept before its final checkpoint: if its
         delivery fails, the restart replays this same ending."""
-        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage()}
+        ending = {"command_message_id": message_id, "outcome": outcome, **self._turn_usage(), **detail}
         endings = self._read_turn_endings()
+        if self._control_only():
+            # A command id is an opaque wire value, not a workspace path.
+            digest = hashlib.sha256(message_id.encode()).hexdigest()
+            self._write_dotfile(f"{_ENDING_PREFIX}{digest}.json", {message_id: ending})
+            self._pending_endings[message_id] = ending
+        else:
+            # A workspace checkpoint packs every file. Keep a single archive member.
+            self._write_dotfile(_TURN_ENDINGS, {**endings, message_id: ending})
         endings[message_id] = ending
-        path = self.workspace / _TURN_ENDINGS
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(endings, sort_keys=True, separators=(",", ":")), encoding="utf-8"
-        )
-        temporary.replace(path)
         return ending
 
     def _turn_ending(self, message_id: str, **bare: Any) -> dict[str, Any]:
@@ -1840,8 +3244,18 @@ class HostedChatRuntime:
         }
 
     def _read_turn_endings(self) -> dict[str, dict[str, Any]]:
+        if self._endings is None:
+            endings = self._read_ending_file(self.workspace / _TURN_ENDINGS)
+            if self._control_only():
+                for path in self.workspace.glob(f"{_ENDING_PREFIX}*.json"):
+                    endings.update(self._read_ending_file(path))
+                self._pending_endings.update(endings)
+            self._endings = endings
+        return self._endings
+
+    def _read_ending_file(self, path: Path) -> dict[str, dict[str, Any]]:
         try:
-            body = json.loads((self.workspace / _TURN_ENDINGS).read_text(encoding="utf-8"))
+            body = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
         if not isinstance(body, dict):
@@ -1869,20 +3283,34 @@ class HostedChatRuntime:
         keys = [str(one) for one in self._nudge.get("user_draft_keys") or []]
         if self._nudge.get("stage") != SUITE:
             return _NUDGE_NOTE + _ENVIRONMENT_NUDGE_NOTE
+        restored = self._restore_note()
         if not keys:
             return (
                 _NUDGE_NOTE
                 + "\n\nNo scenario is being edited by the person now: no list of edits in "
                 "an earlier message applies any more, so repair every scenario this update "
                 "breaks."
+                + restored
             )
         return (
             _NUDGE_NOTE
             + "\n\nScenarios the person is still editing (keep what they wrote; only carry "
             "over a renamed tool or argument): " + ", ".join(keys)
+            + restored
         )
 
-    def _report_again_if_written(self) -> None:
+    def _restore_note(self) -> str:
+        """The line on dropped scenarios this suite rebuild restores, or ""."""
+        try:
+            return restore_note(
+                self.workspace,
+                load_contract(self.workspace),
+                load_catalogue(self.workspace).names(),
+            )
+        except (OSError, ValueError):
+            return ""
+
+    async def _report_again_if_written(self) -> None:
         """A write after the last report_update runs the gate again over what lands."""
         if self._nudge is None or not self._nudge_dirty or not self._nudge_reported:
             return
@@ -1891,12 +3319,21 @@ class HostedChatRuntime:
         notes = self._nudge_reported["notes"] + (
             " (changed after this report; checks re-run at the end of the turn)"
         )
+        suite_count = len(list((self.workspace / "scenarios").glob("*/scenario.json")))
         try:
-            report_update(
+            await run_blocking_with_progress(
+                report_update,
                 self.workspace,
                 nudge=self._nudge,
+                max_duration_seconds=suite_budget_seconds(suite_count),
+                bridge=self._make_progress_bridge(),
+                keepalive_message="checking updated suite",
+                guard=self._step_guard("_nudge_guard", "suite update check"),
                 **{**self._nudge_reported, "changed": True, "notes": notes},
             )
+        except StepAbandonedError as exc:
+            (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
+            await self._fail_on_seal_timeout(exc, code="step_abandoned")
         except Exception:  # noqa: BLE001 - no result fails the rebuild as unreported
             traceback.print_exc()
             (self.workspace / NUDGE_RESULT).unlink(missing_ok=True)
@@ -1936,7 +3373,24 @@ class HostedChatRuntime:
             return
         # The build and its check are sent by the platform; nobody is there to answer during them.
         self._from_platform = bool(payload.get("from_platform"))
+        self._land_on_turn_complete = bool(payload.get("land_on_turn_complete"))
+        if self._land_on_turn_complete:
+            # Variations live only in this turn's checkpoint until the platform lands them; exit
+            # once the turn ends so a follow-up turn starts from a fresh workspace instead of
+            # seeing unpublished files on disk.
+            self._restart_after_turn = True
+        try:
+            await self._run_command(
+                sequence=sequence, message_id=message_id, payload=payload
+            )
+        finally:
+            self._land_on_turn_complete = False
+            if getattr(self, "_restart_after_turn", False):
+                self.stopping.set()
 
+    async def _run_command(
+        self, *, sequence: int, message_id: str, payload: dict[str, Any]
+    ) -> None:
         journal = self._read_journal()
         state = str(journal.get(message_id) or "")
         if state == "completed":
@@ -2037,6 +3491,9 @@ class HostedChatRuntime:
         )
         emitted_text: list[str] = []
         turn_failures: list[str] = []
+        self._terminal_turn_failure = ""
+        finished_before = self._build_finished_stamp()
+        progress_before = await asyncio.to_thread(self._progress_mark)
         queue: asyncio.Queue[Event | None] = asyncio.Queue()
 
         def receive(event: Event) -> None:
@@ -2060,6 +3517,10 @@ class HostedChatRuntime:
                         "stage": self.conversation.stage_name,
                         "command_message_id": message_id,
                     }
+            if resume_invocation_id is None:
+                from .amend import begin_turn
+
+                begin_turn(self.workspace)
             turn = (
                 self.conversation.resume(resume_invocation_id, receive)
                 if resume_invocation_id is not None
@@ -2068,27 +3529,55 @@ class HostedChatRuntime:
                     if str(payload.get("content") or "").lstrip().startswith("/")
                     else retry_note
                     + self._ledger_note()
+                    + self._turn_status_note()
                     + await self._selection_note(payload)
                     + str(payload.get("content") or "")
                     + self._nudge_note(),
                     receive,
                 )
             )
-            interrupted_by = await self._turn_until_interrupted(
-                turn,
-                command_sequence=sequence,
+            with progress_bridge_factory_scope(self._make_progress_bridge):
+                interrupted_by = await self._turn_until_interrupted(
+                    turn,
+                    command_sequence=sequence,
+                )
+        except StepAbandonedError:
+            await queue.put(None)
+            await pump
+            ending = self._end_turn(message_id, "failed")
+            self._journal_unsuccessful(journal, message_id)
+            await self._checkpoint()
+            await self.client.emit(
+                "turn_completed",
+                stage=self.conversation.stage_name,
+                invocation_id=invocation_id,
+                payload=ending,
+                acknowledge_through=sequence,
             )
+            return
         except Exception as exc:  # noqa: BLE001 - turn boundary reports provider/tool failures.
+            from .session import StageStalled
+
             traceback.print_exc()
             await queue.put(None)
             await pump
+            progress_after = await asyncio.to_thread(self._progress_mark)
             await self._fail_turn(
                 journal,
                 message_id,
                 assistant_message_id,
                 invocation_id,
-                f"I couldn't complete that turn: {type(exc).__name__}.",
-                type(exc).__name__,
+                (
+                    _redact(str(exc))
+                    if isinstance(exc, StageStalled)
+                    else f"I couldn't complete that turn: {_turn_exception_reason(exc)}"
+                ),
+                "build_stalled" if isinstance(exc, StageStalled) else type(exc).__name__,
+                progressed=(
+                    progress_before is not None
+                    and progress_after is not None
+                    and progress_after != progress_before
+                ),
             )
             return
 
@@ -2140,35 +3629,30 @@ class HostedChatRuntime:
             detail = turn_failures[-1] or "the model turn failed"
             # Cleaned whole, stripped as the reply is, before the cut: a cut first could end a URL right
             # after a password, and leading whitespace would stop a lone URL being read as one.
+            progress_after = await asyncio.to_thread(self._progress_mark)
             await self._fail_turn(
                 journal,
                 message_id,
                 assistant_message_id,
                 invocation_id,
                 f"I couldn't complete that turn: {_redact(detail.strip())[:400]}",
-                "stage_failed",
+                self._terminal_turn_failure or "stage_failed",
+                progressed=(
+                    progress_before is not None
+                    and progress_after is not None
+                    and progress_after != progress_before
+                ),
             )
             return
         # The model's text is cleaned alone, as the stream cleaned it, and only then are the notes
         # added: added first, they would change how it is read (a reply that is one URL broken by
         # a line break is cleaned whole).
         final_text = _redact("".join(emitted_text).strip())
-        saved, unsealed = await self._publish_if_changed()
+        # Changes no run could replay (a contract or seed fault, not one case) are kept: the turn
+        # completes and its checkpoint is promoted as the chat's draft, unsaved to the environment.
+        saved, _unsealed = await self._publish_if_changed()
         if saved:
             final_text = f"{final_text}\n\n{_redact(saved)}".strip()
-        if unsealed:
-            # Changes no run could replay are not promoted with this turn.
-            await self._fail_turn(
-                journal,
-                message_id,
-                assistant_message_id,
-                invocation_id,
-                final_text,
-                "reseal_failed",
-            )
-            if self._restart_after_turn:
-                self.stopping.set()
-            return
         if self._last_health and not self._last_health.startswith("Healthy") and not self._control_only():
             problems = [line for line in self._last_health.splitlines() if line.strip()]
             final_text = (
@@ -2177,7 +3661,20 @@ class HostedChatRuntime:
                 + ("; and more" if len(problems) > 3 else "")
             ).strip()
         self._last_health = ""
-        self._report_again_if_written()
+        if open_review := self._review_line():
+            final_text = f"{final_text}\n\n{open_review}".strip()
+        await self._report_again_if_written()
+        overview = await self._overview()
+        if not isinstance(overview.get("lifecycle_counts"), dict):
+            # One source of counts: the tab's when the platform sends them, else the finished build's.
+            final_text = self._close_with_proof_counts(final_text, finished_before)
+        # Every reply ends with it, one that was only tool calls included: the person always sees the real state.
+        try:
+            truth = self._closing_status(overview)
+        except Exception:  # noqa: BLE001 - the line is read from files; one that cannot be read never costs the reply
+            truth = ""
+        if truth:
+            final_text = f"{final_text}\n\n{truth}".strip()
         if final_text:
             await self.client.emit(
                 "assistant_message",
@@ -2187,6 +3684,8 @@ class HostedChatRuntime:
                 payload={"text": final_text},
             )
         ending = self._end_turn(message_id, "success")
+        self._failed_turns = self._partial_turns = 0
+        self._last_failure_error = ""
         journal[message_id] = "completed"
         self._write_journal(journal)
         checkpoint = await self._checkpoint()
@@ -2203,8 +3702,43 @@ class HostedChatRuntime:
             payload=ending,
             acknowledge_through=self._turn_acknowledged_through,
         )
-        if self._restart_after_turn:
-            self.stopping.set()
+
+    def _progress_mark(self) -> tuple[str, str | None] | None:
+        """Build artifacts and workbench state, or None if a file moved mid-read."""
+        try:
+            digest = hashlib.sha256(self._environment_fingerprint().encode())
+            # In-progress checks and bindings are work even before save_world succeeds.
+            for name in ("build-draft.json", "manifest.json", "world.py"):
+                path = self.workspace / name
+                if path.is_file():
+                    digest.update(name.encode())
+                    digest.update(path.read_bytes())
+            env_fp = digest.hexdigest()
+            workbench = getattr(self, "workbench", None)
+            wb_fp = workbench.fingerprint() if self._adapting() and workbench is not None else None
+            return (env_fp, wb_fp)
+        except OSError:
+            return None
+
+    def _build_finished_stamp(self) -> int | None:
+        """When the build-finished file was last written, or None when there is none."""
+        try:
+            return (self.workspace / _BUILD_FINISHED).stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _close_with_proof_counts(self, text: str, finished_before: int | None) -> str:
+        """Append code-written proof counts when this turn finished the build, so the reply cannot overclaim."""
+        stamp = self._build_finished_stamp()
+        if stamp is None or stamp == finished_before:
+            return text
+        try:
+            counts = json.loads(
+                (self.workspace / _BUILD_FINISHED).read_text(encoding="utf-8")
+            ).get("proofs")
+        except (OSError, ValueError, AttributeError):
+            return text
+        return _with_proof_counts(text, counts) if isinstance(counts, dict) else text
 
     async def _fail_turn(
         self,
@@ -2214,11 +3748,30 @@ class HostedChatRuntime:
         invocation_id: str,
         text: str,
         error: str,
+        *,
+        progressed: bool = False,
     ) -> None:
         """Say why and end the turn failed: its checkpoint is not promoted.
 
         ``text`` is sent as given, so each caller cleans the model's or the provider's part of it
         before composing it."""
+        waits = _FAILED_TURN_BACKOFF_SECONDS
+        self._last_failure_error = error
+        if error in {"build_stalled", "build_turn_limit"} and self._control_only() and not self._side_chat():
+            text = f"{text.rstrip()} The build stopped and will not retry automatically."
+            self._write_build_failure(FailureDomain.ARTIFACT, error, text, retryable=False)
+        if progressed:
+            self._partial_turns += 1
+            self._retry_at = time.monotonic() + waits[0]
+        else:
+            self._failed_turns += 1
+            self._retry_at = time.monotonic() + waits[min(self._failed_turns, len(waits)) - 1]
+        # A failed adaptation must not buy another model turn or proof silently.
+        # Keep the terminal result before checkpointing so reopening cannot retry it.
+        if self._adapting() and self.workbench is not None and not self.workbench.done:
+            from .adaptation.errors import turn_failure_code
+
+            self.workbench.fail(turn_failure_code(error, text), text)
         await self.client.emit(
             "assistant_message",
             message_id=assistant_message_id,
@@ -2226,7 +3779,7 @@ class HostedChatRuntime:
             invocation_id=invocation_id,
             payload={"text": text, "error": error},
         )
-        ending = self._end_turn(message_id, "failed")
+        ending = self._end_turn(message_id, "failed", error=error, message=text)
         self._journal_unsuccessful(journal, message_id)
         await self._checkpoint()
         await self.client.emit(
@@ -2255,6 +3808,13 @@ class HostedChatRuntime:
                     for command in await self.client.commands()
                     if int(command["sequence"]) > command_sequence
                 ]
+            except ConversationLeaseEnded:
+                # The platform has ended this conversation: no answer or event can reach it, so
+                # the turn stops here rather than polling a lease that is never accepted again.
+                turn.cancel()
+                with suppress(asyncio.CancelledError):
+                    await turn
+                raise
             except ConversationTransportError:
                 continue
             if not pending:
@@ -2262,7 +3822,13 @@ class HostedChatRuntime:
             said = str(pending[0]["kind"]) not in _NOT_MESSAGES
             # While building, the person speaking stops the turn so they are answered now;
             # the build carries on after. Afterwards a new message waits for the turn to end.
-            if str(pending[0]["kind"]) != "interrupt" and not (said and self._control_only()):
+            # When typed input_requests are enabled on a build turn, a stray user message
+            # does not interrupt the build turn; only an explicit interrupt command does.
+            if str(pending[0]["kind"]) != "interrupt" and not (
+                said
+                and self._control_only()
+                and not self._typed_input_requests_enabled()
+            ):
                 continue
             interrupt = pending[0]
             interrupt_response = getattr(self.conversation, "interrupt_response", None)
@@ -2274,7 +3840,7 @@ class HostedChatRuntime:
             if gracefully_interrupted:
                 try:
                     await asyncio.wait_for(turn, timeout=30)
-                except TimeoutError:
+                except (TimeoutError, asyncio.TimeoutError):
                     await self.conversation.close()
             else:
                 turn.cancel()
@@ -2314,10 +3880,17 @@ class HostedChatRuntime:
                                 invocation_id=delta_invocation_id,
                                 payload={"text": rest, "partial": True},
                             )
+                        except ConversationLeaseEnded:
+                            pass  # The client has said so once; nothing more can reach the platform.
                         except Exception:  # noqa: BLE001 - the pump still ends.
                             traceback.print_exc()
                     return
                 if event.kind == DONE and event.detail.get("outcome") == "failed":
+                    reason = event.detail.get("stop_reason")
+                    if reason in {"read_loop", "validation_loop"}:
+                        self._terminal_turn_failure = "build_stalled"
+                    elif reason in {"max_turns", "error_max_turns", "call_budget_spent"}:
+                        self._terminal_turn_failure = "build_turn_limit"
                     turn_failures.append(
                         str(event.detail.get("error") or "stage failed")
                     )
@@ -2352,6 +3925,12 @@ class HostedChatRuntime:
                         )
                 elif event.kind == TOOL:
                     call_id = str(event.detail.get("call_id") or "")
+                    offered = self._offered_tools()
+                    if offered is not None and event.tool.rsplit("__", 1)[-1] not in offered:
+                        # The provider refuses it and the model carries on; the person has nothing to act on.
+                        self._unoffered_calls.add(call_id)
+                        print(f"builder_called_unoffered_tool tool={event.tool!r}", file=sys.stderr)
+                        continue
                     tool = event.tool.rsplit("__", 1)[-1]
                     self._tool_names[call_id] = tool
                     if self._nudge is not None:
@@ -2368,8 +3947,12 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={"tool": tool, "label": event.detail.get("label")},
                     )
-                    if tool in _WRITING_TOOLS or not isinstance(
-                        self.conversation, BuilderConversation
+                    if (
+                        tool in _WRITING_TOOLS
+                        or not isinstance(self.conversation, BuilderConversation)
+                    ) and not (
+                        getattr(self, "_land_on_turn_complete", False)
+                        and tool == "submit_scenario"
                     ):
                         checkpoint = await self._checkpoint()
                         await self.client.emit(
@@ -2380,6 +3963,10 @@ class HostedChatRuntime:
                         )
                 elif event.kind == RESULT:
                     call_id = str(event.detail.get("call_id") or "")
+                    if call_id in self._unoffered_calls:
+                        self._unoffered_calls.discard(call_id)
+                        print(f"builder_unoffered_tool_result text={_redact(event.text)!r}", file=sys.stderr)
+                        continue
                     tool = self._tool_names.get(call_id, "")
                     if tool == "check_health":
                         self._last_health = str(event.text or "")
@@ -2391,7 +3978,7 @@ class HostedChatRuntime:
                         function_call_id=call_id or None,
                         payload={
                             "tool": tool,
-                            "text": _redact(event.text),
+                            "text": _redact(_result_for_the_person(tool, str(event.text or ""))),
                             "is_error": failed,
                         },
                     )
@@ -2403,6 +3990,10 @@ class HostedChatRuntime:
                         # Taken from the tool's own words, so it could be a URL.
                         payload={"artifact": _redact(event.detail.get("path"))},
                     )
+            except ConversationLeaseEnded:
+                # Refused locally once the lease has ended; the client has already said so once,
+                # so each event still queued is dropped quietly rather than with a traceback.
+                pass
             except Exception:  # noqa: BLE001 - a lost event or scratch checkpoint must not end the turn.
                 # What the turn says and whether it failed are recorded before any call here.
                 traceback.print_exc()
@@ -2434,6 +4025,17 @@ class HostedChatRuntime:
             ]
         }
 
+    def _offered_tools(self) -> set[str] | None:
+        """Every tool the open session or its workers may call, by its own name (without its server); None when
+        unknown."""
+        spec = getattr(getattr(self.conversation, "stage", None), "spec", None)
+        if spec is None:
+            return None
+        try:
+            return {one.rsplit("__", 1)[-1] for one in (*spec.granted_anywhere(), DELEGATE_TOOL)}
+        except Exception:  # noqa: BLE001 - unknown means every card is shown, as before
+            return None
+
     def _ask_reply(self, text: str, *, is_error: bool | None, from_the_cli: bool) -> Any:
         """A reply to a question in the form its caller takes.
 
@@ -2449,11 +4051,24 @@ class HostedChatRuntime:
             reply["is_error"] = is_error
         return reply
 
+    def _build_interactive_input_enabled(self) -> bool:
+        return os.environ.get("ALK_BUILD_INTERACTIVE_INPUT", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+        }
+
     async def _ask(
-        self, _tool_name: str, payload: dict[str, Any], _context: Any
+        self, tool_name: str, payload: dict[str, Any], _context: Any
     ) -> Any:
         asked = [one for one in payload.get("questions") or [] if isinstance(one, dict)]
-        if self._from_platform:
+        # A design asks the person even when the platform started its turn: its approval blocks.
+        # Build-time interactive questions are opt-in via ALK_BUILD_INTERACTIVE_INPUT.
+        if (
+            self._from_platform
+            and not self._designing()
+            and not self._build_interactive_input_enabled()
+        ):
             return self._ask_reply(
                 "Nobody answers during the build or its check. Decide it yourself from "
                 "the agent and the contract, and say what you decided in your summary.",
@@ -2475,6 +4090,18 @@ class HostedChatRuntime:
             else str(option)
             for option in (payload.get("options") or (asked[0].get("options") if asked else None) or [])
         ]
+        from .input_needed import asks_for_credential
+
+        if (
+            self._from_platform
+            and not self._designing()
+            and asks_for_credential("\n".join([question, *options]))
+        ):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=None,
+                from_the_cli=bool(asked),
+            )
         pending_path = self.workspace / _PENDING_QUESTION
         try:
             pending = json.loads(pending_path.read_text(encoding="utf-8"))
@@ -2512,11 +4139,67 @@ class HostedChatRuntime:
             payload={
                 "prompt": shown_question,
                 "options": shown_options,
+                **(
+                    {"design_proposal": _redact(payload["design_proposal"])}
+                    if tool_name in _PROPOSAL_ASKED and "design_proposal" in payload
+                    else {}
+                ),
+                **(
+                    {"design_edits": payload["design_edits"]}
+                    if tool_name in _PROPOSAL_ASKED and isinstance(payload.get("design_edits"), dict)
+                    else {}
+                ),
                 **({"options_only": True} if payload.get("options_only") else {}),
+                # Only code's own approval question carries data; a model's question never does.
+                **(
+                    {"data": payload["data"]}
+                    if tool_name == "finish_adaptation" and isinstance(payload.get("data"), dict)
+                    else {}
+                ),
             },
         )
+        self._asking = True
+        try:
+            # Code reads the answer to its own question: only the model's is told how it was given.
+            framed_by = {} if tool_name in _CODE_ASKED else payload
+            return await self._await_reply(
+                message_id,
+                asked,
+                framed_by,
+                question=shown_question,
+                options=shown_options,
+            )
+        finally:
+            self._asking = False
+
+    async def _await_reply(
+        self,
+        message_id: str,
+        asked: list[dict[str, Any]],
+        payload: dict[str, Any],
+        *,
+        question: str = "",
+        options: Sequence[str] = (),
+    ) -> Any:
+        pending_path = self.workspace / _PENDING_QUESTION
+        # A design or interactive build waits a set window for the person, then parks rather
+        # than idling the sandbox.
+        if self._designing():
+            deadline: float | None = time.monotonic() + float(
+                os.environ.get("ALK_DESIGN_QUESTION_WINDOW_SECONDS") or 900
+            )
+        elif self._from_platform and self._build_interactive_input_enabled():
+            deadline = time.monotonic() + float(
+                os.environ.get("ALK_BUILD_QUESTION_WINDOW_SECONDS") or 300
+            )
+        else:
+            deadline = None
         with asking_a_person():
             while not self.stopping.is_set():
+                if deadline is not None and time.monotonic() > deadline:
+                    if self._designing():
+                        return await self._park_design(asked)
+                    return await self._park_build(question, options, asked)
                 commands = await self.client.commands()
                 for command in commands:
                     command_payload = command.get("payload") or {}
@@ -2529,7 +4212,7 @@ class HostedChatRuntime:
                         pass
                     await self._checkpoint()
                     answer_sequence = int(command["sequence"])
-                    answered = answer
+                    answered = _framed_answer(answer, command_payload, payload, asked)
                     if not any(
                         self._turn_acknowledged_through
                         < int(queued["sequence"])
@@ -2539,6 +4222,28 @@ class HostedChatRuntime:
                         self._turn_acknowledged_through = max(
                             self._turn_acknowledged_through, answer_sequence
                         )
+                    # The turn carries on after the answer (a design builds for an hour), so the
+                    # platform settles the question now rather than at turn_completed.
+                    refused = self._edits_refused(
+                        answered, command_payload.get("design_edits")
+                    )
+                    try:
+                        await self.client.emit(
+                            "question_answered",
+                            message_id=message_id,
+                            stage=self.conversation.stage_name,
+                            payload={
+                                "reply_message_id": str(command["message_id"]),
+                                **(
+                                    {"design_edits_refused": refused} if refused else {}
+                                ),
+                            },
+                        )
+                    except ConversationTransportError as exc:
+                        # A platform without this event refuses it; turn_completed settles the
+                        # question there.
+                        if exc.status != 400:
+                            raise
                     if asked and self.backend_name == "claude":
                         # The CLI's own question tool takes its answers as an allowed, rewritten input.
                         from claude_agent_sdk.types import PermissionResultAllow
@@ -2551,11 +4256,102 @@ class HostedChatRuntime:
                                 },
                             }
                         )
-                    return self._ask_reply(answer, is_error=not bool(answer), from_the_cli=False)
+                    reply = self._ask_reply(answered, is_error=not bool(answer), from_the_cli=False)
+                    if isinstance(command_payload.get("design_edits"), dict):
+                        reply["design_edits"] = command_payload["design_edits"]
+                    return reply
                 await asyncio.sleep(0.5)
         return self._ask_reply(
             "The conversation was stopped.", is_error=True, from_the_cli=bool(asked)
         )
+
+    async def _park_build(
+        self, question: str, options: Sequence[str], asked: list[dict[str, Any]]
+    ) -> Any:
+        """Checkpoint an interactive build waiting on an answer, write the input request the
+        platform parks it on, then finish the build's turn."""
+        from .input_needed import (
+            BuildInputRequest,
+            MissingInputField,
+            MissingInputOption,
+            asks_for_credential,
+            checkpoint_resume_point,
+            write_input_needed,
+        )
+
+        if asks_for_credential("\n".join([question, *options])):
+            return self._ask_reply(
+                _CREDENTIAL_QUESTION_REFUSAL,
+                is_error=True,
+                from_the_cli=bool(asked),
+            )
+        await self._checkpoint()
+        resume_stage, failed_stage = checkpoint_resume_point(self.workspace)
+        field_options = [
+            MissingInputOption(label=str(opt), value=str(opt))
+            for opt in options
+            if str(opt).strip()
+        ]
+        prompt_text = (question or "Provide additional information to continue the build.").strip()
+        request = BuildInputRequest(
+            reason_code="build_clarification_needed",
+            failed_stage=failed_stage,
+            resume_stage=resume_stage,
+            summary=prompt_text,
+            fields=[
+                MissingInputField(
+                    key="clarification",
+                    kind="choice" if field_options else "text",
+                    label=prompt_text,
+                    description="Your answer will be used to resume the build from where it paused.",
+                    required=True,
+                    sensitive=False,
+                    options=field_options,
+                )
+            ],
+        )
+        write_input_needed(request, self.workspace)
+        (self.workspace / _BUILD_FINISHED).write_text(
+            json.dumps({"status": "waiting", "reason_code": request.reason_code}),
+            encoding="utf-8",
+        )
+        if asked and self.backend_name == "claude":
+            from claude_agent_sdk.types import PermissionResultDeny
+
+            return PermissionResultDeny(message=_BUILD_PARKED, interrupt=True)
+        return {"content": [{"type": "text", "text": _BUILD_PARKED}], "is_error": True}
+
+    async def _park_design(self, asked: list[dict[str, Any]]) -> Any:
+        """Checkpoint the design with its open question, then finish the job as waiting: the
+        platform keeps the checkpoint, and continuing the design starts from it."""
+        from .design.hosted import OUTPUT, design_job
+        from .design.tools import FINISHED_MARKER, PARKED, RESULT
+
+        await self._checkpoint()
+        attempt_id = design_job(self.job).attempt_id
+        output = self.workspace / OUTPUT
+        output.mkdir(parents=True, exist_ok=True)
+        (output / RESULT).write_text(
+            json.dumps(
+                {
+                    "status": "failed",
+                    "attempt_id": attempt_id,
+                    "failure": {
+                        "code": "design_waiting",
+                        "message": "the design is waiting for an answer; continue it to resume",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.workspace / FINISHED_MARKER).write_text(
+            json.dumps({"status": "failed", "attempt_id": attempt_id}), encoding="utf-8"
+        )
+        if asked and self.backend_name == "claude":
+            from claude_agent_sdk.types import PermissionResultDeny
+
+            return PermissionResultDeny(message=PARKED)
+        return {"content": [{"type": "text", "text": PARKED}], "is_error": True}
 
     def _provider_sessions_key(self) -> dict[str, str]:
         return {
@@ -2605,32 +4401,30 @@ class HostedChatRuntime:
             except ConversationTransportError:
                 pass
         if self._control_only():
-            files = {}
-            for name in (_JOURNAL, _PENDING_QUESTION):
-                path = self.workspace / name
-                if path.is_file():
-                    files[name] = json.loads(path.read_text(encoding="utf-8"))
-            new_endings = {
-                key: value
-                for key, value in self._read_turn_endings().items()
-                if self._stored_endings.get(key) != json.dumps(value, sort_keys=True)
-            }
-            if new_endings:
-                files[_TURN_ENDINGS] = new_endings
-            await self.client.append_session(
-                self._coordinator_state_key(),
-                [
-                    {
-                        "type": "coordinator_state",
-                        "uuid": str(uuid.uuid4()),
-                        "files": files,
-                    }
-                ],
-            )
-            self._stored_endings.update(
-                {key: json.dumps(value, sort_keys=True) for key, value in new_endings.items()}
-            )
-            return {"control_only": True, "stored": True}
+            async with self._checkpoint_lock:
+                files = {}
+                for name in (_JOURNAL, _PENDING_QUESTION):
+                    path = self.workspace / name
+                    if path.is_file():
+                        files[name] = json.loads(path.read_text(encoding="utf-8"))
+                self._read_turn_endings()  # initialize once for a pre-existing workspace
+                new_endings = self._pending_endings.copy()
+                if new_endings:
+                    files[_TURN_ENDINGS] = new_endings
+                await self.client.append_session(
+                    self._coordinator_state_key(),
+                    [
+                        {
+                            "type": "coordinator_state",
+                            "uuid": str(uuid.uuid4()),
+                            "files": files,
+                        }
+                    ],
+                )
+                for key, ending in new_endings.items():
+                    if self._pending_endings.get(key) is ending:
+                        del self._pending_endings[key]
+                return {"control_only": True, "stored": True}
         async with self._checkpoint_lock:
             return await self.client.checkpoint(self.workspace)
 
@@ -2668,9 +4462,12 @@ class HostedChatRuntime:
             temporary.replace(path)
         else:
             path.unlink(missing_ok=True)
-        self._stored_endings = {
-            key: json.dumps(value, sort_keys=True) for key, value in endings.items()
-        }
+        # Local records can include an ending whose coordinator append failed.
+        self._endings = None
+        self._pending_endings.clear()
+        for key, value in self._read_turn_endings().items():
+            if endings.get(key) == value:
+                self._pending_endings.pop(key, None)
         self.conversation = self._conversation()
 
     def _provider_sessions(self) -> dict[str, str]:
@@ -2728,6 +4525,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--capabilities", type=Path, required=True)
     parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--reviewed-snapshot", type=Path)
     return parser
 
 
@@ -2741,6 +4539,8 @@ async def _run(args: argparse.Namespace) -> None:
         workspace=args.workspace,
         source=args.source,
         job=job,
+        reviewed_snapshot=getattr(args, "reviewed_snapshot", None),
+        job_path=args.job,
     )
     loop = asyncio.get_running_loop()
     for name in ("SIGTERM", "SIGINT"):
@@ -2755,9 +4555,13 @@ async def _run(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    from .grounding import publish_source_root
+
+    # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
+    publish_source_root(args.source)
     try:
         asyncio.run(_run(args))
-    except (ConversationTransportError, ValueError, OSError) as exc:
+    except (ConversationTransportError, ReleaseError, ValueError, OSError) as exc:
         print(f"hosted conversation stopped: {type(exc).__name__}: {exc}")
         return 1
     return 0

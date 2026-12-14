@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -15,6 +16,8 @@ from typing import Any
 try:  # Beside the server in a bundle; the harness package when run from source.
     import tool_trace_proxy as _proxy
     from world_door import (
+        CALL_EXECUTION_ID_HEADER,
+        DOOR_FAILED,
         DOOR_OUT_OF_REACH,
         EVIDENCE_INCOMPLETE,
         DictRoster,
@@ -27,11 +30,17 @@ try:  # Beside the server in a bundle; the harness package when run from source.
         Routed,
         ToolCall,
         WorldDoor,
+        claim_worker_stop,
         is_timeout,
+        mark_worker_run,
+        read_call_execution_id_file,
+        worker_due,
     )
 except ImportError:  # pragma: no cover - imported as part of the package
     from fi.alk.harness import tool_trace_proxy as _proxy  # type: ignore[no-redef]
     from fi.alk.harness.world_door import (  # type: ignore[no-redef]
+        CALL_EXECUTION_ID_HEADER,
+        DOOR_FAILED,
         DOOR_OUT_OF_REACH,
         EVIDENCE_INCOMPLETE,
         DictRoster,
@@ -44,10 +53,17 @@ except ImportError:  # pragma: no cover - imported as part of the package
         Routed,
         ToolCall,
         WorldDoor,
+        claim_worker_stop,
         is_timeout,
+        mark_worker_run,
+        read_call_execution_id_file,
+        worker_due,
     )
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+# The world's rows are written with the world's own role, never the door's; a bundle sealed before it has only
+# the door's.
+RECORDS_DATABASE_URL = os.environ.get("WORLD_RECORDS_DATABASE_URL", "") or DATABASE_URL
 # The tools the contract declares read-only, by name: logged as reads.
 READ_TOOLS = frozenset(one for one in os.environ.get("READ_ACTIONS", "").split(",") if one)
 # Longest the door waits for the agent to report a call it let run; the call itself is the agent's.
@@ -119,7 +135,10 @@ class InProcessDoor:
         self.pending: dict[str, _Pending] = {}
         self._lock = threading.Lock()
         self.door = door if door is not None else WorldDoor(
-            Routed(_AgentRuns(self.pending), RecordExecutor(PostgresRecords(DATABASE_URL)) if DATABASE_URL else None),
+            Routed(
+                _AgentRuns(self.pending),
+                RecordExecutor(PostgresRecords(RECORDS_DATABASE_URL)) if RECORDS_DATABASE_URL else None,
+            ),
             PostgresLog(DATABASE_URL),
             PostgresRoster(DATABASE_URL) if DATABASE_URL else DictRoster({}),
             faults=_proxy._trial_faults,
@@ -129,13 +148,30 @@ class InProcessDoor:
         if door is not None and isinstance(getattr(door, "executor", None), Routed):
             door.executor.tools = _AgentRuns(self.pending)
 
-    def begin(self, name: str, arguments: Any, action: str = "", unrecorded: int = 0) -> dict[str, Any]:
+    def begin(
+        self,
+        name: str,
+        arguments: Any,
+        action: str = "",
+        unrecorded: int = 0,
+        call_execution_id: str | None = None,
+    ) -> dict[str, Any]:
         """Whether the agent's tool may run: `{"run": true, "id"}`, or what the scenario's fault answers instead. A
         call the door could not decide or record still runs, and is marked in the log as evidence missing, so the
         trial reads unmeasured; `unrecorded` is how many of this tool's calls ran while the door was out of reach."""
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         if unrecorded > 0:
             # One mark for them all, carrying how many: a single log write, however long the door was away.
-            missed = ToolCall(action=action or name, name=name, arguments={"count": unrecorded})
+            missed = ToolCall(
+                action=action or name,
+                name=name,
+                arguments={"count": unrecorded},
+                call_execution_id=active_call_id,
+            )
             self._unrecorded(missed, DOOR_OUT_OF_REACH)
         call_id = uuid.uuid4().hex
         waiting = _Pending()
@@ -148,6 +184,7 @@ class InProcessDoor:
             path=call_id,
             method="POST",
             effect="read" if name in READ_TOOLS or action in READ_TOOLS else "",
+            call_execution_id=active_call_id,
         )
         waiting.read = call.effect == "read"
 
@@ -216,16 +253,19 @@ def _int_or_zero(value: Any) -> int:
 
 
 def _decided(outcome: Outcome | None) -> bool:
-    """Whether the door held the call on purpose, as opposed to failing to decide anything."""
-    return outcome is not None and (
-        outcome.fault is not None or outcome.outcome == "refused" or outcome.refusal_code is not None
+    """Whether the door held the call on purpose, as opposed to failing to decide anything: its own failure, coded
+    `DOOR_FAILED` for grading, decides nothing."""
+    return (
+        outcome is not None
+        and outcome.refusal_code != DOOR_FAILED
+        and (outcome.fault is not None or outcome.outcome == "refused" or outcome.refusal_code is not None)
     )
 
 
 def _held(outcome: Outcome) -> dict[str, Any]:
     """What the agent's tool says instead of running, from the scenario's fault the door applied."""
     fault = outcome.fault or {}
-    detail = outcome.reason or outcome.outcome
+    detail = outcome.detail
     if outcome.body is not None:
         try:
             detail = str(json.loads(outcome.body).get("detail") or detail)
@@ -238,6 +278,86 @@ def _held(outcome: Outcome) -> dict[str, Any]:
         "delay_seconds": outcome.delay_seconds,
         "outcome": outcome.outcome,
     }
+
+
+def worker_remaining(worker: str) -> dict[str, Any]:
+    """How long a worker has left this trial, `{"remaining": seconds}`; nothing when no deadline names it or none can
+    be read, and the worker then runs on. Asked only from a run the door can stop, which is kept: a worker with a
+    deadline that never ran so is recorded at the seal as not enforced."""
+    row = _proxy._trial_row("worker_deadline_at, worker_deadlines")
+    if not row:
+        return {}
+    named = row[1] if isinstance(row[1], dict) else {}
+    due = worker_due(named.get(worker), row[0])
+    if due is None:
+        return {}
+    try:
+        mark_worker_run(DATABASE_URL, worker)
+    except Exception:  # noqa: BLE001 - an unkept run reads as not enforced, never as a failed call
+        pass
+    return {"remaining": max(float(due) - time.time(), 0.0)}
+
+
+@dataclass
+class _Stop:
+    """One worker's stop between its claim and the agent's word on whether the worker's run ended."""
+
+    claimed: threading.Event = field(default_factory=threading.Event)
+    inside: bool = False
+    ended: threading.Event = field(default_factory=threading.Event)
+    stopped: bool = False
+    done: threading.Event = field(default_factory=threading.Event)
+    kept: bool = False
+
+
+_STOPS: dict[str, _Stop] = {}
+_STOPS_LOCK = threading.Lock()
+
+
+def worker_stop(worker: str) -> dict[str, Any]:
+    """Claim a worker's stop before the agent's process cancels its run: `{"stop": true, "id"}` while the trial's row
+    is held for it, until `worker_stop_end` says whether the run ended; `{"stop": false}` when the call has sealed its
+    stops or the deadline no longer holds, and the worker runs on."""
+    if not DATABASE_URL or not worker:
+        return {"stop": False}
+    stop_id, one = uuid.uuid4().hex, _Stop()
+    with _STOPS_LOCK:
+        _STOPS[stop_id] = one
+
+    def stop() -> bool:
+        one.inside = True
+        one.claimed.set()
+        # Unreported in time: the run is taken as not ended, and kept as not stopped (not held to its deadline).
+        one.ended.wait(DECIDE_SECONDS)
+        return one.stopped
+
+    def claim() -> None:
+        try:
+            one.kept = claim_worker_stop(DATABASE_URL, worker, "", stop)
+        except Exception:  # noqa: BLE001 - a world out of reach keeps no stop, and the worker runs on
+            one.kept = False
+        finally:
+            one.claimed.set()
+            one.done.set()
+
+    threading.Thread(target=claim, daemon=True).start()
+    if one.claimed.wait(DECIDE_SECONDS) and one.inside:
+        return {"stop": True, "id": stop_id}
+    with _STOPS_LOCK:
+        _STOPS.pop(stop_id, None)
+    return {"stop": False}
+
+
+def worker_stop_end(stop_id: str, stopped: bool) -> dict[str, Any]:
+    """Whether the worker's run ended at its cancel, from the agent's process: kept as stopped only when it did."""
+    with _STOPS_LOCK:
+        one = _STOPS.pop(stop_id, None)
+    if one is None:
+        return {"kept": False}
+    one.stopped = stopped
+    one.ended.set()
+    one.done.wait(DECIDE_SECONDS)
+    return {"kept": one.kept}
 
 
 _DOOR: InProcessDoor | None = None
@@ -267,11 +387,30 @@ class Handler(BaseHTTPRequestHandler):
             body = {}
         body = body if isinstance(body, dict) else {}
         if self.path == "/begin":
-            self._reply(200, _door().begin(str(body.get("name") or "unknown"), body.get("arguments"),
-                                           str(body.get("action") or ""), _int_or_zero(body.get("unrecorded"))))
+            call_execution_id = (
+                (self.headers.get(CALL_EXECUTION_ID_HEADER) or "").strip()
+                or str(body.get("call_execution_id") or "").strip()
+                or read_call_execution_id_file()
+            )
+            self._reply(
+                200,
+                _door().begin(
+                    str(body.get("name") or "unknown"),
+                    body.get("arguments"),
+                    str(body.get("action") or ""),
+                    _int_or_zero(body.get("unrecorded")),
+                    call_execution_id=call_execution_id,
+                ),
+            )
         elif self.path == "/end":
             self._reply(200, _door().end(str(body.get("id") or ""), bool(body.get("ok")), body.get("result"),
                                          str(body.get("error") or "")))
+        elif self.path == "/worker_deadline":
+            self._reply(200, worker_remaining(str(body.get("worker") or "")))
+        elif self.path == "/worker_stop":
+            self._reply(200, worker_stop(str(body.get("worker") or "")))
+        elif self.path == "/worker_stop_end":
+            self._reply(200, worker_stop_end(str(body.get("id") or ""), body.get("stopped") is True))
         else:
             self._reply(404, {})
 

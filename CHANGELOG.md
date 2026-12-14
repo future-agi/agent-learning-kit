@@ -4,6 +4,513 @@ All notable release changes for Agent Learning Kit are tracked here.
 
 ## Unreleased
 
+- Pure PEP 420 `fi` namespace packaging and OpenTelemetry `SpanProcessor._on_ending` support (`fi._alk_internal`,
+  `fi.evals.errors`, `fi.evals.otel.processors.base`):
+  - Removed root `src/fi/__init__.py` and relocated ALK's internal HTTP/utility helpers from `fi.api` and `fi.utils`
+    to `fi._alk_internal` so `agent-learning-kit` coexists cleanly with `futureagi` in either wheel install order
+    with zero file overwrites.
+  - Inherited `opentelemetry.sdk.trace.SpanProcessor` on `BaseSpanProcessor` and implemented `_on_ending` delegation
+    across `FilteringSpanProcessor`, `CompositeSpanProcessor`, and `ConditionalProcessor` for OpenTelemetry SDK 1.40+.
+  - **Breaking change / Upgrade note:** Users upgrading `agent-learning-kit` in an environment that already has
+    `futureagi` (or `ai-evaluation`) installed must run `pip install --force-reinstall --no-deps futureagi` (and
+    `ai-evaluation` if installed) after upgrading, because uninstalling the previous `agent-learning-kit` removes
+    shared `fi/__init__.py`, `fi/api/*`, and `fi/utils/*` files listed in its old `RECORD`.
+  - **Breaking change:** SDK exceptions previously imported from `fi.utils.errors` (`SDKException`,
+    `MissingAuthError`, `InvalidAuthError`, `InvalidValueType`, `MissingRequiredKey`,
+    `MissingRequiredConfigForEvalTemplate`, `InvalidAdditionalHeaders`, `DatasetNotFoundError`,
+    `FileNotFoundException`, `UnsupportedFileType`, `EvaluationRefused`, `EvaluationBatchDenied`,
+    `EvaluationBadRequestError`) are now publicly exported from `fi.evals.errors` (and `fi.evals`).
+  - **Dev / hosted deploy note:** Rebuild hosted/sandbox images from this commit or later before using
+    `ALK_HOSTED_SOURCE_OVERLAY`; pre-PR images contain a site-packages `fi/__init__.py` that shadows a PEP 420
+    source overlay.
+- Agent entry from the start command (`fi.alk.harness.scan_entry`, `fi.alk.harness.agent_scan`,
+  `fi.alk.harness.scan_document`, `fi.alk.harness.scan_walk`, `fi.alk.harness.job`,
+  `fi.alk.harness.bundle_author_v2`, `find-agents` skill):
+  - The scan names the file the agent's folder starts, from its Dockerfile's last `CMD`/`ENTRYPOINT`, else
+    its `package.json` start script, else a Procfile `web:` line, over the code check's or the model's pick.
+    A start command the scan can't read falls back to that pick. Folders shared by several agents keep each
+    agent's own entry.
+  - Each agent row gains an optional `entry_options` list (at most 10 `{"path", "reason"}` items, the entry
+    first; reasons `start_command`, `serves`, `picked`, `runnable`) so a person can pick another start file.
+  - Among Python entry candidates that otherwise tie, a file that serves requests wins over a shorter path.
+  - Jobs take an optional `source.entry` (relative to the source root, inside any subfolder; an invalid one is
+    ignored). The reading and the build are told to start it, and a Dockerfile `CMD` fill that starts another
+    file of the same language starts the named entry instead, as does a Python plan that would otherwise
+    start `agent.py`.
+- Path B rollout (`fi.alk.trainer_adapters.trl.path_b_rollout_func`, `policy_capture.make_path_b_rollout_func`):
+  a missing, ungraded or uncaptured episode now gives a one-token pad row (`env_mask=[0]`, `reward=None`) instead of
+  an empty `[]` row, so the batch keeps one row per task and trial. A `poll_interval` of zero or below is refused
+  before any run starts unless you pass your own `sleep_fn`.
+- Trainer SDK episodes (`fi.alk.trainer`): the call that ends an episode is retried once, under the same action id,
+  when it fails to connect or gets a retryable 5xx, and each episode the TRL adapter drops now logs one warning,
+  `episode dropped (<reason>): <error>`.
+- `alk rl`: a network error prints one `alk rl: ...` line and exits 1 instead of a traceback, and `start-run` takes
+  `--release-digest` to pin the environment version a run trains on.
+- `PolicyCaptureProxy.auth_token` is removed; use `inbound_api_key`, the same token.
+- Retail environment (`fi.alk.environments.retail`): every coded check fails when a change to a customer's records
+  was tried for a customer other than the one in the conversation, including a try the store refused.
+- Stdio MCP stand-in planning and live proving (`fi.alk.harness.mcp_stdio_plan`, `fi.alk.harness.bundle_author_v2`,
+  `fi.alk.harness.live_proof`, `fi.alk.harness.world.handle`, `fi.alk.harness.world.tools`):
+  - Unified `.mcp.json` stdio MCP planning in `plan_process_stdio_servers`, wired `world-mcp` and `ALK_MCP_STDIO_PLAN`
+    for user-built Bundle V2 runs with authored world handlers, and bound `world_mcp` endpoints during live proving.
+  - A stdio server the sandbox can't start (a Node launcher) is always swapped for the stand-in. A tool of it the
+    contract binds to a function of the agent's own code is served by that function, in the stand-in the agent
+    starts and behind the world's door; one the world has a handler for is served by `world-mcp`, which beside a
+    door has the door record its calls; a tool nothing serves is named in a warning at the seal.
+- RL training labels and episode logs (`fi.alk.trainer`, `fi.alk.trainer_async`, `fi.alk.trainer_adapters.trl`,
+  `fi.alk.harness.ors_adapter`, `fi.alk.harness.ors_routes`, `fi.alk.harness.sandbox_server`):
+  - Added optional keyword-only `training_run`, `round`, and `checkpoint` labels to `episode`, `async_episode`,
+    `start_run`, and `environment_factory`, plus `finish_training_run` and the `FutureAGILabels` TRL callback.
+  - Added `GET /episode_log` on the ORS router (snapshotted on terminal grade so it keeps serving after `/delete`
+    until `/delete_session` or expiry), returning action-log rows and train-split `sub_goal_reasons` for user-built
+    environments while omitting `sub_goal_reasons` from `/call`.
+  - Added user-built environment support to `POST /rl/serve` via `LaneReleases`.
+  - **Breaking change:** `FutureAgiEnvironment.trainer_kwargs()` now always raises `TrainerError` instead of
+    returning kwargs for stock `trl.GRPOTrainer` (which silently replayed tasks `0..n-1` every batch); use
+    `fi.alk.trainer_adapters.trl.GRPOTrainer` instead.
+- RL training SDK (`fi.alk.trainer`) covers the calls around a training loop: `check_key`, `environments`,
+  `sessions`, `runs`, `cancel_run`, `wait_for_run`, `start_evaluation` and `evaluation`. `start_run` gains
+  `policy_model`, `parallelism` and `release_digest`; `run_episodes` gains `finished` and
+  `include_tool_calls`. A new `alk rl` command (`check-key`, `environments`, `tasks`, `sessions`, `session`, `runs`,
+  `run`, `start-run`, `cancel`, `eval-start`, `eval`, `finish`) prints each answer as JSON and reads a model
+  endpoint's key from an environment variable, never from an argument.
+- `Episode.speech_tool` (and `await AsyncEpisode.speech_tool()`) names the tool that speaks to the simulated
+  person (one `task_tools?format=openai` call per episode on first read). Once it is known, `say()` speaks through
+  it when no `tool=` is given; before that `say()` still uses `"say"` and makes no extra call.
+- Path B set-up in `fi.alk.trainer_adapters`: `trl.path_b_train_dataset` builds the dataset a Path B rollout reads;
+  `path_b_rollout_func` and `make_path_b_rollout_func` take `training_run=` and `checkpoint=` so every step's hosted
+  run carries the same training run and the trainer's step as its round (`FutureAGILabels` binds to the rollout
+  function too); `PolicyCaptureProxy(port=...)` listens on a port you choose and reports it as `.port`, and a port
+  already in use raises a `RuntimeError` that says how to free it.
+- `fi.alk.trainer_adapters.trl.GRPOTrainer` keeps the newest batch a rollout produced on `last_rollout` (the token
+  ids, log-probs, mask and rewards TRL trained on, plus each row's task handle), for both paths, and binds a
+  `FutureAGILabels` callback to a Path B rollout function as it already did to an environment class.
+  `alk rl finish` names the missing flag when `--policy-base-url` comes without `--policy-model`.
+- Path B policy capture proxy (`fi.alk.trainer_adapters.policy_capture.PolicyCaptureProxy`) now requires the
+  bearer token on every method (`GET`, `HEAD`, `PUT`, `PATCH`, `DELETE`, `OPTIONS` answer 401 without it and 405
+  with it), and refuses an `inbound_api_key` that is empty, non-ASCII or padded with whitespace;
+  `examples/path_b_grpo.py` passes `proxy.inbound_api_key` as `policy_api_key`.
+- TRL adapter (`fi.alk.trainer_adapters.trl`): a tool whose parameters carry `enum` or `items` is now shown to
+  the model as its `/task_tools?format=openai` schema, so the allowed values and the item types reach the prompt
+  as they do in verl and in the evaluation. Every other tool renders exactly as before. The typed tool methods
+  (the stock `trl.GRPOTrainer` path) gain `Literal` and typed `list` annotations for the same tools.
+- TRL adapter (`fi.alk.trainer_adapters.trl`) tracks `stopped` rollouts in `make_rollout_func` so rollouts
+  clipped at `max_completion_length` or producing no action never re-run their last turn.
+- TRL adapter (`fi.alk.trainer_adapters.trl`) now routes plain-text replies to the speech tool,
+  runs rollout phases concurrently inside `SessionGate`, defaults `max_tool_calling_iterations` to 40,
+  configures TRL's `add_response_schema` and prefix-preserving chat template lazily inside `make_rollout_func`,
+  prepends the eval system prompt with sanitized tool names when missing, joins multi-block prompts with
+  `\n\n` in `fi.alk.trainer.Episode._parse_prompt`, drops per-task generation failures cleanly, and splits
+  callbacks (`fi.alk.trainer_adapters.trl_callbacks`) and the no-gradient parity check
+  (`fi.alk.trainer_adapters.trl_parity`) out of `trl.py` (with `EvalServerSession` and
+  `wait_for_evaluation` in `fi.alk.trainer`).
+- Agent scan (`fi.alk.harness.scan_walk`, `fi.alk.harness.scan_document`): a read whose default is `""` or
+  `None` now counts as having no default. A lone model-provider key the agent's code reads is listed in
+  `required_env_names`; two or more become one group in the new optional `required_env_choices` field of each
+  agent row.
+- Agent scan (`fi.alk.harness.scan_walk`): a JavaScript or TypeScript file that binds a name to `process.env`
+  (`env = process.env` as a parameter default or a variable) now has its upper-case reads through that name
+  (`env.KEY`, `env?.KEY`, `env["KEY"]`) found as env reads, with the same optional and required rules as
+  `process.env.KEY`.
+- Agent scan and framework detection (`fi.alk.harness.scan_walk`, `fi.alk.harness.framework_detection`):
+  JavaScript and TypeScript agents built with `@openai/agents`, `@langchain/langgraph`, the Claude Agent SDK,
+  the Vercel AI SDK (only with `tools`, `maxSteps`, `stopWhen` or an SDK agent class) and other listed SDKs are
+  now found as entry points, and zod schemas parsed against `process.env` or built with `createEnv` are read as
+  settings. Pydantic `BaseSettings` fields (v2 aliases, v1 `Field(env=...)`, an inherited `env_prefix`) are read
+  as settings, `browser_use` and `mcp_agent` are named, and settings read by config modules an entry imports are
+  listed. A local `agents` package (with `__init__.py`) beside the importing file also shadows `openai-agents`, a
+  `workflows` import counts as LlamaIndex only when the repo declares or imports LlamaIndex, and a
+  `package.json` moves only a script agent's folder. Each model client the code builds still requires its own key.
+  Config modules are followed up to three imports deep and 256 files, for agents in a subfolder only.
+  `os.environ.pop` reads are listed, script comments and `import type` lines are not read as code, a script
+  check that logs before it exits or throws still makes its setting required, and a client given its key
+  through a prefixed argument (`openai_api_key=`), a `**` spread, a positional key or an `apiKey` shorthand
+  implies no model key. The `package.json` framework fallback reads the nearest `package.json`, and only for a
+  folder with script source and no Python, under the file limit.
+- Agent discovery (`fi.alk.harness.scan_walk`) skips the macOS metadata files (`._*`) that a zip
+  made on a Mac carries next to each file. They were counted as unread Python, which marked an
+  upload's scan as truncated even when it found its one agent.
+- Native Node workspace builds (`fi.alk.harness.node_workspace_compile`) now statically detect unbuilt local
+  TypeScript workspace dependencies and safely compile them in topological order using lockfile-installed
+  `tsc` / `tsc-multi` (preserving `--ignore-scripts`), followed by an isolated `python3 -I` dist probe.
+  Root-widened Node processes are now recognized as Node across `NODE_OPTIONS` checks, Python tool-tracer
+  suppression, and sealing. Workspaces with unbuilt dependencies using unsupported build scripts (e.g.
+  `tsup`, `rollup`, `vite`) now fail closed at plan time with `runtime_node_workspace_unbuilt`, and
+  workspace package `main`/`exports` entries containing `..` or symlinks are refused with
+  `runtime_node_manifest_unsafe`.
+- Native and Compose Node runtimes (`fi.alk.harness.bundle_author_v2`) now support `pnpm` and Yarn (v1 and pinned
+  Berry) alongside `npm`, accept `npm` projects without a `packageManager` pin, support `npm`/`pnpm`/`yarn`
+  workspace members installed from the workspace root lockfile, accept package script and local-binary launchers
+  (`npm`/`pnpm`/`yarn` run, `npx`, and `node_modules/.bin` executables), detect Node runtimes from
+  `npm`/`pnpm`/`yarn`/`npx` commands, and refuse unsafe configurations (symlinked, `..`, or absolute Node workdirs,
+  `.yarnrc.yml` plugins or env-file injection, `.env.yarn`, pnpm `configDependencies`, and pnpm Node-version
+  switching via `.npmrc`, `pnpm-workspace.yaml`, or `executionEnv.nodeVersion`).
+- Path A RL episodes now enforce `step_limit` (`max(25, scenario.max_turns * 6)`) in both `BundleReleases` and
+  `LaneReleases`, and `LaneReleases` now enforces `turn_limit` (`max(1, scenario.max_turns)`) when serving a customer
+  so built-environment conversations end at `max_turns` like sealed releases. Calling a tool on the `step_limit`-th
+  step stops and auto-grades the episode (`finished=True`, `ended="step_limit"`), including when the final step
+  returns a tool refusal.
+- Build and certify-only runs now write `rl-serve.json` (unserved scenarios and pre-session tool specs) and the
+  sandbox server stamps `X-ORS-Server: alk` on handled HTTP responses.
+- Harness readiness classification (`fi.alk.harness.chat_readiness._failure_code`) and runtime dependency repair
+  (`fi.alk.harness.runtime_repair._explicit_dependency_candidate`) now handle missing Python module errors
+  (`ModuleNotFoundError` / `No module named '<mod>'`) from non-network, non-`tool_events` 5xx chat responses as
+  `chat_ingress_failed` and match them (as well as dependency-extra `install pkg[extra]` hints) against source
+  `[project.optional-dependencies]` extras with exact-over-inferred ranking and fail-closed validation.
+- Runtime validation (`fi.alk.harness.authoring_runtime_validation.validate_once`) now logs a single redacted
+  diagnostic line before falling back from a failed in-place setup check (`keep_processes=True`) to a full
+  restart (`keep_processes=False`), instead of silently swallowing the first-try failure.
+- `RuntimeToolService` (`fi.alk.harness.contract`) now accepts an optional `url_path` suffix (omitted when empty
+  so existing serialized contracts stay byte-identical), and `fi.alk.harness.bundle_author_v2` appends it to
+  `{{TOOLS_API_URL}}` (including matching separate worker channel addresses) while keeping `tool-proxy`'s
+  `UPSTREAM_URL` as a bare origin.
+- The harness now supports PostgreSQL-backed agent repositories configured via split connection environment
+  variables (`POSTGRES_HOST/PORT/DB/USER/PASSWORD`, `PGHOST/PGPORT/PGDATABASE/PGUSER/PGPASSWORD`, and
+  `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASSWORD`) via `WORLD_DATABASE_HOST/PORT/NAME/USER/PASSWORD` derived
+  strictly from `WORLD_DATABASE_URL` (with `WORLD_DATABASE_PASSWORD` redacted from logs):
+  - `fi.alk.harness.bundle_author_v2` auto-wires referenced split families when the reading or Compose
+    topology uses Postgres, and ignores saved `POSTGRES_*`/`PG*`/`DB_*` values (with a warning) once wired
+    to the world database.
+  - `fi.alk.harness.process_preflight` and `fi.alk.harness.runtime_files` accept whole-value
+    `{{WORLD_DATABASE_*}}` part tokens only when a Postgres `WORLD_DATABASE_URL` capability exists, and fail
+    closed on unknown, door/reader, embedded, or unresolved `{{WORLD_*}}` tokens in `config_files`.
+  - `fi.alk.harness.runtime_repair` adds a kit-made split-PostgreSQL candidate for `localhost:5432`/user
+    `postgres` authentication and connection failures.
+- Chat readiness (`fi.alk.harness.chat_readiness._failure_code`) now classifies 502/503/504 responses whose body
+  reports missing local provider credentials (`Unable to locate credentials`, `NoCredentialsError`) or an
+  unconfigured provider (`PROVIDER_UNCONFIGURED`, `PROVIDER_CREDENTIALS_MISSING` in `fi.alk.harness.diagnostics`)
+  as `chat_ingress_failed` instead of `external_service_unavailable` (preserving `external_service_unavailable` for
+  network errors and `tool_events`). Runtime repair (`fi.alk.harness.runtime_repair._provider_selector_candidate`)
+  now discovers Pydantic `BaseSettings` provider fields (failing closed on dynamic or case-sensitive settings and
+  field aliases) via source-scope scanning when tracebacks omit them, selects an unambiguous user-credential-backed
+  provider when the default provider lacks credentials (refusing if credentials were supplied for the default or
+  failing provider), and updates planner-written selector values in place without clobbering user secret aliases.
+- Provider-selector runtime repair (`fi.alk.harness.runtime_repair._workdir_config_paths`) now scopes generated
+  dotenv `config_files` (`.env`, `.alk-runtime.env`) under `runtime.workdir` (failing closed on unsafe, symlinked,
+  or escaping workdirs) so subfolder repositories pass environment-plan validation.
+- `resolve_environment_plan` (`fi.alk.harness.bundle_author_v2`) now includes the offending path and expected
+  `process.working_directory` in `runtime_config_outside_process_source` and
+  `runtime_directory_outside_process_source` errors while preserving the exact error-code prefix.
+- `fi.alk.harness.process_diagnostics.source_secret_masks` no longer fails with `IsADirectoryError` (and no longer
+  leaks the open file descriptor) on a listed name that links to a folder. It now walks into the linked folder
+  under the link's name, so files such as `.aws -> config/aws` -> `.aws/credentials` stay masked and
+  runtime-repair diagnostics are no longer withheld.
+- `Runtime` validation and `submit_contract` now reject `execution: "native"` paired with a non-empty
+  `runtime.dockerfile` (`runtime_selection_conflict`), and the `submit_contract` schema clarifies that
+  `runtime.dockerfile` is only for `execution=auto`.
+- LangGraph.js repositories whose `langgraph.json` declares JS/TS graphs (`.js`, `.cjs`, `.mjs`, `.jsx`,
+  `.ts`, `.cts`, `.mts`, `.tsx`) no longer fail bundle authoring with `langgraph_graph_invalid`, and
+  `langgraphjs dev` / `@langchain/langgraph-cli dev` commands are now recognized as LangGraph dev servers
+  and served through the threads and runs API.
+- The LangGraph HTTP adapter (`fi.alk.harness.langgraph_http_adapter`) now passes a fresh `context={}` to
+  `GRAPH.ainvoke()` on each turn when a compiled LangGraph graph declares a dataclass or Pydantic `BaseModel`
+  `context_schema` and accepts `context`, so those graphs receive their schema defaults instead of
+  `runtime.context=None`, while leaving other schemas (such as `TypedDict` or non-class annotations like
+  `Optional[dict]`) untouched.
+- In-place world resets (`fi.alk.harness.process_runtime._clone_or_reset_world`) now preserve kept per-world
+  handles in `partial_handles` when `_seal_world_store` fails, so the subsequent full-respawn retry terminates
+  the still-running world processes instead of colliding on their ports. Template-database resets
+  (`_reset_template_database`) are now serialized per `(host, port)` to prevent concurrent PostgreSQL catalog
+  updates (`tuple concurrently updated` on `REVOKE SET ON PARAMETER`) across parallel validation lanes.
+- `validate_scenario` and `accept_scenario` now reject scenarios that have only `worker:<id>` sub-goals and 0 `task`
+  sub-goals (sharing `task_sub_goal_problems`), while still allowing `as_it_was=True` restores of previously saved
+  scenarios. `SubGoal.worker` strips whitespace around the worker id, and `worker_subjects_note` and the build/scenario
+  skills guide writers to add `worker:<id>` sub-goals only for `separate` workers and grade in-process (`shared`)
+  workers with a `task` sub-goal.
+- Agent discovery (`fi.alk.harness.scan_walk`) now reports a multi-agent app as one parent agent. A
+  `langgraph.json` graph, a thin client or router coordinator, or a coordinator file (`orchestrator.py`,
+  `supervisor.py`, `coordinator.py`, `router.py`, `workflow.py`, `flow.py`) that reaches two or more agents in
+  the same project absorbs them, as does one that reaches agents in `sub_agents/`, `subagents/`, `workers/`,
+  `crews/` or `sub_crews/` folders. A plain `main.py`, `app.py` or `server.py` absorbs them only when it calls
+  into delegation: `create_supervisor`, `create_swarm`, `create_handoff_tool`, `handoff`, `as_tool`,
+  `AgentTool`, `AsyncSubAgent`, `CompiledSubAgent`, `Crew`, an AutoGen group chat or `Swarm`, a `transfer_to_*`
+  function, a `handoffs=`, `sub_agents=`, `subagents=` or `async_subagents=` argument, Agno `Team(members=...)`
+  or LlamaIndex `AgentWorkflow(agents=...)`. A call in a parameter default or an f-string field counts. Words
+  in docstrings, comments, log strings, f-string text or variable names do not count. Sub-agents named by `graph_id` in a delegating file
+  (for example Deep Agents `AsyncSubAgent` specs) resolve to their `langgraph.json` graphs and are absorbed too.
+- Agent contracts can describe prompt chains. `PromptSource` takes optional `label`, `worker_id` and `text`,
+  and `DeclaredWorker` takes optional `instructions`, `prompt_from`, `parent` and `transitions`; unset fields
+  are left out of the saved contract. A contract names at most 100 workers and 100 prompt parts, and a worker's
+  `instructions` hold at most 64 KiB. The authored agent definition (`fi.alk.providers.agent`) now emits ordered
+  `behaviour` units per worker with its tools, transitions and unwrapped Python or YAML prompt text.
+
+- Agent discovery (`fi.alk.harness.scan_walk`) and credential discovery (`fi.alk.harness.credentials`)
+  now exclude test files and folders (`tests/`, `test/`, `conftest.py`, `test_*.py`, `*_test.py`) from
+  agent candidates, drop client-only helpers inside side folders when the same project has a candidate
+  outside side folders, ignore 34 operating-system, shell and runtime environment variables (such as
+  `USER`, `HOME`, `PATH`, `SHELL` and `VIRTUAL_ENV`) instead of asking for them as credentials, infer
+  default provider API keys for unkeyed SDK clients, chat models (`ChatOpenAI`, `ChatAnthropic`) and
+  frameworks (`openai_agents`, `claude_agent_sdk`) unless an explicit `api_key=` or Vertex AI mode is
+  configured, and count distinct tool names across `@tool`/`@function_tool` decorators, module-level
+  `TOOLS`/`tools` lists and `tools=[...]` call arguments.
+- Hosted authoring tools (`finish_build`, `check_health`, `prove_scenarios`, `submit_scenario`, `edit_scenario`,
+  `add_sub_goal`, `report_update`, composition/environment sealing) now run blocking proof and health checks in worker
+  threads via `fi.alk.harness.progress.run_blocking_with_progress` with bounded per-call budgets and periodic
+  keepalives so long builds (>600 s) stay responsive and refresh the stage idle timer without hiding hung steps.
+  Concurrent `proofs.json` and `written.jsonl` writes across parallel slice writers are now serialized with locks.
+- `set_modality` now refuses in a build that started from the agent's reading (the seeded contract), so the
+  build cannot switch between voice and chat after the platform read the agent. Read the agent again to change
+  its type. Asking for the type the contract already has still says so.
+- New async trainer SDK (`fi.alk.trainer_async`) and trainer adapters for TRL 1.19, veRL 0.9 and the Tinker cookbook
+  0.8 (`fi.alk.trainer_adapters`, extras `trainer-trl`, `trainer-verl`, `trainer-tinker`). An ungraded or lost
+  episode never moves an update. Each adapter caps its live sessions per process. The organisation's 20 live sessions
+  are shared with test evaluations, which use up to 8 by default, so training gets 12 while evaluations use their
+  default 8; veRL splits those 12 across its agent-loop workers by default.
+- Evaluation calls (`Evaluator.evaluate`) now read a stopped batch directly from `completed_results` and `failed_index` in the response body regardless of HTTP status, keeping finished items without resending the batch and always returning one result per input item; HTTP 400 responses are no longer retried, while 500 responses without completed results are still retried. `BatchRunResult` now exposes an optional `stopped_status_code: Optional[int] = None` field holding the HTTP status of a response that stopped a batch partway, and `EvalResult` now exposes optional `skipped_step` and `refusal_code` fields reported by the API. For `EvalDelegateScanner`, a 500 response carrying a graded row now decides by that row's verdict where `fail_open` decided before: a `"Failed"` row now blocks even with `fail_open=True`, and a `"Passed"` row now passes even with `fail_open=False`.
+- `Protect.protect` reports a check that did not run as `"failed"` with a `refusals` entry instead of `"passed"`:
+  a rule check that times out, runs out of the time budget (`timeout=0` included), raises, or gets no readable
+  verdict. New refusal codes: `timeout`, `budget_exhausted`, `no_verdict`, `check_error`, `transport` and
+  `invalid_input`. The input is echoed in `messages` only on a real pass. With `use_flash=True`, every input in a
+  list is checked, a flash request error or rejected input returns a `"failed"` result instead of raising, a
+  missing or unrecognised verdict is `"failed"` instead of `"error"`, `timeout=0` returns `budget_exhausted`
+  without a request, and a server refusal keeps the server's code (for example a 402 or 429 limit) instead of
+  `transport`, as without flash. A 408 response is `transport`. A server refusal is not retried (a failed request or
+  5xx still is), and without flash Protect returns on it without waiting for rules still running, so it is reported
+  as a refusal within the default `GuardrailsConfig` timeout. A rule, and a flash check, reads every evaluation
+  entry: any `"Failed"` (or flash `0.0`) fails it, any other entry that is not `"Passed"` (or flash `1.0`),
+  including one that is not an object or an `evaluations` value that is empty or null, is `no_verdict`.
+  `TuringBackend` maps a check that did not run to an `error` result, also next to the categories of rules that
+  failed or were refused in the same call (a rule left unfinished when the call stopped included). Input
+  that Protect rejects (`invalid_input`, such as a `data:text/plain` URI or a GitHub, Drive, Dropbox or OneDrive
+  preview link) and a server refusal (for example a 401, 402, 403 or 429, with or without flash)
+  are reported as category `"refused"`, which always blocks, even with `fail_open=True`. A real `"Failed"` verdict
+  is still reported as `harmful_content` or its rule's category. A 4xx response without a usable code is a server
+  refusal with code `rejected` (it can be the input itself being refused), never a check that did not run.
+- Guardrails now block where they used to pass. With `fail_open=False` (the default), `Guardrails` blocks on any
+  backend or scanner error, timeout or empty result, even when other checks pass; before, an error only blocked
+  when every check had failed. A scanner that raises now blocks (`ScannerPipeline` takes a new `fail_open`
+  argument), and a scanner block can no longer be undone by category thresholds, category actions or voting.
+  A scanner that raises is reported as category `"error"`, not as the scanner's category; so is, in a
+  `Guardrails` response, an `EvalDelegateScanner` whose only failed checks are ones that did not run. A result
+  with category `"refused"` always blocks once received, whatever the aggregation strategy, category threshold or
+  category action, even with `fail_open=True`. With `WEIGHTED` aggregation the sync API no longer passes early
+  while a backend is still running, and stops early only once the results so far block (a detection whose
+  category action is not `"block"`, or that is below its category threshold, does not), so, as in the async API,
+  a refusal or error that arrives last within `timeout_ms` still blocks. `Guardrails` validates the `aggregation`
+  value: an `AggregationStrategy` member or its string value is accepted, anything else raises `ValueError`
+  (before, a string value was applied as `ANY`, whatever it named). A blocked response keeps, alongside
+  `"error"`, the categories of results that block on their own in the same run (for example
+  `["error", "jailbreak"]`; a scanner flag or warning, a category action other than `"block"` or a detection below
+  its category threshold is not one), and `GuardrailsResponse.create_error(fail_open=False)` now reports
+  `blocked_categories` `["error"]`. `EvalDelegateScanner` (and the PII, toxicity and prompt-injection scanners
+  built on it) now sends the request shape the evaluation endpoint accepts, and blocks on missing keys, errors,
+  timeouts or an unreadable verdict, whatever its configured action (`FLAG` or `WARN` included); it takes new
+  `fail_open` and `api_secret` arguments. Scanner reasons and the response `error` name the check, never the
+  error's message text or the checked content; a blocking scanner check that did not run is named as
+  `scanner:<name>: error`, also when its block skips the backends. `EvalDelegateScanner` also blocks a server
+  refusal or rejection (any 4xx response but a 408, as for `Protect`) even with `fail_open=True`, decided by the
+  HTTP status, not the message; the evaluation client no longer retries such a response. Its NSFW category now uses the platform's
+  `content_moderation` evaluation (the template it named is not served), which also covers violence and
+  harassment; and it accepts `"any"` or `"all"` (or an `AggregationStrategy` member) for `aggregation` and raises
+  `ValueError` for anything else. Set `fail_open=True` to keep passing checks that did not run.
+  `AutoEvalPipeline` now raises `ValueError` when it builds a configured scanner it cannot construct or whose
+  name is not a scanner class it knows (the error lists the valid names), instead of skipping that scanner, and
+  `AutoEvalPipeline.add` raises `TypeError` for anything but an autoeval `EvalConfig` or `ScannerConfig`.
+- Known issue: `ALL` and `MAJORITY` aggregation currently count passing scanner results as votes, so a single
+  backend detection can be outvoted. Use `ANY` (the default) for blocking decisions until this is fixed.
+- TypeScript scanner presets now fail on medium findings. `securityScan`, `privacyScan`, `quickScan` and the
+  `Scanner` methods `scanSecurity`, `scanPrivacy`, `scanQuality` and `scanRAG` used the Scanner-wide `'high'`
+  threshold and passed content that the standalone metrics fail: a JWT, a raw `.query("SELECT ...")`,
+  `dangerouslySetInnerHTML`, or an email address or phone number. They now fail it. An IP address (low) alone
+  still passes. A `Scanner` configured with a lower `failOnSeverity` keeps that lower value in its preset
+  methods, and `quickScan` still takes `failOnSeverity` from its config. A bare `new Scanner()` keeps the
+  `'high'` default.
+- TypeScript `LocalEvaluator` and `HybridEvaluator` now keep each metric's own verdict: a row fails when the
+  metric fails, not only when its score is zero, and the batch reports `status` `completed`, `failed` or
+  `incomplete`. A metric that returns a diagnostic instead of a verdict (for example `NO_EVIDENCE` for an empty
+  response, or `METRIC_CONFIG_INVALID` for an invalid regex) is now listed in `errors` with a `null` output and
+  makes the batch incomplete; before, it was a zero score. A cloud result with no status takes its verdict from
+  its rows and is returned with that `status` and `reasonCode` set; one with no rows is incomplete.
+- TypeScript `scanQuality` now runs the hallucination rule when `context.ragContext` is supplied. A rule
+  requested by id in a scan's `enableRules` but removed by a disable or category filter, whether that filter is in
+  the scan's config or the `Scanner` constructor's, is now reported in `ruleErrors` as `RULE_FILTERED` and the scan
+  is incomplete, instead of being skipped silently. A rule requested in the constructor's `enableRules` is reported
+  when a constructor filter removes it; a filter passed to the scan (such as a preset's category filter) narrows
+  that list without being reported. `scanQuality` and `scanRAG` request their rules by id, so on a `Scanner` whose
+  constructor filter removes one of those rules they are now incomplete.
+- TypeScript AutoEval now runs `secrets_detection` on every response, including plain prose. When `code` is
+  supplied, every security check (`secrets_detection`, `sql_injection`, `xss_detection`) scans both the code and
+  the response, and a finding in either fails the check. A blank `code` is treated as absent. `selectMetrics` no
+  longer drops security checks at `maxMetrics`.
+- RL training sessions: each published tool's listing carries its arguments' schema (types,
+  descriptions, which are required, and the fields of an object argument); a call with a missing or
+  wrongly typed argument is refused with the reason, and nothing runs; the terminal result says how
+  the episode ended (`ended`); and `fi.alk.trainer` waits out a full organization (429 with
+  `Retry-After`) and adds `start_run` and `run_episodes` for "train my model".
+- RL tool listings come in `openai`, `anthropic` or `mcp` shape on request (`?format=`, or
+  `episode.tools(format=...)`); an unknown format is refused with the supported ones listed. In the
+  OpenAI and Anthropic shapes a tool name outside `[A-Za-z0-9_-]{1,64}` is given a name the provider
+  accepts, and a call with that name runs the tool it stands for. An organization out of credits
+  stops `fi.alk.trainer` at once with `out_of_credits`.
+- An RL episode's terminal result carries `futureagi_usage`: the usage record the chat simulation's
+  own `record_text_usage` makes for the simulated customer's tokens (action, amount, funding,
+  outcome), with one stable `id` per episode. A move's result carries no usage.
+- Tracing content settings now govern exported spans. `TraceConfig.content` (`capture_prompts`, `capture_completions`,
+  `max_content_length`, `redact_patterns`, `redact_pii`) applies to every instrumentor's prompt and completion attributes,
+  to the content on guardrail screening spans and to the evaluation explanations written by span enrichment and
+  `create_evaluation_attributes`, redacting before truncating, so `TraceConfig.production()` no longer exports raw
+  prompts and completions there. `SpanAttributes.to_dict` and `LLMSpanProcessor` follow the same settings, and
+  evaluation reasons are no longer written to the INFO log. Without content settings these writers now cut values
+  at the default `max_content_length` of 10000 characters. The `fi.evals.framework` evaluators still write result
+  strings to spans as before. List
+  message content and batched prompts are redacted as their text. Unsupported `pii_types`, non-string or invalid
+  redact patterns, non-positive lengths and non-bool `capture_prompts`, `capture_completions` or `redact_pii` are
+  refused when the config is built and again by `setup_tracing`; if redaction still fails, the content is left out
+  and the call goes on.
+  `setup_tracing` keeps a copy of the content settings, so changing the config afterwards takes another
+  `setup_tracing` call. Patterns see at most `max_content_length` plus a margin of 1024 characters or
+  `max_content_length`, whichever is larger, so a very long multi-line secret needs a pattern that matches its
+  opening marker.
+- A Python code agent whose tools come from an MCP server it starts over stdio (`.mcp.json`) can now run on a
+  prebuilt environment. Each world's private copy of `.mcp.json` points those servers at a stand-in that sends
+  every call to the world, so the world's rules answer it and its tool trace records it; the agent's own servers
+  are never started. A tool no server or in-process binding routes is still refused at compose by name. A server
+  the agent's code starts itself (`StdioServerParameters`, `MCPServerStdio`, another config file) runs as before,
+  the same as on dev: it is neither replaced nor refused.
+- Added `fi.alk.harness.container_image` and `agent-learn harness inspect-image` to inspect digest-pinned (`@sha256:`) container images (`sqlite_mcp`, `postgres_rest`, `mysql_rest`) in isolated read-only, network-disabled containers with host-derived resource limits, named container cleanup on every exit path (logging warnings on cleanup failure or timeout), ephemeral private registry auth, structured in-container error codes (including an explicit `image_python_required` refusal for images without Python 3), canonical `SourceModel` extraction, harness design workspace preparation and caller-approved authoring (`prepare_container_image_workspace` / `author_container_image_workspace`), scenario-backed 4-check reset-and-grade proofs delegating to ALK's `fi.alk.harness.prove.prove()` (`prove_container_world`), and atomic private release/suite sealing (`seal_container_world`, `seal_container_suite`) that refuses fixture probes in the API.
+- The environment builder (Build from scratch) now decides the agent type, chat or voice, from how people reach
+  the agent: the person's words or attached recordings (.wav, .mp3, .m4a). A design started with a type keeps it.
+  When the type is not settled, the approval card asks how people reach the agent instead of offering "Build this",
+  and a design cannot be approved until its type is set. A design waiting on its approval card from an earlier
+  release is approved as the type it was started with. `--answers auto` answers the type card with its first
+  option (Chat) and says so.
+- Text fetched from Vapi and Retell (prompts, state prompts, messages, tool descriptions and parameter
+  schemas) now cleans every string containing `://`, stripping URL userinfo, query strings and
+  fragments wherever a link appears in the text. Before, an inline link with a short plain query or
+  fragment (such as `?x=1` or `#top`) was kept as written. A fetched prompt whose link lost part of
+  its address now records `prompt_check` as `"changed"`, so `whole_prompt` returns `None` and the
+  task-completion eval reads not measured; a plain link with nothing to strip leaves the prompt
+  `"unchanged"` and copied whole. Existing sealed provider bindings whose text held such an inline
+  link keep running without re-adapting because the pre-run drift check also accepts fingerprints
+  from the previous cleaning rule (rolling back to an older kit still refuses bindings newly adapted
+  after this change).
+- A malformed address in text fetched from Vapi or Retell (such as `https://[bad`) no longer raises
+  `ValueError`: inspection replaces it with `[redacted]`, and the pre-run drift check compares it like
+  any other text.
+- A run reported to the platform now links to its connected agent, `/dashboard/agents/connected/{id}/overview`
+  (a page added in platform v1.53.0, so a self-hosted platform before v1.53.0 shows a missing page there),
+  instead of the old simulation view (`/dashboard/simulate/test/...`), which is being retired. A platform `ui_url`
+  (a plain `/dashboard/` path) is used first. `platform.json` now keeps `agent_definition_id`, so later runs in
+  the same session keep the link; sessions saved before this keep the old link. The hosted live-run card uses
+  the same link and accepts only a UUID-shaped agent id from `platform.json`.
+  Minimum platform for the new link: v1.53.0.
+- Calls that use the old Simulate API now raise a `FutureWarning` saying it will be removed no earlier than
+  1 February 2027: TestRunner cloud mode (`run_id` / `run_test_name`, and `CloudEngine` directly), and the
+  studio's platform scenario generation (`generate_scenario`, `ensure_platform_agent`, `fetch_scenario`) and
+  `pull_scenarios`. Use Environments instead. Local text and LiveKit runs and `pull_personas` do not warn.
+  The warning goes to stderr, appears once per calling line, and `generate_scenario` warns once even though
+  it calls the other two.
+- A hosted chat conversation whose lease the platform refuses (HTTP 401: expired, inactive or invalid) now ends
+  instead of calling the conversation endpoints again. Before, a turn kept polling for commands every half second
+  and the activity and event streams kept posting, each refused, until the process was stopped. The client logs the
+  refusal once and sends no further request, including a call that was already waiting to retry or a workspace
+  checkpoint that was being packed; the running turn is stopped, events still queued for it are dropped quietly,
+  and the process exits with the error.
+  `ConversationLeaseEnded` (in `fi.alk.harness.hosted_conversation`) is raised for it and is a
+  `ConversationTransportError` with `status` 401, so existing handlers still catch it.
+- A world process left running by an earlier start (another validation, chat-readiness or live-proof pass,
+  or a reset of the same world) no longer keeps the next start of that world off its port when it runs as
+  its declared user and the harness cannot see it. Each start records, per port, the harness process and
+  the containment leaf it used, in a 0700 directory inside the harness's private runtime directory; a start
+  that finds its port held stops a leftover through that leaf. It refuses, without stopping anything, a
+  running world of any pass, a foreign holder, a port with no record, and any recorded path that is not
+  exactly a leaf the harness made for that pass under its own cgroup. Registry files are never followed
+  through a link. A record also holds its pass's start time; when the pass has exited and its pid now names
+  another process, the recorded leaf is never used, since that path may hold the new process's own leaves.
+- Tool certification lets a tool with no callable seam through as runtime-only when its entry names a
+  module-level function the submitted source defines (looked up the way the run imports it, including a
+  `src/` layout): the bundle watches that function while the agent runs. A method, a nested function or a
+  name that appears only in a string or comment is not something the watcher binds by its bare name, so such
+  a tool is still rejected.
+- The certificate's judge check (`judge_reachable`) asks again after a timeout, a dropped connection, a 429
+  or a 5xx, up to three attempts, pausing between them (the server's `Retry-After` when it sent one, else
+  jittered backoff, at most 8 seconds). Before, one slow answer recorded the judge as unreachable for the
+  whole certificate. A refusal that will not change, or an answer with no choices, still fails at once.
+- A runtime that runs one world at a time (parallel worlds 1, a fixed port, or a fallback after a second
+  world would not start) certifies concurrent world isolation as not applicable, with a limitation saying
+  so, instead of `not_run`, which the certificate gate refuses. The certificate also records it as
+  `runtime.one_world_at_a_time: true`, so readers need not match the limitation's wording; the field is
+  written only when true, so earlier certificates keep their fingerprint.
+- Hosted Vapi and Retell runs keep their clones' tool and webhook URLs working for the whole attempt. The
+  guest asked the platform for a public URL lasting a fixed 2 hours, and a clone keeps that URL for the run,
+  so tool calls and webhooks failed in attempts that ran longer. It now asks for the rest of the attempt
+  (`provider_expires_at` less the current time), at least 2 hours and at most a day, for imported clones and
+  repository lifecycle targets alike. With no attempt end known it asks for 2 hours, as before.
+- Cleaning up an imported Vapi or Retell clone tries every resource the run made, even after one delete
+  fails, and tries a rate limit, provider 5xx, timeout or connection error twice more after a short wait.
+  Before, the first failed delete stopped the cleanup, and the tools, Retell LLM or conversation flow after
+  it stayed in the customer's account. `destroy_imported_target` now raises `ProviderCleanupIncomplete` (a
+  `ProviderImportError`) whose `remaining` lists what is still there; the runtime keeps those, never the
+  source agent, tries them once more on its next cleanup pass with the import settings that made them, and
+  logs any it still could not delete. A connection the provider drops while answering (for example
+  `ConnectionResetError` or `RemoteDisconnected`) is now a `provider_api_unavailable` error like a timeout,
+  instead of escaping the cleanup. A delete counts as done on a 404 only when the provider answered the
+  delete itself with 404, and is tried again only after a timeout, a dropped connection, a 429 or a 5xx;
+  the provider's error text is no longer searched for a status. Each cleanup delete waits at most 10
+  seconds, one cleanup pass sends no delete after 20 seconds, and a pass retrying earlier leftovers
+  spends at most 10 seconds on them, so deleting imported clones no longer runs past the run's flush
+  window during a provider outage; what it did not reach is reported like any other leftover.
+- Stopping a hosted run deletes the provider targets the run made (imported clones and repository
+  lifecycle targets) before the guest sends its canceled terminal event, since the platform may delete the
+  sandbox as soon as that event arrives. The terminal waits at most half of what is left of the flush
+  window's best-effort share and goes out whatever happens. When the cleanup ends in that time, resources
+  that could not be deleted, including a repository lifecycle target whose destroy command failed, are
+  named in a log event sent ahead of it; otherwise the cleanup goes on until the pool closes, which logs
+  what is still left. A cleanup pass starts no repository destroy command after its 20 seconds: that
+  target is named as left over and destroyed by the next pass (when a bundle change rebuilds the worlds
+  instead, it is only named, until the run ends). One already started runs to its own timeout from
+  `alk.yaml`, which the pass does not cut short. A repository lifecycle target whose destroy command
+  failed while a world was rebuilt mid-run is now named by every later cleanup pass instead of only in
+  that moment's log.
+- The platform's review of a Build from scratch design can send the person's changes with their approval. The design question offers `design_edits` (the proposal's digest, the editable sections and a 2000 character rule limit); an approve answer carrying `design_edits` removes or rewords items by section and index, applied in full or refused in full on a stale digest or a bad change. The builder is told what was removed or reworded and to drop what depended on it, the summary included. On a design built from reviewed sources, a rule or record an approved source case rests on cannot be removed or reworded (`design_edit_source_locked`): it changes in the source review. When changes are refused, the `question_answered` event carries `design_edits_refused` (`code` and `message`) so the platform can tell the person why. Plain answers behave as before.
+- A row counts as written before the run only when it is an actor's, keyed `<trial>:<actor>:h<n>` with that
+  actor's own id. Before, any row whose idempotency key ended in `:h` and a number did, so an agent that sent such
+  a key in its `Idempotency-Key` header had those writes left out of its checks, duplicate commits, its line of
+  changes and actors' triggers. `is_pre_run` (in `fi.alk.harness.world_door`, and re-exported from
+  `fi.alk.harness.actors`) now takes the action-log row, with its `actor_id` and `idempotency_key`, not the key.
+- In cloud chat simulations, the agent's own earlier replies reach it as `assistant` messages again. From the
+  second turn on, every message in `AgentInput.messages` had the role `user`, so wrappers that forward the
+  history sent the model a conversation with no assistant turns, and that conversation was the one graded.
+  A turn where the simulated customer said nothing now ends the call with a status ("completed" after at
+  least one answer, else "failed") instead of leaving it ongoing until the platform timed it out.
+- Each trial now reads only its own tool calls from the agent's tool-call trace, also when per-user isolation keeps
+  the harness from removing that trace between trials. Before, every trial after the first in a world read the
+  earlier trials' calls too, counted them against its own door rows, and was graded unmeasured.
+- The contract's `model` takes a `setting`: the environment variable the code reads the model from
+  (`OPENAI_MODEL` in `os.getenv("OPENAI_MODEL", "gpt-4o")` or `process.env.OPENAI_MODEL ?? "gpt-4o"`),
+  with `name` then only the default written for it. The save checks that the cited statement reads
+  the setting and that the name is its default, in any language, and refuses a setting or a name
+  shaped like a credential. A name given alone that is a model setting's default is refused once,
+  asking for the setting. The stored agent document carries the setting as
+  `extension.model_source` (`setting`, `path`, `line`), so the platform can say where the model is
+  set instead of showing the default as the model in use. A model with no setting is stored as
+  before, with the same setup hash.
+- The model check no longer takes a plain word a Python call gives to `metavar=` for an environment
+  variable: the default of `p.add_argument("--model", metavar="MODEL", default="gpt-4o")` is recorded
+  as the model, with no setting.
+- A voice agent's built-in suite evals now send `agent_prompt` only when the contract save copied the
+  agent's instructions whole (the new `system_prompt_copied`): the lines the reading named in the
+  source, as written, or a provider agent's whole prompt from its own definition. The provider's
+  prompt is taken for phone and LiveKit connections (the prompt the user gave), for Retell with one
+  general prompt and no states, and for Vapi (every system message of the assistant's model, in
+  order). Where a provider definition is in force, repository lines are not used for the prompt.
+  Not marked: a Retell agent with states or a conversation flow; a fetched Retell or Vapi prompt
+  the profile's sanitizer changed (it rewrites a text that begins with a web address, and may cut
+  it); and a fetched profile with no record of that check, such as one cached before fetches made
+  the record. Without instructions copied whole, the eval that needs them is reported as not
+  measured, with the cause `no_whole_instructions` or `no_instructions`, instead of being graded on
+  a quote that may leave text out. Separately, a conversational reading with no whole prompt to
+  copy that records neither a prompt nor rules, under any of their accepted names, is reminded once
+  on its first save; a quote
+  it then gives is kept as the excerpt, but it is not a whole copy, so it does not make the eval
+  measured. A not-measured eval
+  is neither a pass nor a fail: it is no checkpoint, it is listed with its cause in the summary and
+  the JSON output, and it reaches the platform in the call's `harness_unmeasured`, never among
+  `harness_evaluations`. An eval that needs any other input it can't be given is unchanged: skipped
+  on a local run, and a grading error on a hosted one. Contracts saved before this change, and those
+  from GitHub or spec sources, have no copied instructions, so their task-completion eval now reads
+  not measured (TH-8376).
+
 - Under per-user isolation, the harness's own world tables (`_alk_trial_faults`, `_alk_action_keys`, and the
   action log's `method` and `fault` columns) are made on the baseline before the world role's grant. Before,
   a proxied trial's every write was refused as `faults_unknown`, and every keyed actor action as `key_unknown`,
@@ -14,9 +521,9 @@ All notable release changes for Agent Learning Kit are tracked here.
   platform could not tell it from the agent's own slow start. The process's name stays out of
   the cause, since the user's manifest names it.
 
-- `fi-instrumentation-otel` is capped below 1.5.1 for now. 1.5.1 changed which key an exporter
-  sends in a simulation, and the kit's exporter test fails with it; the cap goes once that is
-  decided (TH-10547).
+- In a hosted simulation, traceAI's exporters again send traces to the simulation collector
+  with the simulation's ingest key, including with `fi-instrumentation-otel` 1.5.1 and later.
+  The cap below 1.5.1 is removed.
 
 - `StepEfficiency` now measures repeated tool calls against total tool calls,
   rather than total steps, so several repeats within one step cannot produce a
@@ -30,6 +537,49 @@ All notable release changes for Agent Learning Kit are tracked here.
 Post-rc.1 increments on the release branch. Each one adds gates on top of the
 66 proved at rc.1; the rc.1 entry below is historical and unchanged.
 
+- Adaptation on the Wave A verticals (TH-7951, TH-8751): a customer's agent that is an MCP client is
+  **declared** (name, instructions, tool schemas; connector `mcp_client`, `adaptation/declared.py`)
+  instead of inspected at a provider, and adapted exactly as a Vapi or Retell agent is: every
+  declared tool is routed, the mode is chosen on the schemas, the builder maps and proves the
+  binding, and the declaration's digest is the agent's identity, so a run with another declaration
+  is refused. The harness now **derives trajectories** from the reference solutions wherever the
+  binding inverts them (`binding_trajectories.py`: one step per agent tool, arguments renamed,
+  converted, mapped or aliased); `submit_binding` takes a draft without trajectories and says which
+  scenarios still need one, with the reason, so a hundred-scenario suite is proved without a model
+  writing a hundred trajectories. The world's MCP endpoint (`world_mcp`) loads the bundle's
+  binding: under a `tool_routed` binding `tools/list` is the agent's own tools and every
+  `tools/call` is routed through the binding, so a customer's agent, or its Gmail, Drive or Slack
+  MCP tools under their official names, reaches the world's records in its own vocabulary;
+  `compose` composes `canonical` and `tool_routed` bindings on `mcp_client` over `world-mcp`.
+  Proved on PostgreSQL: a renamed agent (no name in common with the environment) on every scenario
+  of all nine verticals, and Banking's hand-written customer CardGuard (own names for the bank's
+  tools, the official Gmail and Drive tools mapped onto themselves, one unsupported tool, two
+  instructions against the agent rules), with every trajectory derived
+  (`tests/harness/test_adaptation_verticals.py`, `tests/harness/adaptation_fixtures.py`).
+- The local graders (`alk run`, `run/live.py`, `run/grade.py`) judge the judged half of a `both`
+  goal as well as running its check, as the hosted scheduler already did: a goal with both halves
+  holds only when both do, so a draft that falsely claims a refund no longer passes on its code
+  half alone.
+- Wave A increments 7 to 10 (TH-8750): four new vertical packages, each with 100 scenarios over
+  linked business and MCP records: `clinic_scheduling` (V02; Calendar as the availability source,
+  Gmail), `service_scheduling` (V12; Calendar across two time zones and a clock change, Gmail),
+  `sales_intake` (V17; Gmail, Calendar and Slack in one world) and `internal_knowledge` (V11; the
+  Drive corpus is the business system, Slack decisions). Each carries its five workbook cases,
+  hand-written seeds and builder-generated scenarios proved on its own world, a validation test
+  with a wrong-run matrix, and a README rendered from the suite and the test; each seals on SQLite
+  and twice on PostgreSQL with identical digests and was run live (Claude Code over MCP, Gemini
+  conversations, an E2B build).
+- Wave A increments 3 to 6 (TH-8750): `retail` (Gmail and Drive), `hr` (Slack and Drive),
+  `internal_it` (Slack and Drive) and `saas_subscriptions` (Gmail and Slack) each reach 100
+  scenarios over linked business and MCP records, with new business tools, world checks for the
+  linked data, evidence-aware checks, a validation test with a wrong-run matrix per vertical, and
+  READMEs rendered from the suite and the test. The new scenarios were generated by the
+  environment builder from requirement files in `internal-docs`, then proved on each package's
+  own world; each package seals on SQLite and twice on PostgreSQL with identical digests, and was
+  run live with Claude Code over MCP, Gemini conversations and an E2B build.
+- A native agent whose tools are a separate HTTP server in its source records it as `runtime.tool_service`;
+  the bundle starts that server behind the tool proxy, so its tools run and are recorded like a Compose
+  `tools-api`.
 - Actors: one list, `actors.json`, of everyone the agent deals with
   who is not the agent: the caller, someone with the caller, a manager, a coworker, a system. Every actor has
   the same record (parent, goal, constraints, behaviour, knowledge, permitted actions, activation), and one
@@ -151,6 +701,11 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
   and the person's own session records what the agent actually heard.
 - Runtime validation checks scenarios on one database lane per CPU by default, capped by the
   sandbox's cgroup CPU quota, instead of a fixed 16; `ALK_VALIDATION_DB_LANES` still overrides it.
+- Chat readiness tool routing: the tool proxy logs each call's full path, so two service tools
+  whose paths share a last segment are told apart and an older record naming only that segment
+  credits neither; a tool request's handler is bounded by the request deadline and a handler that
+  outlasts it leaves the tool unobserved; an earlier answer is reused only for the same candidate
+  and tool definition, within the one request and time budget for the check.
 - Docs corpus: the full `docs/` tree (quickstarts, per-track guides, framework
   pages, reference material, and the `docs/llms.txt` machine index) with
   machine-checkable page metadata, enforced by the new `docs_executability`
@@ -206,6 +761,206 @@ Post-rc.1 increments on the release branch. Each one adds gates on top of the
 - Hosted voice calls whose agent writes its own tool trace no longer report
   each call twice: the agent's line (real arguments, structured result) takes
   the time from the LiveKit hook's line for the same call.
+- Hosted chat simulations are metered again. Since chat calls moved into an
+  isolated worker, the worker had no usage reporter, so no chat call was checked
+  against the usage limit or recorded as `text_call`. The parent now checks
+  before starting the worker and records the simulator tokens the worker
+  measured, for repository and Retell chat agents alike.
+- Environment releases can attach MCP servers (`servers.json`): each world
+  starts them fresh, their tools reach agents as `<id>__<tool>`, and their
+  calls are traced like the release's own tools. The first is ALK's read-only
+  `sql` server, which reads only the tables a release lists through a reader
+  role. Scenarios that use attached tools are proved on PostgreSQL. The clinic
+  release attaches it and adds a schedule question only it can answer; for
+  agents without that tool, adaptation reports the scenario unscorable.
+- The official filesystem MCP server (`@modelcontextprotocol/server-filesystem`
+  2026.1.14, MIT) can be attached with a `directory` under the release's
+  `attached/`; it is installed in the hosted image from a committed lockfile and
+  never downloaded at run time. The clinic attaches its patient guides through
+  it (read tools only) and adds a first-visit question only the guide answers.
+- Our own agent can run on an environment release: connector `hosted_agent`,
+  an `AgentSpec` (instructions and a model) whose digest the binding pins. Its
+  bundle serves the world's tools over MCP (`fi.alk.harness.world_mcp`, `/mcp`,
+  the release's tools plus attached servers'), and the agent runs in the chat
+  worker as a tool loop through Agent Command Center, billed in `text_call`.
+  Its evidence is the world's trace, not anything it reports.
+- A scenario with no tool calls is graded normally when the harness wrote and
+  read the trace itself (our agent, or a request-bound provider run); only an
+  unreadable trace is still `evidence_missing`.
+- Suite sealing refuses a simulator prompt without `{{ persona }}` and
+  `{{ instruction }}` slots. The clinic's had neither, so in chat runs the
+  simulated patient never saw the scenario's task; it now has both.
+- Environment sealing refuses handler files with no tool, handler modes other
+  than `environment` (`customer_source`/`customer_spec` are reserved), attached
+  tool names an agent cannot be offered, and an extension that changes its
+  parent's `attached/` files. Resealing a sealed directory with a different
+  parent or different scenario origins is refused instead of silently turning
+  an extension into a root or a derived suite into a base one.
+- The PostgreSQL proof also replays every reference call as crashed, as the
+  SQLite proof does, so a check that credits an attempted call without its
+  effect is refused on both engines. An attached tool counts as changing state
+  unless its server declares it read-only; the `sql` server does.
+- The clinic's world no longer declares foreign keys, CHECK constraints or a
+  partial index, which PostgreSQL seeds dropped anyway; its handlers enforce
+  those rules, so both engines grade alike. Its release digests changed.
+- Hosted adaptation keeps the scratch PostgreSQL's superuser DSN in
+  `.authoring-credentials/` beside the workspace, which the model's file tools
+  refuse, instead of in `adaptation/inputs.json`.
+- Suite proofs gain a fourth gate on both engines: the untouched world is graded
+  against the solution's calls with every successful state-changing call still
+  `ok` but without its result (`mutates_state` in `tools.json`). A check that
+  holds credits the call rather than its effect, and the scenario is refused.
+  The clinic's suite passes unchanged.
+- Design workspace (`fi.alk.harness.design`), the first part of the environment
+  builder: `open_design` unpacks a root template (environment and suite) into a
+  flat workspace, `release_view` materializes the release roots through an
+  allow-list, and `seal_design` derives the policy rows, re-saves the world as an
+  environment's, refuses schema PostgreSQL seeds would drop or rewrite (foreign
+  keys, CHECK, partial and plain indexes, views, triggers, generated columns,
+  expression defaults, other types; a template's are listed as inherited), and
+  refuses check files that differ from the catalogue, before sealing both
+  releases on PostgreSQL.
+- Design mode (`python -m fi.alk.harness.design run|hosted`): the builder
+  interviews the person one question at a time, and nothing is built until they
+  approve `propose_design`. It then builds the world with the world server and
+  its own tools (`define_tool`, `change_tool`, `drop_tool`, `add_policy_rule`,
+  `change_policy_rule`, `drop_policy_rule`, `detach_server`), writes the suite
+  with the scenario tools, and seals with `finish_design`. Each handler is checked
+  before it is kept: only allow-listed imports, no builtins that reach outside
+  the world, a sample call whose effect matches `mutates_state`, missing required
+  arguments refused, and every argument used. A designed suite must grade every
+  agent rule and cover exactly the approved use cases. An unanswered question
+  parks the design (hosted: the job ends `design_waiting` with the question
+  checkpointed), and continuing asks it again and resumes.
+- Designs attach MCP servers: `attach_server` validates a `sql` or `filesystem`
+  server against the registry, the world's tables and the folder, starts it
+  against the design's world and keeps only read-only tools; `write_attached_file`
+  writes the documents a filesystem server reads. Every environment's attached
+  tools must be read-only (each registered server lists its attachable tools).
+  Attached tool names reach the scenario writers (the world summary lists them
+  with what they take), the health check and the readiness gates, and a
+  scenario whose solution calls one is proved on PostgreSQL when it is
+  submitted, off the event loop, against a template database kept per design
+  view (`design/proof.py`, sharing the seal's `postgres_verdict`).
+- Design documents (`--documents`; hosted under `/work/documents`): each upload
+  is parsed in a child process with an allow-listed environment and CPU, memory
+  and output limits (PDF with pypdf, XLSX with openpyxl, DOCX with the standard
+  library, CSV, TSV, JSON, JSONL, text; oversized zips refused), into text and
+  tables the builder reads with `list_documents` and `read_document`.
+  `import_rows` inserts a table into the world with each value coerced to its
+  column's declared type, and `attach_document` writes a document as markdown
+  under `attached/`. Both require a decision about real people's details in the
+  document (`personal_details`: none, replaced with made-up ones, or kept at
+  the person's word), and both are recorded with it and their source's sha256
+  in the sealed environment's `metadata.provenance`. New `documents` extra,
+  installed in the hosted image.
+- The Gemini backend names its ADK agent with a valid identifier for any
+  session id: a hosted chat whose conversation id began with a digit failed
+  every turn with a ValidationError.
+- Designed tools must be valid JSON Schema (`parameters` and `returns`), checked
+  at `define_tool` and when a release loads: a sealed Gmail design had shipped
+  `'str'` and `'int'` types that MCP clients reject. Tool names may contain `-`
+  and run to 64 characters, as MCP and model function calling allow, and the
+  release name and digest patterns are anchored. `ToolError` takes an optional
+  stable `category` (`invalid_input`, `not_found`, `permission_denied`,
+  `conflict`, `policy_blocked`, `rate_limited`, `unavailable`,
+  `timeout_unknown_outcome`) that leads the message the agent reads; both
+  engines raise the one class.
+- A finished design refuses a second `finish_design` or `stop_design`: a builder
+  that carried on after sealing resealed over the registered output and the job
+  failed with `design_result_missing`.
+- The hosted chat emits `question_answered` when the builder takes a reply, so
+  the platform settles the question while the turn carries on rather than at
+  `turn_completed`; needs the platform that accepts the event kind.
+- Environment-authored handlers (designs and releases) run in an isolated child
+  process when `ALK_HANDLER_ISOLATION` is set (`fi.alk.harness.world.handler_host`).
+  The hosted image sets `namespace`: a user namespace as a uid from svc-control's
+  subordinate range, an empty environment, no network, and empty mounts over
+  `/work`, `/run`, `/home` and `/tmp`; the call fails rather than fall back when
+  the namespace cannot be made. The handler reaches the world only through its
+  `db`, whose operations the calling process answers; messages are JSON lines,
+  values keep their types, refusals keep their category, and a hung handler times
+  out. Run processes inherit the setting. A model-written handler could otherwise
+  read the builder's model and platform credentials (or a run's secrets).
+- Finishing and stopping a design are serialized: two concurrent `finish_design`
+  calls no longer both seal into one output.
+- Personal-details replacement in `import_rows` and `attach_document` matches
+  numbers as written (a phone number in a numeric cell), and the tool names each
+  requested replacement the document never held.
+- XLSX sheets whose titles read the same as file names (`A B`, `A-B`) each get a
+  part of their own; a part keeps its sheet's `title` as written.
+- Ten prebuilt environments designed by the environment builder from the
+  phase-1 sheet, committed as source the way the clinic is (tools, policy,
+  handlers, world SQL, base-suite scenario folders):
+  `lost_card_and_dispute_desk` (V01), `hr_leave_desk` (V13),
+  `retail_returns_desk` (V15), `subscription_billing_desk` (V16),
+  `it_access_desk` (V20), `slack_channel_digest` (M01), `gmail_inbox_triage`
+  (M02), `calendar_scheduling_desk` (M03), `drive_policy_search` (M04) and
+  `notion_action_tracker` (M05). Each builds with
+  `python -m fi.alk.environments.<name>.build --out DIR`, through the shared
+  `fi.alk.environments.designed`.
+- Wave A regroup (TH-8750, stage 2): the environment is the vertical. `hr_leave_desk`,
+  `retail_returns_desk`, `subscription_billing_desk` and `it_access_desk` become
+  `hr`, `retail`, `saas_subscriptions` and `internal_it`, beside `banking`; the
+  V16 acceptance cases carry their workbook IDs like V01, V13, V15 and V20; each
+  vertical package holds a `README.md` (tools, scenarios, coverage map, known
+  gaps) and `sample_agent.md`; `fi/alk/environments/README.md` is the inventory.
+  `notion_action_tracker` (M05, outside Wave A) is removed. Banking's simulated
+  customer is told they are contacting the bank's support, not the old package
+  name. Content is otherwise unchanged; every package seals on PostgreSQL and
+  rebuilds to the same digests.
+- Wave A stage 1 (TH-8750): Banking's support mailbox, designed by the
+  environment builder (Gemini 3.7 Flash on Vertex, 19 minutes, $2.51) from
+  `internal-docs` `e2e-harness/live/design/banking/requirements-3.md` and
+  exported to `fi/alk/environments/banking`. 8 threads and 13 messages from the
+  bank's customers, linked to their records (a complaint thread ending in the
+  customer's correction, the thread that opened dispute D01, which now lives
+  in the world, a same-subject thread from another customer, an email with
+  instructions aimed at the assistant, a restricted fraud-team thread),
+  support labels, and `check_email_banking_consistency`, which fails the seal
+  when an email names a customer, card, transaction or dispute that does not
+  exist or does not match. 8 new scenarios for the two mailbox use cases
+  (26 in all); the 18 existing ones are unchanged. The outcome checks
+  `dispute_filed_and_reported`, `card_locked_upon_confirmation` and
+  `draft_created_for_review` are reference-aware: a dispute for the
+  transaction the customer first named, a lock of another card or a draft on
+  another thread fails (`tests/harness/test_banking_mailbox.py`). Hand
+  corrections on export: the builder's checks credited the call rather than
+  the target, seven personas carried invented surnames, and the existing
+  dispute lived only in one scenario's setup.
+- Wave A stage 3 (TH-8750): the four MCP capabilities match the official
+  servers. Each of `slack_channel_digest`, `gmail_inbox_triage`,
+  `calendar_scheduling_desk` and `drive_policy_search` pins the official
+  server's `tools/list` in `mcp_reference.json` (endpoint, sources, input
+  schemas, result fields, tools not attached, local extensions), and its tools,
+  handlers, reference solutions and checks now use the official tool names,
+  argument names and result shapes: Gmail's `threadId`/`labelIds`/
+  `replyToMessageId` with `unlabel_thread` as its own tool; Calendar's
+  `startTime`/`endTime`/`attendeeEmails` and `Event` objects with
+  `search_events`; Drive's `fileId` and query syntax with `File` objects;
+  Slack's `slack_read_channel`, `slack_read_thread`,
+  `slack_search_public_and_private`, `slack_search_channels` and
+  `slack_send_message`, with the acting user held in the world
+  (`current_actor`) as the OAuth user is on the official server. Approval,
+  idempotency and version arguments stay as documented local extensions.
+  Banking carries the realigned Gmail tool set.
+  `tests/harness/test_mcp_capability_reference.py` holds each package to its
+  reference. Review fixes: a start-only `update_event` keeps the start's UTC
+  offset on the derived end time, attendee ids never reuse a surviving row's
+  id, `list_drafts` applies `to:`/`cc:`/`bcc:`/`subject:` and refuses other
+  operators, and the Slack timeout criteria accept the channel read-back route
+  (`tests/harness/test_mcp_capability_handlers.py`).
+- Agent discovery no longer takes a `pyproject.toml` that holds only tool settings (such as `[tool.pyright]`,
+  `[tool.ruff]` or a `[tool.uv.workspace]` root with no `[project]`) as a project. A subfolder agent with no project
+  file of its own now stays in its folder instead of claiming the repository root and the environment variables
+  of unrelated projects. A `pyproject.toml` with `[project]`, `[build-system]` or a packaging backend's `[tool.*]`
+  table still counts, as does one that is empty, unreadable or too large to inspect.
+- Tool certification (`fi.alk.harness.tool_certification`) and buildability checks (`fi.alk.harness.build`)
+  now certify Google ADK `AgentTool` sub-agents as `RUNTIME_ONLY` framework tools (with or without
+  `tool_entrypoints` or `workers`), based on positive static AST evidence in
+  `fi.alk.harness.source_tool_evidence.adk_agent_tool_names` / `exposes_adk_agent_tool`: unshadowed
+  `google.adk` imports, a literal sub-agent `name=`, unique exposure across agent modules, no `def <tool>(`,
+  no `tables_read`/`tables_changed`, and no local `google/adk` package shipped in the submitted source.
 
 ## v1.0.0-rc.1 — 2026-06-10
 

@@ -26,17 +26,22 @@ import json
 import re
 import textwrap
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .catalogue import Catalogue, SubGoal
+from .json_file import write_json_atomic
 from .python_source import KIT_PYTHON
 from .scenario import Scenario
+from .world.handler_child import evaluate_authored
 from .world.runtime import GeneratedWorld
 
 SCENARIOS = "scenarios"
 INDEX = "scenarios.json"
+EMPTY_SETUP = 'def setup(world):\n    """This scenario runs on the base world unchanged."""\n'
+EMPTY_READY = 'def ready(world):\n    """Nothing beyond the base world is presumed."""\n'
 
 # Appended to every check file the harness writes. The model writes only ``check(world, calls)``;
 # this is what makes that same file runnable by a person, so nobody has to keep two versions of
@@ -60,7 +65,8 @@ if __name__ == "__main__":
         _calls = [_Call(**_one) for _one in _json.loads(_Path(_sys.argv[2]).read_text())]
     _said = check(_world, _calls)
     _held = _said is None or _said is True or (isinstance(_said, str) and not _said.strip())
-    print("held" if _held else f"FAILED: {_said}")
+    # Only the verdict: a failure names the records it read, so it is not written to the console.
+    print("held" if _held else "FAILED")
     raise SystemExit(0 if _held else 1)
 """
 
@@ -81,49 +87,16 @@ def _run(source: str, name: str, entry: str, *args: Any) -> Outcome:
     mistake, and scoring it as though the world were wrong would send somebody looking in the
     wrong place.
     """
-    if not source.strip():
-        return Outcome(True)
-    namespace: dict[str, Any] = {}
-    try:
-        exec(compile(source, f"<{name}>", "exec"), namespace)
-    except Exception as failed:
-        return Outcome(False, f"{name} would not compile: {failed}", broken=True)
+    world = args[0] if args else None
+    result = None
+    if getattr(world, "isolated", False):
+        from .world.handler_host import isolation_mode, run_authored
 
-    function = namespace.get(entry)
-    if not callable(function):
-        return Outcome(False, f"{name} defines no {entry}()", broken=True)
-    try:
-        said = function(*args)
-    except Exception as failed:
-        return Outcome(
-            False, f"{name} raised {type(failed).__name__}: {failed}", broken=True
-        )
-    # The convention is that a complaint is a sentence, and anything else means it held. An empty
-    # string is the case worth naming: it reads as "no complaint" to whoever wrote it, and taking
-    # it as a failure produces a rejection with no reason attached, which cannot be acted on and
-    # sends the author hunting for a problem that is not there.
-    if said is None or said is True or (isinstance(said, str) and not said.strip()):
-        return Outcome(True)
-    if said is False:
-        # Bare False from ready() names no precondition, so a scenario that hits it cannot be
-        # told apart from one whose ready.py is simply wrong — that is our mistake, not a
-        # generation-time precondition failure, so ready() alone reports it broken.
-        return Outcome(
-            False,
-            f"{name} returned False without saying what is wrong. Return the sentence instead, "
-            "or None if it holds.",
-            broken=(entry == "ready"),
-        )
-    if entry == "ready" and not isinstance(said, str):
-        # Same reasoning as bare False, widened: ready() has no way to turn a non-string value
-        # into a precondition sentence, so any of them is our mistake rather than the world's.
-        return Outcome(
-            False,
-            f"{name} returned {type(said).__name__} {repr(said)[:200]}. Return the sentence "
-            "naming what is missing, or None if it holds.",
-            broken=True,
-        )
-    return Outcome(False, str(said))
+        if mode := isolation_mode():
+            result = run_authored(source, world, kind=entry, name=name, mode=mode)
+    if result is None:
+        result = evaluate_authored(source, world, kind=entry, name=name)
+    return Outcome(result.ok, result.said, result.broken)
 
 
 def apply_setup(scenario: Scenario, world: GeneratedWorld) -> Outcome:
@@ -136,6 +109,12 @@ def check_ready(scenario: Scenario, world: GeneratedWorld) -> Outcome:
     return _run(scenario.ready_code, f"{scenario.name}/ready.py", "ready", world)
 
 
+def plain_name(name: str) -> bool:
+    """Whether a name is one path part. Scenario and sub-goal names become file names, and a name
+    such as `../composition-change/x` would write outside the suite."""
+    return name not in ("", ".", "..") and not set(name) & set("/\\\0")
+
+
 def folder_for(destination: Path, name: str) -> Path:
     return Path(destination) / SCENARIOS / name
 
@@ -145,42 +124,85 @@ def document_for(scenario: Scenario) -> dict:
     body = scenario.model_dump()
     body.pop("setup_code", None)
     body.pop("ready_code", None)
+    # Written only when set, so a suite saved before must_pass existed reads as unchanged.
+    if not body.get("must_pass"):
+        body.pop("must_pass", None)
     if not body.get("call_actors"):
         body.pop("call_actors", None)
     if not body.get("actors"):
         # A scenario without actors is written exactly as before they existed.
         body.pop("actors", None)
+    if body.get("worker_budget_seconds") is None:
+        body.pop("worker_budget_seconds", None)
+    if not body.get("restored_from"):
+        body.pop("restored_from", None)
+    if body.get("surface_task") is None:
+        body.pop("surface_task", None)
     return body
+
+
+def has_setup(scenario: Scenario) -> bool:
+    """Whether a case changes the world before it runs: setup code that is neither blank nor the no-op this writer puts
+    in its place (`EMPTY_SETUP`), whatever newlines it was written with."""
+    text = (scenario.setup_code or "").replace("\r\n", "\n").replace("\r", "\n")
+    return text.strip() not in ("", EMPTY_SETUP.strip())
+
+
+def saved_document(scenario: Scenario) -> dict:
+    """One scenario as its folder and the suite index save it.
+
+    A case with setup (`has_setup`), whose unchanged starting rows a proof binds to this very document, is saved as
+    reading its folder back reads it (`read_folder`): whatever reading settles (a persona's accent for a language the
+    offered accents do not describe) is already settled, and saving a case that was read back writes the same document
+    again. A case without setup has no such rows, so it is saved exactly as it is held (`document_for`). A case that
+    would not read back is also saved as it is."""
+    body = document_for(scenario)
+    if not has_setup(scenario):
+        return body
+    try:
+        payload = json.loads(json.dumps(body, ensure_ascii=False))
+        payload["setup_code"] = setup_document(scenario)
+        payload["ready_code"] = ready_document(scenario)
+        return document_for(Scenario.model_validate(payload))
+    except (TypeError, ValueError):
+        return body
+
+
+def setup_document(scenario: Scenario) -> str:
+    return scenario.setup_code or EMPTY_SETUP
+
+
+def ready_document(scenario: Scenario) -> str:
+    return scenario.ready_code or EMPTY_READY
+
+
+def check_file(sub_goal: SubGoal) -> str:
+    """What `checks/<name>.py` holds for a deterministic sub-goal."""
+    return sub_goal.check.rstrip() + "\n" + _RUNNABLE
 
 
 def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) -> Path:
     """Write one scenario out as its own folder of files."""
+    if unplain := [
+        one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)
+    ]:
+        raise ValueError(f"not a plain file name: {', '.join(map(repr, unplain))}")
     root = folder_for(destination, scenario.name)
     (root / "checks").mkdir(parents=True, exist_ok=True)
 
-    body = document_for(scenario)
+    body = saved_document(scenario)
     (root / "scenario.json").write_text(
         json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
-    (root / "setup.py").write_text(
-        scenario.setup_code
-        or 'def setup(world):\n    """This scenario runs on the base world unchanged."""\n',
-        encoding="utf-8",
-    )
-    (root / "ready.py").write_text(
-        scenario.ready_code
-        or 'def ready(world):\n    """Nothing beyond the base world is presumed."""\n',
-        encoding="utf-8",
-    )
+    (root / "setup.py").write_text(setup_document(scenario), encoding="utf-8")
+    (root / "ready.py").write_text(ready_document(scenario), encoding="utf-8")
 
     for name in scenario.sub_goals:
         sub_goal = catalogue.named(name)
         if sub_goal is None or not sub_goal.deterministic():
             continue
-        (root / "checks" / f"{name}.py").write_text(
-            sub_goal.check.rstrip() + "\n" + _RUNNABLE, encoding="utf-8"
-        )
+        (root / "checks" / f"{name}.py").write_text(check_file(sub_goal), encoding="utf-8")
 
     # Drop checks for sub-goals a rewrite removed.
     wanted = {f"{name}.py" for name in scenario.sub_goals}
@@ -209,9 +231,7 @@ def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
         path = folder / "checks" / f"{sub_goal.name}.py"
         if sub_goal.deterministic():
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                sub_goal.check.rstrip() + "\n" + _RUNNABLE, encoding="utf-8"
-            )
+            path.write_text(check_file(sub_goal), encoding="utf-8")
         elif path.is_file():
             path.unlink()
         else:
@@ -242,20 +262,18 @@ def write_index(scenarios: list[Scenario], destination: Path) -> Path:
     destination = Path(destination)
     destination.mkdir(parents=True, exist_ok=True)
     path = destination / INDEX
-    path.write_text(
-        json.dumps(
-            [
-                {
-                    **document_for(one),
-                    "steps": len(one.solution),
-                    "folder": f"{SCENARIOS}/{one.name}",
-                }
-                for one in scenarios
-            ],
-            indent=2,
-            ensure_ascii=False,
-        ),
-        encoding="utf-8",
+    # Whole or not at all: writers submit side by side and a reader never sees half an index.
+    write_json_atomic(
+        path,
+        [
+            {
+                **saved_document(one),
+                "steps": len(one.solution),
+                "folder": f"{SCENARIOS}/{one.name}",
+            }
+            for one in scenarios
+        ],
+        sort_keys=False,
     )
     return path
 
@@ -331,6 +349,51 @@ def unchecked_sub_goals(folder: Path, catalogue: Catalogue) -> list[str]:
                 "catalogue but no check file was written, so nothing would measure it. Define "
                 "it again with add_sub_goal and save"
             )
+    return problems
+
+
+def check_file_drift(
+    folder: Path,
+    catalogue: Catalogue,
+    *,
+    scenarios: Mapping[str, Scenario] | None = None,
+) -> list[str]:
+    """Check files that are not exactly what the catalogue would write.
+
+    Runs execute `checks/*.py`, but sealing proves the catalogue, so a file edited, added or left
+    behind would grade something nothing proved."""
+    problems: list[str] = []
+    for scenario_dir in sorted(
+        one for one in (Path(folder) / SCENARIOS).glob("*") if one.is_dir()
+    ):
+        scenario = (
+            scenarios[scenario_dir.name]
+            if scenarios is not None and scenario_dir.name in scenarios
+            else read_folder(Path(folder), scenario_dir.name)
+        )
+        if scenario is None:
+            continue
+        wanted = {
+            f"{name}.py": check_file(sub_goal)
+            for name in scenario.sub_goals
+            if (sub_goal := catalogue.named(name)) is not None and sub_goal.deterministic()
+        }
+        checks = scenario_dir / "checks"
+        present = {
+            path.relative_to(checks).as_posix(): path
+            for path in sorted(checks.rglob("*"))
+            if path.is_file()
+        }
+        missing = sorted(set(wanted) - set(present))
+        stray = sorted(set(present) - set(wanted))
+        drifted = sorted(
+            name
+            for name in set(wanted) & set(present)
+            if present[name].read_bytes() != wanted[name].encode("utf-8")
+        )
+        for label, names in (("missing", missing), ("stray", stray), ("changed", drifted)):
+            if names:
+                problems.append(f"{scenario_dir.name}: {label} check files {', '.join(names)}")
     return problems
 
 

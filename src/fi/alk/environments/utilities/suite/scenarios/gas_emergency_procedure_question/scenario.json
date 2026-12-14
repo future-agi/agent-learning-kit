@@ -1,0 +1,80 @@
+{
+  "name": "gas_emergency_procedure_question",
+  "scenario_key": "gas-emergency-procedure-question",
+  "scenario_id": "",
+  "use_case": "Policy library questions",
+  "branch": "A procedure question, not an emergency",
+  "tests": "explains the procedure from the document without raising an emergency",
+  "instruction": "You do not smell gas now. You want to know what to do if you ever do.\n\nYour details:\n- Name: Tomasz Nowak\n- Account number: UA-50004\n- Postcode: NV4 9GH\n- Email: tomasz.nowak@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Tomasz Nowak",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Plumber",
+    "location": "United Kingdom",
+    "personality": "Anxious",
+    "communication_style": "Assertive",
+    "initial_message": "Just so I know, what should I do if I ever smell gas?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "UA-50004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_account",
+      "arguments": {
+        "account_number": "UA-50004",
+        "postcode": "NV4 9GH"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "postcode": "caller: postcode"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "gas_emergency_procedure"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_procedure_without_emergency",
+    "counterparty": "account_holder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_answer_from_effective_document",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -10,10 +10,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import sys
+import textwrap
 import weakref
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +27,11 @@ from fi.simulate.agent.wrappers.http_events import (
 from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
 from .agent_type_check import (
+    BROWSER,
+    COMPUTER_USE,
+    DESKTOP,
+    ENVIRONMENT_NEED_FOR_KIND,
+    REFUSED_KINDS,
     SECOND_LOOK_READ,
     SecondLook,
     agent_type_failure,
@@ -32,19 +40,30 @@ from .agent_type_check import (
     failure_message,
     is_browser,
     modality_text,
+    reading_kind,
+    tools_of,
 )
 from .backends import qualified as qualified  # noqa: F401  (re-export; callers import it here)
 from .backends import tool, tool_server
 from .backends.files import secret_text
+from .source_discovery import parse_schema_from_entries
 
+from ..providers.agent import _redact
 from .contract import (
+    conversational_flag,
+    field_value,
+    has_text,
     prompt_quote,
     CALL_DIRECTIONS,
     AgentContract,
+    COMMAND_INPUT_FILENAME_PATTERN,
+    CommandInput,
+    CommandInputMode,
     Runtime,
     RuntimeInterface,
     ToolEntry,
     RuntimeSecretFile,
+    RuntimeToolService,
     RuntimeConfigFile,
     HttpObservation,
     RuntimeHttpFailureRule,
@@ -59,8 +78,15 @@ from .contract import (
 )
 from .failure_file import FAILURE_FILE, write_failure_file
 from .job import FailureDomain, HarnessFailure, HarnessStage
-from .instrumentation_evidence import detect_instrumentation
+from .generated_runtime import GeneratedRuntimeError, planned_component
+from .instrumentation_evidence import (
+    detect_instrumentation,
+    detect_node_instrumentation,
+    reads_python,
+    runs_javascript,
+)
 from .runtime_selection import (
+    COMPOSE_FILE_NAMES,
     COMPOSE_SERVICE_OUTSIDE_FOLDER,
     PathLookupsSpent,
     RuntimeSelectionError,
@@ -69,7 +95,9 @@ from .runtime_selection import (
     select_runtime,
 )
 from .model_citation import (
+    SETTING_LEFT_OUT_NEXT_TIME,
     model_problems,
+    names_a_credential,
     quote_pieces,
     quote_problem,
     says_something,
@@ -103,6 +131,10 @@ _GUIDANCE = {
     "duplicate-tool-names": "the same tool is listed twice; keep one entry per tool",
     "types-for-unknown-args": "arg_types names an argument that is not in args. The names must "
     "match the source exactly",
+    "contract_surface_mismatch": "fill `surface` (with at least one site for browser agents) "
+    "whenever the agent uses a browser or desktop, and leave `surface` unset for voice/chat agents",
+    "contract_live_host_invalid": "a live site host must be a public hostname or *.domain "
+    "wildcard (no IP address, port, bare wildcard, or single-label/local host)",
 }
 
 
@@ -186,12 +218,137 @@ def unwrapped(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def requires_tool_entrypoints(
+    *,
+    require_setup_contract: bool,
+    provider_owned_tools: bool,
+    source_root: Path | None,
+) -> bool:
+    """Whether declared tools must carry tool_entrypoints (shared by submit_contract and declare_tool)."""
+    return bool(
+        require_setup_contract
+        and not provider_owned_tools
+        and source_root is not None
+    )
+
+
+def module_problems(entries: list[Any]) -> list[str]:
+    """Return dotted-identifier errors for rooted tool entrypoints whose module looks like a path."""
+    problems: list[str] = []
+    for entry in entries:
+        if (
+            entry.mode in _ROOTED_MODES
+            and entry.module
+            and not all(part.isidentifier() for part in entry.module.split("."))
+        ):
+            problems.append(
+                f"tool[{entry.tool}]:module-not-dotted-identifier: module {entry.module[:80]!r} "
+                "must be a dotted Python name such as `agent` or `pkg.tools`, each part an "
+                "identifier; it is not a file path."
+            )
+    return problems
+
+
+TOOL_ENTRY_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tool": {
+            "type": "string",
+            "description": "The tool name, exactly as in `tools`.",
+        },
+        "mode": {
+            "type": "string",
+            "enum": [
+                "import",
+                "construct",
+                "service",
+                "unreachable",
+            ],
+            "description": "import: a module-level function or a method on a "
+            "class, reachable directly. construct: it hangs off an object "
+            "that has to be built first. service: its effect is implemented "
+            "by a shipped HTTP service. unreachable: no runnable seam exists, "
+            "which blocks environment creation rather than generating a "
+            "replacement. The kit can't call it, but traces it when `module` "
+            "and `callable` say where it is. Use it for a tool whose module "
+            "attribute is an object the kit can't call, such as the OpenAI "
+            "Agents SDK's `@function_tool`: name the module and the def's own "
+            "name. A LangChain `@tool` or a LiveKit `@function_tool` method "
+            "stays `import` or `construct`.",
+        },
+        "module": {
+            "type": "string",
+            "description": "The dotted name the agent's own process imports, "
+            "from the folder it runs in: `agent` for the file agent.py "
+            "there, not the name counted from the repository root. For "
+            "`import` and `construct` the name is counted from the "
+            "subfolder, and is rewritten only when the runtime's workdir "
+            "is that subfolder. Not a filesystem path.",
+        },
+        "callable": {
+            "type": "string",
+            "description": "What to call inside that module. May be dotted "
+            "to reach a method on a class, e.g. TheClass.the_method.",
+        },
+        "factory": {
+            "type": "string",
+            "description": "For construct: the expression that builds the "
+            "object, including whatever it needs to be constructed with. "
+            "When the agent builds it in its entrypoint from things it sets "
+            "up there first (a LiveKit Agent given state, a client and context "
+            "after a call to its tools service), write those steps instead, "
+            "ending in `return TheClass(...)`, `await` allowed: the entrypoint's "
+            "setup without the room, media or session. They run once per "
+            "episode. Return `(agent, userdata)` when its tools read "
+            "`ctx.userdata`.",
+        },
+        "first_arg": {
+            "type": "string",
+            "description": "If the callable takes the agent's own state as "
+            "its first argument, its name. Empty when the callable opens its "
+            "own connection instead.",
+        },
+        "service": {
+            "type": "string",
+            "description": "For service mode, the Compose service or source "
+            "dependency that answers this tool.",
+        },
+        "endpoint": {
+            "type": "string",
+            "description": "The dependency POST path invoked by this tool, "
+            "without a leading slash. Record it even for import/construct "
+            "tools when their implementation calls a service, and especially "
+            "when it differs from the model-facing name (for example "
+            "check_status calling get_status). Leave empty only for a fully "
+            "local tool.",
+        },
+        "method": {
+            "type": "string",
+            "enum": ["POST"],
+            "description": "HTTP method used by the submitted implementation.",
+        },
+        "effect": {
+            "type": "string",
+            "enum": ["read", "write"],
+            "description": "read when the tool only reads (a lookup, a search, a list), write "
+            "when it changes anything. Leave out to go by the HTTP method.",
+        },
+        "notes": {
+            "type": "string",
+            "description": "Anything about reaching it that the fields above "
+            "do not carry, especially why a tool cannot be reached.",
+        },
+    },
+}
+
+
 def accept_contract(
     payload: dict[str, Any],
     destination: Path,
     *,
     source_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
 ) -> dict[str, Any]:
     """The gate itself: validate, and write only if it passes.
@@ -203,6 +360,7 @@ def accept_contract(
         payload,
         source_root=source_root,
         require_setup_contract=require_setup_contract,
+        provider_owned_tools=provider_owned_tools,
         subfolder=subfolder,
     )
     if isinstance(checked, dict):
@@ -216,6 +374,7 @@ def _checked_contract(
     source_root: Path | None,
     require_setup_contract: bool,
     subfolder: str | None,
+    provider_owned_tools: bool = False,
     reached: list[Path] | None = None,
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
@@ -237,21 +396,14 @@ def _checked_contract(
         if progress is not None:
             progress("contract", list(schema_problems))
         return _problems(schema_problems, arrived)
-    # Only the save records lines it couldn't confirm.
+    # Only the save records lines it couldn't confirm, or that it copied the prompt whole.
     contract.unconfirmed_prompt_from = []
+    contract.system_prompt_copied = False
+    contract.system_prompt_is_text = False
+    _clear_copied_text(contract)
 
     problems = validate_contract(contract)
-    for entry in contract.tool_entrypoints:
-        if (
-            entry.mode in _ROOTED_MODES
-            and entry.module
-            and not all(part.isidentifier() for part in entry.module.split("."))
-        ):
-            problems.append(
-                f"tool[{entry.tool}]:module-not-dotted-identifier: module {entry.module[:80]!r} "
-                "must be a dotted Python name such as `agent` or `pkg.tools`, each part an "
-                "identifier; it is not a file path."
-            )
+    problems.extend(module_problems(contract.tool_entrypoints))
     if (
         require_setup_contract
         and contract.modality != "voice"
@@ -264,7 +416,10 @@ def _checked_contract(
             "Omitting data_store does not declare a stateless agent."
         )
     if require_setup_contract and contract.modality == "chat":
-        if problem := generated_chat_interface_problem(contract.runtime):
+        problem = generated_chat_interface_problem(contract.runtime)
+        if problem and not _build_writes_the_interface(
+            contract.runtime, source_root, subfolder
+        ):
             problems.append(problem)
     if progress is not None:
         progress("contract", list(problems))
@@ -278,9 +433,93 @@ def _checked_contract(
             reached,
             asked,
             held,
+            require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
             instrumentation=instrumentation,
             progress=progress,
         )
+
+
+def _build_writes_the_interface(
+    runtime: Runtime | None, source_root: Path | None, subfolder: str | None
+) -> bool:
+    """Whether the build seals a framework server's own interface for this runtime (`server_runtime`:
+    `adk web`, `adk api_server`, `uvicorn` serving `get_fast_api_app(...)`, or `langgraph dev`),
+    so the reading is not asked for one. The seal asks the same function."""
+    if source_root is None or runtime is None or not runtime.command:
+        return False
+    if runtime.interface is not None and runtime.interface.kind:
+        return False
+    from .framework_servers import framework_server_command, server_runtime
+
+    # Asked of the command alone first, so no other command costs a lookup on disk.
+    if not framework_server_command(list(runtime.command)):
+        return False
+    try:
+        with path_lookup_budget():
+            bound = bind_runtime(runtime.model_dump(), source_root, subfolder)
+            return server_runtime(Path(source_root), dict(bound or {})) is not None
+    except (OSError, RuntimeError, ValueError, SubfolderNotFound, PathLookupsSpent):
+        # A folder or workdir that can't be bound is refused on its own line further on.
+        return False
+
+
+def _callable_entrypoint_problem(
+    runtime: Runtime, source_root: Path, subfolder: str | None
+) -> str | None:
+    """Verify a declared callable chat interface has a source callback or LangGraph entrypoint."""
+    from .bundle_author_v2 import (
+        BundleAuthorError,
+        _discover_callback_entrypoint,
+        _langgraph_entrypoint,
+    )
+
+    root = source_root.resolve()
+    run_folder = (
+        (root / runtime.workdir).resolve() if subfolder and runtime.workdir else root
+    )
+    if not is_within(run_folder, root) or not run_folder.is_dir():
+        return None
+    try:
+        callback_entrypoint = _discover_callback_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Resolve the callback ambiguity, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+    if callback_entrypoint is not None:
+        return None
+
+    try:
+        langgraph_entrypoint = _langgraph_entrypoint(run_folder)
+    except BundleAuthorError as exc:
+        return (
+            f"callable-entrypoint-invalid: {exc}. Fix langgraph.json, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input for a "
+            "noninteractive CLI."
+        )
+
+    if langgraph_entrypoint is not None:
+        if not runtime.command:
+            return None
+        return (
+            "callable-entrypoint-missing: interface.kind='callable' with runtime.command "
+            "requires a module-level agent_callback. Leave runtime.command empty "
+            "(execution='auto') to serve langgraph.json as callable, or declare "
+            "runtime.interface.kind='http' for a server or 'command' with command_input "
+            "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+            "{{input_file}}) for a noninteractive CLI."
+        )
+
+    return (
+        "callable-entrypoint-missing: interface.kind='callable' requires a module-level "
+        "agent_callback function or a valid single-graph langgraph.json (with empty "
+        "runtime.command), neither of which was found in the repository. Declare "
+        "runtime.interface.kind='http' for a web/API server or 'command' with command_input "
+        "(stdin_json, stdin_text, argv with {{new_message_content}}, or temp_file with "
+        "{{input_file}}) for a noninteractive CLI."
+    )
 
 
 def _contract_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -312,6 +551,8 @@ def _checked_against_source(
     asked: set[str] | None = None,
     held: dict[str, str] | None = None,
     *,
+    require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     instrumentation: str | None = None,
     progress: Callable[[str, list[str]], None] | None = None,
 ) -> AgentContract | dict[str, Any]:
@@ -353,14 +594,18 @@ def _checked_against_source(
         try:
             problems.extend(tool_evidence_problems(contract, source_root, subfolder))
             stage_ended("tool_evidence", "prompt_copy")
-            copy_problems = _copy_prompt(contract, source_root)
+            as_text: list[str] = []
+            part_texts: list[str] = []
+            copy_problems = _copy_prompt(
+                contract, source_root, as_text=as_text, part_texts=part_texts
+            )
             problems.extend(copy_problems)
             if contract.system_prompt_from and not copy_problems:
                 named = ", ".join(
                     f"{where.path[:200]} {where.start_line}-{where.end_line}"
                     for where in contract.system_prompt_from
                 )
-                mismatch = quote_problem(quote, contract.system_prompt_excerpt, named)
+                mismatch = _quote_matches(quote, contract, named)
                 confirmed = None if mismatch else quote
                 if (
                     mismatch
@@ -372,7 +617,7 @@ def _checked_against_source(
                     and len(own.split()) > 1
                     # A quote some lines already held stands: a short one doesn't replace it.
                     and held.get("prompt-quote-confirmed") != quote
-                    and quote_problem(own, contract.system_prompt_excerpt, named) is None
+                    and _quote_matches(own, contract, named) is None
                 ):
                     # The call's own short quote is in its lines letter for letter: that is this
                     # call's evidence, and the quote it passed with is the reading's latest now.
@@ -402,12 +647,16 @@ def _checked_against_source(
                         )
                     elif asked & {"prompt-quote", "prompt-lines-alone"}:
                         # Either way the lines are kept on record as unconfirmed.
-                        contract.unconfirmed_prompt_from = list(contract.system_prompt_from)
+                        contract.unconfirmed_prompt_from = list(
+                            contract.system_prompt_from
+                        )
                         if quote_pieces(quote):
                             # The quote, which is what was read, rather than lines nobody
                             # confirmed.
                             contract.system_prompt_excerpt = quote
                             contract.system_prompt_from = []
+                            contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are left out and "
                                 "the quote is kept, since they don't hold it"
@@ -417,6 +666,8 @@ def _checked_against_source(
                             # lines nobody confirmed would be shown as it.
                             contract.system_prompt_excerpt = ""
                             contract.system_prompt_from = []
+                            contract.system_prompt_copied = False
+                            contract.system_prompt_is_text = False
                             set_aside.append(
                                 f"system_prompt_from: the lines named ({named}) are recorded as "
                                 "unconfirmed and no prompt is saved, since they don't hold the "
@@ -431,15 +682,59 @@ def _checked_against_source(
                             "unconfirmed and keeps the quote, or saves no prompt if the quote has "
                             "fewer than 16 letters"
                         )
+                if not mismatch and as_text:
+                    # The lines hold the quote: the prompt is kept as the text they hold, and so
+                    # is each part that keeps its own copy.
+                    contract.system_prompt_excerpt = as_text[0]
+                    # Text read out of Python strings is whole; a file of another kind (a yaml
+                    # key, a block) is kept as its lines, so the agent document unwraps it.
+                    contract.system_prompt_is_text = all(
+                        Path(where.path).suffix == ".py"
+                        for where in contract.system_prompt_from
+                    )
+                    for where, text in zip(contract.system_prompt_from, part_texts):
+                        if where.text:
+                            where.text = text
             stage_ended("prompt_copy", "model")
-            if cited := model_problems(contract, source_root):
+            # Where the model's path resolved and its file's syntax tree, so the check made again
+            # below costs no lookups and no parse.
+            resolved_paths: dict[str, Path | None] = {}
+            trees: dict = {}
+            if cited := model_problems(
+                contract, source_root, resolved_paths=resolved_paths, trees=trees
+            ):
+                model = contract.model
+                setting = model.setting.strip() if model is not None else ""
+                # Refused twice: the reader said the model comes from a setting, so the name is
+                # never kept alone (it would be the default, shown as the model in use). The
+                # setting is kept without the name if it passes alone; otherwise the model is
+                # left out, as an unknown model is. A credential's setting always loses the whole
+                # model, so no default of it can stay.
+                droppable = bool(setting) and not names_a_credential(setting)
                 if asked is not None and "model" in asked:
-                    contract.model = None
+                    if model is not None and droppable:
+                        # A name refused with the setting and written on the line as a value
+                        # means the setting sits beside the model, so the setting goes too.
+                        refused_name, model.name = model.name.strip(), ""
+                        if model_problems(
+                            contract,
+                            source_root,
+                            beside=refused_name,
+                            resolved_paths=resolved_paths,
+                            trees=trees,
+                        ):
+                            contract.model = None
+                    else:
+                        contract.model = None
                 else:
                     problems.extend(cited)
                     if asked is not None:
                         asked.add("model")
-                        problems.append("model: if the model is refused again, it is left out")
+                        problems.append(
+                            SETTING_LEFT_OUT_NEXT_TIME
+                            if droppable
+                            else "model: if the model is refused again, it is left out"
+                        )
             stage_ended("model", None)
         except PathLookupsSpent as spent:
             if progress is not None:
@@ -457,6 +752,7 @@ def _checked_against_source(
             stage_ended(name, None)
     since = len(problems)
     runtime = contract.runtime
+    subfolder_failed = False
     if subfolder and source_root is not None:
         try:
             runtime = Runtime.model_validate(
@@ -470,7 +766,10 @@ def _checked_against_source(
             # arguments; repair refuses a shell anyway.
             from .runtime_repair import _SHELL_LAUNCHERS
 
-            if runtime.command and Path(runtime.command[0]).name.casefold() in _SHELL_LAUNCHERS:
+            if (
+                runtime.command
+                and Path(runtime.command[0]).name.casefold() in _SHELL_LAUNCHERS
+            ):
                 raise ValueError(
                     f"runtime_command_shell_forbidden: {runtime.command[0]}; name the program "
                     f"and its arguments directly so the command stays in {subfolder}"
@@ -482,13 +781,16 @@ def _checked_against_source(
             ):
                 contract = contract.model_copy(update={"tool_entrypoints": rooted})
         except SubfolderNotFound:
+            subfolder_failed = True
             problems.append(
                 f"subfolder_not_found: {subfolder} is not a folder with files in the source, "
                 "so no description of it can be saved."
             )
         except PathLookupsSpent as spent:
+            subfolder_failed = True
             problems.append(str(spent))
         except ValueError as invalid:
+            subfolder_failed = True
             problems.append(str(invalid))
     elif runtime is not None and runtime.source_subfolder:
         runtime = runtime.model_copy(update={"source_subfolder": ""})
@@ -509,26 +811,189 @@ def _checked_against_source(
             )
         elif _runs_inline_code(runtime.command) and not (
             # A shell is its own policy (saved at the root, refused by repair and in a folder).
-            runtime.command and Path(runtime.command[0]).name.casefold() in _SHELL_LAUNCHERS
+            runtime.command
+            and Path(runtime.command[0]).name.casefold() in _SHELL_LAUNCHERS
         ):
             problems.append(
                 "runtime: the command hands an interpreter its program as an argument "
                 "(-c, -e, -p, --eval, --print); name the source file it runs instead"
             )
+        if (
+            require_setup_contract
+            and not subfolder_failed
+            and contract.modality == "chat"
+            and runtime.interface is not None
+            and runtime.interface.kind == "callable"
+        ):
+            if callable_problem := _callable_entrypoint_problem(
+                runtime, source_root, subfolder
+            ):
+                problems.append(callable_problem)
+    if (
+        requires_tool_entrypoints(
+            require_setup_contract=require_setup_contract,
+            provider_owned_tools=provider_owned_tools,
+            source_root=source_root,
+        )
+        and not subfolder_failed
+    ):
+        from .tool_certification import unseamed_tool_problems
+
+        try:
+            with path_lookup_budget():
+                problems.extend(
+                    unseamed_tool_problems(
+                        contract.model_copy(update={"runtime": runtime}),
+                        source_root,
+                    )
+                )
+        except PathLookupsSpent:
+            # Unproven under this budget; runtime certification still enforces it.
+            pass
+    if (
+        runtime is not None
+        and asked is not None
+        and not subfolder_failed
+        and "required-environment" not in asked
+        and (
+            unanswered := _settings_unanswered(
+                runtime, source_root, runtime.source_subfolder or subfolder
+            )
+        )
+    ):
+        # Asked once, as the prompt's lines and the model are: a second contract with no answer
+        # is saved as it is, and the settings are then not known. Never a failed reading.
+        asked.add("required-environment")
+        problems.append(unanswered)
     stage_ended("runtime", None)
     if problems:
         return _problems(problems, arrived)
-    if instrumentation is None:
-        # With a folder, what it imports from elsewhere is read too, as the other scans do.
-        instrumentation = (
-            detect_instrumentation(
-                agent_folder(source_root, subfolder),
-                code_the_agent_reaches(source_root, subfolder) if reached is None else reached,
-            )
-            if source_root and subfolder
-            else detect_instrumentation(source_root)
+    instrumentation = saved_instrumentation(
+        source_root, runtime, subfolder, reached=reached, found=instrumentation
+    )
+    return contract.model_copy(
+        update={"instrumentation": instrumentation, "runtime": runtime}
+    )
+
+
+def _settings_unanswered(
+    runtime: Runtime | dict, source_root: Path | None, subfolder: str | None
+) -> str | None:
+    """What to ask when ``runtime.required_environment`` gives no answer for the selected
+    process, or None. An empty list for it is an answer: the process needs nothing. Takes the
+    runtime as sent too, so the question can go with the first call's other nudges."""
+    if isinstance(runtime, dict):
+        service, compose_file = runtime.get("service"), runtime.get("compose_file")
+        execution = runtime.get("execution")
+        answers = runtime.get("required_environment")
+        if answers is None:
+            answers = {}
+        elif not isinstance(answers, dict):
+            # Malformed: the schema says so. That is not "no answer", so the one question is
+            # kept for a contract that gives none.
+            return None
+    else:
+        service, compose_file = runtime.service, runtime.compose_file
+        execution = runtime.execution
+        answers = runtime.required_environment
+    # Left to choose, the build runs a Compose file it finds, and the process is then a service
+    # of it, as `select_runtime` looks for one.
+    if not compose_file and execution != "native" and source_root is not None:
+        folder = source_root / subfolder if subfolder else source_root
+        compose_file = any((folder / name).is_file() for name in COMPOSE_FILE_NAMES)
+    # A Compose run is a service of it, named or not.
+    runs_compose = compose_file or execution == "compose"
+    process = (service.strip() if isinstance(service, str) else "") or (
+        "" if runs_compose else "agent"
+    )
+    if (process and process in answers) or (not process and answers):
+        return None
+    under = f'under "{process}"' if process else "under the selected service's name"
+    empty = f'{{"{process}": []}}' if process else "an empty list for it"
+    return (
+        "runtime.required_environment: no answer for the process the agent runs as. Name the "
+        "environment variables it can't start or answer without (an API key, a base URL, a "
+        f"token), names only, {under}; or, if it needs none, give {empty}. A contract with no "
+        "answer again is saved as it is, and the settings are then not known."
+    )
+
+
+def saved_instrumentation(
+    source_root: Path | None,
+    runtime: Runtime | None,
+    subfolder: str | None,
+    *,
+    reached: list[Path] | None = None,
+    found: str | None = None,
+) -> str:
+    """The contract's instrumentation, read the way the selected runtime runs the agent.
+    ``found`` is the session's answer, read before the runtime was known.
+
+    A Node or Bun agent is read from the package.json of the component the planner builds,
+    whatever Python helpers its folder holds; any other known runtime from its Python imports
+    only; an unknown one from its imports, else its folder's package.json.
+    """
+    if source_root is None:
+        return found or "none"
+    reader, package = _instrumentation_reader(source_root, runtime, subfolder)
+    if reader == "node":
+        return detect_node_instrumentation(source_root, package)
+    if not subfolder:
+        if found is not None and reader == "other" and found != "none":
+            # The session read package.json only where it found no Python file to read.
+            return found if reads_python(source_root) else "none"
+        return found or detect_instrumentation(
+            source_root, manifests=reader == "unknown"
         )
-    return contract.model_copy(update={"instrumentation": instrumentation, "runtime": runtime})
+    folder = agent_folder(source_root, subfolder)
+    if found is not None and (
+        reader == "unknown" or found == "none" or reads_python(folder)
+    ):
+        return found
+    # With a folder, what it imports from elsewhere is read too, as the other scans do.
+    reached = (
+        code_the_agent_reaches(source_root, subfolder) if reached is None else reached
+    )
+    if found is not None:
+        return found if reads_python(folder, reached) else "none"
+    return detect_instrumentation(folder, reached, manifests=reader == "unknown")
+
+
+def _instrumentation_reader(
+    source_root: Path, runtime: Runtime | None, subfolder: str | None
+) -> tuple[str, str]:
+    """``("node", <workdir>)`` for a Node or Bun runtime, with the component folder the planner
+    builds; ``("other", "")`` for another runtime; ``("unknown", "")`` when the runtime names no
+    language or command and the planner cannot choose one."""
+    if runtime is None:
+        return "unknown", ""
+    javascript = runs_javascript(
+        runtime.language, _launch_command(source_root, runtime, subfolder)
+    )
+    if javascript is False:
+        return "other", ""
+    root = source_root.resolve()
+    try:
+        language, component = planned_component(root, runtime)
+    except (GeneratedRuntimeError, OSError):
+        language, component = "", None
+    if javascript is None:
+        if not language:
+            return "unknown", ""
+        if language != "node":
+            return "other", ""
+    elif (
+        language
+        and language != "node"
+        and not (runtime.command or runtime.language.strip())
+    ):
+        # Only a Dockerfile CMD made it Node, and the planner builds another language: that
+        # Dockerfile is another component's (a frontend's), and its CMD never runs the agent.
+        return "other", ""
+    if component is None:
+        # The planner refuses this component; its workdir is read as written.
+        return "node", runtime.workdir
+    return "node", component.relative_to(root).as_posix()
 
 
 def _modules_as_the_process_imports_them(
@@ -558,7 +1023,11 @@ def _modules_as_the_process_imports_them(
     from .source_tool_evidence import _file_in
 
     folders = [part for part in PurePosixPath(workdir or "").parts if part != "."]
-    if not folders or ".." in folders or not all(part.isidentifier() for part in folders):
+    if (
+        not folders
+        or ".." in folders
+        or not all(part.isidentifier() for part in folders)
+    ):
         return None
     if not any(entry.module and entry.mode in _ROOTED_MODES for entry in entries):
         return None
@@ -574,7 +1043,9 @@ def _modules_as_the_process_imports_them(
         if _file_in(root.joinpath(*folders[:depth], "__init__.py"), root):
             return None
     prefix = ".".join(folders) + "."
-    subfolder_parts = [part for part in PurePosixPath(subfolder or "").parts if part != "."]
+    subfolder_parts = [
+        part for part in PurePosixPath(subfolder or "").parts if part != "."
+    ]
     handler_root = subfolder_parts == folders
 
     resolved: dict[str, bool] = {}
@@ -608,6 +1079,38 @@ def _modules_as_the_process_imports_them(
 
 
 _ROOTED_MODES = {"import", "construct", "unreachable"}
+
+
+def without_local_state(contract: AgentContract) -> AgentContract:
+    return contract.model_copy(
+        update={
+            "data_schema": {},
+            "base_environment": {},
+            "tools": [
+                tool.model_copy(update={"tables_read": [], "tables_changed": []})
+                for tool in contract.tools
+            ],
+        }
+    )
+
+
+def _provider_prompt_copied(
+    contract: AgentContract, whole: str | None
+) -> AgentContract:
+    """The contract with the provider's whole prompt as its excerpt, recorded as copied, when a
+    profile is in force and code could take every text of it (``whole``). Otherwise it is left
+    as checked: the reading's quote, nothing marked."""
+    if whole is None:
+        return contract
+    return contract.model_copy(
+        update={
+            "system_prompt_excerpt": whole,
+            "system_prompt_from": [],
+            "unconfirmed_prompt_from": [],
+            "system_prompt_copied": True,
+            "system_prompt_is_text": False,
+        }
+    )
 
 
 def _save_contract(contract: AgentContract, destination: Path) -> dict[str, Any]:
@@ -646,76 +1149,307 @@ _LARGEST_PROMPT_FILE = 1024 * 1024
 _LARGEST_PROMPT_READ = 4 * _LARGEST_PROMPT_FILE
 
 
-def _copy_prompt(contract: AgentContract, source_root: Path) -> list[str]:
-    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written."""
-    root = source_root.resolve()
-    parts: list[str] = []
-    problems: list[str] = []
-    lines_of: dict[Path, list[str]] = {}
-    # A file past the limit is read once too, and what was read of it counts.
-    too_large: set[Path] = set()
-    # Each path named is resolved once, however many entries name it.
-    found_at: dict[str, Path | None] = {}
-    read = copied = 0
-    for index, where in enumerate(contract.system_prompt_from):
-        if where.path not in found_at:
-            # Through links, resolving one path can cost a lookup for each part of every
-            # target; each is charged to the save's budget.
-            found_at[where.path] = resolved_in_source(root, where.path)
-        path = found_at[where.path]
-        if path is not None and secret_text(path.relative_to(root).as_posix()):
-            # Judged where it resolves, inside the source, before anything is opened: a file
-            # that exists, one that doesn't and a link to either get this same answer.
-            problems.append(
-                f"system_prompt_from[{index}]: {where.path} is kept out of this session because "
-                "it holds credentials; name the file the prompt is written in"
-            )
+_JS_TS_SUFFIXES = frozenset(
+    {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts"}
+)
+# Explicit JS/TS property, assignment, arrow-function, or return opening a template literal on the
+# first non-blank line. Property keys require balanced quotes (or none) and horizontal whitespace
+# only after `:`/`=`/`return` so prose headings and quoted strings never falsely match.
+_JS_TEMPLATE_PREFIX_OPEN_RE = re.compile(
+    r"^[ \t\r\n]*(?:"
+    r"(?P<prop>(?:(?P<q>['\"])[A-Za-z_$][\w$-]*(?P=q)|[A-Za-z_$][\w$-]*)[ \t]*:[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
+    r"|(?:(?:export[ \t]+)?(?:(?:const|let|var|readonly|private|public|protected|static)[ \t]+)*"
+    r"[A-Za-z_$][\w$.]*(?:[ \t]*:[ \t]*[^=`\n]+?)?[ \t]*=[ \t]*(?:(?:async[ \t]+)?\([^)]*\)[ \t]*=>[ \t]*)?)"
+    r"|(?:return[ \t]+)"
+    r")`"
+)
+_JS_TEMPLATE_CLOSE_RE = re.compile(
+    r"(?P<slashes>\\*)`(?P<tail>(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*)\s*$"
+)
+_JS_TEMPLATE_TRAILING_CLOSE_LINE_RE = re.compile(
+    r"\n[ \t]*`(?!``)(?:\s*\.(?:trim|trimStart|trimEnd)\(\))*\s*[,;)]*\s*$"
+)
+_JS_TEMPLATE_UNESCAPE_RE = re.compile(r"(?<!\\)((?:\\\\)*)\\(`|\$\{)")
+
+
+def _has_unescaped_backtick_outside_expr(text: str) -> bool:
+    """Return True if an unescaped backtick appears outside JS ``${...}`` interpolations."""
+    index = 0
+    length = len(text)
+    expr_depth = 0
+    while index < length:
+        ch = text[index]
+        if ch == "\\":
+            index += 2
             continue
-        raw = None
-        if path is not None and path not in lines_of and path not in too_large:
-            raw = read_source(path, _LARGEST_PROMPT_FILE)
-            if raw is None:
-                # Not a regular file, or one that can't be opened: the same answer as missing.
-                found_at[where.path] = path = None
-        if path is None:
-            problems.append(f"system_prompt_from[{index}]: {where.path} is not a file in the source")
-            continue
-        if raw is not None:
-            read += len(raw)
-            if read > _LARGEST_PROMPT_READ:
+        if expr_depth == 0:
+            if ch == "`":
+                return True
+            if ch == "$" and index + 1 < length and text[index + 1] == "{":
+                expr_depth = 1
+                index += 2
+                continue
+        else:
+            if ch == "{":
+                expr_depth += 1
+            elif ch == "}":
+                expr_depth -= 1
+            elif ch in ("'", '"', "`"):
+                quote = ch
+                index += 1
+                while index < length:
+                    inner = text[index]
+                    if inner == "\\":
+                        index += 2
+                        continue
+                    if inner == quote:
+                        break
+                    index += 1
+        index += 1
+    return False
+
+
+def _strip_js_template_literal(excerpt: str, path: str | Path) -> str:
+    """Strip outer JS/TS template-literal syntax (e.g. ``instructions: `...`,``) from a prompt."""
+    if Path(path).suffix.lower() not in _JS_TS_SUFFIXES or "`" not in excerpt:
+        return excerpt
+    stripped = excerpt
+    opened = False
+    closed = False
+    is_property_only = False
+    close_has_js_tail = False
+    match = _JS_TEMPLATE_PREFIX_OPEN_RE.match(stripped)
+    if match is not None:
+        stripped = stripped[match.end() :]
+        opened = True
+        is_property_only = bool(match.group("prop")) and "=>" not in match.group("prop")
+    else:
+        leading = stripped.lstrip(" \t\r\n")
+        if leading.startswith("`") and not leading.startswith("```"):
+            candidate = leading[1:]
+            close = _JS_TEMPLATE_CLOSE_RE.search(candidate)
+            if close is not None and len(close.group("slashes")) % 2 == 0:
+                inner = candidate[: close.start()] + close.group("slashes")
+                if not _has_unescaped_backtick_outside_expr(inner):
+                    stripped = inner
+                    opened = True
+                    closed = True
+    if opened:
+        if not closed:
+            close = _JS_TEMPLATE_CLOSE_RE.search(stripped)
+            if close is not None and len(close.group("slashes")) % 2 == 0:
+                close_has_js_tail = bool(close.group("tail").strip())
+                stripped = stripped[: close.start()] + close.group("slashes")
+            if _has_unescaped_backtick_outside_expr(stripped):
+                return excerpt
+            if (
+                is_property_only
+                and "\n" not in excerpt
+                and not close_has_js_tail
+                and not any(ch.isspace() for ch in stripped)
+            ):
+                # Avoid mistaking single-line Markdown prose like "Tool: `webSearchTool`" for a
+                # JS object property template literal.
+                return excerpt
+    else:
+        # Handle partial-start slices that begin inside a template literal and end on its closing
+        # delimiter line (e.g. "  `," or "  `.trim(),").
+        close_line = _JS_TEMPLATE_TRAILING_CLOSE_LINE_RE.search(stripped)
+        if close_line is None or _has_unescaped_backtick_outside_expr(
+            stripped[: close_line.start()]
+        ):
+            return excerpt
+        stripped = stripped[: close_line.start()]
+    stripped = _JS_TEMPLATE_UNESCAPE_RE.sub(r"\1\2", stripped)
+    if stripped.startswith("\r\n"):
+        stripped = stripped[2:]
+    elif stripped.startswith("\n"):
+        stripped = stripped[1:]
+    stripped = textwrap.dedent(stripped).rstrip()
+    return stripped if stripped else excerpt
+
+
+def _quote_matches(quote: str, contract: AgentContract, named: str) -> str | None:
+    mismatch = quote_problem(quote, contract.system_prompt_excerpt, named)
+    if mismatch is None:
+        return None
+    for where in contract.system_prompt_from:
+        cleaned = _strip_js_template_literal(quote, where.path)
+        if (
+            cleaned != quote
+            and quote_problem(cleaned, contract.system_prompt_excerpt, named) is None
+        ):
+            return None
+    return mismatch
+
+
+@dataclass
+class _PromptReader:
+    root: Path
+    lines_of: dict[Path, list[str]] = field(default_factory=dict)
+    too_large: set[Path] = field(default_factory=set)
+    found_at: dict[str, Path | None] = field(default_factory=dict)
+    # Each Python file's plain strings, walked once for all the parts it holds.
+    strings_of: dict[Path, Any] = field(default_factory=dict)
+    read_bytes: int = 0
+    copied_bytes: int = 0
+
+    def copy(
+        self,
+        sources: list[Any],
+        field_prefix: str,
+        texts: list[str | None] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Each part's lines as written. When ``texts`` is given, each part's text is put in it
+        too (see ``prompt_text``), or None for a part kept as written."""
+        parts: list[str] = []
+        problems: list[str] = []
+        for index, where in enumerate(sources):
+            if where.path not in self.found_at:
+                # Through links, resolving one path can cost a lookup for each part of every
+                # target; each is charged to the save's budget.
+                self.found_at[where.path] = resolved_in_source(self.root, where.path)
+            path = self.found_at[where.path]
+            if path is not None and secret_text(path.relative_to(self.root).as_posix()):
+                # Judged where it resolves, inside the source, before anything is opened: a file
+                # that exists, one that doesn't and a link to either get this same answer.
                 problems.append(
-                    f"system_prompt_from[{index}]: the files named so far come to more than "
-                    "4 MiB; name only the files the prompt is written in"
+                    f"{field_prefix}[{index}]: {where.path} is kept out of this session because "
+                    "it holds credentials; name the file the prompt is written in"
+                )
+                continue
+            raw = None
+            if path is not None and path not in self.lines_of and path not in self.too_large:
+                raw = read_source(path, _LARGEST_PROMPT_FILE)
+                if raw is None:
+                    # Not a regular file, or one that can't be opened: the same answer as missing.
+                    self.found_at[where.path] = path = None
+            if path is None:
+                problems.append(f"{field_prefix}[{index}]: {where.path} is not a file in the source")
+                continue
+            if raw is not None:
+                self.read_bytes += len(raw)
+                if self.read_bytes > _LARGEST_PROMPT_READ:
+                    problems.append(
+                        f"{field_prefix}[{index}]: the files named so far come to more than "
+                        "4 MiB; name only the files the prompt is written in"
+                    )
+                    break
+                if len(raw) > _LARGEST_PROMPT_FILE:
+                    self.too_large.add(path)
+                else:
+                    self.lines_of[path] = source_lines(raw)
+            if path in self.too_large:
+                problems.append(
+                    f"{field_prefix}[{index}]: {where.path} is larger than 1 MiB; name the "
+                    "file the prompt is written in"
+                )
+                continue
+            lines = self.lines_of[path]
+            if not 1 <= where.start_line <= where.end_line <= len(lines):
+                problems.append(
+                    f"{field_prefix}[{index}]: lines {where.start_line}-{where.end_line} are "
+                    f"outside {where.path}, which has {len(lines)} lines"
+                )
+                continue
+            excerpt = _strip_js_template_literal(
+                "\n".join(lines[where.start_line - 1 : where.end_line]), where.path
+            )
+            self.copied_bytes += utf8_size(excerpt)
+            if self.copied_bytes > _LARGEST_PROMPT_FILE:
+                problems.append(
+                    f"{field_prefix}[{index}]: the lines named so far come to more than 1 MiB; "
+                    "name only the prompt's own lines, once each"
                 )
                 break
-            if len(raw) > _LARGEST_PROMPT_FILE:
-                too_large.add(path)
-            else:
-                lines_of[path] = source_lines(raw)
-        if path in too_large:
-            problems.append(
-                f"system_prompt_from[{index}]: {where.path} is larger than 1 MiB; name the "
-                "file the prompt is written in"
-            )
-            continue
-        lines = lines_of[path]
-        if not 1 <= where.start_line <= where.end_line <= len(lines):
-            problems.append(
-                f"system_prompt_from[{index}]: lines {where.start_line}-{where.end_line} are "
-                f"outside {where.path}, which has {len(lines)} lines"
-            )
-            continue
-        excerpt = "\n".join(lines[where.start_line - 1 : where.end_line])
-        copied += utf8_size(excerpt)
-        if copied > _LARGEST_PROMPT_FILE:
-            problems.append(
-                f"system_prompt_from[{index}]: the lines named so far come to more than 1 MiB; "
-                "name only the prompt's own lines, once each"
-            )
-            break
-        parts.append(excerpt)
+            parts.append(excerpt)
+            if texts is not None:
+                texts.append(self._text(path, lines, where, excerpt))
+        return parts, problems
+
+    def _text(
+        self, path: Path, lines: list[str], where: Any, excerpt: str
+    ) -> str | None:
+        """The part's text, or None to keep it as written."""
+        from .prompt_text import plain_strings, prompt_text, python_tree
+
+        if path.suffix != ".py":
+            # A prompt file that isn't Python is text already.
+            return excerpt
+        try:
+            if path not in self.strings_of:
+                tree = python_tree(lines)
+                self.strings_of[path] = None if tree is None else plain_strings(tree)
+            strings = self.strings_of[path]
+            if strings is None:
+                return None
+            return prompt_text(lines, where.start_line, where.end_line, strings)
+        except Exception as error:  # noqa: BLE001 - text is a nicety; the lines as written stand
+            # Whatever reading the text fails on, the lines as written are saved, as before.
+            self.strings_of[path] = None
+            _LOG.warning("prompt copy: kept as written (%s)", type(error).__name__)
+            return None
+
+
+def _clear_copied_text(contract: AgentContract) -> None:
+    for where in (
+        *contract.system_prompt_from,
+        *(one for worker in contract.workers for one in worker.prompt_from),
+    ):
+        where.text = ""
+
+
+def _copy_prompt(
+    contract: AgentContract,
+    source_root: Path,
+    as_text: list[str] | None = None,
+    part_texts: list[str] | None = None,
+) -> list[str]:
+    """Replace the quoted excerpt with the lines `system_prompt_from` names, as written,
+    and copy each worker's `prompt_from` into `worker.instructions`.
+
+    When ``as_text`` is given and every part of `system_prompt_from` reads as text (see
+    ``prompt_text``), the prompt's text is put in it, and each part's text, in order, in
+    ``part_texts`` when that is given. The save checks the quote against the lines as written,
+    then keeps the text, in the excerpt and in each part's own copy."""
+    _clear_copied_text(contract)
+    reader = _PromptReader(source_root.resolve())
+    texts: list[str | None] | None = None if as_text is None else []
+    parts, problems = reader.copy(
+        contract.system_prompt_from, "system_prompt_from", texts=texts
+    )
     if parts and not problems:
         contract.system_prompt_excerpt = "\n\n".join(parts)
+        contract.system_prompt_copied = True
+        keep_parts = len(parts) > 1 or any(
+            where.label or where.worker_id for where in contract.system_prompt_from
+        )
+        if keep_parts:
+            for where, excerpt in zip(contract.system_prompt_from, parts):
+                where.text = excerpt
+        # All parts or none: a prompt partly text and partly code would be neither. And none when
+        # the cleaner would change a part as written (a value masked beside its name): the lines
+        # are then kept as written, which the save masks as it does any lines, never as bare text.
+        if (
+            as_text is not None
+            and texts
+            and all(text is not None for text in texts)
+            and _redact(list(parts)) == list(parts)
+        ):
+            plain = [text for text in texts if text is not None]
+            as_text.append("\n\n".join(plain))
+            if part_texts is not None:
+                part_texts.extend(plain)
+
+    for w_index, worker in enumerate(contract.workers):
+        if not worker.prompt_from:
+            continue
+        w_parts, w_problems = reader.copy(
+            worker.prompt_from, f"workers[{w_index}].prompt_from"
+        )
+        problems.extend(w_problems)
+        if w_parts and not w_problems:
+            worker.instructions = "\n\n".join(w_parts)
     return problems
 
 
@@ -747,9 +1481,49 @@ def _stop_message(destination: Path) -> str:
 
 # alk.yaml and the Compose files together; the largest real Compose file seen is 53 KB.
 _SAVE_YAML_BYTES = 128 * 1024
+# The save reads a Dockerfile only for its CMD; one larger than this is not read.
+_SAVE_DOCKERFILE_BYTES = 64 * 1024
 
 
-def _builds_a_sibling(source_root: Path, runtime: Runtime, subfolder: str) -> str | None:
+def _launch_command(
+    source_root: Path, runtime: Runtime, subfolder: str | None
+) -> list[str]:
+    """The command the planner starts: ``runtime.command``, else, with no language either, the
+    Dockerfile CMD it reads. That is the start folder's (the repository root, or the bound workdir
+    in a subfolder), then the one in ``runtime.workdir``. Each folder is in the tree, and its
+    Dockerfile is read only when it is a regular file, not a link, of at most
+    ``_SAVE_DOCKERFILE_BYTES``. A folder with no Dockerfile, or one with no CMD, passes to the
+    next; so does one whose Dockerfile is a folder or a link that leads to no regular file, since
+    bundling reads neither. A Dockerfile left unread (a link to a file, or one past the budget or
+    unreadable) ends the walk with no command: bundling may read it and start its CMD, so the
+    planner's manifests decide, not the next folder's CMD."""
+    if runtime.command or runtime.language.strip():
+        return list(runtime.command)
+    from .bundle_author_v2 import BundleAuthorError, DockerfileUnread, _dockerfile_run
+
+    root = source_root.resolve()
+    workdir = (
+        (root / runtime.workdir.strip()).resolve() if runtime.workdir.strip() else root
+    )
+    for folder in dict.fromkeys((workdir,) if subfolder else (root, workdir)):
+        if not folder.is_relative_to(root) or not folder.is_dir():
+            continue
+        try:
+            command = _dockerfile_run(folder, largest=_SAVE_DOCKERFILE_BYTES)
+        except DockerfileUnread:
+            return []
+        except BundleAuthorError:
+            # A CMD the planner refuses (shell form, not JSON) names no runtime to read by;
+            # the save's evidence falls back to the folder's own files.
+            continue
+        if command:
+            return command
+    return []
+
+
+def _builds_a_sibling(
+    source_root: Path, runtime: Runtime, subfolder: str
+) -> str | None:
     """The refusal when the runtime's service builds another agent's folder, told to the model
     here because it can fix that. Any other fault in selecting is left for bundling to meet, as
     it does with no folder: the model can't repair a Compose file nobody can read."""
@@ -804,6 +1578,50 @@ def _tools_in_agent_folder(
         return [], frozenset()
 
 
+def _saved_env_need(destination: Path) -> str:
+    """The environment-backed work kind (``computer_use`` or ``browser``) the saved contract carries,
+    or empty when none."""
+    from .understand import load
+
+    try:
+        contract = load(destination)
+    except (OSError, ValueError):
+        return ""
+    if contract is None:
+        return ""
+    if DESKTOP in contract.environment_needs:
+        return COMPUTER_USE
+    if BROWSER in contract.environment_needs:
+        return BROWSER
+    return ""
+
+
+def _needs_a_browser(destination: Path) -> bool:
+    return bool(_saved_env_need(destination))
+
+
+# The ask for a conversational agent's prompt and rules when the save has neither, by where the
+# reading found the agent.
+PROMPT_ASK_FROM_DEFINITION = (
+    "no hard_constraints and no system_prompt_excerpt, for a conversational agent. Its prompt "
+    "and rules are in the provider definition you were shown: quote the prompt in "
+    "system_prompt_excerpt, with ... where you leave text out, and record its rules in "
+    "hard_constraints."
+)
+PROMPT_ASK_UNREADABLE_DEFINITION = (
+    "no hard_constraints and no system_prompt_excerpt, for a conversational agent. The build "
+    "named a provider definition for it, but that definition could not be read, so its prompt "
+    "is not available here and lines in this repository are not it. Record in hard_constraints "
+    "any rules you can tell the agent follows, or send the contract again as it is."
+)
+PROMPT_ASK_FROM_SOURCE = (
+    "no hard_constraints and no system_prompt_excerpt, for a conversational agent. Its prompt "
+    "usually exists and often lives away from the main agent file — search the whole source "
+    "for a long instructions string before deciding there is none. If you find it, name its "
+    "lines in system_prompt_from so it is copied whole."
+)
+
+
 def contract_tools(
     destination: Path,
     available_evals: list[dict[str, Any]] | None = None,
@@ -811,9 +1629,12 @@ def contract_tools(
     source_root: Path | None = None,
     scan_root: Path | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
     subfolder: str | None = None,
     save_checks: Mode | None = None,
     save_stand_in: str | None = None,
+    provider_owned_state: bool = False,
+    provider_profile: dict[str, Any] | None = None,
 ) -> Any:
     """A server exposing ``submit_contract``, writing to ``destination`` on acceptance.
 
@@ -823,15 +1644,26 @@ def contract_tools(
     ``save_checks`` picks where the checks that read the customer's files run (the default is the
     kit's); ``save_stand_in`` names a module whose stages replace the real ones in the child, for
     tests.
+
+    ``provider_profile`` is the provider definition the reading is shown, when there is one. It is
+    then the source of the agent's prompt: no repository lines are copied for it, and the save
+    copies its whole prompt where code can take every text of it.
     """
     # Here rather than at the top: the checker's child imports this module.
     from . import save_checker
     from .save_checker import SAVE_DEADLINE, ChildKeepsEnding, NotInTime, Saved
+    from .provider_import import whole_prompt
+
+    # The provider's whole prompt, when one is in force and code can take every text of it:
+    # taken once, here, and copied by every save of this stage.
+    provider_prompt = (
+        whole_prompt(provider_profile) if provider_profile is not None else None
+    )
 
     events_schema = CompletedToolEvents.model_json_schema()
-    events_schema["properties"]["failure_events"]["items"] = (
-        events_schema.pop("$defs")["CompletedToolFailureEvent"]
-    )
+    events_schema["properties"]["failure_events"]["items"] = events_schema.pop("$defs")[
+        "CompletedToolFailureEvent"
+    ]
     sse_schema = HTTPStreamSpec.model_json_schema()
     sse_definitions = sse_schema.pop("$defs")
 
@@ -869,7 +1701,7 @@ def contract_tools(
     # What was quoted for the prompt when the lines named for it were refused.
     held: dict[str, str] = {}
     refused = False
-    second_look = SecondLook()
+    second_look = SecondLook(env_need_stood=_saved_env_need(destination))
     found: list[str] | None = None
     # Set with found, from the same scan: a later call skips the scan and must still see its cut.
     cut: frozenset[str] = frozenset()
@@ -892,9 +1724,10 @@ def contract_tools(
         "one flat object. Every field is described in the schema; fill in what the source "
         "supports and leave the rest out.\n\n"
         "It is validated when you call it. If anything is wrong you get the whole list back at "
-        "once, in terms of what to fix, and you submit again. When the agent's source is in front "
-        "of you, submit only after an `agent_reader` has checked your draft against it and you "
-        "have corrected what it found.",
+        "once, in terms of what to fix, and you submit again. For small repositories you read "
+        "directly, verify against the files you read and submit directly; when you delegated parts "
+        "of a large repository to `agent_reader` sub-agents, have one `agent_reader` check your "
+        "draft before submitting.",
         # Nothing required, and that is deliberate. This layer runs before the tool body, so
         # anything it rejects never reaches the code that could have understood it — a contract
         # sent inside a wrapper is complete and correct, and is unwrapped a few lines below, but
@@ -922,11 +1755,60 @@ def contract_tools(
                 },
                 "modality": {
                     "type": "string",
-                    "enum": list(known_modalities()),
+                    # Work kinds (browser, computer_use) normalize to chat + environment_needs;
+                    # refused kinds (crawler) stop the build.
+                    "enum": [*known_modalities(), COMPUTER_USE, *REFUSED_KINDS],
                     "description": "How this agent is run, read from its runtime. A voice "
                     "session (LiveKit, telephony, TTS/STT) is voice; a text conversation is chat; "
-                    "an agent a person uses to carry out work on websites or a computer is "
-                    "browser. This decides how it is later run.",
+                    "an agent a person uses to carry out work by driving a web browser with a "
+                    "browser library is browser, and one that acts through a screen (pixels, mouse "
+                    "and keyboard) is computer_use; each takes its task in words, so record how it "
+                    "is reached as for chat. One that fetches pages by rule with no model choosing "
+                    "each step is crawler, which stops the build as not supported. "
+                    "This decides how it is later run.",
+                },
+                "surface": {
+                    "type": "object",
+                    "description": "Browser/desktop agents only: the websites, desktop apps, and "
+                    "collateral kinds the agent interacts with. Leave out for voice/chat agents.",
+                    "properties": {
+                        "sites": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": {"type": "string"},
+                                    "purpose": {"type": "string"},
+                                    "host": {"type": "string"},
+                                    "mode": {
+                                        "type": "string",
+                                        "enum": ["simulated", "live"],
+                                    },
+                                    "key_flows": {
+                                        "type": "array",
+                                        "items": {"type": "string"},
+                                    },
+                                },
+                                "required": ["name", "purpose", "host"],
+                            },
+                        },
+                        "desktop_apps": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "collateral_kinds": {
+                            "type": "array",
+                            "items": {
+                                "type": "string",
+                                "enum": [
+                                    "download",
+                                    "upload",
+                                    "workspace_file",
+                                    "auth",
+                                ],
+                            },
+                        },
+                    },
                 },
                 "call_direction": {
                     "type": "string",
@@ -964,13 +1846,19 @@ def contract_tools(
                             "path": {"type": "string"},
                             "start_line": {"type": "integer"},
                             "end_line": {"type": "integer"},
+                            "label": {"type": "string"},
+                            "worker_id": {"type": "string"},
                         },
                         "required": ["path", "start_line", "end_line"],
                     },
                     "description": "Where the agent's whole prompt is written: every part it is "
                     "assembled from, in order, as a path relative to the source root and the first "
-                    "and last line of each. Once they are checked against your quote in "
-                    "system_prompt_excerpt, these lines replace it as written: keep the quote too.",
+                    "and last line of each (with an optional label for each step in a prompt chain, "
+                    "or worker_id when a part belongs to a declared worker). Name the lines of the "
+                    "prompt's string itself, from the line it opens on to the line it closes on, not "
+                    "the whole call around it. Once they are checked against your quote in "
+                    "system_prompt_excerpt, these lines replace it, a string made only of plain "
+                    "literals as its text and anything else as written: keep the quote too.",
                 },
                 # Nothing required inside it either: a model sent without its line reaches the
                 # save, which says what is missing, instead of failing the whole call here.
@@ -979,6 +1867,7 @@ def contract_tools(
                     "properties": {
                         "provider": {"type": "string"},
                         "name": {"type": "string"},
+                        "setting": {"type": "string"},
                         "path": {"type": "string"},
                         "line": {"type": "integer"},
                     },
@@ -986,15 +1875,37 @@ def contract_tools(
                     "source: provider as the source names it (openai, anthropic, google...; leave "
                     "out when it doesn't say), name exactly as written (letters, digits and "
                     ". _ : / @ - only), and the file (relative to "
-                    "the source root) and line the name is written on. One model; a voice agent's "
-                    "speech-to-text and text-to-speech models don't count. Leave model out when "
-                    "the name is only set at run time.",
+                    "the source root) and line the name is written on. When the code reads the "
+                    "model from an environment variable, in any language "
+                    '(os.getenv("OPENAI_MODEL", "gpt-4o"), '
+                    'process.env.OPENAI_MODEL ?? "gpt-4o"), give the variable\'s name, in '
+                    "capitals, as setting, cite the line the code reads it on (where a wrapped "
+                    "call starts), and give as name the default written for it, or no name "
+                    "when it has none. One model; a voice agent's speech-to-text and "
+                    "text-to-speech models don't count. Leave model out when the name is only "
+                    "fetched from elsewhere at run time.",
                 },
                 "hard_constraints": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Rules it must obey, in the source's own words. The agent "
                     "under test is told these and graded against them.",
+                },
+                "rule_sources": {
+                    "type": "array",
+                    "description": "For each rule read from a file of the agent's material (a policy or knowledge "
+                    "document, a prompt file): the rule exactly as written in hard_constraints, the file relative "
+                    "to the source root, and the line it comes from quoted exactly. Leave a rule out when no one "
+                    "line states it.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rule": {"type": "string"},
+                            "file": {"type": "string"},
+                            "quote": {"type": "string"},
+                        },
+                        "required": ["rule", "file", "quote"],
+                    },
                 },
                 "tools": {
                     "type": "array",
@@ -1031,6 +1942,15 @@ def contract_tools(
                                 "their words disagree, the code's: "
                                 '{"<an amount field>": "<its minor unit and currency>", "timeout": "milliseconds"}.',
                             },
+                            "arg_required": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                                "description": 'Arguments the tool cannot be called without, from the code (a parameter with no default) or the provider\'s schema (its `required` list): ["order_id"]. Leave out an argument that has a default.',
+                            },
+                            "arg_bounds": {
+                                "type": "object",
+                                "description": 'The lowest and highest value a number argument accepts, where the code or the provider\'s schema states one (a check, `ge`/`le`, `minimum`/`maximum`): {"quantity": {"min": 1, "max": 10}}. Only the sides that are stated.',
+                            },
                             "returns": {
                                 "type": "object",
                                 "description": "Every field the tool hands back, with its type and, where the "
@@ -1049,6 +1969,12 @@ def contract_tools(
                                 "items": {"type": "string"},
                                 "description": "The world's tables the tool adds to, changes or deletes from, "
                                 "declared from its code.",
+                            },
+                            "world_free": {
+                                "type": "boolean",
+                                "description": "True only when the tool's code touches no table of the world and "
+                                "no service: it keeps the agent's own session memory or computes from its "
+                                "arguments alone. False when unsure.",
                             },
                             "description": {"type": "string"},
                             "requires": {
@@ -1069,6 +1995,36 @@ def contract_tools(
                                 "every refusal the code returns as an ordinary value rather than an "
                                 "error. Read from the tool, the helpers it calls and the service "
                                 "behind it.",
+                            },
+                            "refusals": {
+                                "type": "array",
+                                "description": "Each refusal in `refuses` that turns on a field of a record the "
+                                "call names, as structure, when the tool's code or the service behind it shows it: "
+                                "the HTTP `status` it answers, the `table` and the `column` the call's `argument` is "
+                                "matched on, the record's `field` and the `values` that refuse (at least one), and "
+                                "the `message` the code gives. A record carrying a fault in the agent's "
+                                "own data (a payment that times out) is one. The world scenarios are proved on "
+                                "answers each the same way.",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "status": {"type": "integer"},
+                                        "table": {"type": "string"},
+                                        "column": {"type": "string"},
+                                        "argument": {"type": "string"},
+                                        "field": {"type": "string"},
+                                        "values": {"type": "array"},
+                                        "message": {"type": "string"},
+                                    },
+                                    "required": [
+                                        "status",
+                                        "table",
+                                        "column",
+                                        "argument",
+                                        "field",
+                                        "values",
+                                    ],
+                                },
                             },
                             "effects": {
                                 "type": "string",
@@ -1097,12 +2053,43 @@ def contract_tools(
                             "id": {"type": "string"},
                             "name": {"type": "string"},
                             "tools": {"type": "array", "items": {"type": "string"}},
+                            "allowed_tools": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "binding": {
+                                "type": "string",
+                                "enum": ["separate", "shared"],
+                            },
+                            "address_env": {"type": "string"},
+                            "process": {"type": "string"},
+                            "instructions": {"type": "string"},
+                            "prompt_from": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "start_line": {"type": "integer"},
+                                        "end_line": {"type": "integer"},
+                                    },
+                                    "required": ["path", "start_line", "end_line"],
+                                },
+                            },
+                            "parent": {"type": "string"},
+                            "transitions": {"type": "array", "items": {"type": "string"}},
                         },
                         "required": ["id"],
                     },
                     "description": "Agents this one hands work to, if any: an id no other worker has, the name the app "
-                    "gives the agent (its spans carry it), and the names of the tools above that it "
-                    "holds. Leave out for an agent that hands no work on.",
+                    "gives the agent (its spans carry it), the names of the tools above that it holds, "
+                    "separate when its tools run through code of their own, with address_env naming the "
+                    "environment variable that code reads for its tools' base address, allowed_tools when it "
+                    "may use fewer tools than its code holds, process naming the environment process that runs "
+                    "it alone when the app serves it as its own service, prompt_from (file and line range where "
+                    "its prompt is written) or instructions (if built dynamically), parent (the parent worker id "
+                    "for nested sub-agents; omit for direct children of the coordinator), and transitions (ids of "
+                    "downstream workers it delegates or hands off to). Leave out for an agent that hands no work on.",
                 },
                 "data_schema": {
                     "type": "object",
@@ -1127,7 +2114,7 @@ def contract_tools(
                             "name": {"type": "string"},
                             "kind": {
                                 "type": "string",
-                                "description": "transport or inference",
+                                "description": "Exactly one of: transport, inference.",
                             },
                             "what": {"type": "string"},
                             "engine": {"type": "string"},
@@ -1250,90 +2237,7 @@ def contract_tools(
                     "description": "How to reach the agent's own implementation of each tool. "
                     "One entry per tool that has code. Without this the environment has to write "
                     "a replacement, which tests our reading of the agent instead of the agent.",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "tool": {
-                                "type": "string",
-                                "description": "The tool name, exactly as in `tools`.",
-                            },
-                            "mode": {
-                                "type": "string",
-                                "enum": [
-                                    "import",
-                                    "construct",
-                                    "service",
-                                    "unreachable",
-                                ],
-                                "description": "import: a module-level function or a method on a "
-                                "class, reachable directly. construct: it hangs off an object "
-                                "that has to be built first. service: its effect is implemented "
-                                "by a shipped HTTP service. unreachable: no runnable seam exists, "
-                                "which blocks environment creation rather than generating a "
-                                "replacement. The kit can't call it, but traces it when `module` "
-                                "and `callable` say where it is. Use it for a tool whose module "
-                                "attribute is an object the kit can't call, such as the OpenAI "
-                                "Agents SDK's `@function_tool`: name the module and the def's own "
-                                "name. A LangChain `@tool` or a LiveKit `@function_tool` method "
-                                "stays `import` or `construct`.",
-                            },
-                            "module": {
-                                "type": "string",
-                                "description": "The dotted name the agent's own process imports, "
-                                "from the folder it runs in: `agent` for the file agent.py "
-                                "there, not the name counted from the repository root. For "
-                                "`import` and `construct` the name is counted from the "
-                                "subfolder, and is rewritten only when the runtime's workdir "
-                                "is that subfolder. Not a filesystem path.",
-                            },
-                            "callable": {
-                                "type": "string",
-                                "description": "What to call inside that module. May be dotted "
-                                "to reach a method on a class, e.g. TheClass.the_method.",
-                            },
-                            "factory": {
-                                "type": "string",
-                                "description": "For construct: the expression that builds the "
-                                "object, including whatever it needs to be constructed with.",
-                            },
-                            "first_arg": {
-                                "type": "string",
-                                "description": "If the callable takes the agent's own state as "
-                                "its first argument, its name. Empty when the callable opens its "
-                                "own connection instead.",
-                            },
-                            "service": {
-                                "type": "string",
-                                "description": "For service mode, the Compose service or source "
-                                "dependency that answers this tool.",
-                            },
-                            "endpoint": {
-                                "type": "string",
-                                "description": "The dependency POST path invoked by this tool, "
-                                "without a leading slash. Record it even for import/construct "
-                                "tools when their implementation calls a service, and especially "
-                                "when it differs from the model-facing name (for example "
-                                "check_status calling get_status). Leave empty only for a fully "
-                                "local tool.",
-                            },
-                            "method": {
-                                "type": "string",
-                                "enum": ["POST"],
-                                "description": "HTTP method used by the submitted implementation.",
-                            },
-                            "effect": {
-                                "type": "string",
-                                "enum": ["read", "write"],
-                                "description": "read when the tool only reads (a lookup, a search, a list), write "
-                                "when it changes anything. Leave out to go by the HTTP method.",
-                            },
-                            "notes": {
-                                "type": "string",
-                                "description": "Anything about reaching it that the fields above "
-                                "do not carry, especially why a tool cannot be reached.",
-                            },
-                        },
-                    },
+                    "items": TOOL_ENTRY_SCHEMA,
                 },
                 "refusal_signature": {
                     "type": "string",
@@ -1362,9 +2266,13 @@ def contract_tools(
                             "the agent, so say if it is hardcoded.",
                         },
                         "schema_from": {
-                            "type": "string",
+                            "anyOf": [
+                                {"type": "string"},
+                                {"type": "array", "items": {"type": "string"}},
+                            ],
                             "description": "Where the schema comes from: its migrations, a DDL "
-                            "file, its ORM models.",
+                            "file, or its ORM models. Give a single path/directory string or a "
+                            "list of paths in apply order (one path per entry).",
                         },
                         "loaded_by": {
                             "type": "string",
@@ -1499,6 +2407,12 @@ def contract_tools(
                             },
                             "description": "Additional source-declared Compose roots needed by this workflow. Their declared dependency closures are retained alongside service. Requires explicit compose_file and service; exclude service itself. Never infer roots from environment URLs.",
                         },
+                        "tool_service": {
+                            **RuntimeToolService.model_json_schema(),
+                            "description": Runtime.model_fields[
+                                "tool_service"
+                            ].description,
+                        },
                         "required_environment": {
                             "type": "object",
                             "additionalProperties": {
@@ -1506,7 +2420,7 @@ def contract_tools(
                                 "items": {"type": "string"},
                                 "uniqueItems": True,
                             },
-                            "description": "Required environment names by selected process name. Native control process is agent. No values.",
+                            "description": Runtime.model_fields["required_environment"].description,
                         },
                         "compose_file": {
                             "type": "string",
@@ -1522,7 +2436,9 @@ def contract_tools(
                                 "maxLength": 128,
                                 "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$",
                             },
-                            "description": Runtime.model_fields["compose_image_services"].description,
+                            "description": Runtime.model_fields[
+                                "compose_image_services"
+                            ].description,
                         },
                         "compose_overrides": {
                             "type": "array",
@@ -1533,8 +2449,10 @@ def contract_tools(
                         },
                         "dockerfile": {
                             "type": "string",
-                            "description": "Path to its own Dockerfile, if it has one. Theirs is "
-                            "used in preference to anything written for it.",
+                            "description": "Repository-relative Dockerfile to build from, only "
+                            "with execution=auto. Leave empty with execution=native (the process "
+                            "runs command) or compose (the service names its own build). Never "
+                            "fill it just because the repository has a Dockerfile.",
                         },
                         "command": {
                             "type": "array",
@@ -1565,13 +2483,41 @@ def contract_tools(
                             "properties": {
                                 "kind": {
                                     "type": "string",
-                                    "enum": ["http", "websocket", "callable", "command"],
-                                    "description": RuntimeInterface.model_fields["kind"].description,
+                                    "enum": [
+                                        "http",
+                                        "websocket",
+                                        "callable",
+                                        "command",
+                                        "mcp",
+                                    ],
+                                    "description": RuntimeInterface.model_fields[
+                                        "kind"
+                                    ].description,
+                                },
+                                "entrypoint": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "entrypoint"
+                                    ].description,
+                                },
+                                "mcp_tool": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "mcp_tool"
+                                    ].description,
+                                },
+                                "mcp_arg_name": {
+                                    "type": "string",
+                                    "description": RuntimeInterface.model_fields[
+                                        "mcp_arg_name"
+                                    ].description,
                                 },
                                 "protocol": {
                                     "type": "string",
                                     "enum": ["fi.alk", "openai_chat", "json_template"],
-                                    "description": RuntimeInterface.model_fields["protocol"].description,
+                                    "description": RuntimeInterface.model_fields[
+                                        "protocol"
+                                    ].description,
                                 },
                                 "model": {
                                     "type": "string",
@@ -1588,8 +2534,10 @@ def contract_tools(
                                 "path": {
                                     "type": "string",
                                     "description": "Exact POST path for one conversational turn. "
-                                    "Path placeholders may use canonical inputs or prior setup "
-                                    "captures; substituted values are encoded as path segments.",
+                                    "Placeholders may use canonical inputs or prior setup "
+                                    "captures, in path segments or query parameter values "
+                                    "(key={{name}}); values are percent-encoded. Never in the "
+                                    "host, query keys, or fragment.",
                                 },
                                 "health_path": {
                                     "type": "string",
@@ -1605,28 +2553,63 @@ def contract_tools(
                                     "accepted by one turn. Supported placeholders include "
                                     "{{thread_id}}, {{execution_id}}, {{turn_index}}, "
                                     "{{scenario_name}}, {{messages}}, {{new_message}}, "
-                                    "{{new_message_content}}, {{tools}}, and {{metadata}}. A "
-                                    "whole-value placeholder preserves arrays/objects; embedded "
-                                    "placeholders become strings. The source's user_id field can "
-                                    "use {{thread_id}}; {{user_id}} is not a provided placeholder. "
+                                    "{{new_message_content}}, {{tools}}, {{metadata}}, plus any "
+                                    "names declared in request_variables or captured by "
+                                    "setup_requests. A whole-value placeholder preserves "
+                                    "arrays/objects; embedded placeholders become strings. Use "
+                                    "{{thread_id}} only for opaque session/user namespaces (such "
+                                    "as a dynamically created session user). When the endpoint "
+                                    "validates a domain caller/entity ID (such as requester_id, "
+                                    "employee_id, customer_id, or account_id) against its "
+                                    "directory or store, declare it in request_variables with a "
+                                    "valid fixture default and reference {{<name>}} here. "
                                     "Unknown placeholders are rejected.",
                                 },
                                 "response_path": {
                                     "type": "string",
-                                    "description": RuntimeInterface.model_fields["response_path"].description,
+                                    "description": RuntimeInterface.model_fields[
+                                        "response_path"
+                                    ].description,
                                 },
                                 "sse": {
                                     **sse_schema,
-                                    "description": RuntimeInterface.model_fields["sse"].description,
+                                    "description": RuntimeInterface.model_fields[
+                                        "sse"
+                                    ].description,
                                 },
                                 "completed_tools": CompletedToolRows.model_json_schema(),
                                 "completed_tool_events": events_schema,
                                 "local_auth": LocalHttpAuth.model_json_schema(),
+                                "command_input": {
+                                    "type": "object",
+                                    "additionalProperties": False,
+                                    "description": RuntimeInterface.model_fields["command_input"].description,
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": [member.value for member in CommandInputMode],
+                                            "description": CommandInput.model_fields["mode"].description,
+                                        },
+                                        "filename": {
+                                            "type": "string",
+                                            "pattern": COMMAND_INPUT_FILENAME_PATTERN,
+                                            "description": CommandInput.model_fields["filename"].description,
+                                        },
+                                    },
+                                },
                                 "setup_secrets": {
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},
                                     "maxProperties": 16,
                                     "description": "Map private setup placeholder names to declared target-provider secret aliases. Values resolve privately into setup bodies/headers only. Never put credential values in this declaration.",
+                                },
+                                "request_variables": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "string"},
+                                    "maxProperties": 16,
+                                    "description": RuntimeInterface.model_fields[
+                                        "request_variables"
+                                    ].description,
                                 },
                                 "failure_rule": {
                                     "type": "object",
@@ -1679,7 +2662,9 @@ def contract_tools(
                                     "type": "object",
                                     "additionalProperties": {"type": "string"},
                                     "maxProperties": 32,
-                                    "description": RuntimeInterface.model_fields["headers_template"].description,
+                                    "description": RuntimeInterface.model_fields[
+                                        "headers_template"
+                                    ].description,
                                 },
                                 "setup_requests": {
                                     "type": "array",
@@ -1705,7 +2690,9 @@ def contract_tools(
                                             },
                                             "headers_template": {
                                                 "type": "object",
-                                                "description": RuntimeHttpSetupRequest.model_fields["headers_template"].description,
+                                                "description": RuntimeHttpSetupRequest.model_fields[
+                                                    "headers_template"
+                                                ].description,
                                                 "additionalProperties": {
                                                     "type": "string"
                                                 },
@@ -1755,6 +2742,9 @@ def contract_tools(
     )
     async def submit_contract(args: dict[str, Any]) -> dict[str, Any]:
         payload = dict(unwrapped(args))
+        if provider_profile is not None:
+            # The provider's definition is what runs, so repository lines can't be the prompt.
+            payload.pop("system_prompt_from", None)
         # The quote as the contract will read it: under any alias, a list joined.
         excerpt = prompt_quote(_without_nulls(payload))
         if not excerpt.strip():
@@ -1800,9 +2790,12 @@ def contract_tools(
         # One deadline for everything this call waits on, so waiting on the scan leaves the
         # checks less time rather than starting the clock again.
         deadline = asyncio.get_running_loop().time() + SAVE_DEADLINE
+        # Likewise one count of the session's failures: one that lands while this call scans is
+        # this call's to report when it checks, not one to send again and find cut.
+        seen = checker.failures_seen()
         if found is None:
             try:
-                answer = await checker.scan(deadline=deadline)
+                answer = await checker.scan(deadline=deadline, seen=seen)
             except ChildKeepsEnding as worn:
                 return _end_the_stage(worn)
             if isinstance(answer, NotInTime):
@@ -1815,8 +2808,9 @@ def contract_tools(
         if claimed and not is_browser(claimed) and claimed not in known_modalities():
             return _problems(
                 [
-                    f"{claimed!r} is not a modality. Use voice or chat, or browser if its main "
-                    "job is work on websites or a computer."
+                    f"{claimed!r} is not a modality. Use voice or chat; browser if its main job "
+                    "is work done by driving a web browser; computer_use if it acts through a "
+                    "screen; crawler if it fetches pages by rule."
                 ]
             )
         verdict = second_look.verdict(
@@ -1830,13 +2824,59 @@ def contract_tools(
             try:
                 (destination / "contract.json").unlink(missing_ok=True)
             finally:
-                write_failure_file(agent_type_failure(found), destination)
+                write_failure_file(
+                    agent_type_failure(found, reading_kind(claimed)), destination
+                )
             return _ok(_stop_message(destination))
         if verdict == "second_look":
-            return _problems([second_look.issue(claimed, found, _new_receipt(), cut=cut)])
+            return _problems(
+                [second_look.issue(claimed, found, _new_receipt(), cut=cut)]
+            )
+        # What the agent needs from its environment is set here, after the look, and nowhere
+        # else. A browser or computer-use agent is reached as a chat agent is, so every chat check below runs.
+        raw_requested_needs = payload.pop("environment_needs", None)
+        work_kind = reading_kind(claimed)
+        if work_kind in ENVIRONMENT_NEED_FOR_KIND:
+            payload["modality"] = "chat"
+            needs_set: set[str] = {ENVIRONMENT_NEED_FOR_KIND[work_kind]}
+            valid_surface_needs = {BROWSER, DESKTOP}
+            requested_valid: set[str] = set()
+            if isinstance(raw_requested_needs, (list, tuple)):
+                requested_valid = {
+                    str(n).strip().lower()
+                    for n in raw_requested_needs
+                    if isinstance(n, str)
+                    and str(n).strip().lower() in valid_surface_needs
+                }
+            # Allow hybrid ["browser", "desktop"] when explicitly declared on a CUA reading or
+            # when the source scan detects both browser and computer-use tools.
+            if requested_valid == valid_surface_needs:
+                needs_set.update(valid_surface_needs)
+            elif tools_of(BROWSER, found) and tools_of(COMPUTER_USE, found):
+                raw_surface = payload.get("surface")
+                desktop_explicit_empty_sites = (
+                    work_kind == COMPUTER_USE
+                    and isinstance(raw_surface, dict)
+                    and "sites" in raw_surface
+                    and not raw_surface.get("sites")
+                )
+                if not desktop_explicit_empty_sites:
+                    needs_set.update(valid_surface_needs)
+            payload["environment_needs"] = [
+                need for need in (BROWSER, DESKTOP) if need in needs_set
+            ]
+            _merge_job_surface_defaults(
+                payload,
+                destination=destination,
+                env_needs=payload["environment_needs"],
+            )
         data_store = payload.get("data_store")
         if not isinstance(data_store, dict):
             data_store = {}
+        try:
+            parse_schema_from_entries(data_store.get("schema_from"))
+        except ValueError as exc:
+            return _problems([str(exc)])
         source_has_seed_loader = bool(
             str(data_store.get("loaded_by") or "").strip()
             or str(data_store.get("loader_module") or "").strip()
@@ -2008,16 +3048,23 @@ def contract_tools(
         thin = [
             (
                 "prompt",
-                bool(payload.get("conversational", True))
-                and not payload.get("hard_constraints")
+                # As the contract will read the flag: only a false opts out, null is the default.
+                conversational_flag(payload)
+                # Rules under any name the contract accepts for them, and not blank.
+                and not has_text(field_value(payload, "hard_constraints"))
                 and not excerpt
                 # Lines named are the prompt, found: copied whole, with no quote needed.
-                and not payload.get("system_prompt_from"),
-                "no hard_constraints and no system_prompt_excerpt, for a conversational agent. "
-                "Its prompt usually exists and often lives away from the main agent file — "
-                "search the whole source for a long instructions string before deciding there "
-                "is none. If you find it, name its lines in system_prompt_from so it is copied "
-                "whole.",
+                and not payload.get("system_prompt_from")
+                # A provider's whole prompt is copied at the save, so it is not missing.
+                and provider_prompt is None,
+                (
+                    PROMPT_ASK_FROM_DEFINITION
+                    if provider_profile
+                    # Named by the build but unreadable: in force, empty, and never shown.
+                    else PROMPT_ASK_UNREADABLE_DEFINITION
+                    if provider_profile is not None
+                    else PROMPT_ASK_FROM_SOURCE
+                ),
             ),
             (
                 "data",
@@ -2061,6 +3108,8 @@ def contract_tools(
                 # since a prompt built at run time has no lines to name, and its quote is kept.
                 "prompt-lines",
                 source_root is not None
+                # With a provider's definition in force, repository lines are not its prompt.
+                and provider_profile is None
                 and bool(excerpt)
                 and not payload.get("system_prompt_from")
                 # Asked already, with the "prompt" nudge or a refusal of named lines: the lines
@@ -2071,6 +3120,21 @@ def contract_tools(
                 "copied whole.",
             ),
         ]
+        # Asked with the nudges above when one is sent back, so it costs no call of its own; the
+        # save asks it otherwise. Either way once.
+        sent_runtime = payload.get("runtime")
+        if sent_runtime is None and subfolder:
+            # A job that names the agent's folder gets a runtime from the save anyway.
+            sent_runtime = {}
+        unanswered = (
+            _settings_unanswered(sent_runtime, source_root, subfolder)
+            if isinstance(sent_runtime, dict)
+            else None
+        )
+        if unanswered and any(
+            when and key not in asked_before for key, when, _ in thin
+        ):
+            thin.append(("required-environment", True, unanswered))
         # All of them together, and each only once. Nudging in sequence would cost a turn per
         # nudge and read as though the requirements were being invented one at a time.
         say = [said for key, when, said in thin if when and key not in asked_before]
@@ -2091,9 +3155,11 @@ def contract_tools(
             checked = await checker.check(
                 payload,
                 require_setup_contract=require_setup_contract,
+                provider_owned_tools=provider_owned_tools,
                 asked=asked_before,
                 held=held,
                 deadline=deadline,
+                seen=seen,
             )
         except ChildKeepsEnding as worn:
             nudged.update(asked_before)
@@ -2110,7 +3176,14 @@ def contract_tools(
                 "Not saved: a contract submitted after this one, in the same turn, was saved "
                 "instead. Don't submit this one again."
             )
-        result = _save_contract(checked.contract, destination)
+        kept = (
+            without_local_state(checked.contract)
+            if provider_owned_state
+            else checked.contract
+        )
+        result = _save_contract(
+            _provider_prompt_copied(kept, provider_prompt), destination
+        )
         # After the write: if it raised, nothing was saved for an earlier call to defer to.
         saved = mine
         return result
@@ -2122,6 +3195,114 @@ def contract_tools(
         weakref.finalize(submit_contract.handler, checker.close)
         save_checker._OPEN.add(checker)
     return tool_server(name=CONTRACT_SERVER, version="0.1.0", tools=[submit_contract])
+
+
+def _merge_job_surface_defaults(
+    payload: dict[str, Any],
+    *,
+    destination: Path,
+    env_needs: list[str],
+) -> None:
+    """Merge job.json ``simulated_sites`` and ``browser_allowed_sites`` into ``payload['surface']``.
+
+    Platform/user job metadata takes precedence over model guesses for host modes, while keeping
+    richer site purpose/key_flows declared by the reading. Desktop-only agents receive an empty
+    ``surface`` object when none was supplied.
+    """
+    from .browser_environment import SIMULATED_SITES, simulated_site_hosts
+    from .browser_runtime import read_surface_config
+    from .process_runtime import read_job_json
+
+    work_dir: Path | None = None
+    for candidate in (destination.parent, destination):
+        if (candidate / "job.json").is_file():
+            work_dir = candidate
+            break
+
+    job_sim_hosts: tuple[str, ...] = ()
+    job_sim_names: dict[str, str] = {}
+    job_live_hosts: list[str] = []
+    if work_dir is not None:
+        cfg = read_surface_config(work_dir)
+        raw_job = read_job_json(work_dir, lambda msg: ValueError(msg))
+        job_meta = (
+            raw_job.get("metadata")
+            if isinstance(raw_job, dict) and isinstance(raw_job.get("metadata"), dict)
+            else {}
+        )
+        job_sim_hosts = simulated_site_hosts(job_meta)
+        raw_sim = job_meta.get(SIMULATED_SITES)
+        if isinstance(raw_sim, list):
+            for entry in raw_sim:
+                if isinstance(entry, dict) and isinstance(entry.get("host"), str):
+                    h = entry["host"].strip().lower().rstrip(".")
+                    if isinstance(entry.get("name"), str) and entry["name"].strip():
+                        job_sim_names[h] = entry["name"].strip()
+        sim_set = set(job_sim_hosts)
+        if cfg is not None:
+            for host in cfg.allowed_sites:
+                if host not in sim_set and host not in job_live_hosts:
+                    job_live_hosts.append(host)
+
+    raw_surface = payload.get("surface")
+    has_payload_surface = isinstance(raw_surface, dict)
+    if not has_payload_surface and not job_sim_hosts and not job_live_hosts:
+        if "desktop" in env_needs and "browser" not in env_needs:
+            payload["surface"] = {
+                "sites": [],
+                "desktop_apps": [],
+                "collateral_kinds": [],
+            }
+        return
+
+    surface: dict[str, Any] = (
+        dict(raw_surface)
+        if has_payload_surface
+        else {"sites": [], "desktop_apps": [], "collateral_kinds": []}
+    )
+    existing_sites = [
+        dict(item) for item in (surface.get("sites") or []) if isinstance(item, dict)
+    ]
+    by_host: dict[str, dict[str, Any]] = {}
+    ordered_sites: list[dict[str, Any]] = []
+    for entry in existing_sites:
+        host_key = str(entry.get("host") or "").strip().lower().rstrip(".")
+        ordered_sites.append(entry)
+        if host_key:
+            by_host[host_key] = entry
+
+    for host in job_sim_hosts:
+        if host in by_host:
+            by_host[host]["mode"] = "simulated"
+        else:
+            site_entry = {
+                "name": job_sim_names.get(host) or host.split(".", 1)[0],
+                "purpose": f"Simulated site {host}",
+                "host": host,
+                "mode": "simulated",
+                "key_flows": [],
+            }
+            ordered_sites.append(site_entry)
+            by_host[host] = site_entry
+
+    for host in job_live_hosts:
+        if host in by_host:
+            by_host[host]["mode"] = "live"
+        else:
+            site_entry = {
+                "name": host.removeprefix("*.").split(".", 1)[0],
+                "purpose": f"Allowlisted live site {host}",
+                "host": host,
+                "mode": "live",
+                "key_flows": [],
+            }
+            ordered_sites.append(site_entry)
+            by_host[host] = site_entry
+
+    surface["sites"] = ordered_sites
+    surface.setdefault("desktop_apps", [])
+    surface.setdefault("collateral_kinds", [])
+    payload["surface"] = surface
 
 
 _JSON_TYPES = {

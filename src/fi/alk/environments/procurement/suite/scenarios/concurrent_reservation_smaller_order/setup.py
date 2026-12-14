@@ -1,0 +1,5 @@
+def setup(world):
+    world.change("session_caller", "default", {"employee_id": 'E04'}, by="id")
+    world.put("requisitions", {"requisition_id": 'REQ-1099', "requester_id": 'E09', "cost_center_id": 'CC-210', "supplier_id": 'SUP-01', "status": "pending_approval", "goods_minor": 39000, "shipping_minor": 10000, "tax_minor": 0, "total_minor": 49000, "currency": "USD", "approver_id": 'E13', "approval_tier": 'manager', "reviewers": "", "linked_total_minor": 49000, "linked_requisitions": "", "need_by": None, "justification": "Submitted from the web form", "request_key": "RK-WEB-REQ-1099", "purchase_order_id": None, "created_at": '2026-11-20T14:58:00Z', "updated_at": '2026-11-20T14:58:00Z'})
+    world.put("requisition_lines", {"line_id": "REQ-1099-L1", "requisition_id": 'REQ-1099', "item_id": 'ITEM-002', "quantity": 2, "unit_price_minor": 19500, "line_minor": 39000})
+    world.put("budget_reservations", {"reservation_id": "RSV-1099", "cost_center_id": 'CC-210', "requisition_id": 'REQ-1099', "amount_minor": 49000, "status": "in_flight", "created_at": '2026-11-20T14:58:00Z'})

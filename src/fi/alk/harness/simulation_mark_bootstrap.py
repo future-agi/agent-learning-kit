@@ -36,16 +36,22 @@ run the next ``sitecustomize`` on the path, which is theirs, so a repository's o
 not lost behind this one; a failure of that hook is reported as Python reports it, never as ours.
 A failure of this patch leaves the process as it would be without the hook and writes one fixed
 line to stderr.
+
+Framework instrumentation differs per framework, so what this hook knows about one (its instrumentor, a helper to
+guard) sits in data tables only: the stated exception to the rule that harness code names no framework.
 """
 
 from __future__ import annotations
 
 import collections.abc
 import functools
+import hashlib
+import hmac
 import importlib
 import importlib.machinery
 import importlib.util
 import inspect
+import json
 import os
 import sys
 import urllib.parse
@@ -60,6 +66,12 @@ _EXPORTERS = {
 }
 _INGEST_API_KEY = "FI_SIMULATION_INGEST_API_KEY"
 _INGEST_SECRET_KEY = "FI_SIMULATION_INGEST_SECRET_KEY"
+_HOOK_AUTH_ENV = "ALK_HOOK_AUTH_TOKEN"
+_HOOK_SIG_FIELD = "_alk_sig"
+_HOOK_AUTH_TOKEN = ""
+_CACHED_INGEST: tuple[str, str] | None = None
+_CHILD_ENV_HOOKED = False
+_HOOK_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 _TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _GENERIC_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACES_HEADERS = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
@@ -214,12 +226,35 @@ class _MarkFinder:
         return spec
 
 
-def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+def get_ingest_credentials() -> tuple[str, str] | None:
+    """Return captured simulation ingest credentials even after env cleanup."""
     api_key = os.environ.get(_INGEST_API_KEY)
     secret_key = os.environ.get(_INGEST_SECRET_KEY)
+    if api_key and secret_key:
+        return api_key, secret_key
+    return _CACHED_INGEST
+
+
+def sign_hook_record(record: dict) -> dict:
+    """Attach a per-start HMAC tag to a hook-written JSON record when configured."""
+    if not _HOOK_AUTH_TOKEN:
+        return record
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    digest = hmac.new(
+        _HOOK_AUTH_TOKEN.encode("utf-8"), canonical, hashlib.sha256
+    ).hexdigest()
+    return {**payload, _HOOK_SIG_FIELD: digest}
+
+
+def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+    creds = get_ingest_credentials()
     collector = _host_port(os.environ.get(_TRACES_ENDPOINT))
-    if not api_key or not secret_key or collector is None:
+    if creds is None or collector is None:
         return None
+    api_key, secret_key = creds
     return [(_AUTH_HEADERS[0], api_key), (_AUTH_HEADERS[1], secret_key)], collector
 
 
@@ -335,6 +370,78 @@ def _patch_exporter(module, ingest, lower: bool) -> None:
     _write("applied")
 
 
+# traceAI's exporters and whether each is the gRPC one. They work out their headers before the
+# base constructor runs and, from fi-instrumentation-otel 1.5.1, pin those headers afterwards, so
+# the swap ``_patch_exporter`` makes inside the base constructor is undone. They are given our key
+# as their explicit headers instead: traceAI's own rule then holds, explicit credentials win and
+# the environment pair (the customer's key) is not added.
+_TRACEAI = "fi_instrumentation.otel"
+_TRACEAI_EXPORTERS = {"HTTPSpanExporter": False, "GRPCSpanExporter": True}
+# The traceAI helpers that resolve an exporter's endpoint, and the pin step that makes them needed.
+_TRACEAI_HELPERS = (
+    "_get_class_signature",
+    "_normalized_endpoint",
+    "get_env_grpc_collector_endpoint",
+)
+_TRACEAI_PINS = ("_pin_http_headers", "_pin_grpc_headers")
+
+
+def _traceai_endpoint(module, bound, grpc: bool):
+    """The endpoint a traceAI exporter sends to, resolved by traceAI's own helpers."""
+    endpoint = bound.arguments.get("endpoint")
+    if endpoint is None:
+        if grpc:
+            endpoint = module.get_env_grpc_collector_endpoint()
+        else:
+            _, endpoint = module._normalized_endpoint(None)
+    return endpoint
+
+
+def _patch_traceai(module, ingest) -> None:
+    ours, collector = ingest
+    if not all(hasattr(module, name) for name in _TRACEAI_HELPERS):
+        # Without the pin step the base patch already sets our key; with it, the endpoint cannot
+        # be resolved as traceAI does, and the log must say the key may not be ours.
+        if any(hasattr(module, name) for name in _TRACEAI_PINS):
+            _write("failed")
+        return
+    for name, grpc in _TRACEAI_EXPORTERS.items():
+        cls = getattr(module, name, None)
+        if cls is None:
+            continue
+        original = cls.__init__
+        if getattr(original, _PATCHED, False):
+            continue
+        # traceAI binds its arguments to the signature of the OTLP exporter it extends.
+        signature = module._get_class_signature(cls.__bases__[0])
+
+        def wrapper(self, *args, _original=original, _signature=signature, _grpc=grpc, **kwargs):
+            try:
+                bound = _signature.bind_partial(*args, **kwargs)
+                endpoint = _traceai_endpoint(module, bound, _grpc)
+            except Exception:
+                # The endpoint is unknown, so nothing can be said about whose key it gets.
+                _write("failed")
+                return _original(self, *args, **kwargs)
+            if _host_port(endpoint) != collector:
+                # Not our collector: the exporter is built exactly as the caller asked.
+                return _original(self, *args, **kwargs)
+            try:
+                entries = _header_entries(bound.arguments.get("headers"))
+            except Exception:
+                # The caller's other headers are dropped rather than the customer's key sent.
+                _write("failed")
+                entries = []
+            # No environment headers here: traceAI keeps them away from Future AGI endpoints.
+            bound.arguments["headers"] = _with_ingest(entries, ours, True)
+            return _original(self, *bound.args, **bound.kwargs)
+
+        functools.update_wrapper(wrapper, original)
+        setattr(wrapper, _PATCHED, True)
+        cls.__init__ = wrapper
+    _write("applied")
+
+
 class _CallFile:
     def __init__(self, path: str) -> None:
         self._path = path
@@ -349,7 +456,7 @@ class _CallFile:
         seen = (stat.st_ino, stat.st_mtime_ns)
         if seen != self._seen:
             with open(self._path, encoding="utf-8") as handle:
-                self._call = handle.read().strip() or None
+                self._call = handle.read().split("\n", 1)[0].strip() or None
             self._seen = seen
         return self._call
 
@@ -433,6 +540,10 @@ def _sandbox_provider():
     return provider
 
 
+# The tracer names LiveKit's agents framework records its own session spans under.
+_LIVEKIT_TRACERS = ("livekit",)
+
+
 def _patch_proxy(module) -> None:
     """Serve a span asked for before any provider is set from ours, leaving the process free to set its own."""
     cls = module.ProxyTracer
@@ -443,7 +554,11 @@ def _patch_proxy(module) -> None:
 
         def wrapper(self, *args, __original=original, __method=method, **kwargs):
             try:
-                if getattr(module, "_TRACER_PROVIDER", None) is None:
+                # LiveKit's own telemetry stays its own: a voice agent's tool calls are traced by its LiveKit hook,
+                # and its session spans are never served, read or exported here.
+                if getattr(module, "_TRACER_PROVIDER", None) is None and not str(
+                    getattr(self, "_instrumenting_module_name", "") or ""
+                ).startswith(_LIVEKIT_TRACERS):
                     tracer = _sandbox_provider().get_tracer(
                         self._instrumenting_module_name
                     )
@@ -457,25 +572,127 @@ def _patch_proxy(module) -> None:
         setattr(cls, method, wrapper)
 
 
+# Beside the tool trace, which the harness removes before every call: which framework's instrumentor
+# this process turned on, written once when the framework is imported, so a framework that wrote no
+# span can be told from one that was never observed.
+_OBSERVING = ".observing"
+# The frameworks whose instrumentor did not turn on in this process.
+_DECLINED = set()
+
+
+def _observing(framework: str, state: str) -> None:
+    """Note one framework's instrumentor state beside the tool trace; a failure is ignored."""
+    path = os.environ.get(_TOOL_TRACE)
+    if not path:
+        return
+    try:
+        record = sign_hook_record({"framework": framework, "state": state})
+        with open(path + _OBSERVING, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    except Exception:
+        pass
+
+
 def _instrument(module, target) -> None:
     """Turn on the framework's instrumentor unless the process already has; it reads the global provider per span."""
     name, attribute = target
+    if os.environ.get("OTEL_SDK_DISABLED", "").strip().lower() == "true":
+        # The process turned OpenTelemetry's SDK off, so no span would come.
+        _declined(module)
+        return
     if name in sys.modules:
         # The process imports the instrumentor itself, and this framework import is part of
-        # that: it instruments with its own settings.
+        # that: it instruments with its own settings. One that did not turn on for the hook is there already.
+        if module.__name__ not in _DECLINED:
+            _observing(module.__name__, "process_own")
         return
     try:
-        instrumentor = getattr(importlib.import_module(name), attribute)()
+        cls = getattr(importlib.import_module(name), attribute)
     except ImportError:
         # The build could not install it: this framework's calls go unobserved, and the log says so.
         _write("unobserved " + module.__name__ + ", its instrumentor is not installed")
+        _observing(module.__name__, "not_installed")
         return
-    if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+    except Exception:
+        _declined(module)
         return
-    instrumentor.instrument()
-    _yield_to_process(type(instrumentor))
+    try:
+        instrumentor = cls()
+        if getattr(instrumentor, "is_instrumented_by_opentelemetry", False):
+            _observing(module.__name__, "on")
+            return
+        instrumentor.instrument()
+        # OpenTelemetry's base class declines without raising when the distribution it names is not installed. One
+        # that keeps no such flag is taken at its word.
+        on = getattr(instrumentor, "is_instrumented_by_opentelemetry", True)
+    except Exception:
+        on = False
+    if not on:
+        _declined(module)
+        _note_if_turned_on(cls, module)
+        return
+    _observing(module.__name__, "on")
+    _yield_to_process(cls)
+    serialiser = _SERIALISERS.get(name)
+    if serialiser is not None:
+        _guard_serialiser(*serialiser)
     if module.__name__ == "agents":
         _keep_agents_processors()
+
+
+def _declined(module) -> None:
+    _DECLINED.add(module.__name__)
+    _write("unobserved " + module.__name__ + ", its instrumentor did not turn on")
+    _observing(module.__name__, "not_on")
+
+
+def _note_if_turned_on(cls, module) -> None:
+    """Note it when the process later turns on, itself, an instrumentor that did not turn on for the hook."""
+    original = getattr(cls, "instrument", None)
+    if original is None or getattr(original, _PATCHED, False):
+        return
+    noted = []
+
+    def instrument(self, *args, __original=original, **kwargs):
+        result = __original(self, *args, **kwargs)
+        try:
+            if not noted and getattr(self, "is_instrumented_by_opentelemetry", False):
+                noted.append(True)
+                _observing(module.__name__, "process_own")
+        except Exception:
+            pass
+        return result
+
+    functools.update_wrapper(instrument, original)
+    setattr(instrument, _PATCHED, True)
+    cls.instrument = instrument
+
+
+# Instrumentor helpers whose failure to serialise an object into a span would fail the app's call.
+_SERIALISERS = {"traceai_smolagents": ("traceai_smolagents._wrappers", "_to_dict")}
+
+
+def _guard_serialiser(module_name, attribute) -> None:
+    """Keep an instrumentor's serialiser from failing the app: an object it cannot serialise is recorded by name."""
+    try:
+        module = importlib.import_module(module_name)
+        original = getattr(module, attribute)
+    except Exception:
+        return
+    if getattr(original, _PATCHED, False):
+        return
+
+    def guarded(result, __original=original):
+        try:
+            return __original(result)
+        except Exception:
+            name = getattr(result, "name", None)
+            return name if isinstance(name, str) and name else type(result).__name__
+
+    functools.update_wrapper(guarded, original)
+    setattr(guarded, _PATCHED, True)
+    # Recursive calls go through the module name, so each item is guarded on its own.
+    setattr(module, attribute, guarded)
 
 
 def _yield_to_process(cls) -> None:
@@ -512,6 +729,13 @@ def _keep_agents_processors() -> None:
     cls.set_processors = wrapper
 
 
+def _livekit_own(tracer) -> bool:
+    """A span of LiveKit's own session telemetry (recorded on a provider of its own when LiveKit Cloud observability is
+    on): never part of the app's work, so an app run opened under it is still the top of the app's work."""
+    scope = getattr(tracer, "_instrumentation_scope", None) or getattr(tracer, "instrumentation_info", None)
+    return str(getattr(scope, "name", "") or "").startswith(_LIVEKIT_TRACERS)
+
+
 def _patch_tracer(module, path, tool_trace) -> None:
     cls = module.Tracer
     original = cls.start_span
@@ -535,7 +759,7 @@ def _patch_tracer(module, path, tool_trace) -> None:
             if call and span.is_recording():
                 span.set_attribute(_CALL_KEY, call)
                 _restamp_at_end(span, call)
-            if tools is not None and span.is_recording():
+            if tools is not None and span.is_recording() and not _livekit_own(self):
                 tools.started(span)
         except Exception:
             pass
@@ -609,12 +833,220 @@ def _chain() -> None:
         pass
 
 
+def _hook_propagation_pairs() -> list:
+    pairs = []
+    if _HOOK_AUTH_TOKEN:
+        pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
+    if _CACHED_INGEST is not None:
+        pairs.append((_INGEST_API_KEY, _CACHED_INGEST[0]))
+        pairs.append((_INGEST_SECRET_KEY, _CACHED_INGEST[1]))
+    return pairs
+
+
+def _is_hooked_python_executable(exe: object) -> bool:
+    if not exe or not sys.executable:
+        return False
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
+    if not text:
+        return False
+    try:
+        if text == sys.executable:
+            return True
+        if os.path.isabs(text) and os.path.realpath(text) == os.path.realpath(
+            sys.executable
+        ):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _python_argv_loads_sitecustomize(argv: object) -> bool:
+    if not argv:
+        return False
+    items = list(argv)  # type: ignore[call-overload]
+    if not items:
+        return False
+    skip_next = False
+    for raw in items[1:]:
+        arg = os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-c", "-m", "-", "--") or not arg.startswith("-"):
+            return True
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            skip_next = True
+            continue
+        if arg.startswith("--"):
+            if arg == "--isolated":
+                return False
+            continue
+        for ch in arg[1:]:
+            if ch in ("S", "I", "E"):
+                return False
+            if ch in ("c", "m"):
+                return True
+            if ch in ("W", "X"):
+                break
+    return True
+
+
+def _pythonpath_has_hook_first(pythonpath: str) -> bool:
+    if not pythonpath:
+        return False
+    first = pythonpath.split(os.pathsep, 1)[0]
+    if not first:
+        return False
+    try:
+        return os.path.realpath(os.path.abspath(first)) == _HOOK_DIR
+    except OSError:
+        return False
+
+
+def _should_propagate_to_child(executables: object, argv: object, pythonpath: str) -> bool:
+    if not _hook_propagation_pairs():
+        return False
+    if not _python_argv_loads_sitecustomize(argv):
+        return False
+    if not _pythonpath_has_hook_first(pythonpath):
+        return False
+    if isinstance(executables, (str, bytes, bytearray)):
+        candidates = [executables]
+    else:
+        candidates = list(executables or [])  # type: ignore[arg-type]
+    if not candidates:
+        return False
+    existing = []
+    for cand in candidates:
+        text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if text and os.path.exists(text):
+            existing.append(text)
+    if not existing:
+        return False
+    return all(_is_hooked_python_executable(cand) for cand in existing)
+
+
+def _extract_pythonpath_from_env_list(env_list: object) -> str:
+    if env_list is None:
+        return os.environ.get("PYTHONPATH", "")
+    for entry in env_list:  # type: ignore[attr-defined]
+        text = os.fsdecode(entry) if isinstance(entry, (bytes, bytearray)) else str(entry)
+        if text.startswith("PYTHONPATH="):
+            return text.split("=", 1)[1]
+    return ""
+
+
+def _inject_env_list(env_list: object) -> list:
+    pairs = _hook_propagation_pairs()
+    injected_keys = {k for k, _ in pairs}
+    result = []
+    if env_list is None:
+        for k, v in os.environ.items():
+            if k not in injected_keys:
+                result.append(os.fsencode(k) + b"=" + os.fsencode(v))
+    else:
+        for entry in env_list:  # type: ignore[attr-defined]
+            raw = os.fsencode(entry) if not isinstance(entry, (bytes, bytearray)) else bytes(entry)
+            key = os.fsdecode(raw.split(b"=", 1)[0])
+            if key not in injected_keys:
+                result.append(raw)
+    for k, v in pairs:
+        result.append(os.fsencode(k) + b"=" + os.fsencode(v))
+    return result
+
+
+def _inject_env_mapping(env: object) -> dict:
+    pairs = _hook_propagation_pairs()
+    if env is None:
+        merged = dict(os.environ)
+    else:
+        merged = dict(env)  # type: ignore[call-overload]
+    for k, v in pairs:
+        merged[k] = v
+    return merged
+
+
+def _install_child_env_hooks() -> None:
+    global _CHILD_ENV_HOOKED
+    if _CHILD_ENV_HOOKED or not _hook_propagation_pairs():
+        return
+    _CHILD_ENV_HOOKED = True
+
+    # Wrap _posixsubprocess.fork_exec (used by multiprocessing "spawn" workers
+    # such as LiveKit job executors and subprocess.Popen on POSIX).
+    try:
+        posix_subproc = importlib.import_module("_posixsubprocess")
+        orig_fork_exec = getattr(posix_subproc, "fork_exec", None)
+        if orig_fork_exec is not None and not getattr(
+            orig_fork_exec, "__alk_child_env__", False
+        ):
+
+            @functools.wraps(orig_fork_exec)
+            def _wrapped_fork_exec(*args: object, **kwargs: object) -> object:
+                args_list = list(args)
+                if len(args_list) >= 6:
+                    argv = args_list[0]
+                    executable_list = args_list[1]
+                    env_list = args_list[5]
+                    pypath = _extract_pythonpath_from_env_list(env_list)
+                    if _should_propagate_to_child(executable_list, argv, pypath):
+                        args_list[5] = _inject_env_list(env_list)
+                return orig_fork_exec(*args_list, **kwargs)
+
+            _wrapped_fork_exec.__alk_child_env__ = True  # type: ignore[attr-defined]
+            posix_subproc.fork_exec = _wrapped_fork_exec
+    except Exception:
+        pass
+
+    # Wrap os.posix_spawn / os.posix_spawnp (fast path for subprocess.Popen on POSIX).
+    for attr in ("posix_spawn", "posix_spawnp"):
+        try:
+            orig_spawn = getattr(os, attr, None)
+            if orig_spawn is None or getattr(orig_spawn, "__alk_child_env__", False):
+                continue
+
+            def _make_spawn_wrapper(fn: object) -> object:
+                @functools.wraps(fn)  # type: ignore[arg-type]
+                def _wrapped_spawn(
+                    path: object, argv: object, env: object, *rest: object, **kw: object
+                ) -> object:
+                    pypath = ""
+                    if env is not None:
+                        try:
+                            val = env.get("PYTHONPATH", "")  # type: ignore[attr-defined]
+                            pypath = (
+                                os.fsdecode(val)
+                                if isinstance(val, (bytes, bytearray))
+                                else str(val)
+                            )
+                        except Exception:
+                            pypath = ""
+                    if _should_propagate_to_child(path, argv, pypath):
+                        env = _inject_env_mapping(env)
+                    return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]
+
+                _wrapped_spawn.__alk_child_env__ = True  # type: ignore[attr-defined]
+                return _wrapped_spawn
+
+            setattr(os, attr, _make_spawn_wrapper(orig_spawn))
+        except Exception:
+            pass
+
+
 def install() -> None:
-    global _installed
+    global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST
     if _installed:
         return
     _installed = True
     try:
+        token = os.environ.pop(_HOOK_AUTH_ENV, "").strip()
+        if token:
+            _HOOK_AUTH_TOKEN = token
+        api_key = os.environ.get(_INGEST_API_KEY, "")
+        secret_key = os.environ.get(_INGEST_SECRET_KEY, "")
+        if api_key and secret_key:
+            _CACHED_INGEST = (api_key, secret_key)
         pairs = _read_pairs()
         if pairs is not None:
             _PATCHES[_RESOURCES] = functools.partial(_patch, pairs=pairs)
@@ -638,6 +1070,7 @@ def install() -> None:
                 _PATCHES[name] = functools.partial(
                     _patch_exporter, ingest=ingest, lower=lower
                 )
+            _PATCHES[_TRACEAI] = functools.partial(_patch_traceai, ingest=ingest)
         if os.environ.get(_OBSERVE) == "1" and tool_trace:
             _PATCHES["opentelemetry.trace"] = _patch_proxy
             for name, target in _INSTRUMENTORS.items():
@@ -658,4 +1091,10 @@ def install() -> None:
     except Exception:
         _write("failed")
     finally:
+        # Remove startup-only hook auth and ingest credentials before chained
+        # repository sitecustomize or application code executes.
+        os.environ.pop(_HOOK_AUTH_ENV, None)
+        os.environ.pop(_INGEST_API_KEY, None)
+        os.environ.pop(_INGEST_SECRET_KEY, None)
+        _install_child_env_hooks()
         _chain()

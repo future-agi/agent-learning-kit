@@ -36,6 +36,10 @@ class ProviderConnector(ABC):
     def call_id(self) -> str | None:
         return None
 
+    @property
+    def end_cause(self) -> str | None:
+        return None
+
 
 @dataclass(frozen=True)
 class ConnectorConfig:
@@ -44,3 +48,5 @@ class ConnectorConfig:
     api_url: str
     livekit_url: str = ""
     first_message_mode: str | None = None
+    call_metadata: dict[str, str] = field(default_factory=dict)
+    call_variables: dict[str, str] = field(default_factory=dict)

@@ -14,10 +14,11 @@ and the resource holds the simulation's own attributes only. They go to the addr
 names under the agent's ingest key, and the mark hook stamps each with the call it belongs to.
 
 A model call this cannot see makes the process ``partial``: one through an SDK with no instrumentor
-here, through an SDK the agent instruments itself, or a raw HTTP request to a model API: a public
-one, or a host the platform names (``FI_SIMULATION_MODEL_HOSTS``, such as its model gateway). A span
-stamped ``fi.simulation.instrumentation=partial`` goes out with that call, and every span after it
-carries the stamp, so the platform reads the call's cost as unknown, never as too low.
+here, through an SDK the agent instruments itself, or a raw HTTP request (httpx, http.client or
+aiohttp) to a model API: a public one, or a host the platform names (``FI_SIMULATION_MODEL_HOSTS``,
+such as its model gateway). A span stamped ``fi.simulation.instrumentation=partial`` goes out with
+that call, and every span after it carries the stamp, so the platform reads the call's cost as
+unknown, never as too low.
 
 Like the mark hook beside it, it runs in the customer's interpreter: standard library only until
 the agent imports an SDK, and Python 3.9 syntax.
@@ -88,6 +89,19 @@ _MODEL_HOST_SUFFIXES = (".openai.azure.com", "aiplatform.googleapis.com")
 _BATCH_DELAY_MS = 200
 # How long a flush may hold the process at SIGTERM or exit; the sandbox kills it after 5 s.
 _FLUSH_MS = 2000
+
+
+def _ingest_credentials() -> tuple[str, str] | None:
+    api_key = os.environ.get(_INGEST_API_KEY)
+    secret_key = os.environ.get(_INGEST_SECRET_KEY)
+    if api_key and secret_key:
+        return api_key, secret_key
+    try:
+        import simulation_mark_bootstrap
+
+        return simulation_mark_bootstrap.get_ingest_credentials()
+    except Exception:
+        return None
 # How often a process that reads partial looks for a new call to mark. A call nothing here sees
 # (an SDK over gRPC, say, or one imported before the first call) would otherwise send no span.
 _WATCH_S = 0.25
@@ -108,6 +122,17 @@ _flagged_calls: set = set()
 _write = None
 
 
+def _after_fork() -> None:
+    # The thread holding the old lock and the parent's watcher may not exist here.
+    global _lock
+    _lock = threading.Lock()
+    _state["watching"] = None
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
 def register(patches: dict, write, mark) -> bool:
     """Add this module's patches to the mark hook's, when the sandbox asks for measuring, names
     where its spans go, and gives the simulation's mark: the resource pairs (the mark and the
@@ -115,12 +140,8 @@ def register(patches: dict, write, mark) -> bool:
     global _write
     if os.environ.get(INSTRUMENT) != "traceai":
         return False
-    if not (
-        mark
-        and os.environ.get(_ENDPOINT)
-        and os.environ.get(_INGEST_API_KEY)
-        and os.environ.get(_INGEST_SECRET_KEY)
-    ):
+    creds = _ingest_credentials()
+    if not (mark and os.environ.get(_ENDPOINT) and creds is not None):
         # Without the mark its spans would read as production traces, so nothing is measured.
         write("failed")
         return False
@@ -144,6 +165,8 @@ def register(patches: dict, write, mark) -> bool:
     # same send.
     patches.setdefault("httpx2", _patch_httpx)
     patches.setdefault("http.client", _patch_http_client)
+    # aiohttp has an HTTP stack of its own, which sends through none of the above.
+    patches.setdefault("aiohttp", _patch_aiohttp)
     atexit.register(_flush)
     _flush_on_sigterm()
     return True
@@ -230,13 +253,20 @@ def _provider():
             def force_flush(self, timeout_millis=30000):
                 return self._exporter.force_flush(timeout_millis)
 
+        api_key, secret_key = _ingest_credentials() or ("", "")
         exporter = OTLPSpanExporter(
             endpoint=os.environ[_ENDPOINT],
             headers={
-                "x-api-key": os.environ[_INGEST_API_KEY],
-                "x-secret-key": os.environ[_INGEST_SECRET_KEY],
+                "x-api-key": api_key,
+                "x-secret-key": secret_key,
             },
         )
+        # This exporter's session follows no redirects. Keep it that way; see the
+        # redirect tests. Without a session to configure, nothing is measured.
+        session = getattr(exporter, "_session", None)
+        if session is None or not hasattr(session, "max_redirects"):
+            raise RuntimeError("span exporter has no session to bound")
+        session.max_redirects = 0
         # The simulation's pairs only. Resource.create would also read the agent's own
         # OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME, and the collector stores every
         # resource attribute with the span.
@@ -402,7 +432,7 @@ def _current_call():
         return None
     try:
         with open(path, encoding="utf-8") as handle:
-            return handle.read().strip() or None
+            return handle.read().split("\n", 1)[0].strip() or None
     except OSError:
         return None
 
@@ -533,6 +563,22 @@ def _patch_http_client(module) -> None:
     # Every standard-library request starts here: urllib.request's, and urllib3's under
     # requests and botocore.
     _wrap(module.HTTPConnection, "putrequest", _connection_target)
+
+
+def _session_target(session, args, kwargs):
+    """The host and path an aiohttp request goes to. A relative URL goes to the session's base
+    URL's host."""
+    url = args[1] if len(args) > 1 else kwargs.get("str_or_url")
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.hostname:
+        return parts.hostname, parts.path
+    base = urllib.parse.urlsplit(str(getattr(session, "_base_url", None) or ""))
+    return base.hostname, parts.path
+
+
+def _patch_aiohttp(module) -> None:
+    # Every aiohttp request starts here, its WebSocket connections' too.
+    _wrap(module.ClientSession, "_request", _session_target)
 
 
 def _flush() -> None:

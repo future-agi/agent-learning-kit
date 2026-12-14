@@ -37,6 +37,13 @@ def test_a_fault_the_real_door_applied_says_nothing_in_either_mode(mode):
     assert fault_notices([fault], log.rows(), [_call("apply_discount")]) == []
 
 
+def test_a_fault_the_proxy_applied_under_the_route_s_name_says_nothing():
+    fault = {"action": "get_order", "on_call": 1, "mode": "timeout_before_commit"}
+    # As the door writes an applied fault: held before commit, with the mode as its reason.
+    log = [{"name": "get", "agent_tool": "get_order", "outcome": "faulted", "error": "timeout_before_commit"}]
+    assert fault_notices([fault], log, [_call("get_order")]) == []
+
+
 def test_a_fault_on_a_call_made_outside_the_door_is_said_not_applied():
     (notice,) = fault_notices([FAULT], [], [_call("apply_discount")])
     assert notice["code"] == "fault_not_applied"
@@ -203,3 +210,18 @@ def test_a_held_call_that_is_not_the_fault_never_reads_as_the_fault_applied(row,
     assert [one["code"] for one in notices] == [code]
     assert unmeasured_reasons(notices)
     assert "outside the world's door" not in notices[0]["message"]
+
+
+def test_a_simulator_failure_leaves_the_trial_unmeasured():
+    from fi.alk.harness.call_runner import UNMEASURED_NOTICES, unmeasured_reasons
+
+    assert "simulator_failed" in UNMEASURED_NOTICES
+    notices = [
+        {
+            "code": "simulator_failed",
+            "message": "The simulated customer's model failed (api_error: 403), so this trial cannot be graded.",
+        }
+    ]
+    reasons = unmeasured_reasons(notices)
+    assert len(reasons) == 1
+    assert "403" in reasons[0]

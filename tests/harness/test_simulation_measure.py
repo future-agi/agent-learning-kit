@@ -480,6 +480,67 @@ def test_an_untraced_agents_model_call_is_measured_without_its_text(
     assert (headers["x-api-key"], headers["x-secret-key"]) == INGEST
 
 
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_redirect_from_the_collector_never_carries_the_ingest_keys_elsewhere(
+    tmp_path: Path, collector: Collector, status: int
+) -> None:
+    # The collector answers with a redirect; the exporter must not follow it.
+    _needs("openai", "traceai_openai")
+    asked: list[dict[str, str]] = []
+    elsewhere: list[tuple[str, dict[str, str]]] = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        # Any method: a 301, 302 or 303 turns the POST into a GET.
+        def _record(self):
+            elsewhere.append(
+                (self.command, {k.lower(): v for k, v in self.headers.items()})
+            )
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _record  # noqa: N815 - the http.server hooks
+
+        def log_message(self, *_args):
+            pass
+
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Elsewhere)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    target = f"http://127.0.0.1:{other.server_port}/v1/traces"
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - the http.server hook
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            asked.append({k.lower(): v for k, v in self.headers.items()})
+            self.send_response(status)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Redirect)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/traces"
+        result = _run(
+            OPENAI_CALL + "print(ask())",
+            _environment(tmp_path, collector, FI_SIMULATION_TRACES_ENDPOINT=endpoint),
+        )
+    finally:
+        server.shutdown()
+        other.shutdown()
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == REPLY
+    # The export was tried, so the check below is not vacuous.
+    assert asked
+    assert (asked[0]["x-api-key"], asked[0]["x-secret-key"]) == INGEST
+    # And the redirect was never followed, by any method.
+    assert elsewhere == []
+
+
 def test_a_measured_span_carries_only_the_simulations_resource_attributes(
     tmp_path: Path, collector: Collector
 ) -> None:
@@ -917,6 +978,66 @@ def test_an_sdk_nothing_here_covers_marks_the_process_partial(
     assert f"unmeasured {sdk}" in result.stderr
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_fork_during_measurement_leaves_both_processes_working(
+    tmp_path: Path, collector: Collector
+) -> None:
+    env = _environment(tmp_path, collector)
+    (tmp_path / "call").unlink()
+    result = _run(
+        """
+        import os, signal, threading
+        from pathlib import Path
+        import simulation_measure as measure
+
+        # The mark hook has already captured the scheduler's path. Only the child
+        # will measure its call; the parent watcher must not emit a matching span.
+        call_file = os.environ.pop("FI_SIMULATION_CALL_FILE")
+        measure._mark_partial()
+        def watchers():
+            return [t for t in threading.enumerate() if t.name == "alk-simulation-measure"]
+
+        parent_watcher, = watchers()
+        parent_lock = measure._lock
+        held, release = threading.Event(), threading.Event()
+        def hold_lock():
+            with parent_lock:
+                held.set()
+                release.wait()
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert held.wait(5)
+        pid = os.fork()
+        if not pid:
+            signal.alarm(10)  # Bound a child blocked on the inherited lock.
+            os.environ["FI_SIMULATION_CALL_FILE"] = call_file
+            Path(call_file).write_text("fork-child")
+            measure._mark_partial()
+            child_watcher, = watchers()
+            assert child_watcher is not parent_watcher
+            measure._flush()
+            os._exit(0)
+
+        try:
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0, status
+            assert measure._lock is parent_lock and parent_lock.locked()
+            assert watchers() == [parent_watcher]
+        finally:
+            release.set()
+            holder.join(5)
+        """,
+        env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert any(
+        span["attributes"].get("fi.simulator.call_execution_id") == "fork-child"
+        and span["attributes"].get(STATE) == "partial"
+        for span in _settled(collector, 1)
+    )
+
+
 def _unseen_sdk_stand_in(root: Path) -> Path:
     """An importable vertexai: an SDK nothing here covers, whose calls may go over gRPC."""
     packages = root / "packages"
@@ -1201,3 +1322,13 @@ def test_register_needs_the_switch_the_destination_and_the_mark(
     monkeypatch.setenv("FI_SIMULATION_INSTRUMENT", "other")
     assert module.register({}, lines.append, _MARK) is False
     assert lines == ["failed", "failed"]
+
+
+def test_current_call_extracts_only_call_execution_id_when_attempt_line_is_present(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    call_file = tmp_path / "call"
+    call_file.write_text("call-1\n2\n", encoding="utf-8")
+    monkeypatch.setenv("FI_SIMULATION_CALL_FILE", str(call_file))
+
+    assert simulation_measure._current_call() == "call-1"

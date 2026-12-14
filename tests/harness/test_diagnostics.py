@@ -27,8 +27,8 @@ def test_create_classifies_redacts_and_fingerprints_diagnostic() -> None:
     )
 
     assert diagnostic.domain is FailureDomain.ENVIRONMENT
-    assert diagnostic.owner is RepairOwner.COMPILER
-    assert diagnostic.repair_strategy == "normalize_logical_array"
+    assert diagnostic.owner is RepairOwner.AUTHORING
+    assert diagnostic.repair_strategy == "author_value_in_declared_shape"
     assert secret not in diagnostic.redacted_message
     assert "password" not in diagnostic.redacted_message
     assert all(secret not in reference for reference in diagnostic.evidence_refs)
@@ -87,8 +87,10 @@ def test_unknown_code_requires_explicit_taxonomy_change() -> None:
     ("code", "owner"),
     [
         ("source_model_fingerprint_mismatch", RepairOwner.COMPILER),
-        ("generated_column_authored", RepairOwner.COMPILER),
-        ("value_shape_mismatch", RepairOwner.COMPILER),
+        ("generated_column_authored", RepairOwner.AUTHORING),
+        ("value_shape_mismatch", RepairOwner.AUTHORING),
+        ("world_ir_artifact_invalid", RepairOwner.UNSUPPORTED),
+        ("array_shape_mismatch", RepairOwner.AUTHORING),
         ("unknown_table", RepairOwner.AUTHORING),
         ("unknown_column", RepairOwner.AUTHORING),
     ],
@@ -125,3 +127,12 @@ def test_diagnostic_source_path_must_be_portable() -> None:
         ValidationError, match="diagnostic_source_path_must_be_relative"
     ):
         DiagnosticLocation(source_path="/tmp/private/agent.py", line=2)
+
+
+def test_simulator_failed_policy_is_retryable_infrastructure() -> None:
+    policy = diagnostic_policy("simulator_failed")
+
+    assert policy.domain is FailureDomain.INFRASTRUCTURE
+    assert policy.owner is RepairOwner.INFRASTRUCTURE
+    assert policy.retryable is True
+    assert policy.repair_strategy == "retry_simulator_model_request"

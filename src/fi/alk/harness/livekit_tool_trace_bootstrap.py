@@ -62,6 +62,16 @@ _MAX_RECORD_CHARS = 10000
 _MAX_VALUE_CHARS = 2000
 
 
+def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        import simulation_mark_bootstrap
+
+        normalized = json.loads(json.dumps(record, default=_text, sort_keys=True))
+        return simulation_mark_bootstrap.sign_hook_record(normalized)
+    except Exception:
+        return record
+
+
 def _text(value: Any) -> str:
     """A value's text for a trace line; one that cannot be printed gets a placeholder.
 
@@ -128,31 +138,55 @@ def _bounded(value: Any) -> Any:
     return _cut_text(value)
 
 
+def _current_call_execution_id(trace_path: str = "") -> str | None:
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            str(Path(trace_path).parent.parent / "simulation_call_execution_id")
+        )
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
 def _record(event: Any) -> None:
     destination = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
     if not destination:
         return
+    call_execution_id = _current_call_execution_id(destination)
     records: list[dict[str, Any]] = []
     try:
         pairs = event.zipped()
     except Exception:  # noqa: BLE001 - observability must never affect the target
         return
     for call, output in pairs:
-        records.append(
-            {
-                "name": str(getattr(call, "name", "")),
-                "arguments": getattr(call, "arguments", {}) or {},
-                "output": getattr(output, "output", "") if output is not None else "",
-                "is_error": bool(
-                    output is not None and getattr(output, "is_error", False)
-                ),
-                # Epoch seconds when the model issued the call; places it in the transcript.
-                "at": getattr(call, "created_at", None),
-                # An agent may also write its own line to this file for the same call; the
-                # collector merges the two by this marker (call_runner._collect_file_tool_calls).
-                "source": "livekit",
-            }
-        )
+        record: dict[str, Any] = {
+            "name": str(getattr(call, "name", "")),
+            "arguments": getattr(call, "arguments", {}) or {},
+            "output": getattr(output, "output", "") if output is not None else "",
+            "is_error": bool(
+                output is not None and getattr(output, "is_error", False)
+            ),
+            # Epoch seconds when the model issued the call; places it in the transcript.
+            "at": getattr(call, "created_at", None),
+            # An agent may also write its own line to this file for the same call; the
+            # collector merges the two by this marker (call_runner.collect_file_tool_calls).
+            "source": "livekit",
+        }
+        if call_execution_id:
+            record["call_execution_id"] = call_execution_id
+        records.append(record)
     if not records:
         return
     try:
@@ -160,7 +194,10 @@ def _record(event: Any) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as trace:
             for record in records:
-                trace.write(json.dumps(record, default=_text, sort_keys=True) + "\n")
+                trace.write(
+                    json.dumps(_sign_hook_record(record), default=_text, sort_keys=True)
+                    + "\n"
+                )
     except OSError:
         return
 
@@ -408,11 +445,11 @@ def _set_openai_agents_chat_style(module: Any, reason: str = "") -> None:
     )
 
 
-class _ChatStyleLoader:
-    """Stands in for the SDK's own loader on its spec only, so a loader shared with other
+class _PostExecLoader:
+    """Stands in for a target module's own loader on its spec only, so a loader shared with other
     modules (a zipimporter) is never changed."""
 
-    def __init__(self, finder: "_OpenAIAgentsFinder", loader: Any) -> None:
+    def __init__(self, finder: "_LazyImportFinder", loader: Any) -> None:
         self._finder = finder
         self._loader = loader
 
@@ -421,28 +458,58 @@ class _ChatStyleLoader:
         return create(spec) if create is not None else None
 
     def exec_module(self, module: Any) -> None:
-        # The SDK's own errors reach the importer unchanged, and the hook stays armed.
+        # The target module's own errors reach the importer unchanged, and the hook stays armed.
         self._loader.exec_module(module)
-        if self._finder.armed and module.__name__ == "agents":
-            self._finder.armed = False
-            _set_openai_agents_chat_style(module)
+        callback = self._finder._consume(module.__name__)
+        if callback is not None:
+            try:
+                callback(module)
+            except Exception as exc:  # noqa: BLE001 - a hook error must not break customer imports
+                sys.stderr.write(
+                    f"alk: post-import hook for {module.__name__} failed: {type(exc).__name__}\n"
+                )
 
     def __getattr__(self, name: str) -> Any:
+        # Only reached for a name the wrapper lacks. Its own fields are absent while copy or
+        # pickle rebuilds it, and asking the loader for them would call this again without end.
+        if name in {"_loader", "_finder"}:
+            raise AttributeError(name)
         return getattr(self._loader, name)
 
+    @property  # type: ignore[misc]
+    def __class__(self) -> type:
+        # isinstance(mod.__loader__, SourceFileLoader) holds as it does without the kit, so a
+        # tool that picks its handling by the loader's class (pkg_resources) is unchanged.
+        return type(self._loader)
 
-class _OpenAIAgentsFinder:
-    """First on ``sys.meta_path``; armed until the SDK has run once, so the setting is made
-    after the SDK's own import but the SDK is never imported by this hook. It is never removed
-    from the list, since removing it while the import system walks the list skips the next
-    finder."""
 
-    def __init__(self) -> None:
-        self.armed = True
+class _LazyImportFinder:
+    """First on ``sys.meta_path``; armed per module name until that module has executed once,
+    so third-party libraries are patched on first import without eagerly importing them. Never
+    removed from ``sys.meta_path``, since removing a finder during iteration skips the next one."""
+
+    def __init__(self, hooks: dict[str, tuple[Any, Any | None]]) -> None:
+        self._hooks: dict[str, tuple[Any, Any | None]] = dict(hooks)
+        self._walking = threading.local()
+
+    def _consume(self, fullname: str) -> Any | None:
+        entry = self._hooks.pop(fullname, None)
+        return entry[0] if entry is not None else None
 
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> Any:
-        if fullname != "agents" or not self.armed:
+        if fullname not in self._hooks:
             return None
+        # A finder ahead of this one that walks the list again (or a second copy of the hook)
+        # must not call back into this walk without end.
+        if getattr(self._walking, "active", False):
+            return None
+        self._walking.active = True
+        try:
+            return self._find_spec(fullname, path, target)
+        finally:
+            self._walking.active = False
+
+    def _find_spec(self, fullname: str, path: Any, target: Any) -> Any:
         spec = None
         for finder in list(sys.meta_path):
             if finder is self:
@@ -453,7 +520,6 @@ class _OpenAIAgentsFinder:
             try:
                 spec = find_spec(fullname, path, target)
             except Exception:  # noqa: BLE001 - the import system reaches the same finder next
-                # The SDK may then load without the hook: the build's switch keeps its export off.
                 return None
             if spec is not None:
                 break
@@ -461,21 +527,18 @@ class _OpenAIAgentsFinder:
             return None
         loader = getattr(spec, "loader", None)
         if getattr(loader, "exec_module", None) is None:
-            # Not ours to load (a namespace package or an old-style loader): the SDK imports as
-            # without the kit, and the log says it stays on its default style.
-            self.armed = False
-            _set_openai_agents_chat_style(
-                None, "its loader cannot be wrapped (its tracing stays off)"
-            )
+            # Not ours to load (a namespace package or an old-style loader): disarm and notify.
+            entry = self._hooks.pop(fullname, None)
+            if entry is not None and entry[1] is not None:
+                entry[1]("its loader cannot be wrapped (its tracing stays off)")
             return spec
-        spec.loader = _ChatStyleLoader(self, loader)
+        spec.loader = _PostExecLoader(self, loader)
         return spec
 
 
-def _install_openai_agents_chat_style() -> None:
-    # The gateway serves the Responses request style only for OpenAI's own models, so a routed
-    # model name needs the SDK on chat completions. The check proves the openai-agents
-    # distribution is installed, not that the ``agents`` that gets imported came from it.
+def _install_openai_agents_chat_style(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
     if os.environ.get("ALK_OPENAI_AGENTS_CHAT_COMPLETIONS") != "1":
         return
     import importlib.metadata
@@ -487,15 +550,54 @@ def _install_openai_agents_chat_style() -> None:
     if "agents" in sys.modules:
         _set_openai_agents_chat_style(sys.modules["agents"])
         return
-    sys.meta_path.insert(0, _OpenAIAgentsFinder())
-
-
-try:
-    _install_openai_agents_chat_style()
-except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
-    sys.stderr.write(
-        f"alk: could not prepare the OpenAI Agents SDK setting: {type(exc).__name__}\n"
+    hooks["agents"] = (
+        _set_openai_agents_chat_style,
+        lambda reason: _set_openai_agents_chat_style(None, reason),
     )
+
+
+def _install_langgraph_postgres_setup(
+    hooks: dict[str, tuple[Any, Any | None]],
+) -> None:
+    if os.environ.get("ALK_LANGGRAPH_POSTGRES_SETUP") != "1":
+        return
+    import importlib.metadata
+
+    try:
+        importlib.metadata.distribution("langgraph-checkpoint-postgres")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    import langgraph_postgres_bootstrap as lg_mod  # type: ignore[import-not-found]
+
+    for mod_name, callback in (
+        ("langgraph.checkpoint.postgres", lg_mod.patch_sync),
+        ("langgraph.checkpoint.postgres.aio", lg_mod.patch_async),
+    ):
+        if mod_name in sys.modules:
+            callback(sys.modules[mod_name])
+        else:
+            hooks[mod_name] = (callback, None)
+
+
+def _install_lazy_import_hooks() -> None:
+    hooks: dict[str, tuple[Any, Any | None]] = {}
+    try:
+        _install_openai_agents_chat_style(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the OpenAI Agents SDK setting: {type(exc).__name__}\n"
+        )
+    try:
+        _install_langgraph_postgres_setup(hooks)
+    except Exception as exc:  # noqa: BLE001 - must not cost tool tracing or worker isolation
+        sys.stderr.write(
+            f"alk: could not prepare the LangGraph Postgres setup hook: {type(exc).__name__}\n"
+        )
+    if hooks:
+        sys.meta_path.insert(0, _LazyImportFinder(hooks))
+
+
+_install_lazy_import_hooks()
 _install()
 _install_worker_isolation()
 
@@ -543,40 +645,82 @@ def _install_declared_python_tools() -> None:
     active = threading.local()
     import dis
     import inspect
+    import types
 
     suspendable = (
         inspect.CO_COROUTINE | inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
     )
 
-    def matches_module(frame: Any, module: str) -> bool:
-        loaded_as = frame.f_globals.get("__name__")
+    def matches_module(loaded_as: Any, filename: str, module: str) -> bool:
+        # The world's door applies the same file rule at start under route mode
+        # (`in_process_door_bootstrap.module_started_from_file`); keep the two alike.
         if loaded_as == module:
             return True
         if loaded_as != "__main__":
             return False
         try:
             declared_path = Path(*module.split(".")).with_suffix(".py").resolve()
-            return Path(frame.f_code.co_filename).resolve() == declared_path
+            return Path(filename).resolve() == declared_path
         except Exception:  # noqa: BLE001 - an odd module name is no match, never an error
             return False
 
+    def is_bound_call(
+        code: Any,
+        loaded_as: Any,
+        module: str,
+        function: str,
+        full_name: str | None = None,
+        receiver_qualname: str | None = None,
+    ) -> bool:
+        """Whether code run with globals named ``loaded_as`` is the bound tool's function: the one rule both a call
+        (`match_key`) and a module's load (`loaded`) decide by, so a tool is never noted on load that no call of it
+        could match."""
+        if code.co_name != function or not matches_module(loaded_as, code.co_filename, module):
+            return False
+        if full_name is None:
+            return True
+        # co_qualname exists from Python 3.11; before it, the last name alone decides.
+        code_qualname = getattr(code, "co_qualname", None)
+        return (
+            code_qualname is None
+            # A tool defined inside a function is written by its own name.
+            or code_qualname.rsplit("<locals>.", 1)[-1] == full_name
+            # A method inherited from a base class carries the base's qualname; the receiver's own class names it
+            # as the reading wrote it.
+            or receiver_qualname == full_name
+        )
+
+    # The tools whose function this process has found under the module the binding declares: only these are noted
+    # as traced. A tool whose module the agent loads under another name is never matched, so it is never noted.
+    found: set[str] = set()
+
+    def note_found(names: Any) -> None:
+        new = set(names) - found
+        if new:
+            found.update(new)
+            _note_armed(sorted(new))
+
     def resolve_key(frame: Any) -> str | None:
-        """The bound tool's name this frame is a call of, or None."""
+        """The bound tool's name this frame is a call of, or None; a tool is noted as traced at its first call when
+        its module's load did not show it (run as a script, or defined inside a function)."""
+        key = match_key(frame)
+        if key is not None and key not in found:
+            note_found([key])
+        return key
+
+    def match_key(frame: Any) -> str | None:
         code = frame.f_code
+        loaded_as = frame.f_globals.get("__name__")
         key = next(
             (
                 name
                 for (module, function), name in declared.items()
-                if code.co_name == function and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function)
             ),
             None,
         )
         if key is not None:
             return key
-        # co_qualname exists from Python 3.11; before it, the last name alone decides.
-        frame_qualname = getattr(code, "co_qualname", None)
-        # A method inherited from a base class carries the base's qualname; the receiver's
-        # own class names it as the reading wrote it.
         receiver_qualname = None
         try:
             receiver = frame.f_locals.get(code.co_varnames[0]) if (
@@ -591,14 +735,7 @@ def _install_declared_python_tools() -> None:
             (
                 name
                 for (module, function, full_name), name in qualified.items()
-                if code.co_name == function
-                and (
-                    frame_qualname is None
-                    # A tool defined inside a function is written by its own name.
-                    or frame_qualname.rsplit("<locals>.", 1)[-1] == full_name
-                    or receiver_qualname == full_name
-                )
-                and matches_module(frame, module)
+                if is_bound_call(code, loaded_as, module, function, full_name, receiver_qualname)
             ),
             None,
         )
@@ -617,17 +754,21 @@ def _install_declared_python_tools() -> None:
     ) -> None:
         """Append one call's line. ``get_arguments`` is called inside the guard, so a failure
         to read the arguments still leaves the call on record."""
+        trace_env = os.environ.get("HARNESS_TOOL_TRACE", "")
+        call_execution_id = _current_call_execution_id(trace_env)
         try:
             arguments = get_arguments()
             path = Path(os.environ["HARNESS_TOOL_TRACE"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            record = {
+            record: dict[str, Any] = {
                 "name": key,
                 "arguments": arguments,
                 "output": value,
                 "is_error": raised,
                 "at": started,
             }
+            if call_execution_id:
+                record["call_execution_id"] = call_execution_id
             line = json.dumps(record, default=_text, sort_keys=True)
             # A value already cut when the call started means the whole line would have been too
             # long: it is bounded the same way, and marked.
@@ -648,14 +789,16 @@ def _install_declared_python_tools() -> None:
                     name: _cut_text(item) for name, item in arguments.items()
                 }
                 record["output"] = _cut_text(value)
-                line = json.dumps(record, default=_text, sort_keys=True)
+            signed_line = json.dumps(
+                _sign_hook_record(record), default=_text, sort_keys=True
+            )
             with path.open("a", encoding="utf-8") as trace:
-                trace.write(line + "\n")
+                trace.write(signed_line + "\n")
         except Exception:  # noqa: BLE001 - observation must never reach the agent's call
             # A value json cannot encode (a very deep one, tuple keys, mixed key types) still
             # leaves the call on record, with its values replaced by text.
             try:
-                minimal = {
+                minimal: dict[str, Any] = {
                     "name": key,
                     "arguments": "the tracer could not encode this value",
                     "output": "the tracer could not encode this value",
@@ -663,8 +806,12 @@ def _install_declared_python_tools() -> None:
                     "at": started,
                     "truncated": True,
                 }
+                if call_execution_id:
+                    minimal["call_execution_id"] = call_execution_id
                 with Path(os.environ["HARNESS_TOOL_TRACE"]).open("a", encoding="utf-8") as trace:
-                    trace.write(json.dumps(minimal, sort_keys=True) + "\n")
+                    trace.write(
+                        json.dumps(_sign_hook_record(minimal), sort_keys=True) + "\n"
+                    )
             except Exception:  # noqa: BLE001 - observation must never reach the agent's call
                 pass
 
@@ -1048,6 +1195,108 @@ def _install_declared_python_tools() -> None:
         install_profile()
         _TOOL_TRACE_MECHANISM = "profile"
 
+    def loaded(module: Any) -> None:
+        """Note the tools whose function is in ``module``, loaded under the name their binding declares. A tool is
+        noted only when what the binding names there is a plain function (after ``__wrapped__`` / ``__func__``) that
+        passes ``is_bound_call``, the rule a call is matched by. Anything else is left unnoted and waits for its
+        first matched call: a function re-exported from another module, a method inherited from any base, a class
+        alias, a decorator that returns its own wrapper or an object (a LangChain ``@tool``, an openai-agents
+        ``@function_tool``). An unnoted tool leaves a no-call trial unscored rather than graded. The lookup reads
+        attributes statically, so no agent code runs here."""
+
+        def plain_function(found: Any) -> Any | None:
+            # Types are compared, never isinstance'd: an agent's lazy proxy can run code on isinstance.
+            for _ in range(8):
+                kind = type(found)
+                if kind in (staticmethod, classmethod, types.MethodType):
+                    found = object.__getattribute__(found, "__func__")
+                elif issubclass(kind, types.FunctionType):
+                    wrapped = object.__getattribute__(found, "__dict__").get("__wrapped__")
+                    if wrapped is None:
+                        return found
+                    found = wrapped
+                else:
+                    return None
+            return None
+
+        def has(path: str, leaf: str, full_name: str | None = None) -> bool:
+            try:
+                target = module
+                for part in path.split("."):
+                    target = inspect.getattr_static(target, part, None)
+                    if target is None:
+                        return False
+                function = plain_function(target)
+                if function is None:
+                    return False
+                # No receiver here: a method that a call matches only through the class of its receiver (one
+                # inherited from a base) is left for its first call, since the receiver may be a subclass that the
+                # call never matches. Its own qualname must name the binding.
+                qualname = str(object.__getattribute__(function, "__qualname__"))
+                return (full_name is None or qualname.rsplit("<locals>.", 1)[-1] == full_name) and is_bound_call(
+                    function.__code__, function.__globals__.get("__name__"), module.__name__, leaf, full_name
+                )
+            except Exception:  # noqa: BLE001 - an odd object is not noted, and waits for its first call
+                return False
+
+        note_found(
+            [
+                name
+                for (declared_in, leaf), name in declared.items()
+                if declared_in == module.__name__ and has(leaf, leaf)
+            ]
+            + [
+                name
+                for (declared_in, leaf, full_name), name in qualified.items()
+                if declared_in == module.__name__ and has(full_name, leaf, full_name)
+            ]
+        )
+
+    hooks: dict[str, tuple[Any, Any | None]] = {}
+    for module_name in {key[0] for key in (*declared, *qualified)}:
+        if module_name in sys.modules:
+            loaded(sys.modules[module_name])
+        else:
+            hooks[module_name] = (loaded, None)
+    if hooks:
+        sys.meta_path.insert(0, _LazyImportFinder(hooks))
+
+
+# Beside the tool trace (`call_runner._ARMED`; this module is copied into the agent's interpreter, so it cannot import
+# the name): the tools this process's tracer has found in place, so a trial with no line for them made no call of them.
+_ARMED = ".armed"
+# Set by the first process of a start to its own id, and inherited by the processes it starts.
+_ARMED_START = "ALK_TOOL_TRACE_NOTE_START"
+
+
+def _note_armed(tools: Any) -> None:
+    """Add the declared tools this process traces to the note beside the tool trace, or with None remove the note; a
+    failure is ignored, and leaves the tools read as not traced. The note speaks for the processes that write to this
+    trace: a child the agent starts without ``HARNESS_TOOL_TRACE`` runs untraced while its parent's note stands, and a
+    process the harness starts separately on the same trace (it did not inherit ``_ARMED_START``) removes what an
+    earlier one noted, so those tools read as not traced. Each record names the start that wrote it. A note of an
+    earlier start is still read only where neither the harness nor this hook could remove it: a start whose
+    interpreter never loads this hook, in a folder the harness cannot write."""
+    destination = os.environ.get("HARNESS_TOOL_TRACE", "").strip()
+    if not destination:
+        return
+    try:
+        if tools is None:
+            Path(destination + _ARMED).unlink(missing_ok=True)
+            return
+        record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
+        with open(destination + _ARMED, "a", encoding="utf-8") as note:
+            note.write(json.dumps(_sign_hook_record(record), sort_keys=True) + "\n")
+    except Exception:  # noqa: BLE001 - observation must never reach the agent's start
+        pass
+
+
+# A note left by an earlier start never speaks for this one, whichever tracer this start uses; a process this start
+# starts inherits the id and adds to its note.
+if not os.environ.get(_ARMED_START):
+    _note_armed(None)
+    os.environ[_ARMED_START] = str(os.getpid())
+
 
 try:
     import crewai_runtime_observer_bootstrap
@@ -1064,6 +1313,14 @@ if os.environ.get("ALK_WORLD_DOOR_URL", "").strip():
     try:
         import in_process_door_bootstrap
 
-        in_process_door_bootstrap.install()
+        _world_door_installed = in_process_door_bootstrap.install()
     except Exception:  # noqa: BLE001 - the door must never cost the agent its tools
+        _world_door_installed = False
         sys.stderr.write("world door hook: failed\n")
+    if not _world_door_installed and os.environ.get("ALK_WORLD_DOOR_ROUTE") == "mcp":
+        # Under route mode the agent's own backend is not in the world: without the
+        # door its tools would run their own bodies against it, so the process
+        # stops before any of them can.
+        sys.stderr.write("world door hook: not installed, so no tool can be routed\n")
+        sys.stderr.flush()
+        os._exit(1)

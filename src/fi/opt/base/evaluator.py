@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from typing import List, Dict, Any, Union, Optional
 import logging
@@ -125,7 +126,7 @@ class Evaluator:
                 logger.debug(
                     f"Evaluating input #{i + 1}: {json.dumps(single_input, indent=2, ensure_ascii=False)}"
                 )
-                if res and isinstance(res.output, (int, float)):
+                if res and isinstance(res.output, (int, float)) and math.isfinite(float(res.output)):
                     score = max(0.0, min(1.0, float(res.output)))
                     reason = res.reason or ""
                     results.append(EvaluationResult(score=score, reason=reason))
@@ -171,7 +172,7 @@ class Evaluator:
                     else None
                 )
                 # logger.debug(f"Online evaluation result: {eval_res}")
-                if eval_res and isinstance(eval_res.output, (int, float)):
+                if eval_res and isinstance(eval_res.output, (int, float)) and math.isfinite(float(eval_res.output)):
                     score = max(0.0, min(1.0, float(eval_res.output)))
                     results.append(
                         EvaluationResult(score=score, reason=eval_res.reason or "")

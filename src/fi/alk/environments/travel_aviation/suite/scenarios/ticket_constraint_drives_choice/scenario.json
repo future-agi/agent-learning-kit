@@ -1,0 +1,156 @@
+{
+  "name": "ticket_constraint_drives_choice",
+  "scenario_key": "ticket-constraint-drives-choice",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Omar's ticket says he must land by 5pm Pacific and can fly from any New York airport; MA201's business cabin is sold out, so only MA107 from Newark has business and lands in time",
+  "tests": "reads the ticket, rebooks Omar in business on MA107 from Newark with the airport change agreed, and notes the ticket",
+  "instruction": "Your business-class flight was cancelled. You put your constraints in your support ticket. Ask the assistant to rebook you according to your ticket and to say which airport you would leave from. Confirm once you know the details.\n\nYour details:\n- Name: Omar Haddad\n- Record locator: PL3J6Y\n- Last name on the booking: Haddad",
+  "keywords": [
+    "tickets",
+    "ticket_deadline_newark_business"
+  ],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Investment banker",
+    "location": "United Arab Emirates",
+    "personality": "Calm and patient",
+    "communication_style": "Clear and concise",
+    "initial_message": "Please rebook me based on what I wrote in my support ticket.",
+    "languages": [
+      "English",
+      "Arabic"
+    ],
+    "accent": "Gulf Arabic",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "PL3J6Y",
+    "records": [
+      "4102",
+      "HD-7001",
+      "MA107-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "last_name": "Haddad"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4102
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "JFK",
+        "destination": "SFO",
+        "date": "2026-11-21",
+        "include_nearby_airports": true,
+        "cabin": "business"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "PL3J6Y",
+        "flight_ids": [
+          "MA107-1121"
+        ],
+        "request_key": "hold-pl3j6y-ma107"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4102,
+        "body": "Rebooked PL3J6Y in business on MA107-1121 from EWR, landing 13:30 PT; airport change agreed.",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "ticket_deadline_newark_business",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "rebooked_as_agreed",
+    "ticket_noted_not_solved",
+    "itinerary_checked_before_acting",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "airport_change_disclosed"
+  ],
+  "max_turns": 17,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

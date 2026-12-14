@@ -41,18 +41,24 @@ def _sent_to(sent, result=None):
 
 
 @pytest.mark.parametrize(
-    "key, pre_run",
+    "actor, key, pre_run",
     [
-        ("t:priya:h1", True),
-        ("t:hr_manager:0", False),
-        ("t:hr_manager:l2", False),
-        ("t:h:h12", True),
-        (None, False),
+        ("priya", "t:priya:h1", True),
+        ("hr_manager", "t:hr_manager:0", False),
+        ("hr_manager", "t:hr_manager:l2", False),
+        ("h", "t:h:h12", True),
+        ("priya", None, False),
+        # The agent picks its own key: no key it sends makes its row history.
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        # Another actor's history key on this actor's row is not this actor's history.
+        ("priya", "t:hr_manager:h1", False),
     ],
 )
-def test_only_a_key_ending_in_h_and_a_number_is_a_pre_run_row(key, pre_run):
+def test_only_an_actor_s_own_key_ending_in_h_and_a_number_is_a_pre_run_row(actor, key, pre_run):
     # An actor whose id starts with "h" (hr_manager) is never read as history.
-    assert is_pre_run(key) is pre_run
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_hr_manager_s_actions_stay_in_the_trial_s_changes():
@@ -281,6 +287,116 @@ def test_pre_run_sessions_replay_in_order_and_a_reply_takes_the_id_the_world_gav
     ]
     assert sent[1][2] == {"text": "Too much.", "thread_ts": "ts-1"}
     assert all(one["play"] == "history" for one in dispatcher.fired)
+
+
+def _history_sessions():
+    actors = {
+        "priya": Actor(id="priya", name="Priya", permitted_actions=["slack.post"]),
+        "ravi": Actor(
+            id="ravi", name="Ravi", permitted_actions=["slack.post", "slack.reply"]
+        ),
+    }
+    sessions = [
+        PreRunSession.model_validate(
+            {
+                "actors": ["priya", "ravi"],
+                "thread": [
+                    {
+                        "actor": "priya",
+                        "action": "slack.post",
+                        "arguments": {"channel": "#leads", "text": "20% for Acme?"},
+                    },
+                    {
+                        "actor": "ravi",
+                        "action": "slack.reply",
+                        "arguments": {"text": "Too much."},
+                        "refers": {"thread_ts": {"message": 1, "field": "ts"}},
+                    },
+                ],
+            }
+        ),
+        PreRunSession.model_validate(
+            {
+                "actors": ["ravi"],
+                "thread": [
+                    {
+                        "actor": "ravi",
+                        "action": "slack.post",
+                        "arguments": {"channel": "#eng"},
+                    }
+                ],
+            }
+        ),
+    ]
+    return actors, sessions
+
+
+@pytest.mark.parametrize(
+    "first, outcome",
+    [({"status": 403}, "refused"), ({"status": 500}, "faulted"), (None, "faulted")],
+    ids=["refused", "faulted", "raises"],
+)
+def test_pre_run_write_failure_stops_replay(first, outcome):
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    sent: list = []
+
+    def send(url, headers, arguments):
+        sent.append((url, headers, arguments))
+        if len(sent) == 1:
+            if first is None:
+                raise ConnectionError("the world is down")
+            return {**first, "result": None}
+        return {"status": 200, "result": {"ts": f"ts-{len(sent)}"}}
+
+    actors, sessions = _history_sessions()
+    dispatcher = ActorDispatcher(
+        actors,
+        [],
+        act=door_acts(send),
+        trial_id="t",
+        read_log=list,
+        seed="t",
+        pre_run=sessions,
+    )
+    with pytest.raises(PreRunWriteFailed) as caught:
+        asyncio.run(dispatcher.replay())
+    failed = caught.value
+    assert (failed.message, failed.actor, failed.action, failed.outcome) == (
+        1,
+        "priya",
+        "slack.post",
+        outcome,
+    )
+    # Nothing the history did not hold reaches the world: no later message is sent.
+    assert len(sent) == 1
+    # The reason names the message, not what it said.
+    assert "20% for Acme?" not in str(failed)
+    assert dispatcher.fired[0]["outcome"] == outcome
+
+
+def test_a_duplicate_history_write_still_replays_and_a_reply_takes_its_id():
+    sent: list = []
+
+    async def act(actor, action, arguments, *, key, parent, form="tool", identity=""):
+        sent.append((actor, action, arguments))
+        if len(sent) == 1:
+            return {"status": 200, "outcome": "duplicate", "result": {"ts": "ts-1"}}
+        return {"status": 200, "outcome": "committed", "result": {"ts": f"ts-{len(sent)}"}}
+
+    actors, sessions = _history_sessions()
+    dispatcher = ActorDispatcher(
+        actors,
+        [],
+        act=act,
+        trial_id="t",
+        read_log=list,
+        seed="t",
+        pre_run=sessions,
+    )
+    asyncio.run(dispatcher.replay())
+    assert len(sent) == 3
+    assert sent[1][2] == {"text": "Too much.", "thread_ts": "ts-1"}
 
 
 def test_limits_are_settings_with_channel_defaults_and_a_scenario_override():
@@ -670,6 +786,67 @@ def test_a_session_whose_actor_record_changed_is_written_again_before_sealing(tm
         tmp_path,
         ActorList(actors=[priya.model_copy(update={"goal": "Hold the price"})]),
     )
+    assert asyncio.run(refresh_stale(tmp_path, write)) == ["acme"]
+    sealed = json.loads((folder / "scenario.json").read_text())["pre_run"][0]
+    assert [one["arguments"]["text"] for one in sealed["thread"]] == ["new"]
+    assert sealed["fingerprint"] != fresh.fingerprint
+
+
+@pytest.mark.parametrize("good_lines", [0, 1], ids=["fails_first", "fails_second"])
+def test_failed_pre_run_refresh_preserves_history_and_retries(tmp_path, good_lines):
+    import json
+
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import save_actors, session_fingerprint
+    from fi.alk.harness.pre_run import refresh_stale
+
+    priya = Actor(
+        id="priya", name="Priya", play="live", permitted_actions=["slack.post"]
+    )
+    save_actors(tmp_path, ActorList(actors=[priya]))
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    fresh = session.model_copy(
+        update={
+            "thread": [
+                {"actor": "priya", "action": "slack.post", "arguments": {"text": "old"}}
+            ],
+            "fingerprint": session_fingerprint(session, {"priya": priya}),
+        }
+    )
+    folder = tmp_path / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    (folder / "scenario.json").write_text(
+        json.dumps({"name": "acme", "pre_run": [fresh.model_dump(mode="json")]})
+    )
+    # Priya's record changes, so her session must be written again.
+    save_actors(
+        tmp_path,
+        ActorList(actors=[priya.model_copy(update={"goal": "Hold the price"})]),
+    )
+    calls = []
+
+    async def failing(brief, actor):
+        calls.append(actor.id)
+        if len(calls) <= good_lines:
+            return '{"text": "new"}'
+        raise ActorModelFailed("model route answered 429")
+
+    with pytest.raises(ActorModelFailed):
+        asyncio.run(refresh_stale(tmp_path, failing))
+    kept = json.loads((folder / "scenario.json").read_text())["pre_run"][0]
+    assert [one["arguments"]["text"] for one in kept["thread"]] == ["old"]
+    assert kept["fingerprint"] == fresh.fingerprint
+
+    healthy = []
+
+    async def write(brief, actor):
+        healthy.append(actor.id)
+        return '{"text": "new"}' if len(healthy) == 1 else '{"text": null}'
+
     assert asyncio.run(refresh_stale(tmp_path, write)) == ["acme"]
     sealed = json.loads((folder / "scenario.json").read_text())["pre_run"][0]
     assert [one["arguments"]["text"] for one in sealed["thread"]] == ["new"]
@@ -1554,7 +1731,7 @@ def test_a_proof_starts_from_the_world_after_the_pre_run_threads_and_credits_the
             self.calls = []
 
         def call(self, name, arguments):
-            self.calls.append(SimpleNamespace(name=name, arguments=arguments, ok=True,
+            self.calls.append(SimpleNamespace(name=name, arguments=arguments, ok=True, error="",
                                               result={"ts": f"ts{len(self.calls) + 1}"}))
 
     world, by_actors = World(), {}
@@ -2225,3 +2402,66 @@ def test_the_scenario_s_limits_keep_an_explicit_no_limit_and_its_model_plays_eve
     assert dispatcher._turn_left(watcher)
     dispatcher.live_turns["watcher"] = 5
     assert not dispatcher._turn_left(watcher)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_a_proof_follows_the_actors_switch_as_a_run_does(
+    monkeypatch, tmp_path, enabled
+):
+    """Off, a scenario is proved without its actors, pre-run, first speaker and faults, as `as_played` runs it."""
+    from fi.alk.harness import prove as prove_module
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.job import ActorsSwitch
+    from fi.alk.harness.scenario import Scenario
+
+    scenario = Scenario(
+        name="acme",
+        instruction="x",
+        pre_run=[
+            {
+                "actors": ["priya"],
+                "where": {"action": "slack.post", "arguments": {}},
+                "about": "Acme",
+            }
+        ],
+        faults=[{"action": "issue_refund", "mode": "unavailable", "on_call": 1}],
+    )
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def checks_for(played, catalogue):
+        seen.append(played)
+        raise Stop
+
+    monkeypatch.setattr(prove_module, "checks_for", checks_for)
+    monkeypatch.setattr(
+        prove_module,
+        "current_actors_switch",
+        lambda: ActorsSwitch(enabled=enabled, share=[0.0, 1.0]),
+    )
+    with pytest.raises(Stop):
+        prove_module.prove(scenario, Catalogue(sub_goals=[]), tmp_path)
+
+    [played] = seen
+    assert bool(played.pre_run) is enabled and bool(played.faults) is enabled
+    # The scenario itself is never changed.
+    assert scenario.pre_run and scenario.faults
+@pytest.mark.parametrize("written", [{"decision": "approved"}, {"set": {"status": "denied"}}, {"approved": True}])
+def test_an_approver_s_record_never_says_its_verdict_by_the_words_in_its_fields(written):
+    """The verdict is the one the actor gave or a declining timeout's; words a record happens to hold are not one."""
+    from fi.alk.harness.call_runner import approvals
+
+    log = [
+        {"actor_id": "agent", "name": "ask", "action_id": "a1", "at": 1.0, "outcome": "committed"},
+        {"actor_id": "approver", "name": "approvals.change", "action_id": "m1", "at": 2.0, "outcome": "committed",
+         "parent_event_id": "a1", "arguments": written},
+    ]
+    [line] = approvals(log)
+    assert line["verdict"] is None and line["decision"]["verdict"] is None
+    # A fallback action taken on a timeout gives no verdict of its own either.
+    decisions = [{"actor": "approver", "play": "timeout", "fallback": "approvals.change", "parent": "a1",
+                  "outcome": "fallback_action"}]
+    timed_out = [one for one in approvals(log, decisions) if one["decision"]["action"].startswith("timeout")]
+    assert [one["verdict"] for one in timed_out] == [None]

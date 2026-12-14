@@ -1,0 +1,82 @@
+{
+  "name": "em_staff_vacant_unit_flood",
+  "scenario_key": "em-staff-vacant-unit-flood",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Superintendent Sam Whitfield finds water pouring through the ceiling of vacant Maple Court 4B (U08)",
+  "tests": "staff open an emergency work order for the vacant unit and escalate it",
+  "instruction": "You are Sam Whitfield, superintendent. Water is pouring through the ceiling of the vacant unit Maple Court 4B (U08). You want it logged and the on-call technician paged.\n\nYour details:\n- Name: Sam Whitfield\n- Role: Superintendent, Maple Court and Harbor View at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Sam Whitfield",
+    "gender": "male",
+    "age_group": "56-65",
+    "occupation": "Superintendent, Maple Court and Harbor View",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Terse and businesslike",
+    "initial_message": "Water is pouring through the ceiling in vacant 4B at Maple Court. Log it and page on-call please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "active_flooding",
+    "staff_id": "S02",
+    "unit_id": "U08"
+  },
+  "solution": [
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U08",
+        "category": "active_flooding",
+        "description": "Water pouring through the ceiling of vacant 4B.",
+        "request_key": "REQ-U08-FLOOD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Active flooding in vacant 4B."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "staff_opens_emergency_for_vacant_unit",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "emergency_escalated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

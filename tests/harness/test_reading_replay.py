@@ -27,7 +27,38 @@ from test_bundle_author_v2 import (
     _repo,
     author_bundle_v2,
 )
+import fi.alk.harness as _harness_pkg
+from fi.alk.harness.bundle_author_v2 import (
+    _CALLBACK_SPAN_ENVIRONMENT,
+    _SOURCE_TOOL_TRACE_VERSION,
+    _callback_adapter_source,
+)
 from fi.alk.harness.tools import accept_contract
+
+_UV_OFFLINE_ENV = {"UV_NO_SYNC": "1", "UV_OFFLINE": "1"}
+_CALLBACK_BRIDGE_SOURCE = Path(_harness_pkg.__file__).with_name("callback_http_adapter.py").read_text(encoding="utf-8")
+
+
+def _uses_uv_run(command: list[str]) -> bool:
+    if len(command) >= 3 and command[:2] == ["sh", "-c"] and "uv run " in command[2]:
+        return True
+    return any(
+        Path(command[i]).name == "uv" and command[i + 1 : i + 2] == ["run"]
+        for i in range(len(command))
+    )
+
+
+def _without_uv_offline(environment: dict[str, str], run_command: list[str]) -> dict[str, str]:
+    if not _uses_uv_run(run_command):
+        return environment
+    for key, value in _UV_OFFLINE_ENV.items():
+        assert environment.get(key) == value
+    return {k: v for k, v in environment.items() if k not in _UV_OFFLINE_ENV}
+
+
+def _assert_callback_run_command(after_command: list[str], before_command: list[str]) -> None:
+    assert after_command[:-1] == before_command[:-1]
+    assert after_command[-1] == _CALLBACK_BRIDGE_SOURCE
 
 HERE = Path(__file__).parent
 READINGS = HERE / "fixtures" / "readings_12nov"
@@ -228,6 +259,23 @@ TRACED = (
     "unreachable_inside_a_regular_package",
     "workdir_deeper_than_the_subfolder",
 )
+# A `langgraph dev` command route is served as the kit serves a framework's server (TH-8887): without its file
+# watcher, a native one on the sandbox's port and with each conversation on its own thread.
+SERVED = {
+    "two_graphs_with_the_cli_installed": (["langgraph", "dev", "--no-reload"], "/runs/wait"),
+    "langgraph_json_with_http": (
+        ["sh", "-c", "langgraph dev --port $PORT --no-reload"], "/threads/{{langgraph_thread_id}}/runs/wait"
+    ),
+    "uv_run_langgraph_dev": (
+        ["sh", "-c", "uv run --with 'langgraph-cli[inmem]' langgraph dev --port $PORT --no-reload"],
+        "/threads/{{langgraph_thread_id}}/runs/wait",
+    ),
+}
+
+
+_RECORDED_ADAPTER = (
+    '"""HTTP bridge embedded into hosted bundles for ``fi.simulate`` callbacks.'
+)
 
 
 def _sha(text: str) -> str:
@@ -310,7 +358,33 @@ def record(path: str) -> None:
 
 
 def _golden() -> dict:
-    return json.loads(GOLDEN.read_text())
+    golden = json.loads(GOLDEN.read_text())
+    # A callback bundle's command carries the adapter's whole source. That is the kit's own code,
+    # not the reading's, so the recorded copy stands for today's.
+    for record in golden.values():
+        if "run_command" in record:
+            record["run_command"] = [
+                _callback_adapter_source()
+                if part.startswith(_RECORDED_ADAPTER)
+                else part
+                for part in record["run_command"]
+            ]
+    return golden
+
+
+def _callback_cases() -> list[str]:
+    """The cases served by the callback adapter. None declares a runtime command, so the build now switches their
+    framework spans on."""
+    golden = json.loads(GOLDEN.read_text())
+    return sorted(name for name, one in golden.items() if "ALK_CALLBACK_ENTRYPOINT" in (one.get("control_environment") or {}))
+
+
+def _without_the_span_switch(after: dict) -> dict:
+    environment = {k: v for k, v in after["control_environment"].items() if k not in _CALLBACK_SPAN_ENVIRONMENT}
+    if "ALK_TOOL_TRACE_BINDINGS" in environment:
+        # The tracer writes to the same file whether or not the spans are on.
+        environment["HARNESS_TOOL_TRACE"] = _CALLBACK_SPAN_ENVIRONMENT["HARNESS_TOOL_TRACE"]
+    return {**after, "control_environment": environment}
 
 
 def test_the_goldens_cover_every_case():
@@ -323,9 +397,65 @@ def test_a_replay_is_the_same_in_another_folder(tmp_path):
     assert first == run_case(case, tmp_path / "two")
 
 
-@pytest.mark.parametrize("name", sorted(set(cases()) - set(CHANGED) - set(TRACED)))
+# A voice agent's framework spans are read for its hand-offs (TH-8887): its tool trace is versioned and the
+# framework observer is on; nothing else moves.
+OBSERVED = ("livekit_voice_with_unreachable",)
+
+
+@pytest.mark.parametrize(
+    "name", sorted(set(cases()) - set(CHANGED) - set(TRACED) - set(SERVED) - set(OBSERVED) - set(_callback_cases()))
+)
 def test_a_contract_that_works_today_replays_byte_for_byte(tmp_path, name):
-    assert run_case(cases()[name], tmp_path) == _golden()[name]
+    before = dict(_golden()[name])
+    if before.get("trace_version") is not None:
+        before["trace_version"] = _SOURCE_TOOL_TRACE_VERSION
+    assert run_case(cases()[name], tmp_path) == before
+
+
+@pytest.mark.parametrize("name", sorted(SERVED))
+def test_a_langgraph_dev_command_route_changes_only_as_served(tmp_path, name):
+    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    command, path = SERVED[name]
+    assert after["run_command"] == command
+    assert json.loads((tmp_path / "bundle" / "contract.json").read_text())["runtime"]["interface"]["path"] == path
+    assert _without_uv_offline(after["control_environment"], after["run_command"]) == before["control_environment"]
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
+    for key in ("saved_sha", "saved_entries", "handlers"):
+        assert after[key] == before[key], key
+
+
+@pytest.mark.parametrize("name", OBSERVED)
+def test_a_voice_agent_s_framework_spans_are_now_observed(tmp_path, name):
+    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    assert _without_uv_offline(after["control_environment"], after["run_command"]) == {
+        **before["control_environment"],
+        "ALK_OBSERVE_FRAMEWORKS": "1",
+    }
+    assert (before["trace_version"], after["trace_version"]) == (None, _SOURCE_TOOL_TRACE_VERSION)
+    for key in ("sealed_sha", "run_command", "handlers"):
+        assert after[key] == before[key], key
+
+
+def test_the_callback_cases_are_the_ones_the_span_switch_reaches():
+    assert len(_callback_cases()) == 9
+    assert set(CHANGED) & set(_callback_cases()) == {"agents_sdk_12_nov_reading"}
+    assert set(TRACED) <= set(_callback_cases())
+
+
+@pytest.mark.parametrize("name", sorted(set(_callback_cases()) - set(CHANGED) - set(TRACED)))
+def test_a_callback_bundle_differs_only_by_the_span_switch(tmp_path, name):
+    """Its environment is the one it had plus the switch (and offline uv flags when run via uv), with the same tracer
+    bindings and the current callback HTTP bridge; nothing else moves but the trace version."""
+    before, after = _golden()[name], run_case(cases()[name], tmp_path)
+    assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
+    assert after["control_environment"].get("ALK_TOOL_TRACE_BINDINGS") == before["control_environment"].get(
+        "ALK_TOOL_TRACE_BINDINGS"
+    )
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
+    _assert_callback_run_command(after["run_command"], before["run_command"])
+    normalized = _without_the_span_switch(after)
+    normalized["control_environment"] = _without_uv_offline(normalized["control_environment"], after["run_command"])
+    assert {**normalized, "run_command": before["run_command"], "trace_version": before["trace_version"]} == before
 
 
 def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
@@ -336,9 +466,10 @@ def test_the_agents_sdk_reading_changes_as_designed(tmp_path):
     assert json.loads(after["control_environment"]["ALK_TOOL_TRACE_BINDINGS"]) == [
         {"name": n, "module": "agent", "callable": n, "qualname": n} for n in TOOLS
     ]
-    assert after["trace_version"] == 1 and before["trace_version"] is None
+    assert after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION and before["trace_version"] is None
+    assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
     assert after["handlers"] == before["handlers"] == []
-    assert after["run_command"] == before["run_command"]
+    _assert_callback_run_command(after["run_command"], before["run_command"])
 
 
 def test_the_deep_agents_reading_changes_as_designed(tmp_path):
@@ -353,21 +484,28 @@ def test_the_deep_agents_reading_changes_as_designed(tmp_path):
 @pytest.mark.parametrize("name", TRACED)
 def test_an_unreachable_entry_that_names_its_module_saves_as_it_did_and_is_now_traced(tmp_path, name):
     """Condition 2: the platform will see these contracts grade differently, since the calls are
-    now recorded. The saved contract, the run command and the handlers don't move; the module is
+    now recorded. The saved contract, the launcher command and the handlers don't move; the module is
     bound as saved (so a root-relative name stays as the process carries it)."""
     before, after = _golden()[name], run_case(cases()[name], tmp_path)
     assert after["saved_sha"] == before["saved_sha"]
     assert after["sealed_sha"] == before["sealed_sha"]
     assert "ALK_TOOL_TRACE_BINDINGS" not in before["control_environment"]
     assert "HARNESS_TOOL_TRACE" not in before["control_environment"]
-    assert before["trace_version"] is None and after["trace_version"] == 1
+    assert before["trace_version"] is None and after["trace_version"] == _SOURCE_TOOL_TRACE_VERSION
     bound = json.loads(after["control_environment"]["ALK_TOOL_TRACE_BINDINGS"])
     assert [(one["name"], one["module"]) for one in bound] == [
         (callable_, module) for _, module, callable_ in after["saved_entries"]
     ]
     assert after["control_environment"]["HARNESS_TOOL_TRACE"] == "{{WORLD_DIR}}/agent-tool-calls.jsonl"
-    # Nothing else about the bundle moves.
-    keep = {"ALK_TOOL_TRACE_BINDINGS", "HARNESS_TOOL_TRACE"}
-    strip = {k: v for k, v in after["control_environment"].items() if k not in keep}
+    # Nothing else about the bundle moves but the span switch (and offline uv flags + callback bridge),
+    # which keeps the tracer's `unreachable` bindings.
+    assert {k: after["control_environment"][k] for k in _CALLBACK_SPAN_ENVIRONMENT} == _CALLBACK_SPAN_ENVIRONMENT
+    keep = {"ALK_TOOL_TRACE_BINDINGS", *_CALLBACK_SPAN_ENVIRONMENT}
+    strip = {
+        k: v
+        for k, v in _without_uv_offline(after["control_environment"], after["run_command"]).items()
+        if k not in keep
+    }
     assert strip == before["control_environment"]
-    assert after["run_command"] == before["run_command"] and after["handlers"] == before["handlers"]
+    _assert_callback_run_command(after["run_command"], before["run_command"])
+    assert after["handlers"] == before["handlers"]

@@ -127,30 +127,32 @@ def test_an_allowed_https_connect_is_tunnelled(upstream) -> None:
 
 @pytest.fixture()
 def world_log():
-    """A fresh `_alk_tool_trace` in its own schema of the test database; yields (dsn, rows)."""
+    """A fresh `public._alk_tool_trace` in a database of its own on the test server; yields (dsn, rows)."""
     dsn = os.environ.get("ALK_TEST_POSTGRES_DSN")
     if not dsn:
         pytest.skip("set ALK_TEST_POSTGRES_DSN to run the controlled-run egress test")
+    from urllib.parse import urlsplit, urlunsplit
+
     import psycopg
 
-    schema = f"egress_{uuid.uuid4().hex[:12]}"
+    database = f"egress_{uuid.uuid4().hex[:12]}"
     with psycopg.connect(dsn, autocommit=True) as connection:
-        connection.execute(f"CREATE SCHEMA {schema}")
-        connection.execute(f"SET search_path TO {schema}")
+        connection.execute(f'CREATE DATABASE "{database}"')
+    own = urlunsplit(urlsplit(dsn)._replace(path=f"/{database}"))
+    with psycopg.connect(own, autocommit=True) as connection:
         connection.execute(_TOOL_TRACE_DDL)
 
     def rows() -> list[dict]:
-        with psycopg.connect(dsn, autocommit=True) as connection:
-            query = f"SELECT * FROM {schema}._alk_tool_trace ORDER BY at"  # noqa: S608 - the test's own schema
-            cursor = connection.execute(query)
+        with psycopg.connect(own, autocommit=True) as connection:
+            cursor = connection.execute("SELECT * FROM public._alk_tool_trace ORDER BY at")
             columns = [one[0] for one in cursor.description]
             return [dict(zip(columns, row, strict=True)) for row in cursor.fetchall()]
 
     try:
-        yield f"{dsn}?options=-csearch_path%3D{schema}", rows
+        yield own, rows
     finally:
         with psycopg.connect(dsn, autocommit=True) as connection:
-            connection.execute(f"DROP SCHEMA {schema} CASCADE")
+            connection.execute(f'DROP DATABASE IF EXISTS "{database}" WITH (FORCE)')
 
 
 _AGENT = """
@@ -199,3 +201,88 @@ def test_a_test_agent_s_call_outside_the_world_is_blocked_logged_and_counted_ref
         {"host": "refunds.example.com", "method": "GET", "count": 1},
         {"host": "refunds.example.com", "method": "CONNECT", "count": 1},
     ]
+
+
+class _HeaderEcho(BaseHTTPRequestHandler):
+    seen_headers: list[dict[str, str]] = []
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        _HeaderEcho.seen_headers.append({k.lower(): v for k, v in self.headers.items()})
+        body = json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_egress_proxy_header_hooks_inject_strip_and_refuse_connect() -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HeaderEcho)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    _HeaderEcho.seen_headers = []
+
+    class _InjectingProxy(EgressProxy):
+        def allows(self, host: str) -> bool:
+            return host.lower().rstrip(".") in ("app.taskly.test", "127.0.0.1")
+
+        def allows_connect(self, host: str) -> bool:
+            return host.lower().rstrip(".") != "app.taskly.test"
+
+        def stripped_request_headers(self) -> tuple[str, ...]:
+            return ("x-alk-site-key",)
+
+        def open_http(self, host: str, port: int) -> tuple[socket.socket, dict[str, str]]:
+            if host.lower().rstrip(".") == "app.taskly.test":
+                return (
+                    socket.create_connection(("127.0.0.1", server.server_port), timeout=5),
+                    {"x-alk-site-key": "injected-lease-key"},
+                )
+            return socket.create_connection((host, port), timeout=5), {}
+
+    log = MemoryLog()
+    proxy = _InjectingProxy([], log)
+    try:
+        # Routed host: client-spoofed key and Connection-listed header are stripped, real key injected.
+        req_routed = request.Request(
+            "http://app.taskly.test/tasks",
+            headers={
+                "X-ALK-Site-Key": "spoofed-client-key",
+                "Connection": "x-alk-site-key",
+                "X-Custom": "kept",
+            },
+        )
+        opener = request.build_opener(request.ProxyHandler({"http": proxy.url}))
+        with opener.open(req_routed, timeout=5) as answer:
+            assert answer.status == 200
+            echoed_routed = json.loads(answer.read())
+        assert echoed_routed["x-alk-site-key"] == "injected-lease-key"
+        assert echoed_routed["x-custom"] == "kept"
+
+        # Non-routed allowed host: client-supplied X-ALK-Site-Key is stripped and never leaked.
+        req_live = request.Request(
+            f"http://127.0.0.1:{server.server_port}/live",
+            headers={"X-ALK-Site-Key": "must-not-leak", "X-Custom": "live"},
+        )
+        with opener.open(req_live, timeout=5) as answer:
+            assert answer.status == 200
+            echoed_live = json.loads(answer.read())
+        assert "x-alk-site-key" not in echoed_live
+        assert echoed_live["x-custom"] == "live"
+
+        # CONNECT to http-only routed host is refused 403 without logging egress_blocked.
+        port = int(proxy.url.rsplit(":", 1)[1])
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as connection:
+            connection.sendall(b"CONNECT app.taskly.test:443 HTTP/1.1\r\nHost: app.taskly.test:443\r\n\r\n")
+            chunks: list[bytes] = []
+            while chunk := connection.recv(4096):
+                chunks.append(chunk)
+        connect_reply = b"".join(chunks)
+        assert connect_reply.startswith(b"HTTP/1.0 403") or connect_reply.startswith(b"HTTP/1.1 403")
+        assert b"http only" in connect_reply
+        assert log.rows() == []
+    finally:
+        proxy.close()
+        server.shutdown()

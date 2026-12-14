@@ -12,21 +12,30 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
+import os
 import time
 from pathlib import Path
 from typing import Any
 
 from . import session
 from .agent_type_check import EXIT_REFUSED
-from .backends import StageDone
+from .backends import READ_LOOP, CallBudgetSpent, StageDone
 from .cli import guidance_text
 from .failure_file import FAILURE_FILE
-from .job import FailureDomain, HarnessFailure, HarnessJob, SourceKind, provider_profile_source
+from .job import (
+    FailureDomain,
+    HarnessFailure,
+    HarnessJob,
+    ProviderExecutionMode,
+    SourceKind,
+    provider_profile_source,
+)
 from .reading_entry import (
     EXIT_RETRYABLE,
     READING_JOB_INVALID,
     MaskSecrets,
     ReadingMode,
+    _masked,
     limit_seconds,
     reading_failure,
     write_reading_cost,
@@ -34,16 +43,17 @@ from .reading_entry import (
 )
 from .reading_result import (
     CONTRACT_FILE,
+    call_limit,
     classify,
     document,
     model_error,
     out_of_turns,
     saved_file,
 )
-from .session import Stage, StageIdleTimeout
+from .session import DONE, RESULT, TOOL, Event, Stage, StageIdleTimeout
 from .source_folder import refuse_unusable_folder
 from .sources import resolve as resolve_source
-from .understand import SUBMIT_REMINDER, open_stage, opening, reading_settings
+from .understand import READER, SUBMIT_REMINDER, open_stage, opening, reading_settings
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -54,6 +64,16 @@ AGENT_READING_CRASHED = "agent_reading_crashed"
 
 _LIMIT_ENV = "ALK_READING_MAX_DURATION_SECONDS"
 _DEFAULT_SOFT_LIMIT_SECONDS = 1800.0
+# Model calls one reading may make, its readers' included, set by the platform. The default is a
+# first number: readings so far took 13 to 24 calls, and a real repository will need more.
+CALL_LIMIT_ENV = "ALK_READING_MAX_MODEL_CALLS"
+DEFAULT_CALL_LIMIT = 60
+# A reader's own turns in a reading. Readers measured so far used 4 to 8 calls; one that wanders
+# is stopped and reports what it has, and the reading keeps calls to save. A build's keeps its own.
+READER_CALL_LIMIT = 12
+# Readers running at once in a reading. Where the budget can only be counted as calls arrive, one
+# call per loop running may land past it when the reading is stopped, so this bounds the overshoot.
+READERS_AT_ONCE = 4
 # The hard limit outlasts the soft one by the longest stop (the interrupt, the wait after it and
 # the close: 90 s) and room for the saved contract's document after it, whose framework scan can
 # take well over a minute on a crafted repository, so a reading that stops itself is never cut
@@ -72,9 +92,55 @@ def _soft_limit() -> float:
     return limit_seconds(_LIMIT_ENV, _DEFAULT_SOFT_LIMIT_SECONDS)
 
 
+def call_limit_setting() -> int:
+    """The calls ``ALK_READING_MAX_MODEL_CALLS`` names when a positive whole number, else 60.
+
+    Anything else falls back to the default rather than to no limit, so a mistyped setting never
+    lets a reading run unbounded.
+    """
+    raw = os.environ.get(CALL_LIMIT_ENV, "").strip()
+    try:
+        calls = int(raw)
+    except ValueError:
+        calls = 0
+    if calls > 0:
+        return calls
+    if raw:
+        logger.warning(
+            "%s is not a positive whole number; using %d", CALL_LIMIT_ENV, DEFAULT_CALL_LIMIT
+        )
+    return DEFAULT_CALL_LIMIT
+
+
+def _hosted(job: HarnessJob) -> bool:
+    return (
+        job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
+        and job.source.kind is SourceKind.PROVIDER
+        and provider_profile_source(job.agent) is not None
+    )
+
+
+def _profile(job: HarnessJob, profile_cache: Path | None) -> dict[str, object] | None:
+    if not _hosted(job):
+        return None
+    from .authoring_entrypoint import _load_provider_import_profile
+
+    try:
+        return _load_provider_import_profile(job, None, profile_cache)
+    except (RuntimeError, OSError, ValueError) as exc:
+        logger.warning(
+            "hosted agent profile could not be loaded: class=%s",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        return None
+
+
 def _check_job(job: HarnessJob) -> HarnessFailure | None:
+    if _hosted(job):
+        return None
     if provider_profile_source(job.agent) is not None:
-        # The build adds a profile to what it reads for these agents, which a reading never loads.
+        # The build adds a profile to what it reads in a repository, which a reading never loads.
         return reading_failure(
             FailureDomain.PLATFORM_SYNC,
             READING_JOB_INVALID,
@@ -109,13 +175,24 @@ class _ReadingStage(Stage):
         self.done: list[StageDone] = []
         self.in_flight = False
         self.opened = False
+        # Set when a backend that counts calls as they arrive says a call went past the budget.
+        self.budget_reached = asyncio.Event()
+        self._calls_reported = 0
 
     async def __aenter__(self) -> "_ReadingStage":
         await super().__aenter__()
         self.opened = True
         return self
 
+    def calls_made(self) -> int:
+        """Model calls the reading made, as far as the backend has reported them."""
+        return max(self._calls_reported, sum(int(done.calls or 0) for done in self.done))
+
     def _events(self, received: Any, turn: Any) -> list[Any]:
+        if isinstance(received, CallBudgetSpent):
+            self._calls_reported = max(self._calls_reported, received.calls)
+            self.budget_reached.set()
+            return []
         if not isinstance(received, StageDone):
             return super()._events(received, turn)
         # Each backend reports a turn's own figures (the Claude backend takes the difference of
@@ -144,19 +221,110 @@ def _reminder_due(stage: _ReadingStage, output: Path, stopping: asyncio.Event) -
         return False
     opened = stage.done[-1] if stage.done else None
     # An error flag with no status may have passed; one nudge costs less than a whole retry.
+    # A read-loop stop still has turn/call budget left, so give the model one chance to save
+    # (ClaudeSession.send keeps the streak so another redundant Read stops immediately on call 1).
     return opened is None or (
-        opened.api_error_status is None and not out_of_turns(opened)
+        opened.api_error_status is None
+        and (opened.outcome == READ_LOOP or not out_of_turns(opened))
     )
 
 
+class _ReadingProgress:
+    """Concise, secret-masked progress lines emitted while an unattended reading runs."""
+
+    def __init__(self, source_root: Path, output: Path) -> None:
+        self._source_root = source_root
+        self._output = output
+        self._steps = 0
+        self._pending: dict[str, str] = {}
+
+    @staticmethod
+    def _clean_snippet(text: str, limit: int) -> str:
+        # Mask before normalizing and truncating so a secret straddling the cut boundary cannot
+        # survive half-matched.
+        return " ".join(_masked(text).split())[:limit]
+
+    def _relative(self, raw_path: str) -> str:
+        try:
+            return Path(raw_path).resolve().relative_to(self._source_root).as_posix()
+        except (OSError, ValueError):
+            return raw_path
+
+    def _format_target(self, tool: str, detail: dict[str, Any]) -> str:
+        if tool == "mcp__contract__submit_contract":
+            return ""
+        args = detail.get("arguments")
+        if isinstance(args, dict):
+            if tool in ("Agent", "Task"):
+                subagent = self._clean_snippet(str(args.get("subagent_type") or ""), 40)
+                desc = self._clean_snippet(str(args.get("description") or ""), 80)
+                if subagent and desc:
+                    return f"{subagent}: {desc}"
+                return subagent or desc
+            raw_path = args.get("file_path") or args.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                shown = self._clean_snippet(self._relative(raw_path.strip()), 120)
+                pattern = args.get("pattern")
+                if isinstance(pattern, str) and pattern.strip() and tool in ("Glob", "Grep"):
+                    clean_pattern = self._clean_snippet(pattern, 60)
+                    return self._clean_snippet(f"{clean_pattern} in {shown}", 120)
+                return shown
+            pattern = args.get("pattern")
+            if isinstance(pattern, str) and pattern.strip():
+                return self._clean_snippet(pattern, 120)
+        target = str(detail.get("target") or "").strip()
+        if not target:
+            return ""
+        return self._clean_snippet(self._relative(target), 120)
+
+    def __call__(self, event: Event) -> None:
+        if event.kind == TOOL:
+            self._steps += 1
+            call_id = str(event.detail.get("call_id") or "")
+            if call_id:
+                self._pending[call_id] = event.tool
+            label = str(event.detail.get("label") or event.tool or "tool")
+            target = self._format_target(event.tool, event.detail)
+            if target:
+                logger.info("reading step %d: %s (%s)", self._steps, label, target)
+            else:
+                logger.info("reading step %d: %s", self._steps, label)
+            return
+        if event.kind == RESULT:
+            call_id = str(event.detail.get("call_id") or "")
+            tool_name = self._pending.pop(call_id, "")
+            if tool_name == "mcp__contract__submit_contract":
+                if event.detail.get("is_error"):
+                    logger.info("reading: submit_contract validation failed, retrying")
+                else:
+                    saved = saved_file(self._output)
+                    if saved == FAILURE_FILE:
+                        logger.info("reading: agent refused")
+                    elif saved == CONTRACT_FILE:
+                        logger.info("reading: contract saved")
+            return
+        if event.kind == DONE:
+            logger.info(
+                "reading turn finished: outcome=%s turns=%s",
+                event.detail.get("outcome") or "unknown",
+                event.detail.get("turns") or 0,
+            )
+
+
 async def _converse(
-    stage: _ReadingStage, message: str, output: Path, stopping: asyncio.Event
+    stage: _ReadingStage,
+    message: str,
+    output: Path,
+    stopping: asyncio.Event,
+    *,
+    on_event: Any = None,
 ) -> None:
     # The session lives inside this task, so cancelling the task closes it.
     async with stage:
-        await stage.say(message)
+        await stage.say(message, on_event=on_event)
         if _reminder_due(stage, output, stopping):
-            await stage.say(SUBMIT_REMINDER)
+            logger.info("reading: prompting model to submit contract")
+            await stage.say(SUBMIT_REMINDER, on_event=on_event)
 
 
 async def _stop(
@@ -171,11 +339,11 @@ async def _stop(
     await asyncio.wait({interrupting}, timeout=bound)
     if not interrupting.done():
         interrupting.cancel()
-        logger.warning("the stop at the time limit was not delivered within %g s", bound)
+        logger.warning("the reading's stop was not delivered within %g s", bound)
     elif interrupting.cancelled() or interrupting.exception() is not None:
-        # A stop that can't be delivered is still a timeout, not a crash.
+        # A stop that can't be delivered still ends the reading as stopped, not as a crash.
         logger.warning(
-            "the stop at the time limit was not delivered",
+            "the reading's stop was not delivered",
             exc_info=None if interrupting.cancelled() else interrupting.exception(),
         )
     await asyncio.wait({task}, timeout=wait)
@@ -224,11 +392,34 @@ def _timed_out(output: Path, soft_limit: float) -> int:
 
 
 async def _reading(
-    job: HarnessJob, source: Path, output: Path, started: float, soft_limit: float, wait: float
+    job: HarnessJob,
+    source: Path,
+    output: Path,
+    started: float,
+    soft_limit: float,
+    wait: float,
+    profile: dict[str, object] | None = None,
 ) -> tuple[int, bool]:
     """The exit code, and whether every turn's spend is known to be in the cost file."""
+    name = str(job.metadata.get("agent_name") or source.name)
+    if _hosted(job):
+        if profile is None:
+            write_reading_failure(
+                reading_failure(
+                    FailureDomain.PLATFORM_SYNC,
+                    READING_JOB_INVALID,
+                    "The platform sends the provider's definition with the reading, and this "
+                    "one came without it, or with one that could not be read.",
+                    retryable=False,
+                ),
+                output,
+            )
+            return EXIT_REFUSED, True
+        agent_source = resolve_source(
+            "provider", name=name, profile=profile, scratch=source
+        )
     # Before the folder check, so an upload that hasn't arrived isn't blamed on the folder.
-    if not _source_has_files(source):
+    elif not _source_has_files(source):
         write_reading_failure(
             reading_failure(
                 FailureDomain.PLATFORM_SYNC,
@@ -240,41 +431,68 @@ async def _reading(
             output,
         )
         return EXIT_RETRYABLE, True
-    if refuse_unusable_folder(source, job.source.subfolder, output):
+    elif refuse_unusable_folder(source, job.source.subfolder, output):
         return EXIT_REFUSED, True
+    else:
+        agent_source = resolve_source(
+            "repo", name=name, root=source, subfolder=job.source.subfolder
+        )
 
     backend = session.resolve()
-    agent_source = resolve_source(
-        "repo",
-        name=str(job.metadata.get("agent_name") or source.name),
-        root=source,
-        subfolder=job.source.subfolder,
-    )
     # Opened as the build opens its own reading, turns, thinking and setup rule included, so a
     # contract saved here is one the build's gate would have kept.
     opened, _ = open_stage(agent_source, out=output, **reading_settings(job))
+    # One budget for the whole reading, its readers' calls and the reminder's included.
+    opened.spec.call_budget = call_limit_setting()
+    opened.spec.workers_at_once = READERS_AT_ONCE
+    # Unattended reading ends as soon as submit_contract saves cleanly, skipping an extra full-
+    # context closing turn.
+    opened.spec.extra_terminal_save_tools = frozenset({"mcp__contract__submit_contract"})
+    reader = opened.spec.workers.get(READER)
+    if reader is not None:
+        reader.max_turns = READER_CALL_LIMIT
     stage = _ReadingStage(
         opened.spec,
         name=opened.name,
         backend=backend,
     )
     stopping = asyncio.Event()
+    progress = _ReadingProgress(source.resolve(), output)
+    logger.info(
+        "reading agent %s (source=%s, call_budget=%d)",
+        name,
+        agent_source.kind,
+        opened.spec.call_budget,
+    )
     # The build's opening, the job's guidance included: a generic job's runtime advice changes
     # what the contract records.
     message = opening(agent_source) + guidance_text(job.authoring_guidance())
-    task = asyncio.create_task(_converse(stage, message, output, stopping))
-    finished, _ = await asyncio.wait(
-        {task}, timeout=max(0.0, started + soft_limit - time.monotonic())
+    task = asyncio.create_task(
+        _converse(stage, message, output, stopping, on_event=progress)
     )
+    reached = asyncio.ensure_future(stage.budget_reached.wait())
+    try:
+        await asyncio.wait(
+            {task, reached},
+            timeout=max(0.0, started + soft_limit - time.monotonic()),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        reached.cancel()
 
-    if not finished:
+    if not task.done():
+        # The time limit, or the call budget on a backend that can only count calls as they
+        # arrive: stopped the same way, and what was saved is kept the same way.
+        out_of_calls = stage.budget_reached.is_set()
         await _stop(stage, task, stopping, wait)
         # A request cut off by the stop may be billed without being in the last total.
         saved = saved_file(output)
         if saved == FAILURE_FILE:
             return EXIT_REFUSED, False
         if saved == CONTRACT_FILE:
-            return document(job, source, output), False
+            return document(job, source, output, profile=profile), False
+        if out_of_calls:
+            return call_limit(output, stage), False
         return _timed_out(output, soft_limit), False
 
     error = task.exception()
@@ -287,7 +505,7 @@ async def _reading(
         if saved == FAILURE_FILE:
             return EXIT_REFUSED, False
         if saved == CONTRACT_FILE:
-            return document(job, source, output), False
+            return document(job, source, output, profile=profile), False
         return (
             model_error(
                 output,
@@ -306,18 +524,33 @@ async def _reading(
             for done in stage.done
         )
     )
-    return classify(job, source, output, stage, error), complete
+    return classify(job, source, output, stage, error, profile=profile), complete
 
 
-async def _read(job: HarnessJob, source: Path, output: Path, *, interrupt_wait: float) -> int:
+async def _read(
+    job: HarnessJob,
+    source: Path,
+    output: Path,
+    *,
+    interrupt_wait: float,
+    profile_cache: Path | None = None,
+) -> int:
     # The same instant the helper's hard limit counts from, give or take a few lines.
     started = time.monotonic()
     output = Path(output)
     code, complete = EXIT_RETRYABLE, False
+    profile = None
     try:
         try:
+            profile = _profile(job, profile_cache)
             code, complete = await _reading(
-                job, Path(source), output, started, _soft_limit(), interrupt_wait
+                job,
+                Path(source),
+                output,
+                started,
+                _soft_limit(),
+                interrupt_wait,
+                profile,
             )
         except (Exception, asyncio.CancelledError) as exc:
             # A contract the gate saved is paid for; a crash would have the platform pay again.
@@ -333,7 +566,7 @@ async def _read(job: HarnessJob, source: Path, output: Path, *, interrupt_wait: 
             logger.warning(
                 "reading fault after a saved contract: class=%s", type(exc).__name__, exc_info=True
             )
-            code, complete = document(job, Path(source), output), False
+            code, complete = document(job, Path(source), output, profile=profile), False
     finally:
         _stop_the_rest()
         # The work owns the final cost file, on every way out.

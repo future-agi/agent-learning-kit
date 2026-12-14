@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import ast
 import asyncio
+import functools
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -50,6 +53,9 @@ class BuilderClient:
         self.published: list[str] = []
         self.queries: list[dict] = []
         self.applied = applied
+
+    async def commands(self):
+        return []
 
     async def emit(self, kind, **kwargs):
         self.events.append({"kind": kind, **kwargs})
@@ -103,11 +109,13 @@ class EditingConversation(BuilderConversation):
         on_event(RuntimeEvent(kind="text", text="Added it.", detail={"stage": "builder"}))
 
 
-def _runtime(tmp_path: Path, client: BuilderClient, monkeypatch) -> HostedChatRuntime:
+def _runtime(tmp_path: Path, client: BuilderClient, monkeypatch, *, closing: bool = False) -> HostedChatRuntime:
     monkeypatch.setenv("ALK_HARNESS", "vertex-gemini")
     monkeypatch.setenv("ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "1")
     (tmp_path / "scenarios" / "one").mkdir(parents=True, exist_ok=True)
     (tmp_path / "scenarios" / "one" / "scenario.json").write_text("{}")
+    # These stub folders are not real scenarios; a test about one a run cannot load says so itself.
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.scenario_seal_problems", lambda root: {})
     policy = tmp_path / "policy.yaml"
     policy.write_text("schema_version: 1\nharness_chat:\n  enabled: true\n", encoding="utf-8")
     runtime = HostedChatRuntime(
@@ -117,6 +125,9 @@ def _runtime(tmp_path: Path, client: BuilderClient, monkeypatch) -> HostedChatRu
         source=tmp_path,
         job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
     )
+    if not closing:
+        # The closing status line has its own tests; these read the reply the model wrote.
+        runtime._closing_status = lambda: ""  # type: ignore[method-assign]
     return runtime
 
 
@@ -134,7 +145,7 @@ def test_selected_rows_reach_the_builder_by_tab_number(tmp_path, monkeypatch):
     runtime = _runtime(tmp_path, client, monkeypatch)
     conversation = EditingConversation(tmp_path, writes=False)
     runtime.conversation = conversation
-    runtime._published_fingerprint()
+    runtime._mint_published()
 
     _turn(runtime, {"content": "make these harder", "scenario_ids": ["a", "b"]})
 
@@ -149,13 +160,13 @@ def test_unsaved_changes_are_published_and_reported_by_number(tmp_path, monkeypa
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime.conversation = EditingConversation(tmp_path, writes=True)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
 
     _turn(runtime, {"content": "add one"})
 
     assert len(client.published) == 1
-    assert "Saved to the environment: added #41 late_driver" in _reply(client)
+    assert "Put under Unsaved changes: added #41 late_driver" in _reply(client)
     basis = json.loads((tmp_path / ".futureagi-authoring-basis.json").read_text())
     assert basis == {"authoring_revision": "sha256:new"}
     # Saved once; nothing is left for the next turn to publish again.
@@ -166,7 +177,7 @@ def test_a_change_to_the_world_data_alone_is_saved(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     (tmp_path / "world.sqlite").write_bytes(b"before")
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
 
     (tmp_path / "world.sqlite").write_bytes(b"after")
@@ -179,7 +190,7 @@ def test_a_change_to_the_world_data_alone_is_saved(tmp_path, monkeypatch):
 def test_a_change_to_the_cast_alone_is_saved(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr(
         "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None
     )
@@ -193,26 +204,297 @@ def test_a_change_to_the_cast_alone_is_saved(tmp_path, monkeypatch):
     assert len(client.published) == 1
 
 
+def _routed_composition(root: Path):
+    """Two of the clinic's scenarios as a tool_routed composition's suite, with its working copy."""
+    import shutil
+    from types import SimpleNamespace
+
+    from fi.alk.environments import clinic_scheduling
+    from fi.alk.harness.composition_edit import Composition
+    from fi.alk.harness.folder import read_folder
+    from fi.alk.harness.releases import BindingMode, SuiteScenario
+
+    source = Path(clinic_scheduling.__file__).parent / "suite"
+    suite_root, workspace = root / "suite", root / "workspace"
+    folders = sorted(path.name for path in (source / "scenarios").iterdir() if path.is_dir())[:2]
+    for target in (suite_root, workspace):
+        for name in folders:
+            shutil.copytree(source / "scenarios" / name, target / "scenarios" / name)
+        for name in ("sub_goals.json", "simulator_prompt.md"):
+            shutil.copyfile(source / name, target / name)
+    (workspace / "trajectories.json").write_text("{}\n", encoding="utf-8")
+    entries = [
+        SuiteScenario(key=read_folder(suite_root, name).scenario_key, path=f"scenarios/{name}", origin="base")
+        for name in folders
+    ]
+    return Composition(
+        workspace=workspace,
+        document={},
+        environments=[],
+        environment_root=Path(),
+        suite_root=suite_root,
+        suite=SimpleNamespace(scenarios=entries),
+        binding=SimpleNamespace(mode=BindingMode.TOOL_ROUTED, agent_tools=[SimpleNamespace(name="book_visit")]),
+        policy=None,
+    )
+
+
+def test_a_trajectory_written_for_an_unedited_scenario_is_a_change_to_save(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+    from fi.alk.harness.releases import ScenarioOrigin
+
+    composition = _routed_composition(tmp_path)
+    assert plan_change(composition) is None
+    key = composition.suite.scenarios[0].key
+
+    ok, said = composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}])
+
+    assert ok, said
+    plan = plan_change(composition)
+    # No scenario changed: the child suite carries them all, and the binding is proved again.
+    assert plan is not None
+    assert (plan.added, plan.changed, plan.removed) == ([], [], [])
+    assert all(entry.origin is ScenarioOrigin.BASE for entry in plan.entries)
+
+
+def test_a_replaced_trajectory_is_a_change_and_the_same_one_is_not(tmp_path):
+    from fi.alk.harness.composition_edit import plan_change
+
+    published = [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": True}}]
+    composition = _routed_composition(tmp_path)
+    key = composition.suite.scenarios[0].key
+    # The platform delivered a proved trajectory for the scenario.
+    (composition.workspace / "trajectories.json").write_text(json.dumps({key: published}), encoding="utf-8")
+
+    assert composition.write_trajectory(key, published)[0]
+    assert plan_change(composition) is None
+
+    # The agent's argument format changed: 1 is not true.
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "09:00", "confirmed": 1}}])[0]
+    assert plan_change(composition) is not None
+
+    assert composition.write_trajectory(key, [{"tool": "book_visit", "arguments": {"slot": "10:30"}}])[0]
+    assert plan_change(composition) is not None
+
+
+def test_a_composition_save_with_only_a_new_trajectory_is_sealed_not_unchanged(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path / "chat", client, monkeypatch)
+    composition = _routed_composition(tmp_path / "composition")
+    runtime.composition = composition
+    assert composition.write_trajectory(
+        composition.suite.scenarios[0].key, [{"tool": "book_visit", "arguments": {"slot": "09:00"}}]
+    )[0]
+    sealed: list = []
+
+    @contextmanager
+    def cluster():
+        yield "postgresql://scratch"
+
+    monkeypatch.setattr("fi.alk.harness.adaptation.scratch_postgres.scratch_cluster", cluster)
+    monkeypatch.setattr(
+        "fi.alk.harness.composition_edit.seal_change",
+        lambda plan, *, postgres_dsn: sealed.append(plan) or {"suite": "sha256:child"},
+    )
+
+    result = asyncio.run(runtime._seal_composition())
+
+    # None: the change is ready to publish. Before, it reported the suite unchanged and sealed nothing.
+    assert result is None
+    assert len(sealed) == 1
+
+
+def test_the_closing_status_line_says_what_is_saved_and_never_guesses(tmp_path, monkeypatch):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root, skip=None: None)
+    assert runtime._saved_state() == "none"
+    (tmp_path / "scenarios" / "one" / "scenario.json").write_text('{"changed": 1}')
+    assert runtime._saved_state() == "unsaved"
+    # A lost marker is not knowledge that everything is saved, and nothing writes one in its place.
+    (tmp_path / ".futureagi-published.json").unlink()
+    assert runtime._saved_state() == "unknown" and runtime._published_fingerprint() == ""
+    assert not (tmp_path / ".futureagi-published.json").exists()
+    # A save that leaves a scenario unapplied says so, rather than saved.
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.scenario_seal_problems", lambda root: {"one": "its seed does not load"}
+    )
+    client.publish = _publish_with_failed(client)
+    assert asyncio.run(runtime._save_changes())["applied"] is True
+    assert runtime._saved_state() == "published"
+    # Where the page's own state is not read, it is said as what this chat did, with no instruction.
+    assert runtime._closing_status().endswith(
+        "This chat put its changes under Unsaved changes, except 1 scenarios that could not be applied."
+    )
+    # The page still holds them: the instruction. The page holds none (saved or discarded there): nothing said.
+    assert runtime._closing_status({"drafts": {"scenarios": {"summary": "1 removed"}}}).endswith(
+        "Changes from this chat are under Unsaved changes; Validate, then Save to keep them as a new version, except "
+        "1 scenarios that could not be applied."
+    )
+    assert runtime._closing_status({"drafts": {"scenarios": None, "world": None}}) == "Status: 0 scenarios."
+
+
+def test_a_suite_with_every_scenario_dropped_still_closes_with_its_status(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
+    runtime._mint_published()
+    runtime.conversation = SimpleNamespace(stage=SimpleNamespace(kept=[]))
+    assert runtime._closing_status().startswith("Status: 0 scenarios")
+    # With no suite on disk either, there is nothing to report yet.
+    import shutil
+
+    shutil.rmtree(tmp_path / "scenarios")
+    runtime.conversation = SimpleNamespace(stage=SimpleNamespace())
+    assert runtime._closing_status() == ""
+
+
+def _publish_with_failed(client):
+    async def publish(digest, failed_scenarios=None):
+        client.published.append(digest)
+        return {"applied": True, "scenario_count": 1, "added": [], "removed": [], "changed": []}
+
+    return publish
+
+
+def test_the_reply_the_platform_stores_ends_with_the_status_line_even_after_only_tool_calls(tmp_path, monkeypatch):
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import write_scenarios
+    from fi.alk.harness.catalogue import Catalogue
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    import shutil
+
+    shutil.rmtree(tmp_path / "scenarios")
+    write_scenarios([Scenario(name="refund_ok"), Scenario(name="refund_late")], tmp_path, Catalogue(sub_goals=[]))
+    (tmp_path / ".futureagi-published.json").unlink()
+    runtime._mint_published()
+
+    class ToolsOnly(EditingConversation):
+        async def say(self, message, on_event=None):
+            on_event(RuntimeEvent(kind="tool", tool="mcp__x__find_scenarios", detail={"call_id": "f"}))
+
+    # The builder's session has not opened a stage that lists the suite: the line is read from the files.
+    runtime.conversation = ToolsOnly(tmp_path, writes=False)
+    _turn(runtime, {"content": "is everything saved?"})
+
+    assert _reply(client) == (
+        "Status: 2 scenarios. No changes in this chat."
+    )
+
+
+def test_a_status_line_that_cannot_be_read_never_costs_the_reply(tmp_path, monkeypatch):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    def unreadable():
+        raise OSError("a file vanished mid-read")
+
+    runtime._closing_status = unreadable  # type: ignore[method-assign]
+    runtime.conversation = EditingConversation(tmp_path, writes=False)
+    _turn(runtime, {"content": "anything"})
+    assert _reply(client) == "Added it."
+
+
+def test_a_working_copy_carried_on_from_earlier_turns_is_never_minted_as_saved(tmp_path, monkeypatch):
+    runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
+    (tmp_path / ".futureagi-published.json").unlink()
+    (tmp_path / ".futureagi-conversation.json").write_text("{}", encoding="utf-8")
+    runtime._mint_published()
+    assert runtime._saved_state() == "unknown"
+    # A fresh open from the environment, with no turn run here yet, is what the environment holds.
+    (tmp_path / ".futureagi-conversation.json").unlink()
+    runtime._mint_published()
+    assert runtime._saved_state() == "none"
+
+
+def test_the_chat_reads_a_removed_case_from_the_platform_by_its_exact_key(tmp_path, monkeypatch):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+
+    async def scenarios(query):
+        client.queries.append(query)
+        return {"removed": [{"scenario_key": "lookup_order"}, {"scenario_key": "lookup_order_2"}]}
+
+    client.scenarios = scenarios
+    assert asyncio.run(runtime._removed_with_key("lookup_order")) == [{"scenario_key": "lookup_order"}]
+    assert client.queries == [{"removed": True}]
+
+
+def test_the_closing_line_carries_the_scenarios_tab_s_own_counts(tmp_path, monkeypatch):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    (tmp_path / ".futureagi-published.json").unlink()
+    runtime._mint_published()
+
+    async def overview():
+        return {"lifecycle_counts": {"proved": 4, "kept_as_written": 0, "not_proved": 2}}
+
+    client.overview = overview
+    runtime.conversation = EditingConversation(tmp_path, writes=False)
+    _turn(runtime, {"content": "how many are proved?"})
+    assert _reply(client).endswith(
+        "On the Scenarios tab: 4 proved, 0 kept as written, 2 not proved. No changes in this chat."
+    )
+
+
+def test_a_marker_written_by_an_older_publish_still_reads_as_published(tmp_path, monkeypatch):
+    import json
+
+    runtime = _runtime(tmp_path, BuilderClient(), monkeypatch, closing=True)
+    (tmp_path / ".futureagi-published.json").write_text(
+        json.dumps({"fingerprint": runtime._environment_fingerprint(), "unapplied": 0}), encoding="utf-8"
+    )
+    assert runtime._saved_state() == "published"
+
+
+def test_a_build_finishing_turn_shows_the_tab_s_counts_alone_when_the_platform_sends_them(tmp_path, monkeypatch):
+    import json
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    async def overview():
+        return {"lifecycle_counts": {"proved": 5, "kept_as_written": 0, "not_proved": 2}}
+
+    client.overview = overview
+
+    class Finishing(EditingConversation):
+        async def say(self, message, on_event=None):
+            counts = {"proved": 0, "kept_as_written": 7, "not_proved": 0}
+            (self.workspace / ".futureagi-build-finished.json").write_text(json.dumps({"proofs": counts}))
+            on_event(RuntimeEvent(kind="text", text="Finished.", detail={"stage": "builder"}))
+
+    runtime.conversation = Finishing(tmp_path, writes=False)
+    _turn(runtime, {"content": "finish"})
+    reply = _reply(client)
+    assert "Proof counts:" not in reply and "On the Scenarios tab: 5 proved, 0 kept as written, 2 not proved." in reply
+
+
 def test_a_rejected_publish_is_never_reported_as_done(tmp_path, monkeypatch):
     client = BuilderClient(applied=False)
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime.conversation = EditingConversation(tmp_path, writes=True)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
 
     _turn(runtime, {"content": "add one"})
 
-    assert "These changes were NOT saved to the environment: bad." in _reply(client)
+    assert "These changes are NOT under Unsaved changes: bad." in _reply(client)
     assert not (tmp_path / ".futureagi-authoring-basis.json").exists()
 
 
-def test_a_failed_reseal_ends_the_turn_failed_with_nothing_to_land(
-    tmp_path, monkeypatch
-):
+def test_a_failed_reseal_keeps_the_change_as_a_draft(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     runtime.conversation = EditingConversation(tmp_path, writes=True)
-    runtime._published_fingerprint()
+    runtime._mint_published()
 
     def fails(root):
         raise RuntimeError("seed import failed")
@@ -223,18 +505,19 @@ def test_a_failed_reseal_ends_the_turn_failed_with_nothing_to_land(
 
     assert client.published == []
     reply = next(e for e in client.events if e["kind"] == "assistant_message")
-    assert "These changes were NOT saved" in reply["payload"]["text"]
-    assert reply["payload"]["error"] == "reseal_failed"
+    assert "stay in this chat's working copy and are NOT under Unsaved changes" in reply["payload"]["text"]
+    assert "seed import failed" in reply["payload"]["text"]
     kinds = [event["kind"] for event in client.events]
-    assert "checkpoint_committed" not in kinds
+    # The turn completes and its checkpoint is promoted as the chat's draft.
+    assert "checkpoint_committed" in kinds
     assert client.events[-1]["kind"] == "turn_completed"
-    assert client.events[-1]["payload"]["outcome"] == "failed"
+    assert client.events[-1]["payload"]["outcome"] != "failed"
 
 
 def test_read_only_tools_skip_the_workspace_checkpoint(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
 
     class ReadingConversation(EditingConversation):
         async def say(self, message, on_event=None):
@@ -299,7 +582,7 @@ def test_a_turn_whose_pump_failed_still_sends_its_reply_and_completes(tmp_path, 
     # The turn's opening checkpoint is the first; the write's, packed by the pump, fails.
     client = PackFailingClient(failing={2})
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
 
     class WritingConversation(EditingConversation):
         async def say(self, message, on_event=None):
@@ -325,9 +608,69 @@ def test_older_platforms_without_builder_endpoints_still_load(monkeypatch):
 
 def test_every_skill_is_loadable_by_the_builder_except_its_own():
     index = builder.skill_index()
-    assert "write-scenarios" in index and "platform" in index
+    assert "write-scenarios" in index and "write-variations" in index and "platform" in index
     assert builder.BUILDER not in index
     assert all(index.values())
+
+
+def test_write_variations_skill_is_indexed_and_loads_without_write_scenarios(tmp_path):
+    from fi.alk.harness.contract import AgentContract
+
+    index = builder.skill_index()
+    assert "write-variations" in index and index["write-variations"]
+
+    contract = AgentContract(agent="demo", modality="chat")
+    server = builder.knowledge_server(contract, tmp_path)
+    read_skill = next(one for one in server.tools if one.name == "read_skill")
+
+    reply = asyncio.run(read_skill.handler({"name": "write-variations"}))
+
+    assert not reply.get("is_error")
+    text = reply["content"][0]["text"]
+    assert len(text.splitlines()) <= 80
+    assert "aim_for" in text and "scenario_writer" in text and "save_changes" in text
+    assert "variations=True" in text
+    aim_for_calls = re.findall(r"aim_for\([^)]*\)", text)
+    assert aim_for_calls and all("variations=True" in call for call in aim_for_calls)
+    assert "reuse" in text.lower()
+    assert "## Before you submit" not in text
+    assert "What a scenario is" not in text
+
+
+def test_the_brief_gives_each_recent_run_its_reason_code_from_failure_else_public_failure(tmp_path):
+    from fi.alk.harness.contract import AgentContract
+
+    def recent_runs_line(*runs: dict) -> str:
+        overview = {"scenario_count": 1, "recent_runs": list(runs)}
+        brief = builder.environment_brief(AgentContract(agent="demo", modality="chat"), tmp_path, overview)
+        return next(line for line in brief.splitlines() if line.startswith("- Recent runs: "))
+
+    def run(run_id: str, **reasons) -> dict:
+        return {"run_id": run_id, "state": "failed", "completed": 1, "failed": 2, "calls": 3, **reasons}
+
+    counts = "failed (1 done, 2 failed of 3 calls)"
+
+    # The run's own failure names the code, ahead of the one the audience is shown.
+    assert recent_runs_line(
+        run("run00001", failure={"code": "agent_unreachable"}, public_failure={"code": "setup_failed"})
+    ) == f"- Recent runs: run00001 {counts}, agent_unreachable"
+    # A run served to a customer audience has no failure; its public failure names the code.
+    assert recent_runs_line(
+        run("run00002", failure=None, public_failure={"code": "setup_failed", "message": "The run could not start."})
+    ) == f"- Recent runs: run00002 {counts}, setup_failed"
+    # No reason, or one that is not an object or has no code, adds nothing to the run.
+    bare = [
+        run("run00003"),
+        run("run00004", failure=None, public_failure=None),
+        run("run00005", public_failure="setup_failed"),
+        run("run00006", public_failure=["setup_failed"]),
+        run("run00007", public_failure={}),
+        run("run00008", public_failure={"code": None}),
+        run("run00009", failure="the agent could not be reached"),
+        run("run00010", failure={"detail": "the agent could not be reached"}),
+        run("run00011", failure={"code": ""}, public_failure={"code": ""}),
+    ]
+    assert recent_runs_line(*bare) == "- Recent runs: " + "; ".join(f"{one['run_id']} {counts}" for one in bare)
 
 
 def test_the_secret_guard_refuses_env_reads_and_scrubs_the_shell():
@@ -745,7 +1088,7 @@ def test_one_yes_to_every_change_runs_the_rest_of_its_message_and_the_next_messa
             on_event(RuntimeEvent(kind="text", text="Done.", detail={"stage": "builder"}))
 
     runtime.conversation = Changing()
-    runtime._published_fingerprint()
+    runtime._mint_published()
     for sequence in (1, 2):
         command = {
             "sequence": sequence,
@@ -1625,6 +1968,47 @@ def test_a_lost_failed_or_interrupted_ending_comes_back_in_a_fresh_sandbox(
     assert payload["usage"]["usd"] == 0.02
 
 
+def test_workspace_checkpoint_archives_one_ending_file_and_replays_turns(tmp_path, monkeypatch):
+    import io
+    import tarfile
+
+    from fi.alk.harness import spend
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    monkeypatch.setattr(spend, "_stages", {})
+    client = BuilderClient()
+    workspace = tmp_path / "original"
+    runtime = _runtime(workspace, client, monkeypatch)
+    runtime.conversation = SpendingConversation(workspace, writes=False)
+    commands = [
+        {"sequence": n, "message_id": f"m-{n}", "kind": "user_message", "payload": {"content": "hello"}}
+        for n in range(1, 4)
+    ]
+    for command in commands:
+        asyncio.run(runtime._handle(command))
+    expected = [event["payload"] for event in client.events if event["kind"] == "turn_completed"]
+    assert len(expected) == len(commands)
+
+    async def archive_checkpoint(workspace):
+        return {"archive": _workspace_archive(workspace)}
+
+    monkeypatch.setattr(client, "checkpoint", archive_checkpoint)
+    packed = asyncio.run(runtime._checkpoint())["archive"]
+    fresh = tmp_path / "restored"
+    with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as archive:
+        assert [n for n in archive.getnames() if n.startswith(".futureagi-turn-ending")] == [
+            ".futureagi-turn-endings.json"
+        ]
+        archive.extractall(fresh, filter="data")
+
+    restarted = _runtime(fresh, client, monkeypatch)
+    client.events.clear()
+    for command in commands:
+        asyncio.run(restarted._handle(command))
+    replay = [event["payload"] for event in client.events if event["kind"] == "turn_completed"]
+    assert replay == [{**ending, "replayed": True} for ending in expected]
+
+
 def test_a_control_only_checkpoint_stores_each_ending_once(tmp_path, monkeypatch):
     """The coordinator state is appended every turn: it must not carry the whole history."""
     from fi.alk.harness import spend
@@ -1681,6 +2065,76 @@ def test_a_control_only_checkpoint_stores_each_ending_once(tmp_path, monkeypatch
     assert added == ["m-6"]
 
 
+def test_restored_checkpoint_only_processes_changed_endings(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    name = ".futureagi-turn-endings.json"
+    history = {f"old-{i}": {"command_message_id": f"old-{i}", "outcome": "failed"}
+               for i in range(1000)}
+    entries = client.sessions["futureagi-coordinator-state"] = [{"files": {name: history}}]
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    asyncio.run(runtime._restore_coordinator_state())
+    assert runtime._turn_ending("old-999") == history["old-999"]
+
+    read, write, dumps = Path.read_text, Path.write_text, json.dumps
+    reads, writes, historical_encodes = [], [], []
+
+    def record_read(path, *args, **kwargs):
+        if "turn-ending" in path.name:
+            reads.append(path)
+        return read(path, *args, **kwargs)
+
+    def record_write(path, text, *args, **kwargs):
+        if "turn-ending" in path.name:
+            writes.append(len(text.encode()))
+        return write(path, text, *args, **kwargs)
+
+    def record_encode(value, *args, **kwargs):
+        text = dumps(value, *args, **kwargs)
+        if '"old-' in text:
+            historical_encodes.append(len(text))
+        return text
+
+    monkeypatch.setattr(Path, "read_text", record_read)
+    monkeypatch.setattr(Path, "write_text", record_write)
+    monkeypatch.setattr(json, "dumps", record_encode)
+    asyncio.run(runtime._checkpoint())
+    assert name not in entries[-1]["files"]
+    assert (len(reads), len(historical_encodes), sum(writes)) == (0, 0, 0)
+    ending = runtime._end_turn("new", "interrupted")
+    asyncio.run(runtime._checkpoint())
+    assert entries[-1]["files"][name] == {"new": ending}
+    assert not reads and not historical_encodes
+    assert 0 < sum(writes) < 1024
+
+
+def test_checkpoint_retries_only_a_locally_persisted_ending(tmp_path, monkeypatch):
+    client = LosingClient(control_only=True)
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    with monkeypatch.context() as patch:
+        def fail_replace(*args):
+            raise OSError("disk full")
+
+        patch.setattr(Path, "replace", fail_replace)
+        with pytest.raises(OSError, match="disk full"):
+            runtime._end_turn("new", "failed")
+    name = ".futureagi-turn-endings.json"
+    asyncio.run(runtime._checkpoint())
+    entries = client.sessions["futureagi-coordinator-state"]
+    assert name not in entries[-1]["files"]
+    ending = runtime._end_turn("new", "failed")
+    with monkeypatch.context() as patch:
+        async def fail_append(*args):
+            raise ConversationTransportError("not acknowledged")
+
+        patch.setattr(client, "append_session", fail_append)
+        with pytest.raises(ConversationTransportError, match="not acknowledged"):
+            asyncio.run(runtime._checkpoint())
+    asyncio.run(runtime._checkpoint())
+    assert entries[-1]["files"][name] == {"new": ending}
+    asyncio.run(runtime._checkpoint())
+    assert name not in entries[-1]["files"]
+
+
 def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch):
     from fi.alk.harness import spend
 
@@ -1696,7 +2150,7 @@ def test_an_endings_file_that_is_not_an_object_is_ignored(tmp_path, monkeypatch)
     assert completed["kind"] == "turn_completed"
     assert completed["payload"]["outcome"] == "success"
     assert completed["payload"]["usage"]["tokens_in"] == 40
-    endings = json.loads((runtime.workspace / ".futureagi-turn-endings.json").read_text())
+    endings = _runtime(tmp_path, client, monkeypatch)._read_turn_endings()
     assert list(endings) == ["m-1"]
 
 
@@ -1744,6 +2198,23 @@ def test_prove_scenarios_records_each_proof(tmp_path):
         proofs["adds-a-big-mac"]["holds"] is True
         and proofs["adds-a-big-mac"]["proved_at"]
     )
+
+
+def test_proving_an_old_case_again_keeps_it_as_written(tmp_path):
+    from test_nudge_turn import _edit_scenario, _suite
+
+    from fi.alk.harness.proofs import load_proofs
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    _edit_scenario(root, "adds-a-big-mac", negative_controls=[])
+    server = builder.suite_server(root, load_scenarios(root))
+    prove = next(one for one in server.tools if one.name == "prove_scenarios")
+
+    asyncio.run(prove.handler({"names": ["adds-a-big-mac"]}))
+
+    entry = load_proofs(root)["adds-a-big-mac"]
+    assert (entry["kept_as_written"], entry["blocked_reason"]) == (True, "no_negative_control")
 
 
 def test_a_write_after_the_last_report_runs_the_checks_again(tmp_path, monkeypatch):
@@ -2198,8 +2669,10 @@ def test_a_suite_rebuild_can_add_a_scenario(tmp_path, monkeypatch):
 
     async def act(stage):
         await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
+        # A rebuild cites where a new case comes from, as any builder submit does.
+        assumed = [{"kind": "assumption", "quote": "Customers order one item at a time.", "supports": "one Big Mac"}]
         seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(
-            _scenario("adds-one-big-mac")
+            {**_scenario("adds-one-big-mac"), "sources": assumed}
         )
 
     _rebuild(tmp_path, monkeypatch, "suite", act)
@@ -2209,6 +2682,20 @@ def test_a_suite_rebuild_can_add_a_scenario(tmp_path, monkeypatch):
         "adds-a-big-mac",
         "adds-one-big-mac",
     }
+
+
+def test_the_builder_s_submit_keeps_a_new_case_that_cites_nothing(tmp_path, monkeypatch):
+    from test_nudge_turn import _scenario
+
+    seen: dict = {}
+
+    async def act(stage):
+        await _tool(stage, "scenarios", "aim_for").handler({"count": 2})
+        seen["added"] = await _tool(stage, "scenarios", "submit_scenario").handler(_scenario("adds-one-big-mac"))
+
+    _rebuild(tmp_path, monkeypatch, "suite", act)
+
+    assert not seen["added"].get("is_error"), seen["added"]
 
 
 def test_a_replayed_rebuild_commits_the_workspace_holding_its_result(
@@ -2280,6 +2767,128 @@ def test_a_rebuild_turn_that_did_not_succeed_replays_its_own_ending(
     assert replay[0]["payload"] == first["payload"]
     assert replay[0]["payload"]["outcome"] in {"failed", "interrupted"}
     assert "usage" in replay[0]["payload"]
+
+
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+@pytest.mark.parametrize("mutated", [True, False])
+def test_failed_turn_progress_mark_routes_to_partial_or_failed_counter(
+    tmp_path, monkeypatch, ending, mutated
+):
+    async def act(stage):
+        if mutated:
+            target = tmp_path / "work" / "scenarios" / "x" / "scenario.json"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text('{"id": "x"}', encoding="utf-8")
+        else:
+            await _tool(stage, "nudge", "report_update").handler(
+                {"changed": False, "notes": "no workspace change"}
+            )
+        if ending == "raised":
+            raise RuntimeError("model unavailable")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "model 403"})
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    if mutated:
+        assert runtime._partial_turns == 1
+        assert runtime._failed_turns == 0
+    else:
+        assert runtime._partial_turns == 0
+        assert runtime._failed_turns == 1
+
+
+@pytest.mark.parametrize("turn_delay", [0, 0.6])
+def test_successful_turn_clears_failed_and_partial_counters(tmp_path, monkeypatch, turn_delay):
+    async def act(stage):
+        # Slow turns also poll the client's command queue before completing.
+        await asyncio.sleep(turn_delay)
+        await _tool(stage, "nudge", "report_update").handler(
+            {"changed": False, "notes": "ok"}
+        )
+
+    runtime, _client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    runtime._failed_turns = 2
+    runtime._partial_turns = 3
+    runtime._last_failure_error = "RuntimeError"
+    asyncio.run(
+        runtime._handle(
+            {
+                "sequence": 99,
+                "message_id": "m-success-reset",
+                "kind": "continue",
+                "payload": {"content": "carry on"},
+            }
+        )
+    )
+    assert runtime._failed_turns == 0
+    assert runtime._partial_turns == 0
+    assert runtime._last_failure_error == ""
+
+
+def test_repeated_failing_turns_through_carry_on_back_off_and_write_failure(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import hosted_chat_entrypoint as entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.hosted_chat_entrypoint import _FAILED_TURN_BACKOFF_SECONDS
+
+    clock = [1000.0]
+    monkeypatch.setattr(entrypoint.time, "monotonic", lambda: clock[0])
+    attempts = 0
+
+    async def act(stage):
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("gateway 403")
+
+    runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act
+    )
+    client.turn_context = {
+        **client.turn_context,
+        "capabilities": {**client.turn_context.get("capabilities", {}), "control_only": True},
+        "status": {"state": "running"},
+    }
+    runtime._what_exists = lambda: (False, False)
+    runtime._after_saved = lambda: None
+
+    # _rebuild already ran the initial failing turn (1 failure).
+    assert attempts == 1
+    assert runtime._failed_turns == 1
+
+    for wait in _FAILED_TURN_BACKOFF_SECONDS:
+        # Before the backoff window expires, _carry_on returns False without running a turn.
+        clock[0] += wait - 0.1
+        assert asyncio.run(runtime._carry_on()) is False
+        assert not (runtime.workspace / FAILURE_FILE).exists()
+
+        # Once the backoff expires, _carry_on drives _handle -> failing turn.
+        clock[0] += 0.2
+        assert asyncio.run(runtime._carry_on()) is True
+
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert runtime._failed_turns == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    assert not (runtime.workspace / FAILURE_FILE).exists()
+
+    # After exhausting all backoff retries, the next _carry_on writes FAILURE_FILE and notifies chat.
+    assert asyncio.run(runtime._carry_on()) is False
+    assert attempts == len(_FAILED_TURN_BACKOFF_SECONDS) + 1
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "model_unavailable"
+    assert failure["domain"] == "infrastructure"
+    assert failure["retryable"] is True
+    assert "RuntimeError" in failure["message"]
+    assert any(
+        event["kind"] == "assistant_message"
+        and event["payload"].get("error") == "model_unavailable"
+        and event["payload"].get("text") == failure["message"]
+        for event in client.events
+    )
 
 
 def test_a_cut_off_rebuild_turn_keeps_no_result(tmp_path, monkeypatch):
@@ -2474,6 +3083,209 @@ def test_the_build_and_its_check_change_without_asking_and_a_question_gets_no_on
     answer = asyncio.run(runtime._ask("AskUserQuestion", {"question": "Which?"}, None))
     assert "Nobody answers" in answer["content"][0]["text"]
     assert calls == [corrected]
+
+
+def test_finished_message_reports_counts(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import record_proof
+    from fi.alk.harness.prove import Proof
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    runtime = HostedChatRuntime(
+        client=LiveBuildClient(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 10},
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    # Every solution uses only the two in-process tools, which have no endpoint: each step is assumed.
+    kept = [SimpleNamespace(name=f"case-{n}", scenario_key=f"case-{n}") for n in range(10)]
+    for one in kept:
+        not_run = [{"name": "wrong", "why": "orders twice", "failed": True, "held": [], "assumed": ["place_order"]}]
+        proof = Proof(
+            ready=True, solvable=True, vacuous=False, assumed=["place_order", "search_books"], controls=not_run
+        )
+        record_proof(workspace, one.scenario_key, proof, solution_steps=2)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: kept)
+    monkeypatch.setattr(builder, "suite_health", lambda *args, **kwargs: [])
+
+    said = asyncio.run(finish.handler({}))["content"][0]["text"]
+
+    assert "0 proved, 10 kept as written (place_order, search_books), 0 not proved" in said
+    assert said.endswith(
+        "It is now being validated against the running agent and sealed; the environment opens when that "
+        "is done, and this conversation carries on there."
+    )
+    finished = json.loads((workspace / ".futureagi-build-finished.json").read_text(encoding="utf-8"))
+    assert finished["proofs"] == {"proved": 0, "kept_as_written": 10, "not_proved": 0}
+
+
+def _finished_runtime(tmp_path):
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+    runtime = HostedChatRuntime(
+        client=BuilderClient(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}},
+    )
+    return runtime, workspace
+
+
+def test_finished_turn_appends_code_counts(tmp_path):
+    runtime, workspace = _finished_runtime(tmp_path)
+    before = runtime._build_finished_stamp()
+    counts = {"proved": 3, "kept_as_written": 8, "not_proved": 1}
+    (workspace / ".futureagi-build-finished.json").write_text(
+        json.dumps({"proofs": counts}), encoding="utf-8"
+    )
+
+    text = runtime._close_with_proof_counts("The suite is built.", before)
+
+    assert (
+        text
+        == "The suite is built.\n\nProof counts: 3 proved, 8 kept as written, 1 not proved."
+    )
+    # A turn that did not write the finished file leaves the reply as the model wrote it.
+    assert (
+        runtime._close_with_proof_counts(
+            "Edited one case.", runtime._build_finished_stamp()
+        )
+        == "Edited one case."
+    )
+
+
+def test_a_reply_is_followed_by_the_counts_written_by_code_whatever_it_claims(tmp_path):
+    runtime, workspace = _finished_runtime(tmp_path)
+    counts = {"proved": 3, "kept_as_written": 9, "not_proved": 0}
+    (workspace / ".futureagi-build-finished.json").write_text(json.dumps({"proofs": counts}), encoding="utf-8")
+
+    text = runtime._close_with_proof_counts("All 12 scenarios proved.", None)
+
+    # The reply is never parsed; the counts that follow it are the proofs'.
+    assert text == "All 12 scenarios proved.\n\nProof counts: 3 proved, 9 kept as written, 0 not proved."
+
+
+def test_one_broken_scenario_does_not_block_the_save(tmp_path, monkeypatch):
+    class FailedAwareClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.failed: list = []
+
+        async def publish(self, digest, failed_scenarios=None):
+            self.failed.append(failed_scenarios)
+            return await super().publish(digest)
+
+    client = FailedAwareClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation = EditingConversation(tmp_path, writes=True)
+    runtime._mint_published()
+    sealed: list = []
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.scenario_seal_problems",
+        lambda root: {"broken_case": "checks/refunded.py would not compile"},
+    )
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root, skip=(): sealed.append(set(skip))
+    )
+
+    _turn(runtime, {"content": "edit three cases"})
+
+    assert sealed == [{"broken_case"}]
+    assert client.failed == [[{"scenario_key": "broken_case", "reason": "checks/refunded.py would not compile"}]]
+    text = _reply(client)
+    assert "Put under Unsaved changes: added #41 late_driver" in text
+    assert "Except 1 scenarios that could not be applied: broken_case: checks/refunded.py would not compile." in text
+
+
+def test_a_folder_a_run_cannot_load_keeps_its_sealed_version(tmp_path):
+    from fi.alk.harness.bundle_author_v2 import _copy_scenarios, scenario_seal_problems
+
+    authoring = tmp_path / "authoring"
+    for name, body in (("good", '{"scenario_key": "good"}'), ("broken", "{not json")):
+        (authoring / "scenarios" / name).mkdir(parents=True)
+        (authoring / "scenarios" / name / "scenario.json").write_text(body, encoding="utf-8")
+    sealed = tmp_path / "bundle"
+    (sealed / "scenarios" / "broken").mkdir(parents=True)
+    (sealed / "scenarios" / "broken" / "scenario.json").write_text('{"scenario_key": "broken", "v": 1}', encoding="utf-8")
+
+    assert "broken" in scenario_seal_problems(authoring)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    _copy_scenarios(authoring, staging, count=2, skip=frozenset({"broken"}), sealed=sealed)
+
+    assert json.loads((staging / "scenarios" / "broken" / "scenario.json").read_text())["v"] == 1
+    assert (staging / "scenarios" / "good").is_dir()
+
+
+def test_a_held_copy_never_takes_the_folder_of_a_case_written_now(tmp_path):
+    from fi.alk.harness.bundle_author_v2 import _copy_scenarios
+
+    authoring = tmp_path / "authoring"
+    for name, body in (("a_broken", "{not json"), ("late", '{"scenario_key": "late"}')):
+        (authoring / "scenarios" / name).mkdir(parents=True)
+        (authoring / "scenarios" / name / "scenario.json").write_text(body, encoding="utf-8")
+    sealed = tmp_path / "bundle"
+    (sealed / "scenarios" / "late").mkdir(parents=True)
+    (sealed / "scenarios" / "late" / "scenario.json").write_text('{"scenario_key": "a_broken"}', encoding="utf-8")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+
+    _copy_scenarios(authoring, staging, count=2, skip=frozenset({"a_broken"}), sealed=sealed)
+
+    assert json.loads((staging / "scenarios" / "late" / "scenario.json").read_text())["scenario_key"] == "late"
+    assert sorted(path.name for path in (staging / "scenarios").iterdir()) == ["late"]
+
+
+def test_publish_sends_at_most_the_platform_limit_of_failed_scenarios():
+    from types import SimpleNamespace
+
+    body = _capabilities().model_dump(mode="json")
+    body["endpoints"]["publish"] = body["endpoints"]["run_status"].replace("run-status", "publish")
+    sent = []
+
+    class Transport:
+        def request(self, method, url, **kwargs):
+            sent.append(kwargs.get("json_body"))
+            return SimpleNamespace(status_code=200, body={"applied": True})
+
+    client = ConversationClient(ConversationCapabilities.model_validate(body), transport=Transport())
+    failed = [{"scenario_key": f"case-{one}", "reason": "bad check"} for one in range(250)]
+
+    asyncio.run(client.publish("sha256:abc", failed_scenarios=failed))
+    asyncio.run(client.publish("sha256:abc"))
+
+    assert len(sent[0]["failed_scenarios"]) == 200
+    assert sent[0]["failed_scenarios"][0] == {"scenario_key": "case-0", "reason": "bad check"}
+    assert "failed_scenarios" not in sent[1]
 
 
 def _two_agent_world(tmp_path: Path, folder: str):
@@ -2678,7 +3490,7 @@ class _Saying(EditingConversation):
 def test_the_turns_assistant_message_loses_url_credentials(tmp_path, monkeypatch, ending):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     events = [
         RuntimeEvent(kind="text", text="Saved https://bot:hun", detail={"stage": "builder"}),
         RuntimeEvent(kind="text", text="ter2@hooks.example/v1?key=sk-1#frag for you.", detail={}),
@@ -3055,7 +3867,7 @@ def test_the_reply_is_cleaned_before_the_save_note_and_the_health_lines_are_adde
     """Change review r3, A-M1 shape 1: notes added first made a one-URL reply prose."""
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
     runtime.conversation = _SayingAndWriting(tmp_path, _texts(_BROKEN_URL_PIECES))
     runtime._last_health = f"The hook check failed for {_SECRET_URL}"
@@ -3065,7 +3877,7 @@ def test_the_reply_is_cleaned_before_the_save_note_and_the_health_lines_are_adde
     assert _leaks(client.events) == []
     assert "".join(_deltas(client)) == _SEEN
     assert _reply(client) == (
-        f"{_SEEN}\n\nSaved to the environment: added #41 late_driver. It now has 41 scenarios."
+        f"{_SEEN}\n\nPut under Unsaved changes: added #41 late_driver. With them the suite has 41 scenarios. Validate, then Save to keep them as a new version."
         f"\n\nStill open from the last health check (1): The hook check failed for {_SEEN}"
     )
 
@@ -3079,7 +3891,7 @@ def test_the_save_note_is_cleaned_on_its_own(tmp_path, monkeypatch):
 
     client = NamingClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: None)
     runtime.conversation = _SayingAndWriting(tmp_path, _texts(["Added it."]))
 
@@ -3088,14 +3900,15 @@ def test_the_save_note_is_cleaned_on_its_own(tmp_path, monkeypatch):
     assert _leaks(client.events) == []
     # The full stop after #frag is part of the fragment, so it goes too.
     assert _reply(client) == (
-        f"Added it.\n\nSaved to the environment: added #41 posts to {_SEEN} It now has 41 scenarios."
+        f"Added it.\n\nPut under Unsaved changes: added #41 posts to {_SEEN} With them the suite has 41 scenarios. "
+        "Validate, then Save to keep them as a new version."
     )
 
 
 def test_a_failed_reseal_sends_the_reply_cleaned_before_its_note(tmp_path, monkeypatch):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
 
     def fails(root):
         raise RuntimeError("seed import failed")
@@ -3107,8 +3920,9 @@ def test_a_failed_reseal_sends_the_reply_cleaned_before_its_note(tmp_path, monke
 
     reply = next(e for e in client.events if e["kind"] == "assistant_message")
     assert _leaks(client.events) == []
-    assert reply["payload"]["error"] == "reseal_failed"
-    assert reply["payload"]["text"].startswith(f"{_SEEN}\n\nThese changes were NOT saved")
+    # The change stays in the chat's working copy as a draft and the turn completes.
+    assert "error" not in reply["payload"]
+    assert reply["payload"]["text"].startswith(f"{_SEEN}\n\nThese changes stay in this chat's working copy and are NOT under")
 
 
 @pytest.mark.parametrize(
@@ -3132,7 +3946,7 @@ def test_a_failed_stage_cleans_its_detail_whole_before_cutting_it(
     """Change review r3, A-M1 and round 2's L2: the detail is cleaned before the prefix and cut."""
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     events = [RuntimeEvent(kind="done", detail={"outcome": "failed", "error": error})]
     runtime.conversation = _Saying(tmp_path, events)
 
@@ -3151,7 +3965,7 @@ def test_whitespace_around_a_one_url_reply_leaves_the_stream_as_clean_as_the_rep
     Fix check B-M4: the interrupted ending strips its reply too."""
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     pieces = ["\n\nhttps://bot:hun", "\nter2@hooks.example/v1", "\n?key=sk-1", " \n"]
     if ending == "interrupted":
 
@@ -3538,12 +4352,46 @@ def test_every_event_the_pump_sends_masks_a_secret_split_across_its_whitespace(
     assert result["text"] == ".env:1: GITHUB_TOKEN=[redacted]"
 
 
+def test_a_call_to_a_tool_the_session_was_never_offered_is_logged_not_shown(tmp_path, monkeypatch, capsys):
+    """The live shape: the builder called `default_api:Read`, a name it made up for Read, and the chat showed the
+    provider's refusal as an error card."""
+    from types import SimpleNamespace
+
+    from fi.alk.harness.backends import SessionSpec
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime.conversation.stage = SimpleNamespace(spec=SessionSpec(system_prompt="", builtins=("Read",)))
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(RuntimeEvent(kind="tool", tool="default_api:Read", detail={"call_id": "made-up"}))
+    queue.put_nowait(
+        RuntimeEvent(
+            kind="result",
+            text="Error: No such tool available: default_api:Read",
+            detail={"call_id": "made-up", "is_error": True},
+        )
+    )
+    queue.put_nowait(RuntimeEvent(kind="tool", tool="Read", detail={"call_id": "real"}))
+    queue.put_nowait(RuntimeEvent(kind="result", text="agent.py", detail={"call_id": "real"}))
+    queue.put_nowait(None)
+
+    asyncio.run(
+        runtime._pump_events(
+            queue, assistant_message_id="a-1", fallback_invocation_id="turn-1", emitted_text=[], turn_failures=[]
+        )
+    )
+
+    cards = [one["payload"] for one in client.events if one["kind"] in ("tool_started", "tool_result")]
+    assert [one["tool"] for one in cards] == ["Read", "Read"] and cards[1]["text"] == "agent.py"
+    assert "default_api:Read" in capsys.readouterr().err
+
+
 def test_the_turns_assistant_message_masks_a_key_split_between_its_pieces(
     tmp_path, monkeypatch
 ):
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
-    runtime._published_fingerprint()
+    runtime._mint_published()
     runtime.conversation = _Saying(
         tmp_path, _texts(["Saved password: ", "Zq8wYv3Lp9 ", "for you."])
     )
@@ -3578,51 +4426,275 @@ def test_a_question_the_model_asks_masks_a_named_value(tmp_path, monkeypatch):
     }
 
 
-def _seconds(deltas: list[str]) -> float:
-    import time
+class _CountedPattern:
+    """A compiled pattern of the cleaning code that adds the characters each call looks over to
+    a tally: from `pos` to `endpos` for a search, what it matched for an anchored match."""
 
-    best = 9.0
-    for _ in range(3):
-        start = time.perf_counter()
-        _events_of(deltas)
-        best = min(best, time.perf_counter() - start)
-    return best
+    def __init__(self, pattern: re.Pattern[str], tally: list[int]) -> None:
+        self._pattern, self._tally = pattern, tally
+
+    def _over(self, string: str, pos: int, endpos: int | None) -> tuple[int, int]:
+        end = len(string) if endpos is None else min(endpos, len(string))
+        self._tally[1] += max(end - max(pos, 0), 0)
+        return pos, end
+
+    def search(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.search(string, *self._over(string, pos, endpos))
+
+    def finditer(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.finditer(string, *self._over(string, pos, endpos))
+
+    def findall(self, string: str, pos: int = 0, endpos: int | None = None):
+        return self._pattern.findall(string, *self._over(string, pos, endpos))
+
+    def match(self, string: str, pos: int = 0, endpos: int | None = None):
+        found = self._pattern.match(string, pos, len(string) if endpos is None else endpos)
+        self._tally[1] += found.end() - pos + 1 if found else 1
+        return found
+
+    def fullmatch(self, string: str, pos: int = 0, endpos: int | None = None):
+        found = self._pattern.fullmatch(string, pos, len(string) if endpos is None else endpos)
+        self._tally[1] += found.end() - pos + 1 if found else 1
+        return found
+
+    def sub(self, repl, string: str, count: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.sub(repl, string, count)
+
+    def subn(self, repl, string: str, count: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.subn(repl, string, count)
+
+    def split(self, string: str, maxsplit: int = 0):
+        self._tally[1] += len(string)
+        return self._pattern.split(string, maxsplit)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._pattern, name)
+
+
+_SCANS = frozenset({"find", "rfind", "index", "rindex", "count"})
+
+
+class _Scans(ast.NodeTransformer):
+    """Rewrites `text.find(...)` and its kin, and `part in text`, into calls that count the
+    characters they look over: a search back to the held text's start is a str method, never
+    a line or a pattern."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _SCANS:
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="_alk_counted_scan", ctx=ast.Load()),
+                    args=[node.func.value, ast.Constant(node.func.attr), *node.args],
+                    keywords=node.keywords,
+                ),
+                node,
+            )
+        return node
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:
+        self.generic_visit(node)
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            counted = ast.Call(
+                func=ast.Name(id="_alk_counted_in", ctx=ast.Load()),
+                args=[node.left, node.comparators[0]],
+                keywords=[],
+            )
+            if isinstance(node.ops[0], ast.NotIn):
+                counted = ast.UnaryOp(op=ast.Not(), operand=counted)
+            return ast.copy_location(counted, node)
+        return node
+
+
+@functools.cache
+def _counted_code(module) -> dict[tuple[str, int], object]:
+    """Every function's code in `module`, compiled again with its string searches counted, by
+    (name, first line)."""
+    import inspect
+
+    tree = _Scans().visit(ast.parse(inspect.getsource(module)))
+    found = {}
+    pending = [compile(ast.fix_missing_locations(tree), module.__file__, "exec")]
+    while pending:
+        code = pending.pop()
+        found[(code.co_name, code.co_firstlineno)] = code
+        pending += [const for const in code.co_consts if hasattr(const, "co_code")]
+    return found
+
+
+def _module_functions(module):
+    """The functions `module` defines, its classes' methods among them, nested ones aside (they
+    are made from their parent's code)."""
+    import types
+
+    def functions_of(namespace):
+        for value in list(vars(namespace).values()):
+            value = getattr(value, "__func__", value)
+            if isinstance(value, property):
+                yield from (one for one in (value.fget, value.fset) if one is not None)
+            elif isinstance(value, types.FunctionType) and value.__module__ == module.__name__:
+                yield value
+            elif isinstance(value, type) and value.__module__ == module.__name__:
+                yield from functions_of(value)
+
+    yield from functions_of(module)
+
+
+def _work(run) -> tuple[int, int]:
+    """What `run()` costs the stream cleaner, counted rather than timed (a wall-clock budget
+    fails on a loaded machine): (lines of the cleaning code run, characters its compiled
+    patterns and its string searches looked over). The same input gives the same counts on any
+    machine, so a test compares counts: the same text at two lengths, or a text against a
+    control. A walk that goes over the held text again on every delta, in Python, in a pattern
+    or in a str method, shows in one of the two."""
+    import sys
+
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.providers import agent, secret_shapes
+
+    tally = [0, 0]
+    modules = (hosted_chat_entrypoint, secret_shapes, agent)
+    files = {module.__file__ for module in modules}
+    owners = (*modules, hosted_chat_entrypoint._DeltaCleaner, secret_shapes.ChatHold)
+    swapped = [
+        (owner, name, value)
+        for owner in owners
+        for name, value in list(vars(owner).items())
+        if isinstance(value, re.Pattern)
+    ]
+
+    def counted_scan(text, name, *args, **kwargs):
+        answer = getattr(text, name)(*args, **kwargs)
+        if isinstance(text, str) and not kwargs:
+            # What the search looked over: up to where it found the part, else its whole span.
+            start, end, _ = slice(*(*args[1:3], None, None)[:2]).indices(len(text))
+            at = answer if name in ("find", "index") else -1
+            back = answer if name in ("rfind", "rindex") else -1
+            if at >= 0:
+                end = min(end, at + len(args[0]))
+            elif back >= 0:
+                start = max(start, back)
+            tally[1] += max(end - start, 0)
+        return answer
+
+    def counted_in(part, whole) -> bool:
+        if isinstance(whole, str):
+            at = whole.find(part)
+            tally[1] += len(whole) if at < 0 else at + len(part)
+            return at >= 0
+        return part in whole
+
+    recompiled = []
+    for module in modules:
+        counted = _counted_code(module)
+        module._alk_counted_scan, module._alk_counted_in = counted_scan, counted_in
+        for function in _module_functions(module):
+            code = function.__code__
+            again = counted.get((code.co_name, code.co_firstlineno))
+            if again is not None and again.co_freevars == code.co_freevars:
+                recompiled.append((function, code))
+                function.__code__ = again
+
+    def line(frame, event, arg):
+        if event == "line":
+            tally[0] += 1
+        return line
+
+    def call(frame, event, arg):
+        return line if frame.f_code.co_filename in files else None
+
+    before = sys.gettrace()
+    for owner, name, value in swapped:
+        setattr(owner, name, _CountedPattern(value, tally))
+    sys.settrace(call)
+    try:
+        run()
+    finally:
+        sys.settrace(before)
+        for owner, name, value in swapped:
+            setattr(owner, name, value)
+        for function, code in recompiled:
+            function.__code__ = code
+        for module in modules:
+            del module._alk_counted_scan, module._alk_counted_in
+    return tally[0], tally[1]
+
+
+def _feeding(text: str, size: int):
+    """`text` fed to a new cleaner in `size`-character deltas, then flushed."""
+    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+
+    def run() -> None:
+        cleaner = _DeltaCleaner()
+        for at in range(0, len(text), size):
+            cleaner.feed(text[at : at + size])
+        cleaner.flush()
+
+    return run
+
+
+def _grows_linearly(make, small: int, size: int) -> dict[str, tuple[int, int]]:
+    """The work of `make(n)` fed in `size`-character deltas, at `small` and four times
+    `small`; empty when both counts grow at most 5 times (linear work grows 4 times, work that
+    grows with what is held about 16)."""
+    lines_small, looked_small = _work(_feeding(make(small), size))
+    lines_big, looked_big = _work(_feeding(make(4 * small), size))
+    if lines_big <= 5 * lines_small and looked_big <= 5 * max(looked_small, 1):
+        return {}
+    return {"small": (lines_small, looked_small), "4x": (lines_big, looked_big)}
+
+
+def _at_most_twice(work: tuple[int, int], control: tuple[int, int]) -> bool:
+    return work[0] <= 2 * control[0] and work[1] <= 2 * max(control[1], 1)
 
 
 def test_the_seams_work_per_delta_is_bounded_by_the_delta() -> None:
-    """C3 (r4 H2, r1 M7): each under 0.5 s, best of 3."""
+    """C3 (r4 H2, r1 M7): each shape at a length and four times it costs at most five times
+    the work (counted, `_work`): a build that looks over the whole held text on every delta
+    costs about sixteen."""
     words = "The quick brown fox jumps over the lazy dog while the build runs. "
-    refuse = (
-        "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
-        + (words * 700)[: 40 * 1024]
-    )
-    # 10,000 pairs, so a build that looks over the whole held text on every delta shows.
-    no_space = "Here: " + "a/" * 10_000 + _GH + " done"
-    saml = (
-        "Sign in at https://idp.example.com/sso?SAMLRequest="
-        + ("fZJNT8MwDIbvSPyHKPeuWwdbDEFAKE" * 160)[:4200]
-        + "&tok="
-        + _GH
-        + "&RelayState=Sunshine then come back"
-    )
-    quoted = 'cfg "password": "' + "a b c " * 500 + '" ok'
-    named_lines = ("token: Zq8wYv3Lp9 and password = abc\n" * 1200)[: 40 * 1024]
 
-    times = {
-        "honest BEGIN + 40 KiB, 4-char deltas": _seconds(
-            [refuse[i : i + 4] for i in range(0, len(refuse), 4)]
+    shapes = {
+        # An honest BEGIN, then 10 KiB and 40 KiB of prose, 4-char deltas.
+        "honest BEGIN + prose, 4-char deltas": (
+            lambda n: "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
+            + (words * (n // len(words) + 1))[:n],
+            10 * 1024,
+            4,
         ),
-        "20,000 with no space + ghp_, 1-char deltas": _seconds(list(no_space)),
-        "4 KB SAML query past N, 1-char deltas": _seconds(list(saml)),
-        "3 KB quoted value, 4-char deltas": _seconds(
-            [quoted[i : i + 4] for i in range(0, len(quoted), 4)]
+        # 5,000 and 20,000 characters with no space, so the held text grows on every delta.
+        "no space + ghp_, 1-char deltas": (
+            lambda n: "Here: " + ("a/" * n)[:n] + _GH + " done",
+            5_000,
+            1,
         ),
-        "a name on every line, 40 KiB, 4-char deltas": _seconds(
-            [named_lines[i : i + 4] for i in range(0, len(named_lines), 4)]
+        # A SAML query past N, then on to four times it.
+        "SAML query past N, 1-char deltas": (
+            lambda n: "Sign in at https://idp.example.com/sso?SAMLRequest="
+            + ("fZJNT8MwDIbvSPyHKPeuWwdbDEFAKE" * (n // 30 + 1))[:n]
+            + "&tok="
+            + _GH
+            + "&RelayState=Sunshine then come back",
+            4_200,
+            1,
+        ),
+        "quoted value, 4-char deltas": (
+            lambda n: 'cfg "password": "' + ("a b c " * n)[:n] + '" ok',
+            3_000,
+            4,
+        ),
+        "a name on every line, 4-char deltas": (
+            lambda n: ("token: Zq8wYv3Lp9 and password = abc\n" * (n // 36 + 1))[:n],
+            10 * 1024,
+            4,
         ),
     }
 
-    assert {name: seconds for name, seconds in times.items() if seconds >= 0.5} == {}
+    grown = {name: _grows_linearly(make, small, size) for name, (make, small, size) in shapes.items()}
+
+    assert {name: work for name, work in grown.items() if work} == {}
 
 
 def test_a_lone_webhook_broken_by_a_line_break_before_prose_is_cleaned_as_one_url() -> (
@@ -3730,18 +4802,60 @@ def test_a_key_straddling_the_soft_bound_in_a_run_with_no_space_never_streams(
     assert not any(_GH[:12] in event or _GH[-20:] in event for event in events)
 
 
-def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose() -> None:
-    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB, best of
-    3, under 1.5 s. Searched from the block's header on every delta, it took 3.5 s."""
+def _end_search_work(text: str, size: int, monkeypatch: pytest.MonkeyPatch) -> tuple[int, int]:
+    """Feeds `text` in `size`-character deltas and returns (characters the open block's END
+    search looked over, deltas). Counted, not timed, so the answer is the same on a loaded
+    machine as on an idle one."""
+    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+    from fi.alk.providers import secret_shapes
+    from fi.alk.providers.agent import _redact
+
+    pem_end = secret_shapes._PEM_END
+    looked = [0]
+
+    class _CountedEnd:
+        # The search `_block_end` runs on every delta while a block is open. The later-header
+        # find beside it looks over the same span or less (it starts there and stops at END).
+        def search(self, string: str, pos: int = 0, *args: int) -> re.Match[str] | None:
+            looked[0] += len(string) - max(pos, 0)
+            return pem_end.search(string, pos, *args)
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(pem_end, name)
+
+    deltas = [text[i : i + size] for i in range(0, len(text), size)]
+    cleaner = _DeltaCleaner()
+    with monkeypatch.context() as patched:
+        patched.setattr(secret_shapes, "_PEM_END", _CountedEnd())
+        streamed = "".join(cleaner.feed(delta) for delta in deltas)
+    assert streamed + cleaner.flush() == _redact(text)
+    return looked[0], len(deltas)
+
+
+def test_the_seam_stays_linear_on_an_honest_begin_then_256_kib_of_prose(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """cr1 M6: the per-delta END search is bounded by the delta (r4 H2), at 256 KiB in 4-char
+    deltas. Searched from the block's header on every delta, it looked over the whole held
+    text each time: about n^2 / 8 characters, 8.6e9 here, where a search bounded by the delta
+    looks over at most the delta and END's longest form, 4.9e6. Counted rather than timed: a
+    wall-clock budget failed on a loaded machine with the bounded search in place."""
+    from fi.alk.providers.secret_shapes import _LONGEST_END
+
     words = "The quick brown fox jumps over the lazy dog while the build runs. "
-    refuse = (
-        "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
-        + (words * 4100)[: 256 * 1024]
-    )
+    opening = "If a user pastes -----BEGIN PRIVATE KEY----- text, refuse. "
 
-    seconds = _seconds([refuse[i : i + 4] for i in range(0, len(refuse), 4)])
+    work = {}
+    for kib in (64, 256):
+        refuse = opening + (words * 4100)[: kib * 1024]
+        looked, deltas = _end_search_work(refuse, 4, monkeypatch)
+        # Each delta's search starts at most END's longest form before the delta's own text.
+        assert looked <= len(refuse) + deltas * _LONGEST_END, (kib, looked)
+        work[kib] = looked
 
-    assert seconds < 1.5, f"{seconds:.3f} s"
+    # Four times the text is about four times the work: a search that grows with what is held
+    # would be about sixteen times.
+    assert work[256] <= 4.2 * work[64], work
 
 
 def test_text_after_an_end_split_across_two_deltas_streams_before_the_flush() -> None:
@@ -4058,31 +5172,19 @@ def test_an_open_quoted_value_longer_than_the_hard_bound_still_streams() -> None
 
 
 def test_one_large_delta_of_passwords_broken_by_spaces_stays_linear() -> None:
-    """cr3 M1: `_address` finds its piece by bisection. One 256 KiB delta of rule 1 matches
-    that cross a space takes at most twice the same text with no broken password, best of 3,
-    interleaved (cr4 L1: an absolute time failed on a loaded machine)."""
-    import time
-
-    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
+    """cr3 M1: `_address` finds its piece by bisection. One 32 KiB delta of rule 1 matches
+    that cross a space costs at most twice the work of the same text with no broken password
+    (counted, `_work`; cr4 L1: an absolute time, and then a timed ratio, failed on a loaded
+    machine). Counted, 32 KiB shows a walk back over the pieces as plainly as 256 KiB did."""
+    size = 32 * 1024
 
     def text(unit: str) -> str:
-        return (unit * (256 * 1024 // len(unit) + 1))[: 256 * 1024]
+        return (unit * (size // len(unit) + 1))[:size]
 
-    broken, control = (
-        text("See redis://:pa ss@h x y z "),
-        text("See redis://h:6379 x y z now "),
-    )
-    best = {broken: 99.0, control: 99.0}
-    for _ in range(3):
-        for each in (broken, control):
-            cleaner = _DeltaCleaner()
-            start = time.perf_counter()
-            cleaner.feed(each)
-            best[each] = min(best[each], time.perf_counter() - start)
+    broken = _work(_feeding(text("See redis://:pa ss@h x y z "), size))
+    control = _work(_feeding(text("See redis://h:6379 x y z now "), size))
 
-    assert best[broken] <= 2 * best[control], (
-        f"{best[broken]:.3f} s, {best[control]:.3f} s"
-    )
+    assert _at_most_twice(broken, control), (broken, control)
 
 
 # -- TH-9500 change review r4 (cr4) -----------------------------------------------------------------
@@ -4148,25 +5250,6 @@ def test_an_honest_url_list_streams_before_its_end(name: str, size: int) -> None
     assert len(streamed) > len(text) // 2
 
 
-def _best_interleaved(texts: dict[str, str], size: int = 4) -> dict[str, float]:
-    """Each text fed in `size`-character deltas, best of 3, the texts taking turns so that a
-    loaded machine slows them alike."""
-    import time
-
-    from fi.alk.harness.hosted_chat_entrypoint import _DeltaCleaner
-
-    best = dict.fromkeys(texts, 99.0)
-    for _ in range(3):
-        for name, text in texts.items():
-            cleaner = _DeltaCleaner()
-            start = time.perf_counter()
-            for i in range(0, len(text), size):
-                cleaner.feed(text[i : i + size])
-            cleaner.flush()
-            best[name] = min(best[name], time.perf_counter() - start)
-    return best
-
-
 # 16 KiB held in 4-character deltas costs the same for any text it holds, a cut that is walked
 # once or one that is walked again on every delta aside; one URL with no breaks is the control.
 _HELD_16K = 16 * 1024
@@ -4176,15 +5259,15 @@ _HELD_CONTROL = ("https://a.example/" + "x" * _HELD_16K)[:_HELD_16K]
 def test_a_held_cut_is_not_walked_again_on_every_delta() -> None:
     """cr4 M2: while a cut holds, the held text grows by lines it can't cut at; they are walked
     once, not on every delta. R's shape at 16 KiB in 4-character deltas takes at most twice a
-    control (walked on every delta, about a minute)."""
+    control, counted (`_work`; walked on every delta, about a minute)."""
     held = ("https://hostA\nhttps://hostB" + "\nx" * _HELD_16K)[:_HELD_16K]
     # The cut held at a line that is only a URL's own `://` keeps its place too.
     at_scheme = ("https://hostA/a\nhttps\n://hostB/p\nhttps://c/" + "\nx" * _HELD_16K)[:_HELD_16K]
 
-    best = _best_interleaved({"held": held, "at_scheme": at_scheme, "control": _HELD_CONTROL})
+    work = {name: _work(_feeding(text, 4)) for name, text in (("held", held), ("at_scheme", at_scheme), ("control", _HELD_CONTROL))}
 
-    assert best["held"] <= 2 * best["control"], best
-    assert best["at_scheme"] <= 2 * best["control"], best
+    assert _at_most_twice(work["held"], work["control"]), work
+    assert _at_most_twice(work["at_scheme"], work["control"]), work
 
 
 def test_a_cut_the_userinfo_guard_holds_is_not_walked_again_on_every_delta() -> None:
@@ -4194,9 +5277,9 @@ def test_a_cut_the_userinfo_guard_holds_is_not_walked_again_on_every_delta() -> 
         "https://a.example/\nalice@example.com\nhttps://b.example/" + "\nx" * _HELD_16K
     )[:_HELD_16K]
 
-    best = _best_interleaved({"held": held, "control": _HELD_CONTROL})
+    work = {"held": _work(_feeding(held, 4)), "control": _work(_feeding(_HELD_CONTROL, 4))}
 
-    assert best["held"] <= 2 * best["control"], best
+    assert _at_most_twice(work["held"], work["control"]), work
 
 
 @pytest.mark.parametrize("size", [7, 512, 0])
@@ -4222,50 +5305,46 @@ def test_a_cut_held_by_an_at_line_is_released_by_the_url_lines_after_it(
 
 
 def test_tab_split_lines_are_cut_without_one_call_blocking() -> None:
-    """cr4b H3: a URL whose lines are split by tabs, 1 MiB of them, then a :// that moves the
-    cut. No call takes a second (a search back to the held text's start for every line took
-    2 s at 1 MiB, 9 s at 2), and the held text, breaks counted, stays within the hard bound."""
-    import time
-
+    """cr4b H3: a URL whose lines are split by tabs, then a :// that moves the cut, at 256 KiB
+    and 1 MiB in 4 KiB deltas. No call costs more at 1 MiB than at 256 KiB (counted, `_work`:
+    a search back to the held text's start for every line took 2 s at 1 MiB, 9 s at 2), and
+    the held text, breaks counted, stays within the hard bound."""
     from fi.alk.harness.hosted_chat_entrypoint import _HOLD_HARD, _DeltaCleaner
 
     run = 128
-    text = (
-        "https://a.example/@x"
-        + ("\t" * run + "x") * (1024 * 1024 // (run + 1))
-        + "://b"
-    )
-    cleaner = _DeltaCleaner()
-    slowest = most = 0
-    for i in range(0, len(text), 4096):
-        start = time.perf_counter()
-        cleaner.feed(text[i : i + 4096])
-        slowest = max(slowest, time.perf_counter() - start)
-        most = max(most, len(cleaner.held))
-    cleaner.flush()
 
-    assert slowest < 1.0, f"{slowest:.2f} s"
-    assert most <= _HOLD_HARD + 4096
+    def costliest(size: int) -> tuple[int, int]:
+        text = "https://a.example/@x" + ("\t" * run + "x") * (size // (run + 1)) + "://b"
+        cleaner = _DeltaCleaner()
+        most = 0
+        calls = []
+        for i in range(0, len(text), 4096):
+            calls.append(_work(lambda at=i: cleaner.feed(text[at : at + 4096])))
+            most = max(most, len(cleaner.held))
+        cleaner.flush()
+        assert most <= _HOLD_HARD + 4096
+        return max(one[0] for one in calls), max(one[1] for one in calls)
+
+    small, big = costliest(256 * 1024), costliest(1024 * 1024)
+
+    assert big[0] <= small[0] + small[0] // 4 and big[1] <= small[1] + small[1] // 4, (small, big)
 
 
 def test_the_walk_over_tab_split_lines_costs_each_line_its_own_length() -> None:
-    """cr4b H3: `_line_cut` on 1 MiB of tab-split lines, with the cut on the first, takes at
-    most twice the same on newline-split lines (searching back for every line took 2 s)."""
-    import time
-
+    """cr4b H3: `_line_cut` on 1 MiB of tab-split lines, with the cut on the first, costs at
+    most twice the same on newline-split lines (counted, `_work`; searching back for every
+    line took 2 s)."""
     from fi.alk.harness.hosted_chat_entrypoint import _URL_BREAKS, _DeltaCleaner
 
     run = 128
-    unit = ("\t" * run + "x", "\n" * run + "x")
-    best = [99.0, 99.0]
-    for _ in range(3):
-        for n, each in enumerate(unit):
-            raw = "https://a.example/@x" + each * (1024 * 1024 // (run + 1)) + "://b"
-            start = time.perf_counter()
-            _DeltaCleaner()._line_cut(raw, raw.translate(_URL_BREAKS), 0)
-            best[n] = min(best[n], time.perf_counter() - start)
 
-    assert best[0] <= 2 * best[1] + 0.05, best
+    def cost(unit: str) -> tuple[int, int]:
+        raw = "https://a.example/@x" + unit * (1024 * 1024 // (run + 1)) + "://b"
+        return _work(lambda: _DeltaCleaner()._line_cut(raw, raw.translate(_URL_BREAKS), 0))
+
+    tabs, lines = cost("\t" * run + "x"), cost("\n" * run + "x")
+
+    assert _at_most_twice(tabs, lines), (tabs, lines)
 
 
 def test_a_name_its_equals_and_its_value_on_three_lines_past_n_is_a_named_limit() -> (
@@ -4669,16 +5748,17 @@ _R5_STREAM_SHAPES = {
 }
 
 
-@pytest.mark.parametrize("size", [64 * 1024, 1024 * 1024], ids=["64KiB", "1MiB"])
 @pytest.mark.parametrize("shape", list(_R5_STREAM_SHAPES))
-def test_the_round_five_seams_stay_linear_over_many_deltas(shape: str, size: int) -> None:
-    """The candidates the stream holds for a bare //, bearer and basic, in 1 KiB deltas: under
-    0.5 s at 64 KiB and under 6 s at 1 MiB, best of 3 (a quadratic hold took minutes)."""
+def test_the_round_five_seams_stay_linear_over_many_deltas(shape: str) -> None:
+    """The candidates the stream holds for a bare //, bearer and basic, in 1 KiB deltas: 256 KiB
+    costs at most five times the work of 64 KiB (counted, `_work`; a quadratic hold took
+    minutes at 1 MiB)."""
     unit = _R5_STREAM_SHAPES[shape]
-    text = (unit * (size // len(unit) + 1))[:size]
-    deltas = [text[at : at + 1024] for at in range(0, size, 1024)]
 
-    assert _seconds(deltas) < (0.5 if size < 1024 * 1024 else 6.0)
+    def text(size: int) -> str:
+        return (unit * (size // len(unit) + 1))[:size]
+
+    assert _grows_linearly(text, 64 * 1024, 1024) == {}
 
 
 def test_a_question_nobody_answers_reaches_the_claude_cli_as_a_permission_result(
@@ -4824,7 +5904,7 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     client = BuilderClient()
     runtime = _runtime(tmp_path, client, monkeypatch)
     (tmp_path / "world.sqlite").write_bytes(b"before")
-    runtime._published_fingerprint()
+    runtime._mint_published()
     order = []
 
     async def refresh(root, write=None):
@@ -4838,6 +5918,57 @@ def test_stale_pre_run_sessions_are_written_again_before_a_save_seals_the_scenar
     asyncio.run(runtime._save_changes())
 
     assert order == [("refresh", runtime.workspace), ("reseal", runtime.workspace)]
+
+
+@pytest.mark.parametrize("model_answers", [False, True], ids=["model_fails", "model_answers"])
+def test_save_does_not_seal_failed_pre_run_history(tmp_path, monkeypatch, model_answers):
+    """A pre-run session its actors' model could not write keeps its last thread: the save is refused, never sealed."""
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import Actor, ActorList, PreRunSession, save_actors
+    from fi.alk.harness.job import ACTORS_SWITCH_ENV, ActorsSwitch
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+    # This environment's job has actors on, so its cast and their pre-run conversations are saved.
+    monkeypatch.setenv(ACTORS_SWITCH_ENV, ActorsSwitch(enabled=True, share=[0.0, 1.0]).model_dump_json())
+    save_actors(
+        runtime.workspace,
+        ActorList(actors=[Actor(id="priya", name="Priya", play="live", permitted_actions=["slack.post"])]),
+    )
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    folder = runtime.workspace / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    stored = json.dumps({"name": "acme", "pre_run": [session.model_dump(mode="json")]})
+    (folder / "scenario.json").write_text(stored)
+    lines = []
+
+    async def write(brief, actor):
+        lines.append(actor.id)
+        if not model_answers:
+            raise ActorModelFailed("model route answered 429")
+        return '{"text": "20% for Acme?"}' if len(lines) == 1 else '{"text": null}'
+
+    monkeypatch.setattr("fi.alk.harness.pre_run._model_writer", lambda model: write)
+    sealed = []
+    monkeypatch.setattr("fi.alk.harness.bundle_author_v2.reseal_scenarios", lambda root: sealed.append(root))
+
+    result = asyncio.run(runtime._save_changes())
+
+    if model_answers:
+        assert result["applied"] is True
+        assert sealed == [runtime.workspace]
+        thread = json.loads((folder / "scenario.json").read_text())["pre_run"][0]["thread"]
+        assert [one["arguments"]["text"] for one in thread] == ["20% for Acme?"]
+    else:
+        assert result["applied"] is False and result["code"] == "reseal_failed"
+        assert sealed == []
+        assert client.published == []
+        assert (folder / "scenario.json").read_text() == stored
 
 
 def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_path, monkeypatch):
@@ -4854,3 +5985,2505 @@ def test_a_change_waiting_on_the_person_asks_to_be_answered_with_an_option(tmp_p
     asyncio.run(guarded("edit_scenario")({"scenario_key": "one", "instruction": "ask for an exchange"}))
 
     assert [one.get("options_only") for one in asked] == [True]
+
+
+def _cited_suite(tmp_path):
+    """Two cases: one cites the refund-window rule, the other the item cap."""
+    from test_nudge_turn import _edit_scenario, _suite
+
+    from fi.alk.harness.contract import write_contract
+
+    root = _suite(tmp_path, "adds-a-big-mac", "adds-one-big-mac")
+    contract = builder.contract_of(root)
+    contract.hard_constraints = ["Refund only within 30 days of delivery.", "Never sell more than 130 items."]
+    write_contract(contract, root)
+    _edit_scenario(
+        root,
+        "adds-a-big-mac",
+        use_case="Refuse a refund past the window",
+        branch="an order delivered 31 days ago",
+        sources=[{"kind": "rule", "ref": "rule:0", "quote": "within 30 days of delivery"}],
+    )
+    _edit_scenario(
+        root, "adds-one-big-mac", sources=[{"kind": "rule", "ref": "rule:1", "quote": "more than 130 items"}]
+    )
+    return root, builder.contract_of(root)
+
+
+def _key(root, name):
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    return next(one.scenario_key for one in load_scenarios(root) if one.name == name)
+
+
+def test_rewording_a_rule_links_the_two_by_id_and_lists_only_the_cases_citing_the_old_one(tmp_path):
+    from fi.alk.harness.amend import add_rule
+    from fi.alk.harness.contract import rule_id
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 20 days of delivery."
+
+    done, said = add_rule(contract, root, rule=new, why="policy changed", replaces=rule_id(old))
+
+    assert done, said
+    assert contract.hard_constraints == ["Never sell more than 130 items.", new]
+    assert [one.model_dump() for one in contract.amendment_records] == [
+        {"kind": "rule", "key": rule_id(old), "action": "removed", "previous": "", "replaced_by": rule_id(new),
+         "text": old},
+        {"kind": "rule", "key": rule_id(new), "action": "added", "previous": rule_id(old), "replaced_by": "",
+         "text": new},
+    ]
+    assert (
+        f"{_key(root, 'adds-a-big-mac')}: adds-a-big-mac\n      use case (its group heading): Refuse a refund past "
+        "the window" in said
+    )
+    # Its branch is listed too, and the builder is told to look for the old wording in cases that do not cite it.
+    assert "\n      branch: an order delivered 31 days ago" in said and "search the suite for it too" in said
+    # Every text that states what the case tests is shown for review, its controls' descriptions included.
+    assert "\n      control adds_twice: " in said
+    assert "adds-one-big-mac" not in said
+    # Saved as records, so a reader never parses the amendment line.
+    saved = json.loads((root / "contract.json").read_text(encoding="utf-8"))
+    assert saved["amendment_records"][1]["previous"] == rule_id(old)
+
+
+def test_a_case_citing_a_reworded_rule_stands_on_its_replacement_and_an_orphaned_one_does_not(tmp_path):
+    """The live shape: "change the refund window from 14 days to 10 days" was made with add_rule replacing the old
+    rule, and every case citing it was then held as citing a source not in the environment."""
+    from fi.alk.harness.amend import add_rule, cases_citing_rules_gone, drop_rule
+    from fi.alk.harness.grounding import agent_source_root, resolve_sources
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root, contract = _cited_suite(tmp_path)
+    old = "Refund only within 30 days of delivery."
+    new = "Refund only within 10 days of delivery."
+    done, said = add_rule(contract, root, rule=new, why="the window is 10 days now", replaces=old)
+    assert done, said
+    # Reworded twice: the source still stands on the rule now held.
+    newest = "Refund only within 7 days of delivery."
+    done, said = add_rule(contract, root, rule=newest, why="7 days now", replaces=new)
+    assert done, said
+    by_name = {one.name: one for one in load_scenarios(root)}
+
+    [entry] = resolve_sources(by_name["adds-a-big-mac"], contract, root, agent_source_root(root))
+
+    assert entry["resolved"] is True and contract.hard_constraints[entry["rule_index"]] == newest
+    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
+
+    # Dropped with nothing in its place, it stays unresolved and listed.
+    done, said = drop_rule(contract, root, rule="Never sell more than 130 items.", why="gone", orphan=True)
+    assert done, said
+    [entry] = resolve_sources(by_name["adds-one-big-mac"], contract, root, agent_source_root(root))
+    assert entry["resolved"] is False
+    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == [_key(root, "adds-one-big-mac")]
+
+
+def test_a_case_kept_after_its_rule_was_reworded_cites_the_rule_now_held(tmp_path):
+    """Reviewed and kept as it reads, a case went on quoting the old rule's words, so it read Source changed for
+    good. Kept, it now cites the rule that replaced it."""
+    import asyncio
+
+    from fi.alk.harness.amend import add_rule, review_still_open
+    from fi.alk.harness.scenario_tools import load_scenarios, scenario_tools
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 10 days of delivery."
+    done, said = add_rule(contract, root, rule=new, why="the window is 10 days now", replaces=old)
+    assert done, said
+    key = _key(root, "adds-a-big-mac")
+    server, _kept = scenario_tools(contract, root, root, wanted=2)
+    edit = {one.name: one.handler for one in server.tools}["edit_scenario"]
+    still = review_still_open(root, load_scenarios(root))[key]
+
+    said = asyncio.run(edit({"scenario_key": key, "reviewed": list(still)}))["content"][0]["text"]
+
+    [source] = next(one for one in load_scenarios(root) if one.scenario_key == key).sources
+    assert "Kept as reviewed" in said and "now cites the rule that replaced it" in said, said
+    assert (source.ref, source.quote) == (f"rule:{contract.hard_constraints.index(new)}", new)
+    assert review_still_open(root, load_scenarios(root)).get(key) is None
+
+    # Written again quoting the old words, by any path: kept citing the rule now held.
+    stale = [{"kind": "rule", "ref": "rule:0", "quote": "within 30 days of delivery"}]
+    said = asyncio.run(edit({"scenario_key": key, "sources": stale, "tests": "the refund window"}))["content"][0]["text"]
+    [source] = next(one for one in load_scenarios(root) if one.scenario_key == key).sources
+    assert source.quote == new, said
+
+
+def test_a_rule_dropped_first_is_linked_when_its_rewrite_names_it(tmp_path):
+    from fi.alk.harness.amend import add_rule, drop_rule
+    from fi.alk.harness.contract import rule_id
+
+    root, contract = _cited_suite(tmp_path)
+    old = "Refund only within 30 days of delivery."
+    done, said = drop_rule(contract, root, rule=old, why="being reworded", orphan=True)
+    assert done and rule_id(old) in said and "adds-a-big-mac" in said
+
+    done, said = add_rule(contract, root, rule="Refund only within 14 days.", why="reworded", replaces=old)
+    assert done, said
+    removed, added = contract.amendment_records
+    assert (removed.action, removed.replaced_by) == ("removed", rule_id("Refund only within 14 days."))
+    assert (added.action, added.previous) == ("added", rule_id(old))
+
+
+def test_a_rule_dropped_and_added_in_one_message_is_never_linked_but_the_reply_names_the_drop(tmp_path):
+    from fi.alk.harness.amend import add_rule, begin_turn, drop_rule
+    from fi.alk.harness.contract import rule_id
+
+    root, contract = _cited_suite(tmp_path)
+    begin_turn(root)
+    old = "Refund only within 30 days of delivery."
+    drop_rule(contract, root, rule=old, why="gone", orphan=True)
+    # An unrelated rule added in the same message: whether it rewords the dropped one is the builder's call.
+    done, said = add_rule(contract, root, rule="Never take a card payment over the phone.", why="new")
+
+    assert done and all(not one.replaced_by and not one.previous for one in contract.amendment_records)
+    assert f"You dropped {rule_id(old)} earlier in this message" in said
+    assert f"replaces {rule_id(old)}" in said and "rest on what changed" not in said
+    # A later message does not name it as this message's drop.
+    begin_turn(root)
+    done, said = add_rule(contract, root, rule="Never sell gift cards.", why="new")
+    assert "earlier in this message" not in said
+
+
+def test_a_cited_rule_is_dropped_only_reworded_or_explicitly_orphaned(tmp_path):
+    """The live shape: asked to make a 30-day window 14 days, the builder dropped the rule and added the new one with
+    no link, and every case citing it read "A cited source is not in this environment". Dropping a cited rule now
+    has to say what becomes of it."""
+    from fi.alk.harness.amend import drop_rule
+    from fi.alk.harness.contract import rule_id
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 14 days of delivery."
+
+    done, said = drop_rule(contract, root, rule=old, why="the window is 14 days now")
+    assert not done and "1 case(s) cite this rule" in said and "`replaced_by`" in said and "`orphan: true`" in said
+    assert old in contract.hard_constraints and contract.amendment_records == []
+
+    # Reworded: linked as add_rule with replaces does it, and the citing case listed for review.
+    done, said = drop_rule(contract, root, rule=old, why="the window is 14 days now", replaced_by=new)
+    assert done and "adds-a-big-mac" in said
+    removed, added = contract.amendment_records
+    assert (removed.replaced_by, added.previous) == (rule_id(new), rule_id(old))
+    assert old not in contract.hard_constraints and new in contract.hard_constraints
+
+
+def test_an_orphaned_cited_rule_leaves_its_cases_listed_until_they_are_fixed(tmp_path, monkeypatch):
+    from fi.alk.harness.amend import cases_citing_rules_gone, drop_rule
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root, contract = _cited_suite(tmp_path)
+    old = "Refund only within 30 days of delivery."
+    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
+    done, said = drop_rule(contract, root, rule=old, why="the agent no longer has a window", orphan=True)
+    assert done and "adds-a-big-mac" in said
+    gone = cases_citing_rules_gone(root, load_scenarios(root), contract)
+    assert gone == [_key(root, "adds-a-big-mac")]
+
+    # The reply's closing lines list it, as they do a heading left unreviewed.
+    runtime = _runtime(tmp_path / "chat", BuilderClient(), monkeypatch)
+    runtime.workspace = root
+    runtime._suite_here = lambda: load_scenarios(root)  # type: ignore[method-assign]
+    line = runtime._review_line()
+    assert "1 case(s) cite a rule the agent no longer has: adds-a-big-mac" in line
+    assert "add_rule with replaces" in line
+
+
+def test_a_rule_written_in_a_policy_file_rests_its_cases_on_that_line_only_once_the_line_is_gone(tmp_path):
+    from test_nudge_turn import _edit_scenario
+
+    from fi.alk.harness.amend import add_rule, begin_turn, cases_citing_rules_gone, drop_rule
+    from fi.alk.harness.contract import RuleSource, write_contract
+    from fi.alk.harness.scenario_tools import load_scenarios
+    from fi.alk.harness.understand import load as load_contract
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 25 days of delivery."
+    line = "Refunds are accepted within 30 days of delivery."
+    policy = root / "knowledge" / "refund-policy.md"
+    policy.parent.mkdir(parents=True, exist_ok=True)
+    policy.write_text(f"# Refunds\n\n{line}\n")
+    contract.rule_sources = [RuleSource(rule=old, file="knowledge/refund-policy.md", quote=line)]
+    write_contract(contract, root)
+    # The cases cite the policy file, not the rule: one its whole line, one only a part of it.
+    _edit_scenario(
+        root,
+        "adds-a-big-mac",
+        sources=[{"kind": "file", "ref": "file:knowledge/refund-policy.md", "quote": "accepted within 30 days"}],
+    )
+    _edit_scenario(
+        root, "adds-one-big-mac", sources=[{"kind": "file", "ref": "file:knowledge/refund-policy.md", "quote": line}]
+    )
+    begin_turn(root)
+    # The line is still in the file, so no case loses its ground: the drop needs neither replaced_by nor orphan.
+    done, said = drop_rule(contract, root, rule=old, why="the window changes")
+    assert done and "adds-one-big-mac" not in said and "adds-a-big-mac" not in said
+    done, said = add_rule(contract, root, rule=new, why="the window is 25 days now", replaces=old)
+    assert done, said
+    # The reworded rule keeps the line it is written on, saved with the contract.
+    saved = load_contract(root)
+    assert saved.rule_source(new) == RuleSource(rule=new, file="knowledge/refund-policy.md", quote=line)
+    assert cases_citing_rules_gone(root, load_scenarios(root), saved) == []
+
+    # The policy now says 25 days. The reworded rule still stands, so no rule is gone yet.
+    policy.write_text("# Refunds\n\nRefunds are accepted within 25 days of delivery.\n")
+    assert cases_citing_rules_gone(root, load_scenarios(root), saved) == []
+    # Dropped with nothing in its place: the case quoting its line exactly rests on a rule gone; a part never does.
+    done, said = drop_rule(saved, root, rule=new, why="no window any more")
+    assert not done and "1 case(s) cite this rule" in said
+    done, said = drop_rule(saved, root, rule=new, why="no window any more", orphan=True)
+    assert done, said
+    assert cases_citing_rules_gone(root, load_scenarios(root), saved) == [_key(root, "adds-one-big-mac")]
+
+
+def test_a_cited_rule_drop_is_refused_only_for_cases_that_lose_their_ground(tmp_path):
+    from test_nudge_turn import _edit_scenario
+
+    from fi.alk.harness.amend import cases_citing_rules_gone, drop_rule
+    from fi.alk.harness.contract import write_contract
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root, contract = _cited_suite(tmp_path)
+    old = "Refund only within 30 days of delivery."
+    # Another rule the agent keeps holds the case's quoted words, so dropping this one leaves the case its ground.
+    contract.hard_constraints.append("Exchange only within 30 days of delivery.")
+    write_contract(contract, root)
+    # A case quoting words no rule ever held, and one quoting nothing, never rest on a dropped rule.
+    _edit_scenario(
+        root,
+        "adds-one-big-mac",
+        sources=[{"kind": "rule", "ref": "rule:9", "quote": "never more than two refunds a year"}],
+    )
+
+    done, said = drop_rule(contract, root, rule=old, why="the agent no longer refunds")
+    assert done, said
+    assert cases_citing_rules_gone(root, load_scenarios(root), contract) == []
+
+
+def test_a_cited_rule_drop_refused_again_and_again_is_counted_like_every_refusal(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.scenario_tools import scenario_tools
+
+    root, contract = _cited_suite(tmp_path)
+    server, _kept = scenario_tools(contract, root, root, wanted=2)
+    drop = {one.name: one.handler for one in server.tools}["drop_rule"]
+    asked = {"rule": "Refund only within 30 days of delivery.", "why": "gone"}
+
+    said = [asyncio.run(drop(asked))["content"][0]["text"] for _ in range(3)]
+
+    assert "not removed" in said[0] and "refusal" not in said[0]
+    assert "This is refusal 3 of dropping this rule" in said[2]
+
+
+def test_world_stage_drop_rule_needs_only_the_rule_and_why(tmp_path):
+    from fi.alk.harness.world.tools import world_tools
+
+    root, contract = _cited_suite(tmp_path)
+    server, _world = world_tools(contract, root)
+    [drop] = [one for one in server.tools if one.name == "drop_rule"]
+
+    assert sorted(drop.input_schema["required"]) == ["rule", "why"]
+
+
+def test_a_rule_source_is_a_file_and_its_line_together(tmp_path):
+    from fi.alk.harness.amend import add_rule
+
+    root, contract = _cited_suite(tmp_path)
+    done, said = add_rule(contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md")
+    assert not done and "give both, or neither" in said
+    done, said = add_rule(
+        contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md",
+        source_quote="Gift cards are never sold.",
+    )
+    assert done and contract.rule_source("Never sell gift cards.").quote == "Gift cards are never sold."
+
+
+def test_a_listed_heading_left_unedited_stays_open_until_edited_or_kept(tmp_path):
+    import asyncio
+
+    from fi.alk.harness.amend import add_rule, review_still_open
+    from fi.alk.harness.contract import rule_id
+    from fi.alk.harness.scenario_tools import load_scenarios, scenario_tools
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 14 days of delivery."
+    done, said = add_rule(contract, root, rule=new, why="window is 14 days", replaces=rule_id(old))
+    assert done and "`use_case` is its group's heading" in said
+    key = _key(root, "adds-a-big-mac")
+    assert "use_case" in review_still_open(root, load_scenarios(root))[key]
+
+    server, kept = scenario_tools(contract, root, root, wanted=2)
+    tools = {one.name: one.handler for one in server.tools}
+    # The builder rewrote the scenario's other texts but left its group heading as it was.
+    still = review_still_open(root, load_scenarios(root))[key]
+    assert "use_case" in still
+    # Kept explicitly: the heading is right as it reads.
+    said = asyncio.run(tools["edit_scenario"]({"scenario_key": key, "reviewed": ["use_case"]}))["content"][0]["text"]
+    assert "Kept as reviewed: use_case" in said
+    assert "use_case" not in review_still_open(root, load_scenarios(root)).get(key, [])
+    # Every other listed text closes the same way; then nothing is open.
+    asyncio.run(tools["edit_scenario"]({"scenario_key": key, "reviewed": list(still)}))
+    assert review_still_open(root, load_scenarios(root)) == {}
+
+
+def test_editing_a_listed_text_closes_it_and_the_reply_lists_what_is_open(tmp_path, monkeypatch):
+    from fi.alk.harness.amend import _open_review, review_still_open
+    from fi.alk.harness.scenario import Scenario
+
+    case = Scenario(
+        name="refund_late", scenario_key="refund_late", use_case="Refund within the 30-day window", tests="the 30-day window"
+    )
+    _open_review(tmp_path, [case])
+    assert review_still_open(tmp_path, [case]) == {"refund_late": ["tests", "use_case"]}
+    edited = case.model_copy(update={"use_case": "Refund within the 14-day window"})
+    assert review_still_open(tmp_path, [edited]) == {"refund_late": ["tests"]}
+
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._suite_here = lambda: [edited]  # type: ignore[method-assign]
+    runtime._mint_published()
+    runtime.conversation = EditingConversation(tmp_path, writes=False)
+    _turn(runtime, {"content": "change the window to 14 days"})
+    assert "Still to review against the rule that changed (neither edited nor kept since): refund_late: tests." in (
+        _reply(client)
+    )
+
+
+def test_a_rule_source_quote_longer_than_a_line_is_refused_before_anything_changes(tmp_path):
+    from fi.alk.harness.amend import add_rule
+
+    root, contract = _cited_suite(tmp_path)
+    before = list(contract.hard_constraints)
+    done, said = add_rule(
+        contract, root, rule="Never sell gift cards.", why="asked", source_file="knowledge/p.md", source_quote="x" * 501
+    )
+    assert not done and "at most 500 characters" in said and contract.hard_constraints == before
+
+
+def test_a_contract_with_no_rule_sources_saves_as_before():
+    from fi.alk.harness.contract import AgentContract
+
+    assert "rule_sources" not in AgentContract(agent="shop").model_dump()
+
+
+def test_a_rule_added_with_no_replaces_is_never_linked_to_one_that_reads_alike(tmp_path):
+    from fi.alk.harness.amend import add_rule, begin_turn, drop_rule
+    from fi.alk.harness.contract import rule_id
+
+    root, contract = _cited_suite(tmp_path)
+    old, new = "Refund only within 30 days of delivery.", "Refund only within 20 days of delivery."
+    drop_rule(contract, root, rule=old, why="gone", orphan=True)
+    # A later message: the drop is not this message's rewrite.
+    begin_turn(root)
+    done, said = add_rule(contract, root, rule=new, why="new")
+
+    assert done and [one.replaced_by for one in contract.amendment_records] == ["", ""]
+    assert [one.previous for one in contract.amendment_records] == ["", ""]
+    assert "rest on what changed" not in said
+    # The reply names the removal nothing replaces, so a rewrite made as remove and add can still be declared.
+    assert f"{rule_id(old)}: {old}" in said and "replaces" in said
+
+    done, said = add_rule(contract, root, rule=new, why="it rewords the 30-day rule", replaces=rule_id(old))
+
+    assert done, said
+    assert contract.hard_constraints.count(new) == 1
+    removed, added = contract.amendment_records
+    assert (removed.replaced_by, added.previous) == (rule_id(new), rule_id(old))
+    assert "adds-a-big-mac" in said
+    # Linked, it is no longer listed as a removal nothing replaces.
+    done, said = add_rule(contract, root, rule="Never sell gift cards.", why="new")
+    assert done and rule_id(old) not in said
+
+
+def test_an_existing_rule_with_no_removal_to_link_is_still_refused(tmp_path):
+    from fi.alk.harness.amend import add_rule
+
+    root, contract = _cited_suite(tmp_path)
+    done, said = add_rule(
+        contract, root, rule="Never sell more than 130 items.", why="x", replaces="Refund only within 7 days."
+    )
+    assert not done and contract.amendment_records == []
+
+
+def test_replacing_a_rule_that_is_not_there_changes_nothing(tmp_path):
+    from fi.alk.harness.amend import add_rule
+
+    root, contract = _cited_suite(tmp_path)
+    before = (root / "contract.json").read_bytes()
+
+    done, said = add_rule(contract, root, rule="Refund within 7 days.", why="x", replaces="Refund within 30 days")
+
+    assert not done and "no rule" in said and "rule-" in said
+    assert (root / "contract.json").read_bytes() == before
+    assert contract.hard_constraints == ["Refund only within 30 days of delivery.", "Never sell more than 130 items."]
+
+
+def test_correcting_a_tool_lists_the_cases_that_call_it(tmp_path):
+    from fi.alk.harness.amend import fix_tool
+
+    root, contract = _cited_suite(tmp_path)
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    tool = load_scenarios(root)[0].solution[-1].tool
+    done, said = fix_tool(contract, root, tool_name=tool, why="read wrong", description="Adds one item to the cart.")
+
+    assert done, said
+    assert "adds-a-big-mac" in said and "adds-one-big-mac" in said
+    assert contract.amendment_records[-1].model_dump() == {
+        "kind": "tool", "key": tool, "action": "changed", "previous": "", "replaced_by": "", "text": ""
+    }
+
+
+def test_a_contract_with_no_amendment_records_saves_the_same_bytes(tmp_path):
+    from fi.alk.harness.contract import write_contract
+
+    root, contract = _cited_suite(tmp_path)
+    write_contract(contract, root)
+    assert "amendment_records" not in json.loads((root / "contract.json").read_text(encoding="utf-8"))
+
+
+def test_dropping_a_case_names_the_key_that_restores_it(tmp_path):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac", "adds-one-big-mac")
+    kept = load_scenarios(root)
+    key = next(one.scenario_key for one in kept if one.name == "adds-a-big-mac")
+    server = builder.suite_server(root, kept)
+    drop = next(one for one in server.tools if one.name == "drop_scenarios")
+
+    said = asyncio.run(drop.handler({"names": ["adds-a-big-mac"]}))["content"][0]["text"]
+    assert f"adds-a-big-mac (scenario_key {key})" in said
+    assert 'restored_from {"key": its scenario_key}: it takes that key back' in said
+
+
+def test_finding_removed_cases_asks_the_platform_for_them(tmp_path, monkeypatch):
+    class RemovedClient(BuilderClient):
+        async def scenarios(self, query):
+            self.queries.append(query)
+            return {"rows": [{"scenario_key": "refund-late", "name": "refund_late", "suite_version": "v-3",
+                              "content": {"name": "refund_late", "instruction": "Ask for a refund."}}]}
+
+    client = RemovedClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    spec = next(spec for spec in runtime._builder_platform_server().tools if spec.name == "find_scenarios")
+
+    asyncio.run(spec.handler({"removed": True, "search": "refund"}))
+
+    assert client.queries == [{"removed": True, "search": "refund"}]
+    # The builder is told it can ask, and what a removed case comes back with.
+    assert "removed" in str(spec.input_schema)
+    assert "suite_version it last existed in" in spec.description
+    # Kept, so restoring it can say what changed.
+    from fi.alk.harness.scenario_tools import REMOVED_CASES
+
+    kept = json.loads((tmp_path / REMOVED_CASES).read_text(encoding="utf-8"))
+    assert kept == {"refund-late": {"name": "refund_late", "instruction": "Ask for a refund."}}
+
+
+def _drop_30():
+    return {"rule": "Refund only within 30 days.", "why": "policy changed"}
+
+
+def _add_20():
+    return {"rule": "Refund only within 20 days.", "why": "policy changed", "replaces": "Refund only within 30 days."}
+
+
+def test_a_plan_is_confirmed_once_and_its_exact_calls_then_run_without_asking(tmp_path, monkeypatch):
+    questions = []
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+
+    async def ask(tool, payload, context):
+        questions.append(payload)
+        return {"content": [{"type": "text", "text": payload["options"][0]}]}
+
+    runtime._ask = ask
+    runtime._turn_message_id = "m1"
+    plan = [{"tool": "drop_rule", "arguments": _drop_30()}, {"tool": "add_rule", "arguments": _add_20()}]
+    said = asyncio.run(runtime._confirm_plan(plan))
+    assert not said.get("is_error"), said
+    # One question; each change shown as the call it is, from its own arguments, never the model's summary.
+    [question] = questions
+    assert question["question"].startswith("Apply these 2 changes?")
+    assert "1. drop_rule (rule: Refund only within 30 days.; why: policy changed)" in question["question"]
+    assert question["options"] == ["Yes, apply these 2 changes", "No"] and question["options_only"] is True
+
+    # The listed calls run unasked, arguments in any order.
+    asyncio.run(guarded("drop_rule")(dict(reversed(list(_drop_30().items())))))
+    asyncio.run(guarded("add_rule")(_add_20()))
+    assert len(ran) == 2 and len(questions) == 1
+    # A listed call runs once: the same call again is asked about.
+    asyncio.run(guarded("drop_rule")(_drop_30()))
+    assert len(questions) == 2
+
+
+def test_a_plan_says_outright_which_calls_add_a_new_scenario(tmp_path, monkeypatch):
+    questions = []
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+
+    async def ask(tool, payload, context):
+        questions.append(payload)
+        return {"content": [{"type": "text", "text": "No"}]}
+
+    runtime._ask = ask
+    runtime._turn_message_id = "m1"
+    from types import SimpleNamespace
+
+    runtime.conversation.stage = SimpleNamespace(
+        kept=[SimpleNamespace(scenario_key="late-refund", name="late_refund"), SimpleNamespace(scenario_key="k2", name="by_name")]
+    )
+    edit = {"tool": "submit_scenario", "arguments": {"name": "late_refund", "scenario_key": "late-refund"}}
+    by_name = {"tool": "submit_scenario", "arguments": {"name": "by_name"}}
+    add = {"tool": "submit_scenario", "arguments": {"name": "late_refund_21_days"}}
+    asyncio.run(runtime._confirm_plan([{"tool": "add_rule", "arguments": _add_20()}, edit, by_name, add]))
+
+    [question] = questions
+    assert question["question"].startswith("Apply these 4 changes? 1 of them adds a new scenario.")
+    assert "\n4. NEW SCENARIO: submit_scenario (name: late_refund_21_days)" in question["question"]
+    # A submission matching a kept case by key, or by name with no key, changes that case.
+    assert "\n2. submit_scenario" in question["question"] and "\n3. submit_scenario (name: by_name)" in question["question"]
+
+
+def test_a_plan_shows_a_long_argument_cut_short_and_still_approves_the_whole_call():
+    from fi.alk.harness.hosted_chat_entrypoint import _SHOWN_PER_ARGUMENT, _call_line
+
+    payload = {"scenarios": [{"name": f"case-{n}", "instruction": "x" * 80} for n in range(40)]}
+    line = _call_line("save_changes", {"changes": payload, "why": "tidy"})
+
+    assert len(line) < 3 * _SHOWN_PER_ARGUMENT and "more characters)" in line and "why: tidy" in line
+
+
+def test_a_listed_tool_called_with_other_arguments_is_asked_about(tmp_path, monkeypatch):
+    """A plan approves drop_rule on rule A, never drop_rule on rule B."""
+    asked = []
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda n: "No")
+
+    async def yes_to_plan(tool, payload, context):
+        asked.append(tool)
+        return {"content": [{"type": "text", "text": payload["options"][0] if tool == "confirm_plan" else "No"}]}
+
+    runtime._ask = yes_to_plan
+    runtime._turn_message_id = "m1"
+    asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}]))
+
+    asyncio.run(guarded("drop_rule")({"rule": "Never sell more than 130 items.", "why": "policy changed"}))
+
+    assert asked == ["confirm_plan", "drop_rule"] and ran == []
+
+
+def test_a_plan_without_exact_arguments_is_not_offered(tmp_path, monkeypatch):
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda n: "Yes, apply this change")
+    runtime._turn_message_id = "m1"
+
+    said = asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "what": "Remove the 30-day rule"}]))
+
+    assert said["is_error"] and "exact arguments" in said["content"][0]["text"] and offered == []
+
+
+def test_a_plan_the_person_turns_down_makes_no_change(tmp_path, monkeypatch):
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+    runtime._turn_message_id = "m1"
+
+    said = asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}]))
+
+    assert said["is_error"] and "did not approve" in said["content"][0]["text"]
+    asyncio.run(guarded("drop_rule")(_drop_30()))
+    assert ran == [] and len(offered) == 2
+
+
+def test_a_plan_approved_for_one_message_is_not_used_for_the_next(tmp_path, monkeypatch):
+    runtime, guarded, ran, offered = _guarded_refund_changes(tmp_path, monkeypatch, lambda asked: "No")
+
+    async def yes(tool, payload, context):
+        return {"content": [{"type": "text", "text": payload["options"][0]}]}
+
+    runtime._ask = yes
+    runtime._turn_message_id = "m1"
+    asyncio.run(runtime._confirm_plan([{"tool": "drop_rule", "arguments": _drop_30()}]))
+    asked = []
+
+    async def no(tool, payload, context):
+        asked.append(payload)
+        return {"content": [{"type": "text", "text": "No"}]}
+
+    runtime._ask = no
+    runtime._turn_message_id = "m2"
+    asyncio.run(guarded("drop_rule")(_drop_30()))
+    assert ran == [] and len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [None, "futureagi.environment-bundle.v1", "futureagi.environment-bundle.v2"],
+)
+def test_after_saved_never_runs_legacy_v1_session_export(tmp_path, monkeypatch, schema):
+    """Hosted builds seal their environment bundle during runtime validation (V2), never via the
+    legacy v1 session export in _after_saved()."""
+    runtime = _runtime(tmp_path, BuilderClient(), monkeypatch)
+    bundle = tmp_path / "environment-bundle"
+    expected_manifest = None
+    if schema is not None:
+        bundle.mkdir()
+        expected_manifest = json.dumps({"schema_version": schema})
+        (bundle / "manifest.json").write_text(expected_manifest, encoding="utf-8")
+    (tmp_path / "generic-harness").mkdir()
+    (tmp_path / "generic-harness" / "source-model.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    calls = []
+    monkeypatch.setattr("fi.alk.harness.cli.after_world", lambda *args: calls.append(args))
+
+    runtime._after_saved()
+
+    assert calls == []
+    if expected_manifest is None:
+        assert not bundle.exists()
+    else:
+        assert (bundle / "manifest.json").read_text(encoding="utf-8") == expected_manifest
+
+
+def test_carry_on_survives_after_saved_error(tmp_path, monkeypatch):
+    """An unexpected error from _after_saved (e.g. during source-model discovery) must not crash
+    _carry_on() into an infinite restart loop; the carry-on continue turn still runs."""
+    from fi.alk.harness.bundle import BundleError
+
+    client = BuilderClient()
+    client.turn_context = {**client.capabilities.turn_context, "capabilities": {"control_only": True}}
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+
+    def boom():
+        raise BundleError("bundle_source_symlink_forbidden: .claude/skills")
+
+    monkeypatch.setattr(runtime, "_after_saved", boom)
+    handled = []
+
+    async def fake_handle(cmd):
+        handled.append(cmd)
+
+    monkeypatch.setattr(runtime, "_handle", fake_handle)
+
+    assert asyncio.run(runtime._carry_on()) is True
+    assert len(handled) == 1
+    assert handled[0]["kind"] == "continue"
+    assert "not finished" in handled[0]["payload"]["content"]
+
+
+def _run_with_heartbeat(coro_factory):
+    """Run an async tool call alongside a periodic heartbeat task and return (result, tick_count)."""
+
+    async def runner():
+        ticks = 0
+        done = asyncio.Event()
+
+        async def heartbeat():
+            nonlocal ticks
+            while not done.is_set():
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        task = asyncio.create_task(heartbeat())
+        try:
+            result = await coro_factory()
+        finally:
+            done.set()
+            await task
+        return result, ticks
+
+    return asyncio.run(runner())
+
+
+def test_finish_build_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "authoring"
+    workspace.mkdir()
+    runtime = HostedChatRuntime(
+        client=LiveBuildClient(),  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": 1},
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    kept = [SimpleNamespace(name="case-0", scenario_key="case-0")]
+    record_proof(
+        workspace,
+        "case-0",
+        Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+        solution_steps=1,
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: kept)
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_check_health_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    server = builder.suite_server(root, load_scenarios(root))
+    check = next(one for one in server.tools if one.name == "check_health")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_suite_health(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return []
+
+    monkeypatch.setattr(builder, "suite_health", slow_suite_health)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_prove_scenarios_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    server = builder.suite_server(root, load_scenarios(root))
+    prove_tool = next(one for one in server.tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["adds-a-big-mac"]}))
+    assert "adds-a-big-mac: holds" in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def test_submit_scenario_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import scenario_tools
+
+    root = _suite(tmp_path, "adds-a-big-mac")
+    contract = builder.contract_of(root)
+    assert contract is not None
+    server, _kept = scenario_tools.scenario_tools(contract, root, root, wanted=5)
+    submit = next(one for one in server.tools if one.name == "submit_scenario")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_accept(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.15)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "case-0",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert seen_tids and seen_tids[0] != main_tid
+    assert ticks >= 3
+
+
+def _live_build_runtime(tmp_path, monkeypatch, *, client_cls=None, scenario_count=3):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness.proofs import Proof, record_proof
+
+    class LiveBuildClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+    monkeypatch.setenv("ALK_HARNESS", "claude")
+    policy = tmp_path / "policy.yaml"
+    policy.write_text(
+        "schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    builder:\n      enabled: true\n",
+        encoding="utf-8",
+    )
+    names = [f"case-{idx}" for idx in range(scenario_count)]
+    workspace = _suite(tmp_path / "authoring", *names)
+    for name in names:
+        record_proof(
+            workspace,
+            name,
+            Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+            solution_steps=1,
+        )
+    client = (client_cls or LiveBuildClient)()
+    runtime = HostedChatRuntime(
+        client=client,  # type: ignore[arg-type]
+        policy=load_chat_policy(policy),
+        workspace=workspace,
+        source=tmp_path,
+        job={"metadata": {"agent_name": "demo"}, "scenario_count": scenario_count},
+    )
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    monkeypatch.setattr(runtime, "_after_saved", lambda **kwargs: None)
+    return runtime, client
+
+
+def test_finish_build_emits_per_scenario_progress_events(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: finish.handler({}))
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "finish_build_progress"
+    ]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_finish_build_ignores_progress_emit_failures(tmp_path, monkeypatch):
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    class FailingEmitClient(BuilderClient):
+        def __init__(self):
+            super().__init__()
+            self.emit_attempts = 0
+            self.turn_context = {**self.capabilities.turn_context, "capabilities": {"control_only": True}}
+
+        async def overview(self):
+            return {}
+
+        async def emit(self, kind, **kwargs):
+            if kind == "authoring_activity":
+                self.emit_attempts += 1
+                raise RuntimeError("transient emit failure")
+            return await super().emit(kind, **kwargs)
+
+    runtime, _client = _live_build_runtime(
+        tmp_path, monkeypatch, client_cls=FailingEmitClient, scenario_count=2
+    )
+    stage = asyncio.run(runtime._open_builder())
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    said = asyncio.run(finish.handler({}))
+    assert not said.get("is_error")
+    assert _client.emit_attempts >= 1
+
+
+def test_suite_health_ignores_failing_progress_callback(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    def broken_progress(_message: str) -> None:
+        raise ValueError("callback exploded")
+
+    problems = builder.suite_health(
+        contract,
+        workspace,
+        kept,
+        prove_all=True,
+        sealed=False,
+        on_progress=broken_progress,
+    )
+    assert problems == []
+
+
+def test_check_health_prove_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=3)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    assert stage.tool_progress_at() == 0.0
+    check = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+
+    emitted_during_prove: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.05)
+        emitted_during_prove.append(
+            sum(1 for ev in client.events if ev.get("kind") == "authoring_activity")
+        )
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(lambda: check.handler({"prove": True}))
+    assert "Healthy" in said["content"][0]["text"]
+    assert ticks >= 3
+    assert stage.tool_progress_at() > 0.0
+    assert emitted_during_prove[0] >= 1
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 3", "proving 2 of 3", "proving 3 of 3"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_suite_health_prove_uses_context_progress_reporter_without_explicit_arg(tmp_path, monkeypatch):
+    from test_nudge_turn import _suite
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.progress import progress_scope
+    from fi.alk.harness.proofs import Proof
+    from fi.alk.harness.scenario_tools import load_scenarios
+
+    workspace = _suite(tmp_path, "case-0", "case-1")
+    contract = builder.contract_of(workspace)
+    kept = load_scenarios(workspace)
+    monkeypatch.setattr(
+        prove_mod,
+        "prove",
+        lambda *args, **kwargs: Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[]),
+    )
+
+    seen: list[str] = []
+    with progress_scope(seen.append):
+        problems = builder.suite_health(contract, workspace, kept, prove_all=True, sealed=False)
+
+    assert problems == []
+    assert seen == ["proving 1 of 2", "proving 2 of 2"]
+
+
+def test_prove_scenarios_emits_progress_events_and_updates_tool_progress_at(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import prove as prove_mod
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+
+    def slow_prove(*args, **kwargs):
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(prove_mod, "prove", slow_prove)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    prove_tool = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+
+    said, ticks = _run_with_heartbeat(lambda: prove_tool.handler({"names": ["case-0", "case-1"]}))
+    assert "case-0: holds" in said["content"][0]["text"]
+    assert "case-1: holds" in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["proving 1 of 2", "proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_add_sub_goal_reproves_with_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    add_sub_goal = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.08)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(scenario_tools, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: add_sub_goal.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["re-proving 1 of 2", "re-proving 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_report_update_emits_progress_and_does_not_block_event_loop(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    from fi.alk.harness import nudge
+    from fi.alk.harness.proofs import Proof
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    report = next(one for one in stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    main_tid = threading.get_ident()
+    seen_tids: list[int] = []
+
+    def slow_prove(*args, **kwargs):
+        seen_tids.append(threading.get_ident())
+        time.sleep(0.05)
+        return Proof(ready=True, solvable=True, vacuous=False, assumed=[], controls=[])
+
+    monkeypatch.setattr(nudge, "prove", slow_prove)
+
+    said, ticks = _run_with_heartbeat(
+        lambda: report.handler({"changed": False, "notes": "Checked all scenarios"})
+    )
+    assert not said.get("is_error")
+    assert seen_tids and all(tid != main_tid for tid in seen_tids)
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    progress_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    expected = ["checking 1 of 2", "checking 2 of 2"]
+    assert [ev["text"] for ev in progress_events] == expected
+    assert [ev["message"] for ev in progress_events] == expected
+
+
+def test_submit_scenario_emits_keepalive_progress_for_slow_single_call(tmp_path, monkeypatch):
+    import time
+
+    from fi.alk.harness import progress, scenario_tools
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    assert stage.tool_progress_at is not None
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def fast_keepalive(*args, **kwargs):
+        kwargs["keepalive_interval"] = 0.02
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", fast_keepalive)
+
+    def slow_accept(*args, **kwargs):
+        time.sleep(0.08)
+        return {"content": [{"type": "text", "text": "Kept."}]}
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+
+    payload = {
+        "name": "case-0",
+        "kind": "happy_path",
+        "persona": {"name": "Sam Patel", "goal": "Add a Big Mac", "tone": "calm"},
+        "opening": "Hi, can I get a Big Mac?",
+        "setup": [],
+        "ready_check": "return True",
+        "solution": [],
+        "check": "return True",
+        "sub_goals": [],
+        "negative_controls": [],
+    }
+    said, ticks = _run_with_heartbeat(lambda: submit.handler(payload))
+    assert "Kept." in said["content"][0]["text"]
+    assert ticks >= 2
+    assert stage.tool_progress_at() > 0.0
+
+    keepalive_events = [
+        ev["payload"]["event"]
+        for ev in client.events
+        if ev.get("kind") == "authoring_activity"
+        and (ev.get("payload") or {}).get("event_type") == "tool_progress"
+    ]
+    assert keepalive_events
+    assert all(ev["text"] == "proving scenario" and ev["message"] == "proving scenario" for ev in keepalive_events)
+
+
+def test_run_blocking_with_progress_stops_keepalives_and_raises_on_budget():
+    import threading
+
+    from fi.alk.harness.progress import run_blocking_with_progress
+
+    release = threading.Event()
+    reports: list[str] = []
+
+    def never_returns():
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError, match="proving scenario exceeded its 0.1s budget"):
+            await run_blocking_with_progress(
+                never_returns,
+                max_duration_seconds=0.1,
+                on_progress=reports.append,
+                keepalive_message="proving scenario",
+                keepalive_interval=0.03,
+            )
+        count_at_timeout = len(reports)
+        await asyncio.sleep(0.08)
+        assert len(reports) == count_at_timeout
+
+    try:
+        asyncio.run(exercise())
+        assert 1 <= len(reports) <= 4
+    finally:
+        release.set()
+
+
+def test_async_progress_bridge_requires_running_loop_unless_explicit():
+    from fi.alk.harness.progress import AsyncProgressBridge
+
+    async def emit(_message: str) -> None:
+        return None
+
+    with pytest.raises(
+        RuntimeError,
+        match="AsyncProgressBridge requires a running event loop or an explicit loop argument",
+    ):
+        AsyncProgressBridge(emit)
+
+    loop = asyncio.new_event_loop()
+    try:
+        bridge = AsyncProgressBridge(emit, loop=loop)
+        assert bridge._loop is loop
+    finally:
+        loop.close()
+
+
+def test_journal_scenario_concurrent_writers_do_not_interleave(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.scenario_tools import JOURNAL, journal_scenario, journalled
+
+    def _make_scenario(idx: int) -> Scenario:
+        return Scenario.model_validate(
+            {
+                "name": f"case-{idx}",
+                "kind": "happy_path",
+                "persona": {"name": f"User {idx}", "personality": "calm"},
+                "instruction": f"Hello from scenario {idx} " + ("x" * 16000),
+                "setup_code": "",
+                "ready_code": "return True",
+                "solution": [],
+                "tests": "",
+                "sub_goals": [],
+                "negative_controls": [],
+            }
+        )
+
+    total = 40
+
+    def _write_one(idx: int) -> None:
+        old = _make_scenario(idx + 1000) if idx % 5 == 0 else None
+        journal_scenario(_make_scenario(idx), tmp_path, replaces=old)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(_write_one, range(total)))
+
+    raw_lines = (tmp_path / JOURNAL).read_text(encoding="utf-8").splitlines()
+    expected_lines = total + sum(1 for idx in range(total) if idx % 5 == 0)
+    assert len(raw_lines) == expected_lines
+
+    parsed = [json.loads(line) for line in raw_lines]
+    dropped_by_name: dict[str, dict] = {}
+    scenarios_by_name: dict[str, dict] = {}
+    for pos, entry in enumerate(parsed):
+        if "dropped" in entry:
+            dropped_by_name[entry["dropped"]] = entry
+            # A rename writes its dropped line and replacement scenario in one locked write.
+            assert pos + 1 < len(parsed)
+            assert "name" in parsed[pos + 1]
+        else:
+            scenarios_by_name[entry["name"]] = entry
+
+    assert set(dropped_by_name) == {f"case-{idx + 1000}" for idx in range(0, total, 5)}
+    for idx in range(0, total, 5):
+        was = dropped_by_name[f"case-{idx + 1000}"]["was"]
+        assert was["name"] == f"case-{idx + 1000}"
+        assert was["instruction"] == f"Hello from scenario {idx + 1000} " + ("x" * 16000)
+
+    assert set(scenarios_by_name) == {f"case-{idx}" for idx in range(total)}
+    for idx in range(total):
+        entry = scenarios_by_name[f"case-{idx}"]
+        assert entry["instruction"] == f"Hello from scenario {idx} " + ("x" * 16000)
+        assert Scenario.model_validate(entry).name == f"case-{idx}"
+
+    recovered = {one.name for one in journalled(tmp_path)}
+    assert recovered == {f"case-{idx}" for idx in range(total)}
+
+
+
+def test_run_blocking_with_progress_silences_abandoned_worker_progress():
+    import threading
+    import time
+
+    from fi.alk.harness.progress import report_progress, run_blocking_with_progress
+
+    entered = threading.Event()
+    timed_out = threading.Event()
+    release = threading.Event()
+    leaked_done = threading.Event()
+    reports: list[str] = []
+
+    def worker():
+        report_progress("before-timeout")
+        entered.set()
+        timed_out.wait(timeout=5.0)
+        report_progress("after-timeout-1")
+        time.sleep(0.02)
+        report_progress("after-timeout-2")
+        leaked_done.set()
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                worker,
+                max_duration_seconds=0.05,
+                on_progress=reports.append,
+                keepalive_interval=0.0,
+            )
+        timed_out.set()
+        assert await asyncio.to_thread(leaked_done.wait, 2.0)
+
+    try:
+        asyncio.run(exercise())
+        assert "before-timeout" in reports
+        assert not any(msg.startswith("after-timeout") for msg in reports)
+    finally:
+        timed_out.set()
+        release.set()
+
+
+def test_post_turn_seal_timeout_writes_failure_file_and_chat_message(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(runtime, "_environment_refused", lambda: False)
+
+    async def fake_run_blocking(*args, **kwargs):
+        raise TimeoutError("sealing environment exceeded its 600.0s budget")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", fake_run_blocking)
+
+    continued = asyncio.run(runtime._carry_on())
+    assert continued is False
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "environment_seal_timeout"
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+        and (ev.get("payload") or {}).get("error") == "environment_seal_timeout"
+    ]
+    assert len(chat_errors) == 1
+    assert "timed out" in chat_errors[0]["payload"]["text"].lower()
+
+
+def test_tool_timeouts_return_plain_error_instead_of_raising(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint, nudge, scenario_tools
+
+    async def always_timeout(*args, **kwargs):
+        raise TimeoutError("step exceeded its 10.0s budget")
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+
+    finish = next(one for one in stage.spec.servers["platform"].tools if one.name == "finish_build")
+    check_health = next(one for one in stage.spec.servers["suite"].tools if one.name == "check_health")
+    prove_scenarios = next(one for one in stage.spec.servers["suite"].tools if one.name == "prove_scenarios")
+    add_sg = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "add_sub_goal")
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    edit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "edit_scenario")
+
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(builder, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_timeout)
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", always_timeout)
+
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, True))
+    finish_res = asyncio.run(finish.handler({}))
+    assert finish_res.get("is_error") is True
+    assert "timed out" in finish_res["content"][0]["text"].lower()
+
+    health_res = asyncio.run(check_health.handler({"prove": True}))
+    assert health_res.get("is_error") is True
+    assert "timed out" in health_res["content"][0]["text"].lower()
+
+    prove_res = asyncio.run(prove_scenarios.handler({"names": ["case-0"]}))
+    assert prove_res.get("is_error") is True
+    assert "timed out" in prove_res["content"][0]["text"].lower()
+
+    sg_res = asyncio.run(
+        add_sg.handler(
+            {
+                "name": "item-added",
+                "what": "the item reached the cart",
+                "check": (
+                    "def check(world, calls):\n"
+                    "    rows = world.state()['cart']\n"
+                    "    return None if len(rows) >= 1 else 'empty cart'\n"
+                ),
+            }
+        )
+    )
+    assert sg_res.get("is_error") is True
+    assert "timed out" in sg_res["content"][0]["text"].lower()
+
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    sub_res = asyncio.run(submit.handler(kept[0].model_dump(mode="json")))
+    assert sub_res.get("is_error") is True
+    assert "timed out" in sub_res["content"][0]["text"].lower()
+
+    edit_res = asyncio.run(edit.handler({"scenario_key": kept[0].scenario_key, "name": "case-renamed"}))
+    assert edit_res.get("is_error") is True
+    assert "timed out" in edit_res["content"][0]["text"].lower()
+
+    rep_res = asyncio.run(report.handler({"changed": False, "notes": "none"}))
+    assert rep_res.get("is_error") is True
+    assert "timed out" in rep_res["content"][0]["text"].lower()
+
+
+def test_step_guard_blocks_concurrent_mutation_while_abandoned_thread_is_alive():
+    import threading
+
+    from fi.alk.harness.progress import StepGuard, StepInFlightError, run_blocking_with_progress
+
+    guard = StepGuard("scenario admission")
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_writer(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return tag
+
+    async def exercise():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                slow_writer,
+                "first",
+                max_duration_seconds=0.05,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        assert guard.is_running()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                slow_writer,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert calls == ["first"]
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+        res = await run_blocking_with_progress(
+            slow_writer,
+            "third",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "third"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_submit_scenario_refuses_concurrent_submit_while_abandoned_writer_is_alive(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import progress, scenario_tools
+
+    entered = threading.Event()
+    release = threading.Event()
+    accept_calls: list[str] = []
+
+    def slow_accept(*args, **kwargs):
+        if kwargs.get("prove_only"):
+            # A proof made ahead keeps nothing; the keep below is the step a stuck thread must hold.
+            return {}
+        accept_calls.append(args[0]["name"])
+        if len(accept_calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=2)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    base_payload = kept[0].model_dump(mode="json")
+    second_payload = kept[1].model_dump(mode="json")
+
+    monkeypatch.setattr(scenario_tools, "accept_scenario", slow_accept)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        first = await submit.handler(dict(base_payload))
+        assert first.get("is_error") is True
+        assert "timed out" in first["content"][0]["text"].lower()
+        assert entered.is_set()
+
+        second = await submit.handler(dict(second_payload))
+        assert second.get("is_error") is True
+        assert "still stopping" in second["content"][0]["text"].lower()
+        assert accept_calls == [kept[0].name]
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_suite_budget_seconds_scales_with_scenario_count_and_caps_below_stage_limit():
+    from fi.alk.harness.progress import suite_budget_seconds
+
+    assert suite_budget_seconds(0) == 1800.0
+    assert suite_budget_seconds(20) == 1800.0
+    assert suite_budget_seconds(100) > 1800.0
+    assert suite_budget_seconds(100) == 3300.0
+    assert suite_budget_seconds(5000) == 3400.0
+    assert suite_budget_seconds(5000) < 3600.0
+
+
+def test_check_health_prove_scales_budget_past_1800_for_large_suite(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.contract import AgentContract
+
+    seen_budgets: list[float] = []
+
+    async def capture_budget(*args, **kwargs):
+        seen_budgets.append(kwargs["max_duration_seconds"])
+        return []
+
+    monkeypatch.setattr(builder, "run_blocking_with_progress", capture_budget)
+    contract = AgentContract(agent_name="demo", system_prompt_excerpt="demo")
+    large_kept = [SimpleNamespace(name=f"case-{i}", scenario_key=f"case-{i}") for i in range(100)]
+    b_server = builder.suite_server(
+        tmp_path,
+        large_kept,
+        contract=contract,
+        sealed=False,
+    )
+    check_health = next(one for one in b_server.tools if one.name == "check_health")
+    res = asyncio.run(check_health.handler({"prove": True}))
+    assert not res.get("is_error")
+    assert len(seen_budgets) == 1
+    assert seen_budgets[0] > 1800.0
+    assert seen_budgets[0] == 3300.0
+
+
+def test_suite_budget_cap_derives_from_authoring_max_duration_env(monkeypatch):
+    from fi.alk.harness.progress import (
+        AUTHORING_MAX_DURATION_ENV,
+        suite_budget_cap_seconds,
+        suite_budget_seconds,
+    )
+
+    monkeypatch.delenv(AUTHORING_MAX_DURATION_ENV, raising=False)
+    assert suite_budget_cap_seconds() == 3400.0
+    assert suite_budget_seconds(5000) == 3400.0
+
+    for invalid in ("", "not-a-number", "0", "-100", "nan", "inf"):
+        monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, invalid)
+        assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "3600")
+    assert suite_budget_cap_seconds() == 3400.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "10800")
+    assert suite_budget_cap_seconds() == 10600.0
+    assert suite_budget_seconds(343) == 10590.0
+    assert suite_budget_seconds(344) == 10600.0
+    assert suite_budget_seconds(5000) == 10600.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "1200")
+    assert suite_budget_cap_seconds() == 1000.0
+    assert suite_budget_seconds(0) == 1000.0
+    assert suite_budget_seconds(20) == 1000.0
+    assert suite_budget_seconds(5000) == 1000.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "100")
+    assert suite_budget_cap_seconds() == 60.0
+    assert suite_budget_seconds(0) == 60.0
+    assert suite_budget_seconds(20) == 60.0
+    assert suite_budget_seconds(5000) == 60.0
+
+    monkeypatch.setenv(AUTHORING_MAX_DURATION_ENV, "50")
+    assert suite_budget_cap_seconds() == 50.0
+
+
+def test_nudge_report_update_and_end_of_turn_recheck_share_one_guard(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import nudge, progress
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[dict] = []
+
+    def slow_report_update(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(timeout=5.0)
+        return {"passed": True, "restore_failed": []}
+
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    runtime._nudge = {
+        "stage": nudge.SUITE,
+        "summary": "Check suite after agent update",
+        "from_version": "1",
+        "to_version": "2",
+    }
+    nudge_stage = asyncio.run(runtime._open_builder())
+    report = next(
+        one for one in nudge_stage.spec.servers[nudge.NUDGE_SERVER].tools if one.name == "report_update"
+    )
+
+    monkeypatch.setattr(nudge, "report_update", slow_report_update)
+    orig_run_blocking = progress.run_blocking_with_progress
+
+    async def short_timeout(*args, **kwargs):
+        kwargs["max_duration_seconds"] = 0.05
+        kwargs["keepalive_interval"] = 0.0
+        return await orig_run_blocking(*args, **kwargs)
+
+    monkeypatch.setattr(nudge, "run_blocking_with_progress", short_timeout)
+
+    async def exercise():
+        res = await report.handler({"changed": True, "notes": "tool call"})
+        assert res.get("is_error") is True
+        assert "timed out" in res["content"][0]["text"].lower()
+        assert entered.is_set()
+        assert runtime._nudge_guard.is_running()
+
+        runtime._nudge_dirty = True
+        runtime._nudge_reported = {"changed": True, "notes": "after"}
+        await runtime._report_again_if_written()
+        assert len(calls) == 1
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_grace_period_raises_abandoned_and_fails_build_cleanly(tmp_path, monkeypatch):
+    import threading
+
+    from fi.alk.harness import scenario_tools
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("scenario admission", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def stuck_writer(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return {"content": [{"type": "text", "text": "Kept"}], "is_error": False}
+
+    async def exercise_guard():
+        with pytest.raises(TimeoutError):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=0.03,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        assert entered.is_set()
+        with pytest.raises(StepInFlightError, match="still stopping"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        await asyncio.sleep(0.06)
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                stuck_writer,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise_guard())
+    finally:
+        release.set()
+
+    # Also verify a tool caller records a retryable FAILURE_FILE when StepAbandonedError hits.
+    runtime, _client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    stage = asyncio.run(runtime._open_builder())
+    submit = next(one for one in stage.spec.servers["scenarios"].tools if one.name == "submit_scenario")
+    kept = scenario_tools.load_scenarios(runtime.workspace)
+    payload = kept[0].model_dump(mode="json")
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous scenario admission is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(scenario_tools, "run_blocking_with_progress", always_abandoned)
+    res = asyncio.run(submit.handler(dict(payload)))
+    assert res.get("is_error") is True
+    assert "retry the build" in res["content"][0]["text"].lower()
+    failure = json.loads((runtime.workspace / FAILURE_FILE).read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+    assert "retry the build" in failure["message"].lower()
+
+
+def test_step_guard_healthy_in_flight_call_is_never_abandoned_on_late_reruns():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        StepInFlightError,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("suite update check", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[str] = []
+
+    def slow_healthy(tag: str) -> str:
+        calls.append(tag)
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                slow_healthy,
+                "first",
+                max_duration_seconds=5.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        assert guard.is_running()
+
+        # Two late reruns > grace_seconds apart: neither may start the abandonment clock.
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                slow_healthy,
+                "second",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        await asyncio.sleep(0.08)
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                slow_healthy,
+                "third",
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        release.set()
+        assert await task == "ok:first"
+        assert not guard.is_running()
+        assert calls == ["first"]
+
+
+def test_step_guard_cancelled_hung_call_is_marked_abandoned_after_budget_and_grace():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepAbandonedError,
+        StepGuard,
+        StepInFlightError,
+        report_progress,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+    events: list[str] = []
+
+    def hung_seal() -> str:
+        entered.set()
+        for idx in range(10):
+            if release.wait(timeout=0.03):
+                break
+            report_progress(f"tick-{idx}")
+        release.wait(timeout=5.0)
+        return "done"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=0.1,
+                on_progress=events.append,
+                keepalive_message="sealing",
+                keepalive_interval=0.02,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        events_at_cancel = len(events)
+        assert guard.is_running()
+
+        with pytest.raises(StepInFlightError, match="still running"):
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+        await asyncio.sleep(0.18)
+        assert len(events) == events_at_cancel
+
+        with pytest.raises(StepAbandonedError, match="retry the build"):
+            await run_blocking_with_progress(
+                hung_seal,
+                max_duration_seconds=1.0,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_step_guard_cancelled_healthy_call_finishing_before_deadline_is_never_abandoned():
+    import threading
+
+    from fi.alk.harness.progress import (
+        StepGuard,
+        run_blocking_with_progress,
+    )
+
+    guard = StepGuard("seal", grace_seconds=0.05)
+    entered = threading.Event()
+    release = threading.Event()
+
+    def healthy_seal(tag: str) -> str:
+        if tag == "first":
+            entered.set()
+            release.wait(timeout=5.0)
+        return f"ok:{tag}"
+
+    async def exercise():
+        task = asyncio.create_task(
+            run_blocking_with_progress(
+                healthy_seal,
+                "first",
+                max_duration_seconds=0.2,
+                keepalive_interval=0.0,
+                guard=guard,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        # Healthy thread finishes before the 0.2s deadline.
+        release.set()
+        for _ in range(100):
+            if not guard.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert not guard.is_running()
+
+        # Even after the original deadline + grace, the guard was never marked abandoned and rerun succeeds.
+        await asyncio.sleep(0.25)
+        assert guard._abandoned_at is None
+        res = await run_blocking_with_progress(
+            healthy_seal,
+            "rerun",
+            max_duration_seconds=1.0,
+            keepalive_interval=0.0,
+            guard=guard,
+        )
+        assert res == "ok:rerun"
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        release.set()
+
+
+def test_stage_open_seal_abandon_writes_failure_file_and_exits_cleanly(tmp_path, monkeypatch, capsys):
+    from fi.alk.harness import hosted_chat_entrypoint
+    from fi.alk.harness.failure_file import FAILURE_FILE
+    from fi.alk.harness.progress import StepAbandonedError
+
+    runtime, client = _live_build_runtime(tmp_path, monkeypatch, scenario_count=1)
+    monkeypatch.setattr(runtime, "_what_exists", lambda: (True, False))
+    monkeypatch.setattr(hosted_chat_entrypoint, "load_contract", lambda _ws: object())
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "cmd-open-abandon",
+            "kind": "continue",
+            "payload": {"content": "start"},
+        }
+    ]
+
+    async def fake_commands():
+        return queued
+
+    async def fake_status():
+        return {"state": "running"}
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+    monkeypatch.setattr(client, "status", fake_status, raising=False)
+
+    async def always_abandoned(*args, **kwargs):
+        raise StepAbandonedError("Previous environment seal is stuck and cannot be stopped; retry the build.")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "run_blocking_with_progress", always_abandoned)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    captured = capsys.readouterr()
+    assert "Traceback" not in captured.err
+    assert "Traceback" not in captured.out
+    assert runtime.stopping.is_set()
+
+    failure_path = runtime.workspace / FAILURE_FILE
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["code"] == "step_abandoned"
+    assert failure["retryable"] is True
+
+    chat_errors = [
+        ev for ev in client.events
+        if ev.get("kind") == "assistant_message"
+    ]
+    assert len(chat_errors) == 1
+    assert (chat_errors[0].get("payload") or {}).get("error") == "step_abandoned"
+    completed = [ev for ev in client.events if ev.get("kind") == "turn_completed"]
+    assert len(completed) == 1
+    assert (completed[0].get("payload") or {}).get("outcome") == "failed"
+
+
+def test_land_on_turn_complete_skips_save_publish_and_submit_checkpoints_until_turn_end(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    assert runtime._land_on_turn_complete is False
+    runtime._mint_published()
+
+    reseal_calls: list[Path] = []
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root, **_kwargs: reseal_calls.append(root),
+    )
+
+    save_tool = next(
+        spec
+        for spec in runtime._builder_platform_server().tools
+        if spec.name == "save_changes"
+    )
+    tool_replies: list[dict] = []
+
+    class VariationsConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            for idx in (1, 2):
+                folder = self.workspace / "scenarios" / f"var_{idx}"
+                folder.mkdir(parents=True)
+                (folder / "scenario.json").write_text("{}", encoding="utf-8")
+                on_event(
+                    RuntimeEvent(
+                        kind="tool",
+                        tool="mcp__scenarios__submit_scenario",
+                        detail={"call_id": f"s{idx}"},
+                    )
+                )
+            tool_replies.append(await save_tool.handler({"force": True}))
+            on_event(
+                RuntimeEvent(
+                    kind="text",
+                    text="Wrote 2 variations.",
+                    detail={"stage": "builder"},
+                )
+            )
+
+    runtime.conversation = VariationsConversation(tmp_path, writes=False)
+    _turn(
+        runtime,
+        {
+            "content": "write 2 variations",
+            "from_platform": True,
+            "land_on_turn_complete": True,
+        },
+    )
+
+    assert runtime._land_on_turn_complete is False
+    assert runtime._restart_after_turn is True
+    assert runtime.stopping.is_set()
+    assert len(tool_replies) == 1
+    assert tool_replies[0].get("is_error") is False
+    assert json.loads(tool_replies[0]["content"][0]["text"]) == {
+        "applied": True,
+        "deferred_to_turn_end": True,
+        "message": "Kept in this workspace; the platform takes these scenarios when this turn finishes.",
+    }
+    assert reseal_calls == []
+    assert client.published == []
+    assert _reply(client) == "Wrote 2 variations."
+    assert "not yet under Unsaved changes" not in _reply(client)
+    # One pre-turn journal checkpoint and one final checkpoint before turn_completed;
+    # both mid-turn submit_scenario checkpoints and publish checkpoints are skipped.
+    assert client.checkpoints == 2
+    assert [
+        e["payload"]["tool"]
+        for e in client.events
+        if e["kind"] == "tool_started"
+    ] == ["submit_scenario", "submit_scenario"]
+    committed = [e for e in client.events if e["kind"] == "checkpoint_committed"]
+    assert len(committed) == 1
+    kinds = [e["kind"] for e in client.events]
+    assert kinds[-2:] == ["checkpoint_committed", "turn_completed"]
+    assert client.events[-1]["payload"]["outcome"] == "success"
+
+
+def test_land_on_turn_complete_false_or_omitted_preserves_save_publish_and_checkpoints(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._mint_published()
+
+    reseal_calls: list[Path] = []
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root, **_kwargs: reseal_calls.append(root),
+    )
+
+    save_tool = next(
+        spec
+        for spec in runtime._builder_platform_server().tools
+        if spec.name == "save_changes"
+    )
+
+    class NormalSubmitConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            folder = self.workspace / "scenarios" / "late_driver"
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "scenario.json").write_text("{}", encoding="utf-8")
+            on_event(
+                RuntimeEvent(
+                    kind="tool",
+                    tool="mcp__scenarios__submit_scenario",
+                    detail={"call_id": "s1"},
+                )
+            )
+            on_event(
+                RuntimeEvent(
+                    kind="text",
+                    text="Added one.",
+                    detail={"stage": "builder"},
+                )
+            )
+
+    # First simulate an earlier turn that set _land_on_turn_complete=True, then confirm a
+    # subsequent command omitting land_on_turn_complete resets it and runs normally.
+    runtime._land_on_turn_complete = True
+    runtime.conversation = NormalSubmitConversation(tmp_path, writes=False)
+    asyncio.run(
+        runtime._handle(
+            {
+                "sequence": 1,
+                "message_id": "m-normal",
+                "kind": "user_message",
+                "payload": {"content": "add one", "from_platform": True},
+            }
+        )
+    )
+
+    assert runtime._land_on_turn_complete is False
+    assert not runtime.stopping.is_set()
+    assert len(reseal_calls) == 1
+    assert len(client.published) == 1
+    assert "Put under Unsaved changes: added #41 late_driver" in _reply(client)
+    # Pre-turn + mid-turn submit_scenario + publish + final checkpoint = 4 checkpoints.
+    assert client.checkpoints == 4
+    committed = [e for e in client.events if e["kind"] == "checkpoint_committed"]
+    assert len(committed) == 2
+
+    # Direct save_changes tool call also reseals and publishes when flag is False.
+    (tmp_path / "scenarios" / "late_driver" / "scenario.json").write_text('{"v": 2}')
+    saved = asyncio.run(save_tool.handler({}))
+    assert saved.get("is_error") is False
+    saved_body = json.loads(saved["content"][0]["text"])
+    assert saved_body["applied"] is True
+    assert "deferred_to_turn_end" not in saved_body
+    assert len(reseal_calls) == 2
+    assert len(client.published) == 2
+
+
+def test_land_on_turn_complete_still_checkpoints_non_submit_writing_tools(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch)
+    runtime._land_on_turn_complete = True
+    queue: asyncio.Queue = asyncio.Queue()
+    for name in ("submit_scenario", "edit_scenario"):
+        queue.put_nowait(
+            RuntimeEvent(
+                kind="tool", tool=f"mcp__scenarios__{name}", detail={"call_id": name}
+            )
+        )
+    queue.put_nowait(None)
+
+    asyncio.run(
+        runtime._pump_events(
+            queue,
+            assistant_message_id="a-1",
+            fallback_invocation_id="turn-1",
+            emitted_text=[],
+            turn_failures=[],
+        )
+    )
+
+    assert client.checkpoints == 1
+    committed = [e for e in client.events if e["kind"] == "checkpoint_committed"]
+    assert len(committed) == 1
+
+
+def test_land_on_turn_complete_stops_runtime_and_never_leaks_variations_into_queued_turn(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    reseal_calls: list[Path] = []
+    monkeypatch.setattr(
+        "fi.alk.harness.bundle_author_v2.reseal_scenarios",
+        lambda root, **_kwargs: reseal_calls.append(root),
+    )
+
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "m-variations",
+            "kind": "user_message",
+            "payload": {
+                "content": "write 1 variation",
+                "from_platform": True,
+                "land_on_turn_complete": True,
+            },
+        },
+        {
+            "sequence": 2,
+            "message_id": "m-followup",
+            "kind": "user_message",
+            "payload": {"content": "list scenarios"},
+        },
+    ]
+
+    async def fake_commands():
+        return queued
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+
+    class QueuedFollowupConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            if len(self.messages) == 1:
+                folder = self.workspace / "scenarios" / "one-var1"
+                folder.mkdir(parents=True)
+                (folder / "scenario.json").write_text("{}", encoding="utf-8")
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Wrote 1 variation.",
+                        detail={"stage": "builder"},
+                    )
+                )
+            else:
+                on_event(
+                    RuntimeEvent(
+                        kind="text",
+                        text="Listed scenarios.",
+                        detail={"stage": "builder"},
+                    )
+                )
+
+    runtime.conversation = QueuedFollowupConversation(tmp_path, writes=False)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    assert runtime.stopping.is_set()
+    assert runtime._restart_after_turn is True
+    assert runtime._land_on_turn_complete is False
+    # Sandbox exits right after turn_completed so queued Turn 2 starts on a fresh workspace
+    # and never sees or publishes private Epoch variations left on disk.
+    assert len(runtime.conversation.messages) == 1
+    assert client.command_watermark == 1
+    assert reseal_calls == []
+    assert client.published == []
+    assert _reply(client) == "Wrote 1 variation."
+    assert "not yet under Unsaved changes" not in _reply(client)
+    assert "Put under Unsaved changes" not in _reply(client)
+    completed = [e for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["payload"]["command_message_id"] == "m-variations"
+    assert completed[0]["payload"]["outcome"] == "success"
+    kinds = [e["kind"] for e in client.events]
+    assert kinds[-2:] == ["checkpoint_committed", "turn_completed"]
+
+
+def test_land_on_turn_complete_failed_turn_still_stops_runtime_and_resets_flag(
+    tmp_path, monkeypatch
+):
+    client = BuilderClient()
+    runtime = _runtime(tmp_path, client, monkeypatch, closing=True)
+    runtime._mint_published()
+
+    queued = [
+        {
+            "sequence": 1,
+            "message_id": "m-variations-fail",
+            "kind": "user_message",
+            "payload": {
+                "content": "write 1 variation",
+                "from_platform": True,
+                "land_on_turn_complete": True,
+            },
+        },
+        {
+            "sequence": 2,
+            "message_id": "m-followup",
+            "kind": "user_message",
+            "payload": {"content": "list scenarios"},
+        },
+    ]
+
+    async def fake_commands():
+        return queued
+
+    monkeypatch.setattr(client, "commands", fake_commands, raising=False)
+
+    class FailingVariationsConversation(EditingConversation):
+        async def say(self, message, on_event=None):
+            self.messages.append(message)
+            folder = self.workspace / "scenarios" / "one-var1"
+            folder.mkdir(parents=True)
+            (folder / "scenario.json").write_text("{}", encoding="utf-8")
+            raise RuntimeError("provider boom")
+
+    runtime.conversation = FailingVariationsConversation(tmp_path, writes=False)
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5.0))
+
+    assert runtime.stopping.is_set()
+    assert runtime._restart_after_turn is True
+    assert runtime._land_on_turn_complete is False
+    assert len(runtime.conversation.messages) == 1
+    assert client.command_watermark == 1
+    assert client.published == []
+    completed = [e for e in client.events if e["kind"] == "turn_completed"]
+    assert len(completed) == 1
+    assert completed[0]["payload"]["command_message_id"] == "m-variations-fail"
+    assert completed[0]["payload"]["outcome"] == "failed"
+
+
+
+@pytest.mark.parametrize("ending", ["raised", "turn_failures"])
+def test_failed_turn_replays_the_actual_error_detail(tmp_path, monkeypatch, ending):
+    async def act(stage):
+        if ending == "raised":
+            raise RuntimeError("Provider quota exceeded")
+        stage.emit_event(
+            RuntimeEvent(kind="done", detail={"outcome": "failed", "error": "Provider quota exceeded"})
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(
+        tmp_path, monkeypatch, "suite", act, redeliver=True
+    )
+    endings = [e["payload"] for e in client.events if e["kind"] == "turn_completed"]
+    assert len(endings) == 2 and endings[0] == endings[1]
+    assert "quota exceeded" in endings[0]["message"]
+    assert endings[0]["error"]
+
+
+def test_failed_adaptation_ends_before_automatic_continuation(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from fi.alk.harness.adaptation.workbench import RESULT, Workbench
+
+    async def act(stage):
+        return None
+
+    runtime, _client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+    bench = Workbench.__new__(Workbench)
+    bench.output = runtime.workspace
+    bench.done = False
+    bench.releases = []
+    bench.finished_marker = None
+    bench.proof = None
+    bench.conflicts = []
+    runtime.workbench = bench
+    monkeypatch.setattr(runtime, "_adapting", lambda: True)
+    runtime._turn_acknowledged_through = 4
+    asyncio.run(runtime._fail_turn({}, "m-failed", "a-failed", "inv-failed",
+                                   "Provider quota exceeded", "stage_failed"))
+    assert bench.done
+    result = json.loads((runtime.workspace / RESULT).read_text())
+    assert result["failure"]["code"] == "model_call_failed"
+    assert "quota exceeded" in result["failure"]["message"]
+    runtime._retry_at = 0
+    runtime._what_exists = Mock(side_effect=AssertionError("must not re-check after failure"))
+    assert asyncio.run(runtime._carry_on()) is False
+    # Reopening the failed workbench restores its terminal state.
+    bench.done = False
+    bench._restore()
+    assert bench.done
+
+
+def test_an_unreadable_cli_reply_is_reported_in_words(tmp_path, monkeypatch, capsys):
+    """TH-14896: the SDK's CLIJSONDecodeError reaches the person as a reason, not a class name or
+    the CLI's raw line; the detail stays in the sandbox log."""
+    from claude_agent_sdk import CLIJSONDecodeError
+
+    async def act(stage):
+        raise CLIJSONDecodeError(
+            '{"type":"user","message":{"content":"' + "x" * 200,
+            ValueError("Buffer size 1048577 exceeds limit 1048576"),
+        )
+
+    _runtime, client, _conversation, _asked = _rebuild(tmp_path, monkeypatch, "suite", act)
+
+    reply = next(
+        e for e in client.events if e["kind"] == "assistant_message" and e["payload"].get("error")
+    )
+    assert reply["payload"]["text"] == (
+        "I couldn't complete that turn: the builder's reply couldn't be read."
+    )
+    assert reply["payload"]["error"] == "CLIJSONDecodeError"
+    ending = next(e["payload"] for e in client.events if e["kind"] == "turn_completed")
+    assert "Failed to decode JSON" not in ending["message"]
+    assert "Failed to decode JSON" in capsys.readouterr().err

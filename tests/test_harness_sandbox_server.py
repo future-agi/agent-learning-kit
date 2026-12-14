@@ -5,20 +5,24 @@ import hmac
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 
 from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
+import httpx
 from pydantic import Field, ValidationError
 import pytest
 
-from fi.alk.harness import call_runner, config, local_certified_runtime, process_runtime, provision, sandbox_server
+from fi.alk.harness import call_runner, config, local_certified_runtime, process_runtime, provision, refusals, sandbox_server
 from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
 from fi.alk.harness.job import HarnessJob
+from fi.alk.harness.refusals import JobRefused
 from fi.alk.harness.sandbox_server import (
     LocalSandbox,
     LocalSandboxRequest,
@@ -320,7 +324,9 @@ def test_local_connect_only_provider_requires_no_source_upload(tmp_path) -> None
     assert response.job.source.kind.value == "provider"
     assert (sandbox.jobs_root / response.job.job_id / "provider-source").is_dir()
 
-    with pytest.raises(ValueError, match="provider_only_requires_connect_only_provider"):
+    with pytest.raises(
+        ValueError, match="provider_only_requires_connect_only_provider"
+    ):
         LocalSandboxRequest(provider_only=True, connector="auto")
 
 
@@ -1082,15 +1088,35 @@ def test_preflight_accepts_public_github_url_and_requires_app_for_private_repo(
     assert requirement["accepted_secret_types"] == ["github_app_installation"]
 
 
+class _AwaitingDedicatedIsolation(Exception):
+    """The route failed only on the runtime isolation hosted jobs still lack."""
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=_AwaitingDedicatedIsolation,
+    reason="submit does not yet give hosted jobs the dedicated_vm runtime",
+)
 def test_public_github_branch_url_populates_job_ref(tmp_path):
     client = TestClient(create_app(tmp_path / "state"))
 
-    response = client.post(
-        "/v1/jobs",
-        json={
-            "github_repository": "https://github.com/acme/agent/tree/feat/harness",
-        },
-    )
+    try:
+        response = client.post(
+            "/v1/jobs",
+            json={
+                "github_repository": "https://github.com/acme/agent/tree/feat/harness",
+                "github_commit_sha": "a" * 40,
+            },
+        )
+    except ValidationError as exc:
+        if "hosted_isolation_must_be_dedicated_vm" in str(exc):
+            raise _AwaitingDedicatedIsolation from exc
+        raise
+    if (
+        response.status_code == 500
+        and "hosted_isolation_must_be_dedicated_vm" in response.text
+    ):
+        raise _AwaitingDedicatedIsolation
 
     assert response.status_code == 200
     source = response.json()["job"]["source"]
@@ -1098,23 +1124,547 @@ def test_public_github_branch_url_populates_job_ref(tmp_path):
     assert source["ref"] == "feat/harness"
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=_AwaitingDedicatedIsolation,
+    reason="submit does not yet give hosted jobs the dedicated_vm runtime",
+)
 def test_private_github_submission_becomes_hosted_job(tmp_path):
     client = TestClient(create_app(tmp_path / "state"))
 
-    response = client.post(
-        "/v1/jobs",
-        json={
-            "github_repository": "customer/private-agent",
-            "github_visibility": "private",
-            "github_installation_id": "installation-42",
-        },
-    )
+    try:
+        response = client.post(
+            "/v1/jobs",
+            json={
+                "github_repository": "customer/private-agent",
+                "github_visibility": "private",
+                "github_installation_id": "installation-42",
+                "github_commit_sha": "a" * 40,
+            },
+        )
+    except ValidationError as exc:
+        if "hosted_isolation_must_be_dedicated_vm" in str(exc):
+            raise _AwaitingDedicatedIsolation from exc
+        raise
+    if (
+        response.status_code == 500
+        and "hosted_isolation_must_be_dedicated_vm" in response.text
+    ):
+        raise _AwaitingDedicatedIsolation
 
     assert response.status_code == 200
     job = response.json()["job"]
     assert job["execution"] == "hosted"
     assert job["source"]["installation_id"] == "installation-42"
     assert "token" not in json.dumps(job).lower()
+
+
+def test_a_github_submission_without_a_commit_sha_is_refused_with_its_code(tmp_path):
+    # A GitHub job runs hosted, and a hosted GitHub job needs the commit it checks out. Without
+    # one the route used to fail building the job (a 500 with no reason); it says why now.
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"github_repository": "acme/agent"})
+
+    assert response.status_code == 422
+    assert "github_commit_sha_required" in response.text
+
+
+@pytest.mark.parametrize(
+    ("repository", "reason"),
+    [
+        ("https://gitlab.com/acme/agent", "github_repository_invalid"),
+        ("https://ghe.acme.test/acme/agent", "github_repository_invalid"),
+        (
+            "https://github.com/acme/agent/commit/" + "a" * 40,
+            "github_repository_url_must_point_to_repository_or_branch",
+        ),
+    ],
+)
+def test_a_location_that_is_not_a_github_repository_is_refused_for_that_without_a_sha(
+    tmp_path, repository, reason
+):
+    # The missing commit is not what is wrong with it: adding one would only uncover this.
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"github_repository": repository})
+
+    assert response.status_code == 400
+    assert reason in response.text
+    assert "github_commit_sha_required" not in response.text
+
+
+@pytest.mark.parametrize(
+    "sha",
+    [
+        "main",
+        "   ",
+        "abc1234",
+        "z" * 40,
+        "g" * 40,
+        "a" * 39,
+        "a" * 41,
+        " " + "a" * 40,
+        "a" * 40 + "\n",
+    ],
+)
+def test_a_commit_sha_that_is_not_forty_hex_characters_is_refused_with_its_code(tmp_path, sha):
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/jobs", json={"github_repository": "acme/agent", "github_commit_sha": sha}
+    )
+
+    assert response.status_code == 422
+    assert "github_commit_sha_invalid" in response.text
+
+
+def test_intake_and_the_job_share_one_commit_sha_rule():
+    from fi.alk.harness.job import (
+        RepositorySource,
+        SourceKind,
+        SourceVisibility,
+        is_commit_sha,
+    )
+
+    assert is_commit_sha("0123456789abcdef0123456789ABCDEF01234567")
+    assert not is_commit_sha("main")
+    assert not is_commit_sha("")
+    # The job model holds the same rule itself, not only the route in front of it.
+    with pytest.raises(ValidationError, match="github_commit_sha_invalid"):
+        RepositorySource(
+            kind=SourceKind.GITHUB,
+            repository="acme/agent",
+            visibility=SourceVisibility.PUBLIC,
+            commit_sha="main",
+        )
+
+
+@pytest.mark.parametrize(
+    ("extra", "reason"),
+    [
+        ({"environment_values": {"PATH": "x"}}, "environment_name_reserved"),
+        ({"connector_config": {"ALK_JOB_X": "x"}}, "connector_config_name_reserved"),
+    ],
+)
+def test_a_reserved_name_is_reported_before_the_missing_commit(tmp_path, extra, reason):
+    # Both are wrong; the reserved name is reported first, so adding a commit does not
+    # just uncover the next refusal.
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"github_repository": "acme/agent", **extra})
+
+    assert response.status_code == 422
+    assert reason in response.text
+    assert "github_commit_sha_required" not in response.text
+
+
+def _job_model_codes():
+    """Every refusal code job.py raises, read from its source: a new one is covered too."""
+    import fi.alk.harness.job as job_module
+
+    text = Path(job_module.__file__).read_text()
+    heads = re.findall(r'raise ValueError\(\s*f?"([a-z0-9_]+)', text)
+    return sorted(set(heads))
+
+
+def _refusal(code):
+    """A real pydantic ValidationError carrying ``code``, as a job.py validator raises it."""
+    from pydantic import BaseModel as _Model
+    from pydantic import model_validator as _after
+
+    class _Refuses(_Model):
+        note: str = ""
+
+        @_after(mode="after")
+        def _refuse(self):
+            raise ValueError(code)
+
+    try:
+        _Refuses(note="submitted-secret-value")
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("the model did not refuse")
+
+
+def _local_source(tmp_path, monkeypatch):
+    source = tmp_path / "sources" / "agent"
+    source.mkdir(parents=True)
+    monkeypatch.setenv("ALK_SANDBOX_SOURCE_ROOTS", str(tmp_path / "sources"))
+    monkeypatch.setattr(LocalSandbox, "_execute", _idle_execute)
+    return source
+
+
+def test_every_job_model_code_is_classified_once():
+    # A new refusal in job.py can't ship without saying whose it is: the caller's to fix, or
+    # this sandbox's own configuration.
+    import fi.alk.harness.job as job_module
+
+    text = Path(job_module.__file__).read_text()
+    # Every refusal is a ValueError opening with its code, so the list above sees it.
+    assert len(re.findall(r"raise ValueError\(", text)) == len(
+        re.findall(r'raise ValueError\(\s*f?"[a-z0-9_]+', text)
+    )
+    assert not re.search(r"PydanticCustomError|raise (?!ValueError\()", text)
+    codes = set(_job_model_codes())
+    submission, configuration = set(refusals.SUBMISSION), set(refusals.CONFIGURATION)
+
+    assert not submission & configuration
+    assert codes == submission | configuration
+
+
+@pytest.mark.parametrize("code", sorted(refusals.SUBMISSION))
+def test_a_job_model_refusal_is_a_cleaned_422_naming_its_code(tmp_path, monkeypatch, code):
+    # Built inside the route, the job model's ValidationError used to be a bare 500, which
+    # the platform reads as "sandbox unavailable". It is the caller's refusal, with its reason.
+    source = _local_source(tmp_path, monkeypatch)
+
+    def refuse(*_args, **_kwargs):
+        raise _refusal(code)
+
+    monkeypatch.setattr(sandbox_server, "HarnessJob", refuse)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"source_path": str(source)})
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert [entry["msg"] for entry in detail] == [f"Value error, {code}"]
+    # The shape of FastAPI's own 422 here, minus anything that can carry a submitted value.
+    assert all(set(entry) == {"type", "loc", "msg"} for entry in detail)
+    assert detail[0]["loc"] == ["body"]
+    assert "submitted-secret-value" not in response.text
+    # Nothing of the refused job is left behind.
+    assert not any((tmp_path / "state" / "jobs").glob("*/job.json"))
+
+
+@pytest.mark.parametrize("code", sorted(refusals.CONFIGURATION))
+def test_a_refusal_of_this_sandboxs_own_configuration_is_a_500_naming_its_code(
+    tmp_path, monkeypatch, code
+):
+    # Nothing in the submission can fix it, so it is not a 422; but it is not "down" either:
+    # the code says what is misconfigured, so the platform can say something true.
+    source = _local_source(tmp_path, monkeypatch)
+
+    def refuse(*_args, **_kwargs):
+        raise _refusal(code)
+
+    monkeypatch.setattr(sandbox_server, "HarnessJob", refuse)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"source_path": str(source)})
+
+    assert response.status_code == 500
+    assert response.json() == {
+        "detail": [
+            {"type": "sandbox_configuration", "loc": ["sandbox"], "msg": f"Value error, {code}"}
+        ]
+    }
+    assert "submitted-secret-value" not in response.text
+    assert not any((tmp_path / "state" / "jobs").glob("*/job.json"))
+
+
+def test_a_submission_and_a_configuration_refusal_together_answer_the_callers_422(caplog):
+    # A 5xx is only for a request with no fault of its own: the caller hears about their
+    # part, and ours is logged as an error rather than lost behind it.
+    from pydantic import BaseModel as _Model
+    from pydantic import model_validator as _after
+
+    class _Theirs(_Model):
+        @_after(mode="after")
+        def _refuse(self):
+            raise ValueError("github_commit_sha_invalid")
+
+    class _Ours(_Model):
+        @_after(mode="after")
+        def _refuse(self):
+            raise ValueError("hosted_isolation_must_be_dedicated_vm")
+
+    class _Both(_Model):
+        source: _Theirs
+        runtime: _Ours
+
+    try:
+        _Both(source={}, runtime={})
+    except ValidationError as exc:
+        both = exc
+    assert len(both.errors()) == 2
+
+    with caplog.at_level("ERROR", logger=refusals.__name__):
+        refused = JobRefused([(both, None)], job_id="job-1")
+
+    assert refused.status_code == 422
+    assert [entry["msg"] for entry in refused.detail] == [
+        "Value error, github_commit_sha_invalid"
+    ]
+    assert all(entry["loc"] == ["body"] for entry in refused.detail)
+    logged = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(
+        "hosted_isolation_must_be_dedicated_vm" in m and "job-1" in m for m in logged
+    )
+
+
+def test_a_real_configuration_refusal_reaches_the_caller_as_a_500_with_its_code(
+    tmp_path, caplog
+):
+    # A GitHub job runs hosted, and submit doesn't yet give it the isolation a hosted job
+    # needs: that is ours to fix, and the caller is told what, not that we are down.
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    with caplog.at_level("ERROR", logger=refusals.__name__):
+        response = client.post(
+            "/v1/jobs",
+            json={"github_repository": "acme/agent", "github_commit_sha": "a" * 40},
+        )
+
+    assert response.status_code == 500
+    assert response.json()["detail"][0]["type"] == "sandbox_configuration"
+    assert "hosted_isolation_must_be_dedicated_vm" in response.text
+    # Ours alone, so the platform is not the only one that knows: the sandbox logs it too,
+    # with the job it refused.
+    logged = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    assert any(
+        "hosted_isolation_must_be_dedicated_vm" in m
+        and re.search(r"job_id=[0-9a-f-]{36}", m)
+        for m in logged
+    ), logged
+
+
+_BAD_TRIAL = {
+    "execution_key": "k",
+    "scenario_key": "s",
+    "scenario_id": "x",
+    "trial_index": "two",
+    "call_execution_id": "c",
+}
+
+
+def test_two_faults_in_one_submission_come_back_in_one_422(tmp_path, monkeypatch):
+    # The connector misses its assistant and the plan has a bad value: one request, both
+    # named, rather than one per round trip.
+    source = _local_source(tmp_path, monkeypatch)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/jobs",
+        json={
+            "source_path": str(source),
+            "connector": "vapi",
+            "connector_mode": "provider_import",
+            "scenario_count": 1,
+            "metadata": {"execution_manifest": [_BAD_TRIAL]},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert {
+        "type": "value_error",
+        "loc": ["body"],
+        "msg": "Value error, provider_import_requires_assistant_id",
+    } in detail
+    assert [e for e in detail if e["type"] == "int_parsing"] == [
+        {
+            "type": "int_parsing",
+            "loc": ["body", "metadata", "execution_manifest", 0, "trial_index"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+        }
+    ]
+    assert len(detail) == 2
+    assert not any((tmp_path / "state" / "jobs").glob("*/job.json"))
+
+
+_GOOD_ENTRY = {**_BAD_TRIAL, "trial_index": 1}
+
+
+def test_a_part_refused_and_a_plan_of_the_wrong_size_come_back_in_one_422(
+    tmp_path, monkeypatch
+):
+    # The count used to be checked only by the job, after every part had built: the caller
+    # fixed the connector and was then told the plan was the wrong size.
+    source = _local_source(tmp_path, monkeypatch)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/jobs",
+        json={
+            "source_path": str(source),
+            "connector": "vapi",
+            "connector_mode": "provider_import",
+            "scenario_count": 2,
+            "metadata": {"execution_manifest": [_GOOD_ENTRY]},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert sorted(entry["msg"] for entry in response.json()["detail"]) == [
+        "Value error, execution_manifest_count_mismatch",
+        "Value error, provider_import_requires_assistant_id",
+    ]
+
+
+def test_a_bad_entry_and_a_repeated_key_in_the_plan_come_back_in_one_422(
+    tmp_path, monkeypatch
+):
+    source = _local_source(tmp_path, monkeypatch)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/jobs",
+        json={
+            "source_path": str(source),
+            "scenario_count": 2,
+            "metadata": {"execution_manifest": [_BAD_TRIAL, _GOOD_ENTRY]},
+        },
+    )
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == [
+        {
+            "type": "int_parsing",
+            "loc": ["body", "metadata", "execution_manifest", 0, "trial_index"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+        },
+        {
+            "type": "value_error",
+            "loc": ["body"],
+            "msg": "Value error, execution_manifest_duplicate_key",
+        },
+    ]
+
+
+def test_an_error_without_a_code_names_the_field_it_is_about(tmp_path, monkeypatch):
+    source = _local_source(tmp_path, monkeypatch)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post(
+        "/v1/jobs",
+        json={
+            "source_path": str(source),
+            "scenario_count": 1,
+            "metadata": {"execution_manifest": [_BAD_TRIAL]},
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["detail"] == [
+        {
+            "type": "int_parsing",
+            "loc": ["body", "metadata", "execution_manifest", 0, "trial_index"],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+        }
+    ]
+
+
+def test_an_error_without_a_code_in_a_value_submit_sets_itself_is_ours(
+    tmp_path, monkeypatch, caplog
+):
+    # Submit chooses the artifact policy, so a bad value there (a renamed level, say) is this
+    # sandbox's fault: a 500 naming it, not a 422 telling the caller to change what they sent.
+    source = _local_source(tmp_path, monkeypatch)
+    real = sandbox_server.HarnessArtifactPolicy
+    monkeypatch.setattr(
+        sandbox_server,
+        "HarnessArtifactPolicy",
+        lambda **kwargs: real(**{**kwargs, "level": "everything"}),
+    )
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    with caplog.at_level("ERROR", logger=refusals.__name__):
+        response = client.post("/v1/jobs", json={"source_path": str(source)})
+
+    assert response.status_code == 500
+    detail = response.json()["detail"]
+    assert [entry["type"] for entry in detail] == ["sandbox_configuration"]
+    assert detail[0]["loc"] == ["sandbox"]
+    assert any(r.levelname == "ERROR" for r in caplog.records)
+
+
+def test_a_malformed_commit_is_refused_before_any_upload_is_claimed(hosted_sandbox):
+    # The boundary refuses it: the uploaded credential never leaves pending/, so nothing has
+    # to be put back.
+    sandbox = hosted_sandbox
+
+    async def upload():
+        return await _upload_credential(sandbox, "GOOD")
+
+    key = asyncio.run(upload())
+    for sha, code in (
+        (None, "github_commit_sha_required"),
+        ("main", "github_commit_sha_invalid"),
+    ):
+        with pytest.raises(ValidationError, match=code):
+            LocalSandboxRequest(
+                github_repository="acme/agent",
+                github_commit_sha=sha,
+                secret_refs={"GOOD": _ref("mounted", key)},
+            )
+    assert len(list((sandbox.secret_files_root / "pending").iterdir())) == 1
+
+
+def test_a_refusal_whose_uploads_cannot_be_put_back_still_answers_and_cleans_up(
+    hosted_sandbox, monkeypatch, caplog
+):
+    # The credential is claimed, the job is refused, and putting the upload back fails: the
+    # caller still gets the 422, the claim is still deleted, and the loss is logged.
+    sandbox = hosted_sandbox
+    sandbox._execute = _idle_execute
+
+    def refuse(**_kwargs):
+        raise _refusal("execution_manifest_invalid")
+
+    claims_seen = []
+
+    def stuck(self, job_id, _references):
+        claims_seen.append(
+            (self.secret_files_root / "jobs" / job_id / "GOOD").is_file()
+        )
+        raise OSError("pending/ is read-only")
+
+    monkeypatch.setattr(sandbox_server, "HarnessJob", refuse)
+    monkeypatch.setattr(LocalSandbox, "_return_job_secret_files", stuck)
+
+    async def submit():
+        source_id = await _upload_archive(sandbox)
+        upload = await _upload_credential(sandbox, "GOOD")
+        with caplog.at_level("ERROR", logger=sandbox_server.__name__):
+            with pytest.raises(JobRefused) as refused:
+                sandbox.submit(
+                    LocalSandboxRequest(
+                        source_id=source_id,
+                        secret_refs={"GOOD": _ref("mounted", upload)},
+                    )
+                )
+        return refused.value
+
+    refused = asyncio.run(submit())
+
+    assert refused.status_code == 422
+    assert "execution_manifest_invalid" in str(refused)
+    # The upload was claimed before the refusal, so there was a claim to clean up.
+    assert claims_seen == [True]
+    _assert_nothing_left(sandbox)
+    assert not any((sandbox.secret_files_root / "pending").iterdir())
+    assert any(
+        r.levelname == "ERROR"
+        and r.getMessage().startswith("job_refused_uploads_not_returned")
+        for r in caplog.records
+    )
+
+
+def test_an_unexpected_failure_building_the_job_is_still_a_500(tmp_path, monkeypatch):
+    source = _local_source(tmp_path, monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise RuntimeError("not a refusal")
+
+    monkeypatch.setattr(sandbox_server, "HarnessJob", broken)
+    client = TestClient(create_app(tmp_path / "state"), raise_server_exceptions=False)
+
+    response = client.post("/v1/jobs", json={"source_path": str(source)})
+
+    assert response.status_code == 500
+    assert "not a refusal" not in response.text
 
 
 def test_job_submission_requires_exactly_one_source(tmp_path):
@@ -1474,6 +2024,96 @@ def test_tokenless_server_serves_jobs_under_the_flag(tmp_path):
     assert client.get("/v1/jobs").status_code == 200
 
 
+def test_environment_source_transport_runs_inside_the_trusted_server(tmp_path):
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        json={
+            "version": "environment-sources.request.v1",
+            "operation": "prepare",
+            "sources": [],
+            "destination_schema": {"fields": [{"name": "id", "data_type": "string"}]},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["result"]["draft"]["sources"] == []
+
+
+def test_environment_source_transport_rejects_oversized_content_length(
+    tmp_path, monkeypatch
+):
+    from fi.alk.studio import environment_sources
+
+    monkeypatch.setattr(environment_sources, "MAX_REQUEST_BYTES", 8)
+    monkeypatch.setattr(
+        environment_sources,
+        "execute_request",
+        lambda payload: pytest.fail("oversized body reached the processor"),
+    )
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        content=b"{}",
+        headers={"content-length": "9"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == "source_too_large"
+
+
+def test_environment_source_transport_bounds_streamed_bodies(tmp_path, monkeypatch):
+    from fi.alk.studio import environment_sources
+
+    monkeypatch.setattr(environment_sources, "MAX_REQUEST_BYTES", 8)
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        content=(chunk for chunk in (b"1234", b"56789")),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == "source_too_large"
+
+
+def test_environment_source_processing_does_not_block_health(tmp_path, monkeypatch):
+    from fi.alk.studio import environment_sources
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_processor(payload):
+        started.set()
+        assert release.wait(timeout=2)
+        return {
+            "version": "environment-sources.response.v1",
+            "ok": True,
+            "operation": "prepare",
+            "result": {},
+        }
+
+    monkeypatch.setattr(environment_sources, "execute_request", slow_processor)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=create_app(tmp_path / "state"))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            source_request = asyncio.create_task(
+                client.post("/v1/environment-sources", content=b"{}")
+            )
+            assert await asyncio.to_thread(started.wait, 1)
+            assert (await client.get("/health")).json()["status"] == "ok"
+            release.set()
+            assert (await source_request).status_code == 200
+
+    asyncio.run(exercise())
+
+
 @pytest.mark.parametrize("flag", ["1", None])
 @pytest.mark.parametrize(
     ("authorization", "expected"),
@@ -1688,10 +2328,6 @@ class _DedicatedVmJob(HarnessJob):
             isolation=RuntimeIsolation.DEDICATED_VM
         )
     )
-
-
-class _AwaitingDedicatedIsolation(Exception):
-    """The route failed only on the runtime isolation hosted jobs still lack."""
 
 
 async def _idle_execute(*_args):
@@ -1997,6 +2633,41 @@ def test_hosted_submit_names_its_own_values_platform_vault(hosted_sandbox, sourc
     assert claimed_path not in persisted
 
 
+def test_a_refused_job_leaves_its_uploaded_credential_for_the_corrected_resubmit(
+    hosted_sandbox, monkeypatch
+):
+    # The refusal is the caller's to fix; fixing it must not need the credential uploaded
+    # again, so the claim on it is undone rather than the file deleted.
+    sandbox = hosted_sandbox
+    sandbox._execute = _idle_execute
+    build = sandbox_server.HarnessJob
+    refusals_left = [_refusal("execution_manifest_invalid")]
+
+    class _RefusesOnce(build):
+        def __init__(self, **kwargs):
+            if refusals_left:
+                raise refusals_left.pop()
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(sandbox_server, "HarnessJob", _RefusesOnce)
+
+    async def submit_twice():
+        source_id = await _upload_archive(sandbox)
+        upload = await _upload_credential(sandbox, "GOOD")
+        request = LocalSandboxRequest(
+            source_id=source_id, secret_refs={"GOOD": _ref("mounted", upload)}
+        )
+        with pytest.raises(JobRefused, match="execution_manifest_invalid"):
+            sandbox.submit(request)
+        return sandbox.submit(request)
+
+    submitted = asyncio.run(submit_twice())
+
+    claimed = sandbox.secret_files_root / "jobs" / submitted.job.job_id / "GOOD"
+    assert claimed.read_bytes() == b"credential-body"
+    assert not any((sandbox.secret_files_root / "pending").iterdir())
+
+
 def test_hosted_submit_still_refuses_a_mounted_server_key(hosted_sandbox):
     sandbox = hosted_sandbox
     sandbox._execute = _idle_execute
@@ -2005,7 +2676,7 @@ def test_hosted_submit_still_refuses_a_mounted_server_key(hosted_sandbox):
         source_id = await _upload_archive(sandbox)
         upload = await _upload_credential(sandbox, "GOOD")
         with pytest.raises(
-            ValidationError, match="hosted_secret_manager_unsupported: OTHER_VALUE"
+            JobRefused, match="hosted_secret_manager_unsupported: OTHER_VALUE"
         ):
             sandbox.submit(
                 LocalSandboxRequest(
@@ -2344,6 +3015,11 @@ def test_hosted_github_route_accepts_a_submitted_value(tmp_path, monkeypatch):
         if "hosted_isolation_must_be_dedicated_vm" in str(exc):
             raise _AwaitingDedicatedIsolation from exc
         raise
+    if (
+        response.status_code == 500
+        and "hosted_isolation_must_be_dedicated_vm" in response.text
+    ):
+        raise _AwaitingDedicatedIsolation
 
     assert response.status_code == 200
     job = response.json()["job"]
@@ -2502,7 +3178,13 @@ def test_a_rerun_refuses_a_name_no_agent_needs():
 
 @pytest.mark.parametrize(
     "name",
-    ["alk_sandbox_token", "Alk_Anything", "pythonpath", "fi_api_key", "harness_platform_url"],
+    [
+        "alk_sandbox_token",
+        "Alk_Anything",
+        "pythonpath",
+        "harness_observability_api_key",
+        "harness_platform_url",
+    ],
 )
 def test_a_runner_name_is_refused_in_any_case(name):
     with pytest.raises(ValidationError, match="name_reserved"):
@@ -3461,7 +4143,7 @@ def test_a_target_provider_ref_under_a_neutral_alias_reaches_only_the_runtime_na
     assert worker[_ALIASES_ENV] == "MY_AGENT_KEY"
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url", "Alk_X"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url", "Alk_X"])
 def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
     with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
         LocalSandboxRequest(
@@ -3469,7 +4151,7 @@ def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
         )
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url"])
 def test_a_runner_name_is_refused_in_any_case_for_an_upload(tmp_path, name):
     from fastapi import HTTPException
 
@@ -4264,6 +4946,100 @@ def test_an_idle_server_shuts_down_cleanly(tmp_path, caplog):
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def _count_cancels(cancels):
+    """From here on, each task the running loop starts adds itself to ``cancels`` on every cancel() it is sent."""
+
+    class Counted(asyncio.Task):
+        def cancel(self, *args, **kwargs):
+            cancels.append(self)
+            return super().cancel(*args, **kwargs)
+
+    asyncio.get_running_loop().set_task_factory(
+        lambda loop, coro, **kwargs: Counted(coro, loop=loop, **kwargs)
+    )
+
+
+def test_on_the_python310_branch_a_service_stop_leaves_a_cancelled_jobs_cleanup_running(
+    tmp_path, monkeypatch, fake_worker
+):
+    """Python 3.10 has no Task.cancelling(): cancel() records its request, and the service stop that follows finds it
+    there and sends no second cancel, which would cut the job's environment cleanup short."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    monkeypatch.setattr(sandbox_server, "_CANCEL_RESPONSE_SECONDS", 0.3)
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 0.3)
+    released = threading.Event()
+    monkeypatch.setattr(sandbox_server, "stop", lambda _output: released.wait(10))
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            job_id = sandbox.submit(LocalSandboxRequest(source_path=str(source))).job.job_id
+            task = sandbox._tasks[job_id]
+            await _until(lambda: _running(fake_worker))
+            answer = await sandbox.cancel(job_id)
+            recorded = task in sandbox._cancel_requested
+        still_cleaning = not task.done()
+        released.set()
+        await asyncio.wait({task}, timeout=10)
+        return answer, recorded, still_cleaning, [one for one in cancels if one is task]
+
+    answer, recorded, still_cleaning, sent = asyncio.run(scenario())
+
+    assert answer.status.detail == "canceled; environment cleanup still running"
+    assert recorded
+    assert still_cleaning
+    assert len(sent) == 1
+
+
+def test_on_the_python310_branch_the_server_stops_its_jobs_before_it_exits(
+    tmp_path, monkeypatch, fake_worker, stops
+):
+    """Without Task.cancelling(), the service stop cancels a job nobody cancelled, once, and records that it did."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    # Bounded, so a stop that never cancels the job fails here rather than waiting out the real grace.
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 10)
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            response = sandbox.submit(LocalSandboxRequest(source_path=str(source)))
+            task = sandbox._tasks[response.job.job_id]
+            await _until(lambda: _running(fake_worker))
+        # Still inside this loop: only the lifespan can have stopped the job by now.
+        assert task.done()
+        assert fake_worker.children[0].poll() is not None
+        recorded = task in sandbox._cancel_requested
+        return response.job.job_id, recorded, [one for one in cancels if one is task]
+
+    job_id, recorded, sent = asyncio.run(scenario())
+
+    assert recorded
+    assert len(sent) == 1
+    assert len(stops) == 1
+    state = json.loads((sandbox.jobs_root / job_id / "state.json").read_text())
+    assert state["stage"] == "failed"
+    assert state["failure"]["code"] == "service_stopped"
+
+
 def test_the_guard_swaps_every_worker_start():
     seen = []
 
@@ -4331,12 +5107,137 @@ def test_the_worker_allow_list_is_the_one_written_here():
         "AGENTCC_API_KEY", "AGENTCC_BASE_URL", "ALK_AGENT_MODEL", "ALK_DOCKER_BIND_HOST",
         "ALK_DOCKER_NETWORK", "ALK_DOCKER_PUBLISHED_HOST",
         "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "ALK_HARNESS", "ALK_HARNESS_MODEL",
-        "ALK_HARNESS_THINKING", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
+        "ALK_HARNESS_THINKING", "ALK_HARNESS_THINKING_LEVEL", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
         "ALK_VERTEX_LOCATION", "ANTHROPIC_MODEL", "ANTHROPIC_VERTEX_PROJECT_ID",
         "CARTESIA_API_KEY", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION", "DOCKER_HOST",
-        "FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CLOUD_PROJECT", "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY",
-        "HARNESS_PLATFORM_URL", "HARNESS_RUNTIME_WEBHOOK_URL", "HARNESS_VOICE_INFRA_RETRIES",
-        "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT", "HARNESS_WEBHOOK_URL", "HOME", "LANG",
-        "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
+        "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY", "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY", "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_WORKSPACE_ID", "HARNESS_RUNTIME_WEBHOOK_URL",
+        "HARNESS_VOICE_INFRA_RETRIES", "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT",
+        "HARNESS_WEBHOOK_URL", "HOME", "LANG", "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH",
+        "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize("name", ["FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL"])
+def test_sandbox_requests_accept_customer_fi_variables_and_target_refs(request_type, name):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    req_env = request_type(**extra, environment_values={name: "customer-fi-value"})
+    assert req_env.environment_values[name].get_secret_value() == "customer-fi-value"
+    req_ref = request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+    assert name in req_ref.secret_refs
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
+        "harness_observability_api_key",
+        "harness_platform_workspace_id",
+    ],
+)
+def test_sandbox_requests_reject_harness_observability_and_platform_names_case_insensitively(
+    request_type, name
+):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    with pytest.raises(ValidationError, match=f"environment_name_reserved: {name}"):
+        request_type(**extra, environment_values={name: "attempt"})
+    with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
+        request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+
+
+def test_sandbox_routes_customer_fi_values_into_runtime_namespace_not_controller_env(
+    local_sandbox, launched_workers, monkeypatch
+):
+    monkeypatch.setenv("FI_API_KEY", "host-fi-canary")
+    monkeypatch.setenv("FI_SECRET_KEY", "host-fi-secret-canary")
+    monkeypatch.setenv("FI_BASE_URL", "https://host-fi.invalid")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+
+    job = _run_local_job(
+        local_sandbox,
+        environment_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+        },
+    )
+
+    assert _state(local_sandbox, job)["stage"] == "completed"
+    worker_env = _only_worker_env(launched_workers)
+    assert "FI_API_KEY" not in worker_env
+    assert "FI_SECRET_KEY" not in worker_env
+    assert "FI_BASE_URL" not in worker_env
+    assert worker_env["ALK_RUNTIME_VALUE_FI_API_KEY"] == "customer-fi-key"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_SECRET_KEY"] == "customer-fi-secret"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_BASE_URL"] == "https://customer-fi.example"
+    assert worker_env["HARNESS_OBSERVABILITY_API_KEY"] == "platform-obs-key"
+    assert worker_env["HARNESS_OBSERVABILITY_SECRET_KEY"] == "platform-obs-secret"
+
+
+def test_sandbox_allows_uploading_customer_fi_secret_file_and_rejects_observability_alias(tmp_path):
+    sandbox = LocalSandbox(
+        tmp_path / "state",
+        upload_root=tmp_path / "uploads",
+        secret_file_root=tmp_path / "secret-files",
+    )
+
+    key = asyncio.run(_upload_credential(sandbox, "FI_API_KEY"))
+    assert isinstance(key, str) and key
+    LocalSandboxRequest(
+        source_path="/tmp/agent",
+        secret_refs={"FI_API_KEY": _ref("mounted", key)},
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(_upload_credential(sandbox, "harness_observability_api_key"))
+    assert refused.value.status_code == 400
+
+
+def test_importing_the_sandbox_server_touches_no_files(tmp_path: Path, worker_guard) -> None:
+    # Creating the app wipes and recreates the secret-file root. Done at import, parallel test
+    # workers collecting any module that imports this one raced on secret-files/pending
+    # (FileExistsError, FileNotFoundError), and a mere import cleared a running server's uploads.
+    # A fresh interpreter, started past the guard: this test's own process imported it long ago.
+    root = tmp_path / "sandbox"
+    child = worker_guard.real_popen(
+        [sys.executable, "-c", "import fi.alk.harness.sandbox_server"],
+        cwd=tmp_path,
+        env={**os.environ, "ALK_SANDBOX_ROOT": str(root)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, stderr = child.communicate(timeout=120)
+    assert child.returncode == 0, stderr
+    assert not root.exists()
+    assert not (tmp_path / "artifacts").exists()
+    assert not hasattr(sandbox_server, "app")
+
+
+def test_the_server_is_built_once_when_it_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from uvicorn.importer import import_from_string
+
+    served: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: served.append((args, kwargs)))
+    monkeypatch.setattr(sandbox_server, "_startup_refusal", lambda *args: None)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+    monkeypatch.setattr("fi.alk.harness.privilege.establish_isolation", lambda: None)
+
+    sandbox_server.main()
+
+    [(args, kwargs)] = served
+    assert kwargs["factory"] is True
+    assert import_from_string(args[0]) is sandbox_server.create_app

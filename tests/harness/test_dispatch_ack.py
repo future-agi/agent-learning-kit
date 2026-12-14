@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+from test_call_runner import FakeAdapter, _context
+
 from fi.alk.harness import call_runner as cr
 from fi.alk.harness import hosted_scheduler as hs
 from fi.alk.harness.hosted_scheduler import CallAborted
@@ -124,13 +126,11 @@ def test_known_domains_are_unchanged_by_the_fallback() -> None:
 
 
 def _runner() -> cr.CallRunnerImpl:
-    runner = cr.CallRunnerImpl.__new__(cr.CallRunnerImpl)
-    runner._adapter = None  # never touched: no calls, no result
-    runner._collect_calls = lambda runtime: ()  # instance override
-    # A bundle with no tool-trace seam and no actors: the trial never reads the world's door.
-    runner._context = SimpleNamespace(
-        evidence_seam=None, bundle_dir=Path(tempfile.mkdtemp()), usage_reporter=None
-    )
+    # Built by its own constructor, so the runner carries all the state `_translate_report` reads; a
+    # hand-assembled `__new__` runner fell behind each time the runner gained a field.
+    _job, context = _context(tmp_path=Path(tempfile.mkdtemp()), evidence_seam=None)
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=None)
+    runner._collect_calls = lambda runtime, **_: ()  # instance override: no tool calls
     return runner
 
 
@@ -157,7 +157,7 @@ def _translate(report: SimpleNamespace) -> CallAborted:
         asyncio.run(
             runner._translate_report(
                 report,
-                runtime=SimpleNamespace(endpoints={}),
+                runtime=SimpleNamespace(endpoints={}, metadata={}),
                 scenario_key="k1",
                 started_at=datetime.now(timezone.utc),
             )

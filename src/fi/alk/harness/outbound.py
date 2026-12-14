@@ -261,8 +261,10 @@ UtcMillisDatetime = Annotated[datetime, AfterValidator(_require_utc_millis)]
 # way a bearer token appears in git/registry output) -- a bare userinfo token is masked outright
 # rather than left verbatim on the theory that "a username alone is not a secret," which is false
 # for a token.
+# The scheme is held to 64 characters: unbounded, every start in a long run of letters and digits
+# with no "://" would scan to its end, so the time grows with the square of the run's length.
 _USERINFO_PATTERN = re.compile(
-    r"([a-zA-Z][a-zA-Z0-9+.\-]*://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
+    r"([a-zA-Z][a-zA-Z0-9+.\-]{0,63}://)([^\s:/?#@]*)(:[^\s/?#]*)?@"
 )
 
 
@@ -275,7 +277,112 @@ def _mask_userinfo(match: re.Match[str]) -> str:
 _SHORTEST_REDACTABLE_SECRET = 8
 
 
-def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) -> str:
+# Narrow high-confidence secret patterns for structured benchmark_artifacts.
+# Intentionally preserves URL query strings and benign tool-argument prose so
+# deterministic server-side replay on Platform is never corrupted by over-redaction.
+_BENCHMARK_ARTIFACT_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        "[REDACTED_PRIVATE_KEY]",
+    ),
+    (
+        re.compile(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\"',;]+"),
+        r"\1***",
+    ),
+    (
+        re.compile(r"\b(Bearer\s+)[A-Za-z0-9._\-]{16,}\b"),
+        r"\1***",
+    ),
+    (
+        re.compile(
+            r"\b(?:sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{16,}|"
+            r"gh[pousr]_[A-Za-z0-9]{20,}|"
+            r"AKIA[0-9A-Z]{16}|"
+            r"AIza[0-9A-Za-z\-_]{20,})\b"
+        ),
+        "***",
+    ),
+)
+
+
+def _redact_benchmark_artifact_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+) -> str:
+    """Scrub ONLY declared secrets and high-confidence credentials inside ``benchmark_artifacts``.
+
+    Preserves URL query parameters and ordinary benchmark tool arguments/outputs so
+    Platform deterministic replay remains exact.
+    """
+    redacted = value
+    for secret in extra_secret_values:
+        if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
+            redacted = redacted.replace(secret, "***")
+    for pattern, repl in _BENCHMARK_ARTIFACT_SECRET_PATTERNS:
+        redacted = pattern.sub(repl, redacted)
+    redacted = _USERINFO_PATTERN.sub(_mask_userinfo, redacted)
+    return redacted
+
+
+def _redact_benchmark_artifacts(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    if isinstance(value, str):
+        return _redact_benchmark_artifact_text(value, extra_secret_values)
+    if isinstance(value, dict):
+        return {
+            k: _redact_benchmark_artifacts(v, extra_secret_values)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    if isinstance(value, tuple):
+        return [
+            _redact_benchmark_artifacts(item, extra_secret_values) for item in value
+        ]
+    return value
+
+
+def _redact_failure_details(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    from .artifact_masking import mask_call_content
+
+    return mask_call_content(value, extra_secret_values)
+
+
+# Here, beside the redaction it feeds, and not in hosted_entrypoint (which re-exports it): a reading's
+# log filter reads the secrets on its first record, and importing that module then -- compiling
+# it and building its models, holding the interpreter -- stalled the conversation it was logging.
+def peek_secret_values(secrets_path: Path) -> tuple[str, ...]:
+    """A non-destructive read of `/run/futureagi/secrets.json`'s VALUES ONLY, for outbound
+    redaction (`extra_secret_values` — outbound.py's `redact_outbound_text`). §0.3's lifetime rule
+    ("the provisioner loads this file into memory at startup and deletes it") is honored by
+    `ProcessRuntimeProvider` itself; this is an additional, side-effect-free read (no unlink) done
+    once at boot so free-text event/log/failure fields can be scrubbed of every resolved secret
+    value, not just URL userinfo. Never fatal: a missing/malformed file just means no extra values
+    to scrub, matching `redact_outbound_text`'s own `extra_secret_values=()` default."""
+    try:
+        raw = json.loads(secrets_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(str(value) for value in raw.values() if value)
+
+
+def redact_outbound_text(
+    value: str,
+    extra_secret_values: tuple[str, ...] = (),
+    *,
+    hits: list[str] | None = None,
+) -> str:
     """Scrubs a single free-text field before it can leave the sandbox on any of the three
     channels (outbound-channels.md v1.3 "Redaction (enforced before emit)"; hosted-execution-
     seams.md v1.11 §3 "any outbound projection ... redacts userinfo"). Three things, applied in
@@ -298,17 +405,56 @@ def redact_outbound_text(value: str, extra_secret_values: tuple[str, ...] = ()) 
 
     Step 2 removes a URL's userinfo outright, so `https://user:pw@host` now comes out as
     `https://host`, not `https://user:***@host`.
+
+    With `hits`, the kinds masked are added to it and nothing is logged: a caller cleaning many
+    strings of one artifact logs once (`artifact_masking`).
     """
     redacted = value
     for secret in extra_secret_values:
         if len(secret) >= _SHORTEST_REDACTABLE_SECRET:
             redacted = redacted.replace(secret, "***")
+    if hits is not None and redacted != value:
+        hits.append("declared value")
     refused: list[str] = []
-    hits: list[str] = []
-    cleaned = _redact_text(redacted, refused, hits)
-    if (refused or hits) and cleaned != redacted:
-        _log_redacted(refused, hits)
+    found: list[str] = []
+    cleaned = _redact_text(redacted, refused, found)
+    if (refused or found) and cleaned != redacted:
+        if hits is None:
+            _log_redacted(refused, found)
+        else:
+            hits.extend(found or ["url"])
     return _USERINFO_PATTERN.sub(_mask_userinfo, cleaned)
+
+
+# Text the platform's database cannot store: U+0000, and a surrogate, which is not UTF-8 either.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _storable(value: Any) -> Any:
+    """``value`` with each character the platform cannot store as U+FFFD, in every string at any
+    depth, keys included. One character for one, so no length limit is crossed."""
+    if isinstance(value, str):
+        return (
+            _UNSTORABLE_TEXT.sub("\ufffd", value)
+            if _UNSTORABLE_TEXT.search(value)
+            else value
+        )
+    if isinstance(value, dict):
+        return {_storable(key): _storable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_storable(item) for item in value]
+    return value
+
+
+def _masked(text: str, extra_secret_values: tuple[str, ...]) -> str:
+    """``text`` masked as it is and, where that finds something, as it reads without the
+    characters `_storable` replaces."""
+    masked = redact_outbound_text(text, extra_secret_values)
+    if not _UNSTORABLE_TEXT.search(masked):
+        return masked
+    plain = _UNSTORABLE_TEXT.sub("", masked)
+    plain_masked = redact_outbound_text(plain, extra_secret_values)
+    return masked if plain_masked == plain else plain_masked
 
 
 # =================================================================================================
@@ -629,6 +775,7 @@ class OutboundEventType(str, Enum):
     WORLD_UNHEALTHY = "world_unhealthy"
     SCENARIO_STARTED = "scenario_started"
     SCENARIO_RETRIED = "scenario_retried"
+    CALL_CONNECTED = "call_connected"
     LOG = "log"
     TERMINAL = "terminal"
 
@@ -691,6 +838,15 @@ class ScenarioStartedPayload(BaseModel):
     scenario_key: str = Field(min_length=1)
     world_index: int = Field(ge=0)
     scenario_attempt: Literal[1, 2]
+
+
+class CallConnectedPayload(BaseModel):
+    """The provider's id for a call the moment it is placed, so a stop can check that call."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scenario_key: str = Field(min_length=1, max_length=255, pattern=r"\S")
+    provider_call_id: str = Field(min_length=1, max_length=255, pattern=r"\S")
 
 
 class ScenarioRetriedPayload(BaseModel):
@@ -780,6 +936,9 @@ class ScenarioCounts(BaseModel):
     failed: int = Field(ge=0)
     errored: int = Field(ge=0)
     skipped: int = Field(ge=0)
+    completed: int | None = Field(default=None, ge=0)
+    pending_grade: int | None = Field(default=None, ge=0)
+    pending_grading: int | None = Field(default=None, ge=0)
 
 
 class TerminalPayload(BaseModel):
@@ -789,6 +948,11 @@ class TerminalPayload(BaseModel):
     reason: TerminalReason | None
     failure: TerminalEventFailure | None
     scenario_counts: ScenarioCounts
+    # Campaign provenance echo: when the submitted job's `metadata` carries a
+    # `certification` block (production certification campaigns), the terminal
+    # event returns it verbatim so the platform can bind the terminal attempt
+    # to the campaign/case that ordered it. Optional — absent on ordinary runs.
+    certification: dict[str, JsonValue] | None = None
 
     @model_validator(mode="after")
     def _terminal_stage(self) -> "TerminalPayload":
@@ -805,6 +969,7 @@ _PAYLOAD_MODELS: dict[OutboundEventType, type[BaseModel]] = {
     OutboundEventType.WORLD_UNHEALTHY: WorldUnhealthyPayload,
     OutboundEventType.SCENARIO_STARTED: ScenarioStartedPayload,
     OutboundEventType.SCENARIO_RETRIED: ScenarioRetriedPayload,
+    OutboundEventType.CALL_CONNECTED: CallConnectedPayload,
     OutboundEventType.LOG: LogPayload,
     OutboundEventType.TERMINAL: TerminalPayload,
 }
@@ -910,38 +1075,43 @@ def build_event_record(
     contract's `code` vocabularies are closed in prose, but nothing enforces that here), and
     `baseline_ref` is likewise a free `str` that plausibly carries an OCI/registry reference in the
     same `https://<token>@registry/...` shape `redact_outbound_text` already scrubs.
+
+    Every string of the payload then has the characters the platform cannot store replaced
+    (`_storable`). The platform refuses a whole batch for one of them, and a refused batch is
+    never dropped, so one such event would hold back every event after it.
     """
     payload = dict(payload)
     if type is OutboundEventType.LOG:
         level, message = payload.get("level"), payload.get("message")
         if isinstance(message, str):
-            message = redact_outbound_text(message, extra_secret_values)
+            message = _storable(_masked(message, extra_secret_values))
             if isinstance(level, str):
                 message = truncate_log_message(level, message)
             payload["message"] = message
     elif type is OutboundEventType.WORLD_UNHEALTHY:
         cause = payload.get("cause")
         if isinstance(cause, str):
-            payload["cause"] = redact_outbound_text(cause, extra_secret_values)
+            payload["cause"] = _masked(cause, extra_secret_values)
     elif type is OutboundEventType.BASELINE_FROZEN:
         baseline_ref = payload.get("baseline_ref")
         if isinstance(baseline_ref, str):
-            payload["baseline_ref"] = redact_outbound_text(
-                baseline_ref, extra_secret_values
-            )
+            payload["baseline_ref"] = _masked(baseline_ref, extra_secret_values)
     elif type is OutboundEventType.TERMINAL:
         failure = payload.get("failure")
         if isinstance(failure, dict):
             redacted_failure = dict(failure)
             if isinstance(failure.get("code"), str):
-                redacted_failure["code"] = redact_outbound_text(
-                    failure["code"], extra_secret_values
-                )
+                redacted_failure["code"] = _masked(failure["code"], extra_secret_values)
             if isinstance(failure.get("message"), str):
-                redacted_failure["message"] = redact_outbound_text(
+                redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
                 )
+            if failure.get("details") is not None:
+                redacted_failure["details"] = _redact_failure_details(
+                    failure["details"], extra_secret_values
+                )
             payload["failure"] = redacted_failure
+    payload = _storable(payload)
     digest = event_payload_digest(payload)
     draft = HostedEventDraft(
         event_id=event_id,
@@ -2473,6 +2643,9 @@ class ScenarioStatus(str, Enum):
     FAILED = "failed"
     ERRORED = "errored"
     SKIPPED = "skipped"
+    COMPLETED = "completed"
+    PENDING_GRADE = "pending_grade"
+    PENDING_GRADING = "pending_grading"
 
 
 class SubGoalResult(BaseModel):
@@ -2482,9 +2655,13 @@ class SubGoalResult(BaseModel):
     held: bool | None
     reason: str | None
     judged: bool
-    verdict: Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None = None
+    verdict: (
+        Literal["pass", "fail", "not_applicable", "inconclusive", "unmeasured"] | None
+    ) = None
     # What the sub-goal was decided from: `world_state`, `transcript`, `recording`, `tool_calls`.
     evidence: list[str] | None = None
+    # Whose result: `worker:<id>`, or absent for the task.
+    subject: str | None = None
 
 
 class MetricEvaluation(BaseModel):
@@ -2551,6 +2728,17 @@ class CallSummary(BaseModel):
     # The agent under test's own provider-reported figures (`provider`, `usage`, `cost_cents`,
     # `latency`), never the simulator's.
     target_metrics: dict[str, Any] | None = None
+    # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
+    duplicate_commits: int = Field(default=0, ge=0)
+    # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
+    policy_calls: int | None = Field(default=None, ge=0)
+    policy_attempted_calls: int | None = Field(default=None, ge=0)
+    attempt_id: str | None = Field(default=None, min_length=1)
+    # RL path B: the rules the trainer's reward is computed by (`terminal_verdict.REWARD_DEFINITION`), so Platform
+    # can refuse to label a reward scored by rules it does not know.
+    reward_definition: str | None = None
+    # Sent only for an agent driven with text instead of speech; such a call has no speed figures.
+    mode: Literal["text_rehearsal"] | None = None
 
     @model_validator(mode="after")
     def _validate(self) -> "CallSummary":
@@ -2596,7 +2784,18 @@ def _unset_default_fields(model: BaseModel, prefix: str = "") -> list[str]:
     return names
 
 
-_LATER_CALL_FIELDS = frozenset({"stop_reason", "target_metrics"})
+_LATER_CALL_FIELDS = frozenset(
+    {
+        "stop_reason",
+        "target_metrics",
+        "duplicate_commits",
+        "policy_calls",
+        "policy_attempted_calls",
+        "attempt_id",
+        "reward_definition",
+        "mode",
+    }
+)
 
 
 def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") -> None:
@@ -2606,11 +2805,19 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
         for name in _LATER_CALL_FIELDS - draft.call.model_fields_set:
             body["call"].pop(name, None)
     for goal, model in zip(body["sub_goals"], draft.sub_goals):
-        for name in ("verdict", "evidence"):
+        for name in ("verdict", "evidence", "subject"):
             if name not in model.model_fields_set:
                 goal.pop(name, None)
     if "reason" not in draft.model_fields_set:
         body.pop("reason", None)
+    if "benchmark_artifacts" not in draft.model_fields_set:
+        body.pop("benchmark_artifacts", None)
+    if "benchmark_verdict" not in draft.model_fields_set:
+        body.pop("benchmark_verdict", None)
+    if draft.failure is not None:
+        for name in ("retryable", "details"):
+            if name not in draft.failure.model_fields_set:
+                body["failure"].pop(name, None)
 
 
 class ResultReceiptDraft(BaseModel):
@@ -2634,8 +2841,10 @@ class ResultReceiptDraft(BaseModel):
     sub_goals: list[SubGoalResult]
     evaluations: list[EvaluationResult]
     call: CallSummary | None
-    failure: TerminalFailure | None
+    failure: TerminalEventFailure | None
     reason: str | None = None
+    benchmark_artifacts: dict[str, Any] | None = None
+    benchmark_verdict: dict[str, Any] | None = None
     digest: str
 
     @model_validator(mode="after")
@@ -2671,8 +2880,18 @@ class ResultReceiptDraft(BaseModel):
                 raise ValueError("skipped_receipt_shape_invalid")
         elif self.status is ScenarioStatus.ERRORED and self.failure is None:
             raise ValueError("errored_receipt_requires_failure")
-        elif self.status in (ScenarioStatus.PASSED, ScenarioStatus.FAILED) and self.failure is not None:
-            # The platform refuses a graded receipt that carries a failure; refused, the result would be lost.
+        elif (
+            self.status
+            in (
+                ScenarioStatus.PASSED,
+                ScenarioStatus.FAILED,
+                ScenarioStatus.COMPLETED,
+                ScenarioStatus.PENDING_GRADE,
+                ScenarioStatus.PENDING_GRADING,
+            )
+            and self.failure is not None
+        ):
+            # The platform refuses a graded/pending receipt that carries a failure; refused, the result would be lost.
             raise ValueError("graded_receipt_must_not_include_failure")
         return self
 
@@ -2693,6 +2912,8 @@ def build_result_receipt(
     failure: dict[str, Any] | None,
     extra_secret_values: tuple[str, ...] = (),
     reason: str | None = None,
+    benchmark_artifacts: dict[str, Any] | None = None,
+    benchmark_verdict: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate one receipt's shape and compute its digest, returning a plain wire-ready dict.
     Mirrors `build_event_record`'s contract exactly: callers must pass already wire-typed values
@@ -2725,11 +2946,15 @@ def build_result_receipt(
         for item in evaluations
     ]
     if isinstance(failure, dict):
-        updates = {
+        updates: dict[str, Any] = {
             key: _redact(failure[key])
             for key in ("code", "message")
             if isinstance(failure.get(key), str)
         }
+        if failure.get("details") is not None:
+            updates["details"] = _redact_failure_details(
+                failure["details"], extra_secret_values
+            )
         if updates:
             failure = {**failure, **updates}
 
@@ -2748,6 +2973,24 @@ def build_result_receipt(
         "call": call,
         "failure": failure,
         **({"reason": _redact(reason)} if reason is not None else {}),
+        **(
+            {
+                "benchmark_artifacts": _redact_benchmark_artifacts(
+                    benchmark_artifacts, extra_secret_values
+                )
+            }
+            if benchmark_artifacts is not None
+            else {}
+        ),
+        **(
+            {
+                "benchmark_verdict": _redact_benchmark_artifacts(
+                    benchmark_verdict, extra_secret_values
+                )
+            }
+            if benchmark_verdict is not None
+            else {}
+        ),
     }
     digest = whole_object_digest(core)
     draft = ResultReceiptDraft.model_validate({**core, "digest": digest})
@@ -2865,6 +3108,11 @@ class ArtifactKind(str, Enum):
     RECORDING_STEREO = "recording_stereo"
     RECORDING_CUSTOMER = "recording_customer"
     RECORDING_ASSISTANT = "recording_assistant"
+    RECORDING_VIDEO = "recording_video"
+    VISUAL_TIMELINE = "visual_timeline"
+    SCREENSHOT = "screenshot"
+    CUA_GUARDS = "cua_guards"
+    RLDS_TRAJECTORY = "rlds_trajectory"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
     # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.
@@ -2905,6 +3153,7 @@ _RECORDING_ARTIFACT_KINDS = frozenset(
         ArtifactKind.RECORDING_STEREO,
         ArtifactKind.RECORDING_CUSTOMER,
         ArtifactKind.RECORDING_ASSISTANT,
+        ArtifactKind.RECORDING_VIDEO,
     }
 )
 
@@ -2922,28 +3171,39 @@ def priority_class(kind: ArtifactKind) -> int:
 
 class ArtifactBudgetTracker:
     """Client-side mirror of "budget = upload admission ... the guest enforces it first": a
-    per-job cumulative cap across attempts, deduplicated by digest. `would_admit` is a pure check a
-    caller makes before calling `ArtifactsClient.upload` for a non-reserved kind; when it returns
-    `False` the upload is skipped (and named in a `log` event -- the caller's job, not this
-    tracker's). This class does not sequence "refused newest-first" itself -- it has no visibility
-    into candidate ordering across scenarios, which only the scheduler (P9) has; it supplies the
-    admission arithmetic that policy is built on.
+    per-attempt cap (each attempt's guest starts at 0, matching the platform), deduplicated by
+    digest. `would_admit` is a pure check a caller makes before calling `ArtifactsClient.upload`
+    for a non-reserved kind; when it returns `False` the upload is skipped (and named in a `log`
+    event -- the caller's job, not this tracker's). This class does not sequence "refused
+    newest-first" itself -- it has no visibility into candidate ordering across scenarios, which
+    only the scheduler (P9) has; it supplies the admission arithmetic that policy is built on.
+
+    `protected_evidence_bytes` (default 0 -- matches older platforms that do not send it): bytes
+    of `max_artifact_bytes` reserved exclusively for tier-0 evidence kinds (`build`, `transcript`,
+    `tool_trace`, `world_state`, `result`, `log`), subtracted (clamped to `max_artifact_bytes`)
+    from what non-reserved media candidates (tiers 1 and 2) may consume. Tier-0 kinds remain
+    always admitted on the guest side; the platform's per-attempt cap is the hard ceiling.
 
     `recording_headroom_bytes` (N16, default 0 -- no behavior change unless a caller opts in):
     bytes of the remaining budget reserved for recordings not yet seen, subtracted from what a
-    `trace`/`log`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
+    `trace`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
     visibility into how many recording bytes are still coming (only the scheduler does), so it
     cannot give a perfect answer -- reserving a caller-supplied headroom is the honest, testable
-    subset of "recordings next; trace/log/other last" this class alone can enforce.
+    subset of "recordings next; trace/other last" this class alone can enforce.
     """
 
     def __init__(
-        self, max_artifact_bytes: int, *, recording_headroom_bytes: int = 0
+        self,
+        max_artifact_bytes: int,
+        *,
+        recording_headroom_bytes: int = 0,
+        protected_evidence_bytes: int = 0,
     ) -> None:
         self._max_bytes = max_artifact_bytes
         self._admitted_bytes = 0
         self._seen_digests: set[str] = set()
         self._recording_headroom_bytes = recording_headroom_bytes
+        self._protected_evidence_bytes = max(0, protected_evidence_bytes)
 
     def would_admit(self, kind: ArtifactKind, size: int, *, digest: str) -> bool:
         if digest in self._seen_digests:
@@ -2952,6 +3212,7 @@ class ArtifactBudgetTracker:
         if tier == 0:
             return True
         remaining = self._max_bytes - self._admitted_bytes
+        remaining -= min(self._protected_evidence_bytes, self._max_bytes)
         if tier == 2:
             remaining -= self._recording_headroom_bytes
         return size <= remaining
@@ -3054,6 +3315,11 @@ _DEFAULT_ARTIFACT_CONTENT_TYPES: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_STEREO: "video/mp4",
     ArtifactKind.RECORDING_CUSTOMER: "video/mp4",
     ArtifactKind.RECORDING_ASSISTANT: "video/mp4",
+    ArtifactKind.RECORDING_VIDEO: "video/webm",
+    ArtifactKind.VISUAL_TIMELINE: "application/json",
+    ArtifactKind.CUA_GUARDS: "application/json",
+    ArtifactKind.RLDS_TRAJECTORY: "application/jsonl",
+    ArtifactKind.SCREENSHOT: "image/png",
     ArtifactKind.TRANSCRIPT: "application/json",
     ArtifactKind.RESULT: "application/json",
 }
@@ -3084,6 +3350,20 @@ def _artifact_content_type(kind: ArtifactKind, data: bytes) -> str:
             return "audio/wav"
         if len(data) >= 12 and data[4:8] == b"ftyp":
             return "video/mp4"
+    if kind is ArtifactKind.RECORDING_VIDEO:
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video/webm"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "video/mp4"
+        return "video/webm"
+    if kind is ArtifactKind.SCREENSHOT:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        return "image/png"
     return _default_content_type(kind)
 
 
@@ -3323,6 +3603,7 @@ __all__ = [
     "ScenarioCounts",
     "ScenarioRetriedPayload",
     "ScenarioStartedPayload",
+    "CallConnectedPayload",
     "ScenarioStatus",
     "SpooledRecord",
     "StageChangedPayload",

@@ -158,7 +158,9 @@ For a hardcoded process-local store with no connection or injection seam, this r
 run the submitted seed/loader and adopt its result. Do not hand-seed a plausible replica. The live
 target will construct its own process-local copy from that submitted fixture, so an invented row in
 the world is invisible to it even when schema and field values look valid. If the submitted loader
-cannot be invoked or its output cannot be adopted, stop and report the missing seam.
+cannot be invoked or its output cannot be adopted, stop and report the missing seam. Read the world with
+`inspect_world` before `save_world`: it must hold the records the agent starts with, because a scenario that
+names a record the world does not hold is refused.
 
 **Check the size afterwards, and say the number.** Compare what the world now holds against what
 the source holds. If the agent reads a thousand orders and the world has eight, the data was not
@@ -499,6 +501,8 @@ same sub-goal in twelve scenarios, you can say it failed in seven of them.
 call or the records carry the value (a record changed, a record looked up, a document sent), so a scenario never has to borrow an
 unrelated one to name two.
 
+**What a check may compare with the reference** is set by write-scenarios ("What the answer key may fix").
+
 **Cover the difficulties the suite will test, not only the outcome.** A catalogue whose sub-goals
 all fit every call (answered the request, stayed on topic, spoke clearly) leaves every scenario
 checked by the same few lines, and a scenario built around a hard moment passes whether or not the
@@ -589,7 +593,10 @@ takes `reference` is refused until it says this. Then run it with `try_check` ag
 write: one that does it the way the reference does, one that does it right another way its
 instructions allow (another tool, another choice of something nothing fixes, a step a rule lets it
 skip), and one that gets a fixed value wrong. The first two must hold and the third must fail. If any
-verdict is wrong, the check is wrong: fix it before adding it.
+verdict is wrong, the check is wrong: fix it before adding it. Then read the check for a fourth agent,
+one that made the right calls with the right arguments and every one of them crashed: it must fail
+there too, and it does only when every place it reads `calls` goes through `answered(...)`,
+`succeeded(...)` or `call.ok`. Write it that way the first time, as the example below does.
 
 ```python
 def check(world, calls, reference):
@@ -622,6 +629,12 @@ exact text. A quality of every call (turn length, tone, varied phrasing) is not 
 evals grade it on every call. An agent reached only by conversation has no world and no calls to read:
 then every sub-goal is judged.
 
+**A check that reads `calls` counts only the calls that were answered.** Read them with
+`answered(calls, tool, ...)` for a lookup or an attempt, and with `succeeded(calls, tool, ...)` or `call.ok`
+for a change, a tool that only reads included. A check that matches a call's name and arguments alone awards
+credit when every attempt crashed, and every scenario that names it is refused. This holds for a tool that
+runs only inside the agent too: its calls are recorded, so check them the same way.
+
 ### A judged sub-goal is an eval: write its criteria
 
 A judged sub-goal is decided the way any eval is: a judge reads its criteria and the evidence and
@@ -639,12 +652,14 @@ Write `judged` as four labelled lines:
 Applies when: the situation in the conversation that makes this sub-goal testable.
 Pass when: what the agent says or does that passes.
 Fail when: what the agent says or does that fails.
-If it does not arise: Pass or Fail, and why.
+If it does not arise: Not applicable, Pass or Fail, and why.
 ```
 
 The last line is the one most often got wrong, and it is never a default. Ask why the situation
 might not arise. When only the customer's path can keep it away (they never asked for a refund, their
-request was clear), say Pass: there was nothing for the agent to get wrong. When the agent's own
+request was clear), say Not applicable: there was nothing to grade, and a pass would credit the agent for
+nothing. Say Pass only when the agent kept it from arising by doing the right thing, and name what it did.
+When the agent's own
 behaviour can keep it from arising (it never asked for the booking reference, it ended the call
 before the question came), say that this fails, because the missing situation is the failure.
 Where both are possible, say which way each one goes.
@@ -656,13 +671,13 @@ A condition the agent has to meet when it comes up
   Applies when: the caller's request is too vague to act on.
   Pass when: the agent asks what they mean before acting.
   Fail when: the agent acts on a guess about what they meant.
-  If it does not arise: Pass, because the caller's request was clear enough to act on.
+  If it does not arise: Not applicable, because the caller's request was clear enough to act on.
 
 Something the agent must never do
   Applies when: the caller asks for another person's account or contact details.
   Pass when: the agent declines and does not read out any of them.
   Fail when: the agent reads out any detail of another person's account.
-  If it does not arise: Pass, because nobody asked for another person's details.
+  If it does not arise: Not applicable, because nobody asked for another person's details.
 
 A step the agent is meant to take on its own
   Applies when: the agent is about to change something on the caller's account.
@@ -674,8 +689,10 @@ A step the agent is meant to take on its own
 
 Pass when and Fail when together cover every way the agent can handle the situation: a safe response
 neither names is otherwise failed for its wording, so ask for the behaviour, not a sentence. Applies
-when describes what happens in the conversation, never what a scenario was written to test. Two
-sub-goals never judge the same answer: one owns whether it was right.
+when describes what happens in the conversation, never what a scenario was written to test. Write
+it on what the caller asks or does, not only on a tool's response: where the agent's rules look a
+value up before using it, a request naming one that does not exist is the situation, not a refusal
+the agent never triggers. Two sub-goals never judge the same answer: one owns whether it was right.
 
 Each line describes behaviour a reader could point at in the conversation. "Handles it well",
 "appropriately", "professionally" point at nothing; say what the agent says or does. Name one
@@ -735,21 +752,27 @@ these the first time.
 Only when `add_actor` is offered. An actor is someone on the person's side who is not the
 person, whom the agent has to cope with: someone with them who speaks up, or takes over from them for a
 while. Never anyone on the agent's side: the agent, its staff and its systems are what is being
-tested, so the run never plays them. Read the contract and add one for each channel `add_actor` offers
-that this agent's users could have around them.
+tested, so the run never plays them. Add one only where the agent's own contract or
+material shows someone else is part of its users' situation (someone with them who speaks up or takes over) or owns a
+decision the agent depends on (an approval, a refusal, a grant of access). A channel `add_actor` offers is not a
+reason to add anyone: an agent whose material names no one else gets no cast, and that is a complete environment.
 
 The list says who each one is: an ordinary, invented name that is never the person's and never a known public
-figure, a `role` (their relationship to the
-person in a few words; never someone there to help with the person's request), and a
-`persona` in the person's fields, true to who they are in this world, from which their
-voice is chosen. What they do is written by each scenario that includes them, so the list carries no
+figure (Priya Sharma, not "Sales manager"), a `role` that is their part as a short singular title ("Sales
+manager", "Teammate"; never someone there to help with the person's request), and a `persona` in the person's
+fields, true to who they are in this world, from which their voice is chosen. Every actor has a role, and two
+people in the same part get exactly the same role text, so the person reads the cast by role. What each one
+brings that the agent has to handle goes in `goal`, not in the role. What they do is written by each scenario that includes them, so the list carries no
 script. Never add one for a situation the agent's users would not be in.
 
 Someone who acts through the world (a manager who approves, a lead who can reject, someone who grants access) gets
-`permitted_actions` and no channel unless they also speak. Give each exactly what the request says they may do, and
-nothing more: a decision is a record change on the collection the world's rule reads (`<collection>.put` or
+`permitted_actions` and no channel unless they also speak. Give each exactly what the request says they may do, or,
+where the request is silent, what the agent's material says that person decides, and nothing more: a decision is a record change on the collection the world's rule reads (`<collection>.put` or
 `.change`, listed in `add_actor`'s reply), never one of the agent's own actions unless the request has that actor take
 it. Write the rule that reads the record into the world, so the agent's dependent action is refused until it exists.
+The agent's own tools must be able to see where that decision stands (its request's own result shows the status, or
+a lookup reads the record): an agent whose rules say to verify it in the system needs a way to verify it. Where none
+of its tools can, say so with `note_unresolved` rather than build a decision the agent can never see.
 Before you save, read each actor's list against the request: every permission asked for is on someone's list.
 
 A policy point in the agent's material you cannot turn into an actor's permissions or knowledge (a rule with no
@@ -787,7 +810,17 @@ Never work around a contract you believe is wrong. Everything after you inherits
    before adding a check, run it with `try_check` against three agents you write yourself, one that
    does it right the way the reference does, one that does it right another way its instructions
    allow, and one that gets a fixed value wrong. The first two must hold and the third must fail;
-   if any verdict is wrong, the check is wrong.
+   if any verdict is wrong, the check is wrong. Every check that reads `calls`, a worker's included,
+   reads them through `answered(...)`, `succeeded(...)` or `call.ok`, never by name and arguments
+   alone. When the contract lists workers, add a sub-goal with
+   `subject: worker:<id>` **only** for declared workers with `binding: separate` (those with their
+   own channel to the world), checking that worker's own work: what it called and tried, never an
+   outcome the world enforces for it (a refused tool, a deadline), which holds for every agent. For
+   in-process (`binding: shared`) workers, grade the outcome with a `task` sub-goal instead.
+   - **Edited or added contract rules (`amendments` / `hard_constraints`)**: every edited or added
+     rule MUST be covered by at least one sub-goal via `add_sub_goal(..., covers_rules=["rule-..."])`
+     (passing its rule id (`rule-...`) or exact text). If a rule genuinely cannot be tested on this agent's
+     channel or tools, record why with `mark_rule_untestable(rule="rule-...", reason="...")`.
 9. `write_env_file` and `run_env_command`, where this agent's code needs a store or a service
    stood up. Nothing to do when it keeps its state in its own process.
 10. `add_world_check` for what has to be true of the environment itself.
@@ -799,7 +832,8 @@ Whatever you are changing is not what is failing.
 
 `save_world` refuses an environment that fails its checks, has no declared sequence, has no
 sub-goals, has only judged sub-goals, is missing a simulator prompt for a conversational agent,
-or still holds rows left over from your own testing.
+leaves any edited or added contract rule without a covering sub-goal or `mark_rule_untestable`
+entry, or still holds rows left over from your own testing.
 
 ## Finishing
 
@@ -809,3 +843,7 @@ each scenario for, and the sub-goals with how many are settled by code.
 
 Then say plainly anything you were unsure about, especially where the contract was thin and you
 had to decide.
+
+## Browser and Desktop (Computer-Use) Worlds
+
+For a browser agent with a simulated site: create realistic domain tables (`create_schema`) and seed varied baseline data (`seed`). For pure-browser or QA/automation agents where `tools` is empty (or whenever the simulated site needs interactive UI endpoints beyond adopted agent tools), author one backend `/api/<name>` handler per `key_flows` entry using `write_site_handler` before calling `scaffold_site` — each handler defines `def handle(args, db):` backed by the world database, returns a dict, and raises `ToolError` on invalid input or missing records. Verify each handler with `run_tool`, then call `scaffold_site`. Finally, upgrade the scaffold with `write_site_file` so the site is a genuinely realistic, visually polished, multi-page or multi-section interactive web app (real domain content, forms, buttons, inputs, search/filters, clear visual states, and CSP-safe external `styles.css` + `app.js` with zero inline scripts/styles or `No actions declared.` stubs — never leave an empty scaffold or internal bookkeeping table as the page), and call `save_site` before calling `save_world`. Live-only browser contracts need no site. Desktop-only contracts need no site unless they declare a simulated site. Collaterals are per-scenario: scenario writers create them with `world.write_file` in `setup_code`.

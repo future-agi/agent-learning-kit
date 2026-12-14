@@ -47,15 +47,39 @@ SUBMIT_REMINDER = (
 )
 
 
-def _provider_import_briefing() -> str:
-    """Load the sanitized external-provider definition prepared by the control process."""
+def _named_provider_profile() -> dict[str, Any] | None:
+    """The sanitized external-provider definition the control process named, if it named one.
+    One named but unreadable is still in force, as an empty definition: the build said the
+    agent has one, so repository lines are not its prompt either way."""
     configured = os.environ.get(PROVIDER_IMPORT_PROFILE_PATH_ENV, "").strip()
     if not configured:
-        return ""
-    path = Path(configured)
+        return None
     try:
-        profile = json.loads(path.read_text(encoding="utf-8"))
+        profile = json.loads(Path(configured).read_text(encoding="utf-8"))
     except (OSError, ValueError):
+        return {}
+    return profile if isinstance(profile, dict) else {}
+
+
+def provider_prompt() -> str:
+    """The prompt of the connected agent the build named (a Vapi, Retell, LiveKit or phone agent), or ""."""
+    return str((_named_provider_profile() or {}).get("system_prompt") or "")
+
+
+def profile_in_force(source: AgentSource) -> dict[str, Any] | None:
+    """The provider definition this reading is shown, if any: a source-free provider's own, or
+    the one the build named beside a repository."""
+    if source.kind == "provider":
+        return dict(getattr(source, "profile", None) or {})
+    return _named_provider_profile()
+
+
+def _provider_import_briefing() -> str:
+    """Load the sanitized external-provider definition prepared by the control process."""
+    from .provider_import import without_prompt_check
+
+    profile = _named_provider_profile()
+    if not profile:
         return ""
     return (
         "\n\n## Imported provider target (authoritative, read-only)\n\n"
@@ -63,7 +87,7 @@ def _provider_import_briefing() -> str:
         "The externally hosted assistant definition below is equally authoritative for its "
         "conversation, prompt, model, voice, and tool schemas. Reconcile both sources. Do not "
         "invent behavior or tool inputs that conflict with the provider definition.\n\n"
-        f"```json\n{json.dumps(profile, indent=2, sort_keys=True)}\n```"
+        f"```json\n{json.dumps(without_prompt_check(profile), indent=2, sort_keys=True)}\n```"
     )
 
 
@@ -117,6 +141,8 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     One choice for both, so a contract a reading saves is one the build's gate would keep. A
     generic job read unattended must declare its setup, which takes more turns.
     """
+    from .job import provider_owns_tool_execution
+
     metadata = getattr(job, "metadata", None) if job is not None else None
     metadata = metadata if isinstance(metadata, dict) else {}
     offered = metadata.get("available_evals")
@@ -124,8 +150,42 @@ def reading_settings(job: Any, *, interactive: bool = False) -> dict[str, Any]:
     return {
         "available_evals": offered if isinstance(offered, list) else None,
         "require_setup_contract": generic,
+        "provider_owned_tools": job is not None and provider_owns_tool_execution(job),
         "max_turns": 140 if generic else 70,
     }
+
+
+def job_requires_tool_entrypoints(
+    job: Any,
+    source_root: Path | None,
+    *,
+    interactive: bool = False,
+) -> bool:
+    """Whether a job's builder or reading stage requires tool_entrypoints for declared tools.
+
+    Shares ``reading_settings`` and ``requires_tool_entrypoints`` with ``submit_contract`` so
+    ``declare_tool`` and the contract save gate cannot drift. Never fetches a provider profile.
+    """
+    from .job import SourceKind
+    from .tools import requires_tool_entrypoints
+
+    settings = reading_settings(job, interactive=interactive)
+    metadata = getattr(job, "metadata", None) if job is not None else None
+    metadata = metadata if isinstance(metadata, dict) else {}
+    source = getattr(job, "source", None) if job is not None else None
+    is_provider_source = getattr(source, "kind", None) is SourceKind.PROVIDER
+    raw_kind = str(metadata.get("source_kind") or "repo")
+    source_kind = (
+        "provider"
+        if is_provider_source
+        else (raw_kind if raw_kind in {"repo", "spec"} else "repo")
+    )
+    return requires_tool_entrypoints(
+        require_setup_contract=bool(settings["require_setup_contract"])
+        and source_kind == "repo",
+        provider_owned_tools=bool(settings["provider_owned_tools"]),
+        source_root=source_root if source_kind == "repo" else None,
+    )
 
 
 def open_stage(
@@ -136,6 +196,7 @@ def open_stage(
     max_turns: int = 70,
     available_evals: list[dict[str, Any]] | None = None,
     require_setup_contract: bool = False,
+    provider_owned_tools: bool = False,
 ) -> tuple[Stage, Path]:
     """A live understand-the-agent stage, and where it will write."""
     from .compose_integration import runtime_capability_briefing
@@ -161,7 +222,10 @@ def open_stage(
                 scan_root=source.workdir() if source.kind in {"repo", "github"} else None,
                 require_setup_contract=require_setup_contract
                 and source.kind == "repo",
+                provider_owned_tools=provider_owned_tools,
                 subfolder=source.subfolder if source.kind == "repo" else None,
+                provider_owned_state=source.kind == "provider",
+                provider_profile=profile_in_force(source),
             ),
         },
         extra_builtins=source.builtin_tools(),
@@ -180,6 +244,8 @@ def open_stage(
                 instructions=_READER_INSTRUCTIONS,
                 servers={"reader": tool_server(name="reader", version="0.1.0", tools=[])},
                 builtins=("Read", "Glob", "Grep"),
+                # Its own, so it reads only the source in a session that reads more.
+                read_root=str(source.workdir()),
             )
         }
     if ask is not None:
