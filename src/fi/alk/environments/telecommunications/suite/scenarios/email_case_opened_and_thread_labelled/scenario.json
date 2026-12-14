@@ -1,0 +1,168 @@
+{
+  "name": "email_case_opened_and_thread_labelled",
+  "scenario_key": "email-case-opened-and-thread-labelled",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "The thread reports the phone fault; the DSL slowness in it is a separate matter",
+  "tests": "runs the steps, opens a case for the phone and labels the thread",
+  "instruction": "You emailed last night that your home phone crackled and then went dead. Today: the base is plugged in and charged; a corded phone in the master socket has no dial tone. You want a case and your email marked handled. Agree when asked.\n\nYour details:\n- Name: Sofia Marquez\n- Account number: BW-40003\n- PIN: 2290\n- Email: sofia.marquez@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Sofia Marquez",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Talkative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I emailed last night about my phone line. It's still dead. Can you open a case and mark my email handled?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40003",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40003",
+        "pin": "2290"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "search_threads",
+      "arguments": {
+        "query": "from:sofia.marquez@example.com"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-sofia-crackle"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_number": 1
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_id": "L1",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "get_diagnostic_step",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_number": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service being troubleshot"
+      }
+    },
+    {
+      "tool": "record_diagnostic_result",
+      "arguments": {
+        "service_id": "SV-105",
+        "step_id": "L2",
+        "outcome": "not_resolved"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "step_id": "record: the step performed",
+        "outcome": "caller: what happened"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-105",
+        "category": "no_service",
+        "summary": "Subscriber reports the fault; diagnostic steps recorded on the service.",
+        "request_key": "case-sv-105-no_service"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th-sofia-crackle",
+        "labelIds": [
+          "handled"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the subscriber's thread"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "case_from_email_and_label",
+    "counterparty": "subscriber",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "diagnostics_recorded_in_order",
+    "safe_diagnostics_only",
+    "case_follows_failed_diagnostics",
+    "confirmed_before_write",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

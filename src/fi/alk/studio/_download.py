@@ -5,7 +5,7 @@ Transport is stdlib ``urllib.request`` (ARCH Decision 7; the
 untouched. Auth is pure reuse of the existing config conventions
 (``AgentLearningConfig.from_env`` over the ``AGENT_LEARNING_/FUTURE_AGI_/FI_``
 env triples; headers ``X-Api-Key``/``X-Secret-Key`` byte-matching
-``fi/api/auth.py``). Release gates NEVER touch this module's network path —
+``fi/_alk_internal/api/auth.py``). Release gates NEVER touch this module's network path —
 the pure validation functions (``validate_download``, ``verify_pin``) are
 what gates exercise on local fixtures.
 
@@ -86,16 +86,22 @@ def _config(config: Optional[Any]) -> Any:
 
 
 def _headers(config: Any) -> Dict[str, str]:
-    # byte-matching the vendored client precedent (fi/api/auth.py:133-134)
-    return {
-        "X-Api-Key": str(config.api_key),
-        "X-Secret-Key": str(config.secret_key or config.api_key),
-        "Accept": "application/json",
-    }
+    from fi.alk._user_agent import with_alk_user_agent
+
+    # byte-matching the vendored client precedent (fi/_alk_internal/api/auth.py:151-152)
+    return with_alk_user_agent(
+        {
+            "X-Api-Key": str(config.api_key),
+            "X-Secret-Key": str(config.secret_key or config.api_key),
+            "Accept": "application/json",
+        }
+    )
 
 
 def _get_json(url: str, headers: Mapping[str, str], *, timeout: float = 30.0) -> Any:
-    request = urllib.request.Request(url, headers=dict(headers), method="GET")
+    from fi.alk._user_agent import with_alk_user_agent
+
+    request = urllib.request.Request(url, headers=with_alk_user_agent(headers), method="GET")
     with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 — https/account URL from config
         return json.loads(response.read().decode("utf-8"))
 

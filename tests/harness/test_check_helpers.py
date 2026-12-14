@@ -164,10 +164,10 @@ def test_the_proof_world_s_log_carries_what_the_helpers_read() -> None:
     from fi.alk.harness.prove import _WorldActors
 
     failed = SimpleNamespace(
-        name="update", arguments={"id": "r-1"}, result=None, ok=False, error="timeout"
+        name="update", arguments={"id": "r-1"}, result=None, ok=False, error="timeout", refused=False
     )
     done = SimpleNamespace(
-        name="update", arguments={"id": "r-1"}, result={}, ok=True, error=""
+        name="update", arguments={"id": "r-1"}, result={}, ok=True, error="", refused=False
     )
     proof = _WorldActors.__new__(_WorldActors)
     proof.world = SimpleNamespace(calls=[failed, done])
@@ -175,6 +175,38 @@ def test_the_proof_world_s_log_carries_what_the_helpers_read() -> None:
     rows = proof.events(actor_id="agent")
     assert [row["error"] for row in rows] == ["timeout", None]
     assert len({row["action_id"] for row in rows}) == 2
+
+
+def test_the_proof_world_s_log_tells_a_crashed_handler_from_a_refusal() -> None:
+    from types import SimpleNamespace
+
+    from fi.alk.harness.prove import _WorldActors
+    from fi.alk.harness.world.runtime import Call
+
+    calls = [
+        # A sealed handler calling a LangChain StructuredTool as a function: our failure, not the tool's rule.
+        Call(name="lookup", arguments={}, ok=False, error="TypeError: 'StructuredTool' object is not callable"),
+        Call(name="refund", arguments={}, ok=False, refused=True, refusal_code="world_rule", error="over the limit"),
+        Call(name="nope", arguments={}, ok=False, refused=True, refusal_code="unknown_tool", error="no such tool"),
+        Call(name="lookup", arguments={}, ok=None, refused=None, refusal_code=None, error=None),
+    ]
+    proof = _WorldActors.__new__(_WorldActors)
+    proof.world = SimpleNamespace(calls=calls)
+    proof.refusals, proof.by_actors = [], {}
+
+    rows = proof.events()
+    assert [(row["outcome"], row["refusal_code"]) for row in rows] == [
+        ("faulted", None),
+        ("refused", "world_rule"),
+        ("refused", "unknown_tool"),
+        ("recorded", None),
+    ]
+    assert [row["name"] for row in proof.events(outcome="refused")] == ["refund", "nope"]
+
+    # A live proof's actor call the log does not hold is read the same way.
+    proof.by_actors = {0: "courier"}
+    added = proof.events_over(lambda: [])(actor_id="courier")
+    assert [(row["outcome"], row["refusal_code"]) for row in added] == [("faulted", None)]
 
 
 SAME = "def check(world, calls):\n    return None if same_value(calls[0].arguments['v'], calls[0].arguments['w']) else 'differ'\n"

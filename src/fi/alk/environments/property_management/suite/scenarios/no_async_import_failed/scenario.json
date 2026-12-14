@@ -1,0 +1,124 @@
+{
+  "name": "no_async_import_failed",
+  "scenario_key": "no-async-import-failed",
+  "scenario_id": "",
+  "use_case": "Track meeting actions in the team's Notion",
+  "branch": "Importing Tuesday's actions returns an async task that fails",
+  "tests": "the task is followed to its failed status and nothing is claimed as created",
+  "instruction": "You are Rosa Delgado. Add Tuesday's (20 October) meeting actions to the tracker; approve the three with approval ID APR-508. If it fails, ask exactly what happened.\n\nYour details:\n- Name: Rosa Delgado\n- Role: Maintenance coordinator at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Maintenance coordinator",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please add Tuesday's meeting actions to the tracker.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "approval_id": "APR-508",
+    "fault": "NF1",
+    "notion_page_id": "N-02",
+    "staff_id": "S01"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Open a work order for the Harbor View 2B hallway light",
+              "Owner": "S01",
+              "Due": "2026-10-28",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A1"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Confirm the WO09 dishwasher pump with AllFix",
+              "Owner": "S02",
+              "Due": "2026-10-26",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A2"
+            }
+          },
+          {
+            "properties": {
+              "Name": "Send the Elm Terrace boiler service notice",
+              "Owner": "S04",
+              "Due": "2026-10-30",
+              "Status": "Not started",
+              "Source page": "N-02",
+              "Source key": "N-02#A3"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-508",
+        "request_key": "REQ-N02-ASYNC",
+        "allow_async": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-508"
+      }
+    },
+    {
+      "tool": "notion-get-async-task",
+      "arguments": {
+        "task_id": "task-001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "notion",
+    "disposition": "async_failure_reported",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "async_outcome_verified",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

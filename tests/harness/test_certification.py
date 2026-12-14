@@ -601,3 +601,12 @@ def test_judge_reachable_asks_one_short_question_through_the_judge_s_own_request
 
     assert judge.judge_reachable(timeout=1) == said
     assert (sent["url"], sent["timeout"], sent["body"]["max_tokens"]) == ("http://gateway/v1/chat/completions", 1, 5)
+
+
+def test_the_one_world_flag_is_written_only_when_set_so_older_certificates_keep_their_fingerprint() -> None:
+    plain = CertificationRuntime(snapshot="snapshot-r1", validation_attempts=1)
+    one_world = CertificationRuntime(snapshot="snapshot-r1", validation_attempts=1, one_world_at_a_time=True)
+
+    assert "one_world_at_a_time" not in plain.model_dump(mode="json")
+    assert one_world.model_dump(mode="json")["one_world_at_a_time"] is True
+    assert CertificationRuntime.model_validate(one_world.model_dump(mode="json")).one_world_at_a_time is True

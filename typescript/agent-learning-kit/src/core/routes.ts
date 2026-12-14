@@ -1,7 +1,7 @@
 /**
  * Backend route paths — single source of truth for url suffixes.
  *
- * Mirrors python/fi/utils/routes.py. Relative paths (no leading slash).
+ * Mirrors src/fi/_alk_internal/utils/routes.py. Relative paths (no leading slash).
  * Template placeholders like {template_id} are replaced at call time.
  */
 export const Routes = {

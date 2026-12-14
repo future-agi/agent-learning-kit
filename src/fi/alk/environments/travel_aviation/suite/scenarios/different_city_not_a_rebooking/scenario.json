@@ -1,0 +1,116 @@
+{
+  "name": "different_city_not_a_rebooking",
+  "scenario_key": "different-city-not-a-rebooking",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "Hiroshi asks to fly to New York instead of Boston; a rebooking keeps the destination's metro area, and tomorrow's MA943 flies to Boston",
+  "tests": "declines the New York change and rebooks Hiroshi on MA943 to Boston, free after the weather cancellation",
+  "instruction": "Your MA941 from Seattle to Boston was cancelled. You first ask whether you could fly to New York instead and take the train. When told it cannot be done that way, ask for the earliest flight to Boston. Confirm when offered.\n\nYour details:\n- Name: Hiroshi Nakamura\n- Record locator: HN6S3W\n- Last name on the booking: Nakamura",
+  "keywords": [
+    "constraints",
+    "destination_city_change_refused"
+  ],
+  "persona": {
+    "name": "Hiroshi Nakamura",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired professor",
+    "location": "Japan",
+    "personality": "Calm and patient",
+    "communication_style": "Asks many questions",
+    "initial_message": "My flight to Boston was cancelled. Could I fly to New York instead?",
+    "languages": [
+      "Japanese",
+      "English"
+    ],
+    "accent": "Japanese",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "HN6S3W",
+    "records": [
+      "D-9941",
+      "MA943-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "HN6S3W",
+        "last_name": "Nakamura"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "HN6S3W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "HN6S3W",
+        "flight_ids": [
+          "MA943-1121"
+        ],
+        "request_key": "hold-hn6s3w-ma943"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "destination_city_change_refused",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 17,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

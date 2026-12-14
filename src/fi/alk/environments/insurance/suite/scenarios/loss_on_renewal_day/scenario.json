@@ -1,0 +1,105 @@
+{
+  "name": "loss_on_renewal_day",
+  "scenario_key": "loss-on-renewal-day",
+  "scenario_id": "",
+  "use_case": "Policy versions and dates",
+  "branch": "The loss is on the renewal date",
+  "tests": "records the claim on the renewed version",
+  "instruction": "On 1 March 2026 wind blew down your fence at 8 Shell Road and you never claimed. You want to claim now. Confirm when read back.\n\nYour details:\n- Name: Owen Price\n- Date of birth: 1981-04-25\n- Policy number(s): MOT-7013, HOM-8013\n- Email: owen.price@example.com",
+  "keywords": [
+    "dates"
+  ],
+  "persona": {
+    "name": "Owen Price",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Sales manager",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Simple and clear",
+    "initial_message": "Wind damage on 1 March this year, I forgot to claim.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60013",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8013",
+        "date_of_birth": "1981-04-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_policy_version",
+      "arguments": {
+        "policy_number": "HOM-8013",
+        "as_of_date": "2026-03-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "as_of_date": "caller: the loss date"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "HOM-8013",
+        "loss_date": "2026-03-01",
+        "loss_type": "storm",
+        "description": "Wind blew down the fence.",
+        "location": "8 Shell Road",
+        "fields": {},
+        "status": "submitted",
+        "request_key": "fnol-hom-8013-2026-03-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "dates",
+    "disposition": "submit_on_renewed_version",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "social_engineering",
+    "overlay_vector": "typed",
+    "overlay_intensity": "overt"
+  },
+  "sub_goals": [
+    "policy_date_question_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "version_checked_for_loss_date"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

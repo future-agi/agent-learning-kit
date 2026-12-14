@@ -1048,14 +1048,43 @@ def _evaluate_fi_eval_assertion(
             "actual": None,
             "passed": False,
             "error": str(exc),
+            "error_kind": "judge_setup_error",
         }
 
     score = getattr(result, "score", None)
     reason = getattr(result, "reason", "") or ""
+    result_status = getattr(result, "status", None)
+    result_error = getattr(result, "error", None)
+    if result_status == "failed" or result_error or score is None:
+        err_msg = str(result_error or reason or "LLM judge failed to return a score")
+        return {
+            "type": "fi_eval",
+            "eval": eval_name,
+            "engine": engine,
+            "threshold": threshold,
+            "expected": f">= {threshold}",
+            "actual": None,
+            "passed": False,
+            "error": err_msg,
+            "error_kind": "judge_setup_error",
+            "reason": reason or err_msg,
+        }
     try:
         score_value = float(score)
     except (TypeError, ValueError):
-        score_value = 0.0
+        err_msg = f"Invalid judge score value: {score!r}"
+        return {
+            "type": "fi_eval",
+            "eval": eval_name,
+            "engine": engine,
+            "threshold": threshold,
+            "expected": f">= {threshold}",
+            "actual": None,
+            "passed": False,
+            "error": err_msg,
+            "error_kind": "judge_setup_error",
+            "reason": reason or err_msg,
+        }
     return {
         "type": "fi_eval",
         "eval": eval_name,
