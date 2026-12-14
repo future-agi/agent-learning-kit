@@ -279,6 +279,8 @@ def test_world_unavailable_before_call_starts_leaves_partial_unset(
 
     assert caught.value.code == "world_unavailable"
     assert caught.value.partial is None
+    # No call happened, so nothing is saved: not even an empty transcript.
+    assert adapter.uploads == []
 
 
 def test_upload_error_on_failure_path_still_raises_original_failure(
@@ -314,3 +316,4 @@ def test_upload_error_on_failure_path_still_raises_original_failure(
     assert caught.value.code == "target_agent_failed"
     assert isinstance(caught.value.partial, CallOutcome)
     assert caught.value.partial.transcript_artifact is None
+

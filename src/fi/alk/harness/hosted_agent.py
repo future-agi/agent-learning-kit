@@ -25,8 +25,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from .bundle_v2 import _canonical_json
-
-logger = logging.getLogger(__name__)
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -55,6 +53,8 @@ from .run.conversation import Transcript, converse
 from .usage import simulator_funding
 from .world_door import CALL_EXECUTION_ID_HEADER
 from .world_mcp import MCP_PATH
+
+logger = logging.getLogger(__name__)
 
 # Gateway names: the `vertex_ai/` prefix routes to Vertex; a bare name would go to the Gemini API.
 Model = Literal["vertex_ai/gemini-3.7-flash", "vertex_ai/gemini-3.8-flash"]
@@ -499,6 +499,9 @@ class HostedAgentCallRunner:
                 failure=failure,
                 agent_tokens=agent.tokens,
             )
+        if failure is not None and failure.code == "world_unavailable":
+            # The world never opened, so there is no call: no transcript or trace to save.
+            raise failure
         ended = datetime.now(timezone.utc)
         trace = (
             ()

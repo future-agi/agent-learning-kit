@@ -28,8 +28,6 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import world_snapshot
-
-logger = logging.getLogger(__name__)
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -61,6 +59,8 @@ from .run.conversation import Exchange, Transcript
 from .usage import simulator_funding
 from .world.runtime import Call
 from .world_door import BROWSER_CUA_TOOLS, DESKTOP_CUA_TOOLS, SurfaceExecutor
+
+logger = logging.getLogger(__name__)
 
 CUA_TURN_PROTOCOL = "alk.cua-turn.v1"
 MAX_ACTIONS_PER_TURN = 10
