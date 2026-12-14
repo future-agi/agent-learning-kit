@@ -681,7 +681,9 @@ def test_conversational_build_refuses_a_command_without_an_interface(tmp_path, g
                         "app.fast_api_app:app",
                         "--port",
                         "8080",
-                    ]
+                    ],
+                    # The settings question is answered, so this test is about the interface only.
+                    "required_environment": {"agent": []},
                 },
             )
         )

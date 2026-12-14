@@ -5386,6 +5386,7 @@ def test_every_contract_field_is_advertised_to_the_model(tmp_path):
         "source_subfolder",
         "unconfirmed_prompt_from",
         "system_prompt_copied",
+        "system_prompt_is_text",
         "door_unreached",
         # Set by the world builder when it adopts a tool of a stdio server the sandbox can't start.
         "stdio_server",
@@ -13880,7 +13881,11 @@ def test_runtime_tools_without_record_store_do_not_require_synthetic_tables(
         "hard_constraints": ["report actual tool results"],
         "system_prompt_excerpt": "Use the provided workspace tools.",
         "data_store": {"kind": store},
-        "runtime": {"execution": "native", "command": ["agent", "chat"]},
+        "runtime": {
+            "execution": "native",
+            "command": ["agent", "chat"],
+            "required_environment": {"agent": []},
+        },
     }
 
     async def submit():
