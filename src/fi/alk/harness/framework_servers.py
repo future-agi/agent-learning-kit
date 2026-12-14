@@ -26,20 +26,116 @@ def _ignored_parts() -> set[str]:
     return _IGNORED_ARTIFACT_PARTS
 
 
+_ADK_SERVER_SUBCOMMANDS = frozenset({"web", "api_server"})
+_ADK_NON_CHAT_SUBCOMMANDS = frozenset({"run", "eval"})
+_ADK_CLI_SUBCOMMANDS = _ADK_SERVER_SUBCOMMANDS | _ADK_NON_CHAT_SUBCOMMANDS
+_PYTHON_VALUE_OPTIONS = frozenset({"-W", "-X", "-Q", "--check-hash-based-pycs"})
+_ADK_EVIDENCE_RE = re.compile(r"(?<![\w-])google[-.]adk(?![\w-])")
+
+
+def _adk_subcommand(command: list[str]) -> tuple[str, list[str]] | None:
+    """Return ``(subcommand, arguments)`` for a Google ADK CLI invocation (``web``, ``api_server``,
+    ``run``, or ``eval``), or None for any other argv."""
+    # shortcut: unparsed `sh -c "..."` strings are not shell-tokenized here; runtime repair
+    # forbids shell launchers, while save/author paths inspect argv tokens directly.
+    normalized = [str(item).strip() for item in command if str(item).strip()]
+    for index in range(len(normalized) - 1):
+        token = normalized[index]
+        # `adk` on PATH or by path (`.venv/bin/adk`), or the module (`python -m google.adk.cli`
+        # / `python -mgoogle.adk.cli`).
+        is_adk_cli = (
+            Path(token).name == "adk"
+            or token == "-mgoogle.adk.cli"
+            or (token == "google.adk.cli" and index > 0 and normalized[index - 1] == "-m")
+        )
+        if is_adk_cli and normalized[index + 1] in _ADK_CLI_SUBCOMMANDS:
+            return normalized[index + 1], normalized[index + 2 :]
+    return None
+
+
 def _adk_server_arguments(command: list[str]) -> list[str] | None:
     """The arguments after ``adk web`` or ``adk api_server`` (one HTTP API; ``web`` adds the dev UI), or None for any
     other argv."""
+    match = _adk_subcommand(command)
+    if match is None or match[0] not in _ADK_SERVER_SUBCOMMANDS:
+        return None
+    return match[1]
 
-    normalized = [str(item).strip() for item in command]
-    for index in range(len(normalized) - 1):
-        token = normalized[index]
-        # `adk` on PATH or by path (`.venv/bin/adk`), or the module (`python -m google.adk.cli`).
-        if Path(token).name == "adk" or (
-            token == "google.adk.cli" and index > 0 and normalized[index - 1] == "-m"
-        ):
-            if normalized[index + 1] in {"web", "api_server"}:
-                return normalized[index + 2 :]
+
+def _direct_adk_server_arguments(command: list[str]) -> list[str] | None:
+    """Arguments after ``web`` / ``api_server`` only when ``command`` itself launches the Google ADK
+    CLI directly (``adk <server>`` or ``python [opts] -m google.adk.cli <server>``), never matching
+    trailing arguments passed to another program."""
+    normalized = [str(item).strip() for item in command if str(item).strip()]
+    if len(normalized) < 2:
+        return None
+    head_name = Path(normalized[0]).name.casefold()
+    if head_name == "adk":
+        if normalized[1] in _ADK_SERVER_SUBCOMMANDS:
+            return normalized[2:]
+        return None
+    if head_name.startswith("python"):
+        index = 1
+        while index < len(normalized):
+            token = normalized[index]
+            if token == "-m":
+                if (
+                    index + 2 < len(normalized)
+                    and normalized[index + 1] == "google.adk.cli"
+                    and normalized[index + 2] in _ADK_SERVER_SUBCOMMANDS
+                ):
+                    return normalized[index + 3 :]
+                return None
+            if token == "-mgoogle.adk.cli":
+                if index + 1 < len(normalized) and normalized[index + 1] in _ADK_SERVER_SUBCOMMANDS:
+                    return normalized[index + 2 :]
+                return None
+            if token in _PYTHON_VALUE_OPTIONS:
+                index += 2
+            elif token.startswith(("-W", "-X", "-Q")):
+                index += 1
+            elif not token.startswith("-") or token in {"-", "--"} or token.startswith("-c"):
+                return None
+            elif not token.startswith("--") and "c" in token[1:]:
+                return None
+            else:
+                index += 1
     return None
+
+
+def adk_cli_chat_problem(command: list[str]) -> str | None:
+    """Return a clear error when ``command`` uses an interactive/eval Google ADK CLI subcommand
+    (``adk run`` / ``adk eval``) as a chat runtime, steering to ``adk api_server`` or ``adk web``."""
+    match = _adk_subcommand(command)
+    if match is None or match[0] not in _ADK_NON_CHAT_SUBCOMMANDS:
+        return None
+    subcommand = match[0]
+    reason = (
+        "it is an interactive CLI that aborts on stdin EOF"
+        if subcommand == "run"
+        else "it is a batch evaluation CLI that exits instead of serving chat requests"
+    )
+    return (
+        f"adk-interactive-cli-unsupported: 'adk {subcommand}' is not a chat server ({reason}). "
+        "Use 'adk api_server' or 'adk web' "
+        "(with runtime.interface omitted or kind='http') so ALK can serve the Google ADK HTTP API."
+    )
+
+
+def adk_server_evidenced(
+    root: Path,
+    command: list[str],
+    workdir: str,
+    evidence_text: str,
+) -> bool:
+    """Return whether ``command`` directly launches a Google ADK server (``adk web`` /
+    ``adk api_server`` or ``python -m google.adk.cli web|api_server``) backed by an ADK app in
+    ``root`` and explicit ``google-adk`` / ``google.adk`` source evidence."""
+    if _direct_adk_server_arguments(command) is None:
+        return False
+    if _adk_app_name(root, workdir, command) is None:
+        return False
+    return bool(_ADK_EVIDENCE_RE.search(evidence_text))
 
 
 # A copy of ADK's server options that take no value, for when ``google.adk.cli`` cannot be imported.

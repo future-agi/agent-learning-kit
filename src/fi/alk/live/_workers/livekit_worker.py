@@ -95,8 +95,8 @@ async def _run(boot: dict[str, Any]) -> None:
         },
     )
     rung = int(boot.get("rung") or 1)
-    if rung != 1:
-        raise RuntimeError(f"livekit worker implements rung 1 only, got {rung}")
+    if rung not in (1, 2):
+        raise RuntimeError(f"livekit worker implements rungs 1 and 2 only, got {rung}")
     config = boot.get("config") or {}
     responses = [str(r) for r in (config.get("responses") or [])]
     instructions = str(

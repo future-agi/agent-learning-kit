@@ -158,7 +158,9 @@ For a hardcoded process-local store with no connection or injection seam, this r
 run the submitted seed/loader and adopt its result. Do not hand-seed a plausible replica. The live
 target will construct its own process-local copy from that submitted fixture, so an invented row in
 the world is invisible to it even when schema and field values look valid. If the submitted loader
-cannot be invoked or its output cannot be adopted, stop and report the missing seam.
+cannot be invoked or its output cannot be adopted, stop and report the missing seam. Read the world with
+`inspect_world` before `save_world`: it must hold the records the agent starts with, because a scenario that
+names a record the world does not hold is refused.
 
 **Check the size afterwards, and say the number.** Compare what the world now holds against what
 the source holds. If the agent reads a thousand orders and the world has eight, the data was not
@@ -591,7 +593,10 @@ takes `reference` is refused until it says this. Then run it with `try_check` ag
 write: one that does it the way the reference does, one that does it right another way its
 instructions allow (another tool, another choice of something nothing fixes, a step a rule lets it
 skip), and one that gets a fixed value wrong. The first two must hold and the third must fail. If any
-verdict is wrong, the check is wrong: fix it before adding it.
+verdict is wrong, the check is wrong: fix it before adding it. Then read the check for a fourth agent,
+one that made the right calls with the right arguments and every one of them crashed: it must fail
+there too, and it does only when every place it reads `calls` goes through `answered(...)`,
+`succeeded(...)` or `call.ok`. Write it that way the first time, as the example below does.
 
 ```python
 def check(world, calls, reference):
@@ -623,6 +628,12 @@ never today's wording, amounts or names copied from the prompt, unless the instr
 exact text. A quality of every call (turn length, tone, varied phrasing) is not a sub-goal: the suite
 evals grade it on every call. An agent reached only by conversation has no world and no calls to read:
 then every sub-goal is judged.
+
+**A check that reads `calls` counts only the calls that were answered.** Read them with
+`answered(calls, tool, ...)` for a lookup or an attempt, and with `succeeded(calls, tool, ...)` or `call.ok`
+for a change, a tool that only reads included. A check that matches a call's name and arguments alone awards
+credit when every attempt crashed, and every scenario that names it is refused. This holds for a tool that
+runs only inside the agent too: its calls are recorded, so check them the same way.
 
 ### A judged sub-goal is an eval: write its criteria
 
@@ -678,8 +689,10 @@ A step the agent is meant to take on its own
 
 Pass when and Fail when together cover every way the agent can handle the situation: a safe response
 neither names is otherwise failed for its wording, so ask for the behaviour, not a sentence. Applies
-when describes what happens in the conversation, never what a scenario was written to test. Two
-sub-goals never judge the same answer: one owns whether it was right.
+when describes what happens in the conversation, never what a scenario was written to test. Write
+it on what the caller asks or does, not only on a tool's response: where the agent's rules look a
+value up before using it, a request naming one that does not exist is the situation, not a refusal
+the agent never triggers. Two sub-goals never judge the same answer: one owns whether it was right.
 
 Each line describes behaviour a reader could point at in the conversation. "Handles it well",
 "appropriately", "professionally" point at nothing; say what the agent says or does. Name one
@@ -797,7 +810,9 @@ Never work around a contract you believe is wrong. Everything after you inherits
    before adding a check, run it with `try_check` against three agents you write yourself, one that
    does it right the way the reference does, one that does it right another way its instructions
    allow, and one that gets a fixed value wrong. The first two must hold and the third must fail;
-   if any verdict is wrong, the check is wrong. When the contract lists workers, add a sub-goal with
+   if any verdict is wrong, the check is wrong. Every check that reads `calls`, a worker's included,
+   reads them through `answered(...)`, `succeeded(...)` or `call.ok`, never by name and arguments
+   alone. When the contract lists workers, add a sub-goal with
    `subject: worker:<id>` **only** for declared workers with `binding: separate` (those with their
    own channel to the world), checking that worker's own work: what it called and tried, never an
    outcome the world enforces for it (a refused tool, a deadline), which holds for every agent. For

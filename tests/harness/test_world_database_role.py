@@ -77,8 +77,10 @@ def test_a_world_s_database_opens_only_after_its_own_role_is_the_only_one_let_in
         role=role,
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w3"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w3" TEMPLATE "baseline_t" ALLOW_CONNECTIONS false',
         'REVOKE ALL ON DATABASE "w3" FROM PUBLIC',
         "DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'alk_w3') THEN "
@@ -121,8 +123,10 @@ def test_with_one_fixed_user_a_world_s_database_resets_as_before():
         process_name="db",
     )
 
+    # The reset clears memberships the harness did not grant before it clones (`_NORMALISE_MEMBERSHIPS`).
     assert statements[1:] == [
         'DROP DATABASE IF EXISTS "w0"',
+        pr._NORMALISE_MEMBERSHIPS,
         'CREATE DATABASE "w0" TEMPLATE "baseline_t"',
     ]
 
@@ -277,6 +281,39 @@ _REAL = os.environ.get("ALK_TEST_POSTGRES_DSN")
 real_postgres = pytest.mark.skipif(
     not _REAL, reason="set ALK_TEST_POSTGRES_DSN to a superuser DSN"
 )
+
+
+@pytest.fixture(autouse=True)
+def _migrator_rights_dropped_before_checks():
+    """These tests call the seed steps one by one instead of `seed_store_safely`. Apply the same step it runs
+    before the checks (the migrator loses CREATEROLE and BYPASSRLS) so the escalation checks test what a build
+    really checks, not the migrator's own seed-time rights."""
+    original = pr._refuse_seed_escalation
+
+    def checked(*args, **kwargs):
+        if _REAL:
+            parts = urlsplit(_REAL)
+            _customer_sql(
+                host=parts.hostname or "localhost",
+                port=parts.port or 5432,
+                user=parts.username,
+                password=parts.password or "",
+                dbname="postgres",
+                statement=(
+                    "DO $$ BEGIN IF EXISTS (SELECT FROM pg_roles WHERE rolname = "
+                    f"'{pr.MIGRATOR_ROLE}') THEN ALTER ROLE \"{pr.MIGRATOR_ROLE}\" "
+                    "NOCREATEROLE NOBYPASSRLS; END IF; END $$"
+                ),
+            )
+        return original(*args, **kwargs)
+
+    # Patched by hand, not with `monkeypatch`: requesting `monkeypatch` here would set it up before the tests'
+    # own fixtures and undo it after their teardown, so a test's `psycopg.connect` patch would leak into it.
+    pr._refuse_seed_escalation = checked
+    try:
+        yield
+    finally:
+        pr._refuse_seed_escalation = original
 
 
 @pytest.fixture
@@ -1739,6 +1776,92 @@ def test_with_one_fixed_user_a_reset_suspends_the_world_s_triggers_and_refuses_o
         assert connection.execute("SELECT count(*) FROM audit.ran_as").fetchone() == (0,)
 
 
+def test_replica_trigger_guard_scopes_all_customer_schemas_and_formats_schema_prefix() -> None:
+    """Unit check (no live Postgres needed): `_TRIGGERS_FIRING_ANYWAY` inspects all customer
+    schemas and `_restore_as_admin` / `_restore_as_role_itself` report custom-schema triggers
+    qualified as `schema.table.trigger` while keeping `public` triggers as `table.trigger`."""
+    from fi.alk.harness.world.stores import Snapshot, StoreError
+    from fi.alk.harness.world.stores.postgres import _TRIGGERS_FIRING_ANYWAY, AttachedPostgresStore
+
+    assert "n.nspname = 'public'" not in _TRIGGERS_FIRING_ANYWAY
+    assert "n.nspname NOT IN ('pg_catalog', 'information_schema')" in _TRIGGERS_FIRING_ANYWAY
+    assert "SELECT n.nspname, c.relname, t.tgname" in _TRIGGERS_FIRING_ANYWAY
+
+    class _FakeCursor:
+        def __init__(self, rows: list[tuple[str, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[str, ...]]:
+            return self._rows
+
+    class _FakeConn:
+        def __enter__(self) -> _FakeConn:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str) -> _FakeCursor:
+            if sql == _TRIGGERS_FIRING_ANYWAY:
+                return _FakeCursor(
+                    [("planner_internal", "events", "always_fire"), ("public", "riders", "noted")]
+                )
+            return _FakeCursor([("planner_internal", "events"), ("public", "riders")])
+
+    store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=False)
+    store._admin_connect = lambda: _FakeConn()  # type: ignore[method-assign]
+    store._reset_tables = lambda _c: [("planner_internal", "events"), ("public", "riders")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire, riders\.noted"):
+        store._restore_as_admin(Snapshot())
+
+    role_store = AttachedPostgresStore("postgresql://unused/db", restore_as_role=True)
+    role_store._reader_connect = lambda writable=False: _FakeConn()  # type: ignore[method-assign]
+    role_store._reset_tables = lambda _c: [("planner_internal", "events")]  # type: ignore[method-assign]
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store._restore_as_role_itself(Snapshot())
+
+
+@real_postgres
+def test_custom_schema_always_trigger_refuses_reset(door_worlds, monkeypatch) -> None:
+    """Real Postgres check: an ENABLE ALWAYS trigger on a table in a custom schema refuses
+    reset in both PER_USER and FIXED_USER modes, naming `schema.table.trigger`."""
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.stores import StoreError
+    from fi.alk.harness.world.stores.postgres import attached_world_store
+
+    superuser, world, _door, _reset = door_worlds(True)
+    with psycopg.connect(superuser, autocommit=True) as connection:
+        connection.execute(
+            "CREATE SCHEMA planner_internal; "
+            "CREATE TABLE planner_internal.events (id serial PRIMARY KEY, note text); "
+            "CREATE FUNCTION planner_internal.noop() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RETURN NEW; END $$; "
+            "CREATE TRIGGER always_fire AFTER INSERT ON planner_internal.events "
+            "FOR EACH ROW EXECUTE FUNCTION planner_internal.noop(); "
+            "ALTER TABLE planner_internal.events ENABLE ALWAYS TRIGGER always_fire; "
+            "GRANT USAGE ON SCHEMA planner_internal TO PUBLIC; "
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA planner_internal TO PUBLIC;"
+        )
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.FIXED_USER)
+    admin_store = attached_world_store(SimpleNamespace(address=superuser, tool_address=None))
+    admin_snap = admin_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        admin_store.restore(admin_snap)
+
+    monkeypatch.setattr(privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER)
+    endpoint = SimpleNamespace(
+        address=superuser,
+        tool_address=world,
+        store_address=door_worlds.store_url,
+        log_address=door_worlds.log_url,
+    )
+    role_store = attached_world_store(endpoint)
+    role_snap = role_store.freeze()
+    with pytest.raises(StoreError, match=r"planner_internal\.events\.always_fire"):
+        role_store.restore(role_snap)
+
+
 @real_postgres
 def test_the_seed_runs_as_the_migrations_login_so_it_cannot_plant_in_pg_catalog(tmp_path: Path):
     """R4-2: the seed used to run as the superuser and could create `pg_catalog.format(text, text)` and add it to
@@ -2712,7 +2835,8 @@ def test_seeds_a_superuser_load_took_still_build_as_the_restricted_login(tmp_pat
 @pytest.mark.parametrize(
     ("seed", "said"),
     (
-        ("CREATE ROLE anon NOLOGIN;\n", "Roles are the harness's own"),
+        # A plain `CREATE ROLE anon NOLOGIN;` is now allowed (the CREATEROLE migrator); refused role seeds are
+        # covered in test_agent_postgres_roles.
         ("COPY public.items FROM '/etc/hostname';\n", "COPY ... FROM STDIN"),
         ("SELECT 1;\n\\! touch {marker}\n", "line 2: \\! is a psql command, not SQL"),
     ),
@@ -4039,3 +4163,449 @@ def test_an_analyze_on_its_own_never_refuses_the_reset(door_worlds, monkeypatch)
         # What autovacuum runs on its own.
         connection.execute("VACUUM ANALYZE public.parent")
     store.restore(snapshot)
+
+
+@real_postgres
+def test_postgres_judge_snapshot_clone_preserves_full_pg_fidelity_in_per_user_mode(
+    door_worlds, monkeypatch
+):
+    """Real Postgres 16 scratch clone preserves every PG semantic (timestamps, casts, booleans,
+    JSONB, Decimal, NULL ordering, duplicate-column rejection, views, non-public schemas, and
+    PER_USER role isolation) even after the live source database is mutated/reset, and drops cleanly."""
+    import decimal
+    import random
+
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.errors import WorldQueryRejected
+    from fi.alk.harness.world.handle import HostedWorld
+    from fi.alk.harness.world.judge_snapshot import capture_judge_world_snapshot
+
+    superuser, tool_dsn, door_dsn, _reset = door_worlds(True)
+    monkeypatch.setattr(
+        privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER
+    )
+    store = _world_store(door_worlds, superuser, tool_dsn)
+    world_db = psycopg.conninfo.conninfo_to_dict(tool_dsn)["dbname"]
+    as_harness = psycopg.conninfo.make_conninfo(superuser, dbname=world_db)
+    maint_dsn = psycopg.conninfo.make_conninfo(superuser, dbname="postgres")
+
+    with psycopg.connect(as_harness, autocommit=True) as conn:
+        conn.execute("CREATE SCHEMA billing")
+        conn.execute(
+            """
+            CREATE TABLE public.customers (
+                id INT PRIMARY KEY,
+                name TEXT NOT NULL
+            );
+            CREATE TABLE public.orders (
+                id INT PRIMARY KEY,
+                customer_id INT NOT NULL REFERENCES public.customers(id),
+                customer TEXT NOT NULL,
+                active BOOLEAN NOT NULL,
+                amount NUMERIC(10, 2) NOT NULL,
+                created_at TIMESTAMPTZ NOT NULL,
+                updated_at TIMESTAMPTZ,
+                payload JSONB NOT NULL
+            );
+            CREATE VIEW public.paid_orders AS
+                SELECT id, customer, amount FROM public.orders WHERE active;
+            CREATE TABLE billing.invoices (
+                id INT PRIMARY KEY,
+                order_id INT NOT NULL,
+                total NUMERIC(10, 2) NOT NULL
+            );
+            INSERT INTO public.customers VALUES (1, 'Alice'), (2, 'alice lower');
+            INSERT INTO public.orders VALUES
+                (1, 1, 'Alice', TRUE, 0.10, '2026-12-11 08:00:00+00', NULL, '{"n": 5}'::jsonb),
+                (2, 1, 'Alice', FALSE, 0.20, '2026-12-11 10:30:00+00', '2026-12-11 11:00:00+00', '{"n": 25}'::jsonb),
+                (3, 2, 'alice lower', TRUE, 5.00, '2026-12-12 09:00:00+00', '2026-12-12 09:05:00+00', '{"n": 30}'::jsonb);
+            INSERT INTO billing.invoices VALUES (10, 1, 0.10);
+            GRANT USAGE ON SCHEMA billing TO alk_world_tools;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO alk_world_tools;
+            GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA billing TO alk_world_tools;
+            """
+        )
+        names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+            ).fetchall()
+        ]
+        counts = {
+            name: conn.execute(f'SELECT count(*) FROM public."{name}"').fetchone()[0]  # noqa: S608
+            for name in names
+        }
+
+    # Confirm PER_USER harness tables exist in public and remain hidden from state().
+    assert any(name.startswith("_alk_") for name in counts)
+
+    hosted = HostedWorld(store, 0, random.Random(0), counts)
+    snap = capture_judge_world_snapshot(
+        hosted, hosted.read_only(), allow_postgres_clone=True
+    )
+    assert snap is not None and snap.cleanup is not None
+
+    clone_db = psycopg.conninfo.conninfo_to_dict(
+        snap.world._ReadOnlyWorld__world._store.dsn()
+    )["dbname"]
+    assert clone_db.startswith("alk_judge_")
+
+    try:
+        # Mutate the live source world DB as Scenario 2 would after world_index is released.
+        with psycopg.connect(as_harness, autocommit=True) as conn:
+            conn.execute("TRUNCATE public.orders, public.customers, billing.invoices CASCADE")
+            conn.execute("INSERT INTO public.customers VALUES (99, 'Bob')")
+
+        # 1. PER_USER state() returns Scenario 1's rows and excludes all _alk_* harness tables.
+        state = snap.world.state()
+        assert not any(name.startswith("_alk_") for name in state)
+        assert [row["id"] for row in state["orders"]] == [1, 2, 3]
+
+        # 2. Postgres-specific SQL semantics (types, JSONB, NULL ordering, LIKE) match natively:
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE created_at >= '2026-12-11 09:00:00+00' ORDER BY id"
+            )
+        ] == [2, 3]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE created_at::date = '2026-12-11' ORDER BY id"
+            )
+        ] == [1, 2]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE CAST(created_at AS date) = '2026-12-11' ORDER BY id"
+            )
+        ] == [1, 2]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE active = 'true'::boolean ORDER BY id"
+            )
+        ] == [1, 3]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE active = 't' ORDER BY id"
+            )
+        ] == [1, 3]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE active::text = 'true' ORDER BY id"
+            )
+        ] == [1, 3]
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE (payload->>'n')::int > 20 ORDER BY id"
+            )
+        ] == [2, 3]
+        ratio_rows = snap.world.query(
+            "SELECT COUNT(*) FILTER (WHERE active)::float / COUNT(*) AS ratio FROM orders WHERE customer_id = 1"
+        )
+        assert ratio_rows[0]["ratio"] == pytest.approx(0.5)
+        assert [
+            r["id"]
+            for r in snap.world.query(
+                "SELECT id FROM orders WHERE customer LIKE 'Alice%' ORDER BY id"
+            )
+        ] == [1, 2]
+        # Postgres ORDER BY DESC puts NULLs FIRST.
+        assert snap.world.query(
+            "SELECT id FROM orders ORDER BY updated_at DESC LIMIT 1"
+        ) == [{"id": 1}]
+        # Exact NUMERIC Decimal arithmetic + native dict JSONB.
+        assert snap.world.query(
+            "SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id HAVING SUM(amount) = 0.30"
+        ) == [{"customer_id": 1, "total": decimal.Decimal("0.30")}]
+        assert snap.world.query("SELECT payload FROM orders WHERE id = 1") == [
+            {"payload": {"n": 5}}
+        ]
+
+        # 3. Duplicate column names raise WorldQueryRejected.
+        with pytest.raises(WorldQueryRejected, match="more than one column"):
+            snap.world.query(
+                "SELECT o.id, c.id FROM orders o JOIN customers c ON o.customer_id = c.id"
+            )
+
+        # 4. Views and non-public schemas work natively.
+        assert snap.world.query("SELECT id, total FROM billing.invoices") == [
+            {"id": 10, "total": decimal.Decimal("0.10")}
+        ]
+        assert [
+            r["id"] for r in snap.world.query("SELECT id FROM paid_orders ORDER BY id")
+        ] == [1, 3]
+
+        # 5. Isolation: tool, door, and log roles cannot connect to the scratch DB; writes are refused.
+        for forbidden_dsn in (tool_dsn, door_dsn, door_worlds.log_url):
+            if not forbidden_dsn:
+                continue
+            bad_dsn = psycopg.conninfo.make_conninfo(forbidden_dsn, dbname=clone_db)
+            with pytest.raises(psycopg.OperationalError):
+                psycopg.connect(bad_dsn).close()
+        with pytest.raises(WorldQueryRejected):
+            snap.world.query("DELETE FROM orders")
+    finally:
+        # Cleanup is idempotent and drops the scratch DB completely.
+        snap.cleanup()
+        snap.cleanup()
+
+    with psycopg.connect(maint_dsn, autocommit=True) as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (clone_db,)
+        ).fetchone()
+        assert exists is None
+
+
+@real_postgres
+def test_hosted_scheduler_overlaps_off_slot_judge_on_real_postgres_scratch_clone(
+    door_worlds, monkeypatch
+):
+    """End-to-end HostedScheduler proof on real Postgres 16: Scenario 0 releases world slot,
+    Scenario 1 resets & mutates the same live Postgres DB, Scenario 0's off-slot judge still
+    reads Scenario 0's exact Postgres rows, and zero alk_judge_* databases remain afterwards."""
+    import random
+
+    from fi.alk.harness import hosted_scheduler as hs
+    from fi.alk.harness import privilege
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+    from fi.alk.harness.world.handle import HostedWorld
+
+    superuser, tool_dsn, _door, _reset = door_worlds(True)
+    monkeypatch.setattr(
+        privilege, "isolation_mode", lambda: privilege.IsolationMode.PER_USER
+    )
+    store = _world_store(door_worlds, superuser, tool_dsn)
+    world_db = psycopg.conninfo.conninfo_to_dict(tool_dsn)["dbname"]
+    as_harness = psycopg.conninfo.make_conninfo(superuser, dbname=world_db)
+    maint_dsn = psycopg.conninfo.make_conninfo(superuser, dbname="postgres")
+
+    with psycopg.connect(as_harness, autocommit=True) as conn:
+        conn.execute(
+            """
+            CREATE TABLE public.tickets (
+                id INT PRIMARY KEY,
+                owner TEXT NOT NULL
+            );
+            GRANT SELECT, INSERT, UPDATE, DELETE ON public.tickets TO alk_world_tools;
+            """
+        )
+        names = [
+            row[0]
+            for row in conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+            ).fetchall()
+        ]
+        counts = {
+            name: conn.execute(f'SELECT count(*) FROM public."{name}"').fetchone()[0]  # noqa: S608
+            for name in names
+        }
+
+    s1_mutated = asyncio.Event()
+    observed: dict[str, list[dict[str, object]]] = {}
+    call_starts: dict[str, float] = {}
+    judge_ends: dict[str, float] = {}
+
+    class _PGProvisioner:
+        def can_snapshot_world_database(self, runtime: EnvironmentRuntime) -> bool:
+            return True
+
+        async def provision(self, bundle, *, source, bundle_dir, work_directory, contract=None, instances=1):
+            return [
+                EnvironmentRuntime(
+                    runtime_id="pg:w0",
+                    world_index=0,
+                    bundle_digest="pg",
+                    state=RuntimeState.READY,
+                )
+            ]
+
+        async def reset(self, runtime, *, work_directory):
+            with psycopg.connect(as_harness, autocommit=True) as conn:
+                conn.execute("TRUNCATE public.tickets")
+
+        async def healthy(self, runtime, *, work_directory):
+            return True
+
+        async def close(self, *, work_directory):
+            return None
+
+    class _PGWorldFactory:
+        async def create(self, runtime, *, rng: random.Random) -> HostedWorld:
+            return HostedWorld(store, runtime.world_index, rng, counts)
+
+    class _PGRunner:
+        async def run(self, sc, runtime):
+            call_starts[sc.scenario_key] = time.monotonic()
+            with psycopg.connect(as_harness, autocommit=True) as conn:
+                if sc.scenario_key == "s0":
+                    conn.execute("INSERT INTO public.tickets VALUES (1, 'Alice')")
+                else:
+                    conn.execute("INSERT INTO public.tickets VALUES (2, 'Bob')")
+                    s1_mutated.set()
+            return hs.CallOutcome(
+                calls=(),
+                turns=2,
+                started_at="2026-12-11T00:00:00.000Z",
+                ended_at="2026-12-11T00:00:01.000Z",
+                duration_ms=100,
+                messages=({"role": "user", "content": sc.scenario_key},),
+            )
+
+    class _Outbound:
+        def __init__(self):
+            self.receipts = []
+
+        async def scenario_started(self, **kwargs):
+            pass
+
+        async def scenario_retried(self, **kwargs):
+            pass
+
+        async def world_unhealthy(self, **kwargs):
+            pass
+
+        async def log(self, **kwargs):
+            pass
+
+        async def receipt(self, receipt):
+            self.receipts.append(receipt)
+
+    async def _joint(goals, world, calls, *, messages=()):
+        key = messages[0]["content"]
+        if key == "s0":
+            # Wait until s1 has reset and mutated the live source DB before querying!
+            await asyncio.wait_for(s1_mutated.wait(), timeout=5.0)
+        observed[key] = world.query("SELECT id, owner FROM public.tickets ORDER BY id")
+        judge_ends[key] = time.monotonic()
+        return {goal.name: (True, f"{key} verified") for goal in goals}
+
+    @dataclasses.dataclass
+    class _Goal:
+        name: str
+        judged: str = "verify"
+
+        def check(self, world, calls):
+            return None
+
+    @dataclasses.dataclass
+    class _Sc:
+        scenario_key: str
+        scenario_id: str
+        sub_goals: list[_Goal]
+        requires_tool_evidence: bool = False
+
+        def setup(self, world):
+            return None
+
+        def ready(self, world):
+            return True
+
+    async def _run() -> None:
+        outbound = _Outbound()
+        pool = hs.WorldPool(
+            _PGProvisioner(),
+            bundle=SimpleNamespace(metadata={}),
+            source=Path("."),
+            bundle_dir=Path("."),
+            work_directory=Path("/tmp"),
+            instances=1,
+            outbound=outbound,
+        )
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=_PGWorldFactory(),
+            call_runner=_PGRunner(),
+            outbound=outbound,
+            job_seed=1,
+            joint_judge=_joint,
+        )
+        result = await scheduler.run(
+            [_Sc("s0", "id-0", [_Goal("g0")]), _Sc("s1", "id-1", [_Goal("g1")])]
+        )
+        await pool.close()
+        assert [r.status for r in result.receipts] == ["passed", "passed"]
+        assert call_starts["s1"] < judge_ends["s0"]
+        assert observed["s0"] == [{"id": 1, "owner": "Alice"}]
+        assert observed["s1"] == [{"id": 2, "owner": "Bob"}]
+
+    asyncio.run(_run())
+
+    with psycopg.connect(maint_dsn, autocommit=True) as conn:
+        leaked = conn.execute(
+            "SELECT datname FROM pg_database WHERE datname LIKE 'alk_judge_%'"
+        ).fetchall()
+        assert leaked == []
+
+
+@real_postgres
+def test_postgres_judge_snapshot_clone_works_in_fixed_user_mode_and_over_cap_tables(
+    door_worlds, monkeypatch
+):
+    """Non-PER_USER (fixed user) Postgres scratch clone isolates post-call state, enforces
+    STATE_ROW_CAP on state(), still allows query() on over-cap tables, and drops cleanly."""
+    import random
+
+    from fi.alk.harness import privilege
+    from fi.alk.harness.world.errors import WorldQueryRejected, WorldStateTooLarge
+    from fi.alk.harness.world.handle import STATE_ROW_CAP, HostedWorld
+    from fi.alk.harness.world.judge_snapshot import capture_judge_world_snapshot
+    from fi.alk.harness.world.stores.postgres import attached_world_store
+
+    superuser, _tool_dsn, _door, _reset = door_worlds(False)
+    monkeypatch.setattr(
+        privilege, "isolation_mode", lambda: privilege.IsolationMode.FIXED_USER
+    )
+    parsed_super = urlsplit(superuser)
+    maint_dsn = urlunsplit(
+        (parsed_super.scheme, parsed_super.netloc, "/postgres", parsed_super.query, "")
+    )
+
+    with psycopg.connect(superuser, autocommit=True) as conn:
+        conn.execute(
+            """
+            CREATE TABLE public.items (id INT PRIMARY KEY, label TEXT NOT NULL);
+            CREATE TABLE public.big_audit (id INT PRIMARY KEY, detail TEXT NOT NULL);
+            INSERT INTO public.items VALUES (1, 'before-reset');
+            INSERT INTO public.big_audit VALUES (42, 'over-cap-row');
+            """
+        )
+
+    store = attached_world_store(SimpleNamespace(address=superuser))
+    counts = {"items": 1, "big_audit": STATE_ROW_CAP + 1}
+    hosted = HostedWorld(store, 0, random.Random(0), counts, _validate_baseline=False)
+    snap = capture_judge_world_snapshot(
+        hosted, hosted.read_only(), allow_postgres_clone=True
+    )
+    assert snap is not None and snap.cleanup is not None
+
+    clone_db = urlsplit(snap.world._ReadOnlyWorld__world._store.dsn()).path.lstrip("/")
+    try:
+        # Overwrite live DB after clone.
+        with psycopg.connect(superuser, autocommit=True) as conn:
+            conn.execute("TRUNCATE public.items, public.big_audit")
+            conn.execute("INSERT INTO public.items VALUES (2, 'after-reset')")
+
+        assert snap.world.state() == {"items": [{"id": 1, "label": "before-reset"}]}
+        with pytest.raises(WorldStateTooLarge):
+            snap.world.state("big_audit")
+        assert snap.world.query("SELECT id, detail FROM big_audit WHERE id = 42") == [
+            {"id": 42, "detail": "over-cap-row"}
+        ]
+        with pytest.raises(WorldQueryRejected):
+            snap.world.query("DELETE FROM items")
+    finally:
+        snap.cleanup()
+
+    with psycopg.connect(maint_dsn, autocommit=True) as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (clone_db,)
+            ).fetchone()
+            is None
+        )

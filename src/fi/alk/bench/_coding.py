@@ -77,6 +77,15 @@ def load_coding_suite(obj: Mapping[str, Any] | str | Path) -> dict[str, Any]:
                     f"task #{i} ({_task_grading(task)}-graded) missing required field {field!r}"
                 )
         tid = str(task["id"])
+        # Optional harness-run cases: the candidate runs once per case, before
+        # and apart from the grader, which then only compares captured outputs.
+        if task.get("run_cmd") is not None or task.get("cases") is not None:
+            cases = task.get("cases")
+            if not task.get("run_cmd") or not isinstance(cases, list) or not cases \
+                    or not all(isinstance(c, Mapping) for c in cases):
+                raise CodingSuiteError(
+                    f"task {tid!r}: 'run_cmd' needs a non-empty 'cases' list of objects"
+                )
         if tid in seen:
             raise CodingSuiteError(f"duplicate task id {tid!r}")
         seen.add(tid)
@@ -100,8 +109,14 @@ def _coding_row(
 ) -> dict[str, Any]:
     result = dict(verdict_obj["result"])
     scalar = result.get("scalar")
-    # All-or-nothing: a coding task is resolved only if EVERY held-out check passes.
-    verdict = "pass" if scalar is not None and float(scalar) >= 1.0 else "fail"
+    components = result.get("components") or {}
+    if "grader_exit_ok" in components:
+        # Command-graded: the grader's exit code is the verdict; its scalar may be
+        # partial credit and never decides pass/fail.
+        verdict = "pass" if components["grader_exit_ok"] == 1.0 else "fail"
+    else:
+        # All-or-nothing: a coding task is resolved only if EVERY held-out check passes.
+        verdict = "pass" if scalar is not None and float(scalar) >= 1.0 else "fail"
     return {
         "task_id": str(task["id"]),
         "modality": "coding",

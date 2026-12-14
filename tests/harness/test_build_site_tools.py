@@ -7,6 +7,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fi.alk.harness import build
 from fi.alk.harness.contract import AgentContract, SurfaceNeeds, SurfaceSite, ToolSpec
 from fi.alk.harness.world import tools as world_tools_mod
@@ -72,7 +74,12 @@ def _voice_contract() -> AgentContract:
     )
 
 
-def test_voice_and_chat_tool_list_matches_tool_names_snapshot(tmp_path: Path) -> None:
+def test_voice_and_chat_tool_list_matches_tool_names_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.world import workspace
+
+    monkeypatch.setattr(workspace, "available", lambda: "")
     voice_server, _ = world_tools_mod.world_tools(_voice_contract(), tmp_path / "voice")
     assert _published_names(voice_server) == sorted(world_tools_mod.TOOL_NAMES)
 
@@ -81,7 +88,12 @@ def test_voice_and_chat_tool_list_matches_tool_names_snapshot(tmp_path: Path) ->
     assert _published_names(stage_server) == sorted(world_tools_mod.TOOL_NAMES)
 
 
-def test_browser_stage_exposes_site_tools_and_enforces_checks(tmp_path: Path) -> None:
+def test_browser_stage_exposes_site_tools_and_enforces_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fi.alk.harness.world import workspace
+
+    monkeypatch.setattr(workspace, "available", lambda: "")
     dest = tmp_path / "browser_world"
     contract = _browser_contract(mode="simulated")
     server, world = world_tools_mod.world_tools(contract, dest)

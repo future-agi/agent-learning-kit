@@ -70,6 +70,7 @@ so they sit outside the matrix:
 - [reference/artifacts.md](../reference/artifacts.md) — the closed artifact-kind catalog.
 - [reference/cli.md](../reference/cli.md) — the `agent-learn` command surface.
 - [reference/configure.md](../reference/configure.md) — API key semantics, offline vs platform.
+- [reference/migration.md](../reference/migration.md) — retiring `ai-evaluation`, `agent-opt`, and `agentcc`.
 
 ## How to read a page
 

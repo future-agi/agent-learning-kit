@@ -29,7 +29,7 @@ from . import spend
 from .agent_type_check import EXIT_REFUSED
 from .failure_file import write_failure_file
 from .job import FailureDomain, HarnessFailure, HarnessJob, HarnessStage
-from .outbound import redact_outbound_text
+from .outbound import peek_secret_values, redact_outbound_text
 
 READING_JOB_INVALID = "reading_job_invalid"
 READING_OUTPUT_NOT_EMPTY = "reading_output_not_empty"
@@ -88,11 +88,7 @@ def _hard_limit(mode: ReadingMode) -> float | None:
 
 @functools.cache
 def _read_secret_values(paths: tuple[Path, ...]) -> tuple[str, ...]:
-    # Imported here: the module is large and the find-agents mode shares this helper. A broken
-    # import must not end a reading before its failure can be written, so it masks nothing extra.
     try:
-        from .hosted_entrypoint import peek_secret_values
-
         values = {form for path in paths for value in peek_secret_values(path) for form in _forms(value)}
     except Exception:
         _secrets_logger.warning("secret values not read; only URL userinfo is masked", exc_info=True)

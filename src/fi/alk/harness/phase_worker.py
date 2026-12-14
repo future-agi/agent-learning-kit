@@ -71,8 +71,16 @@ async def main() -> None:
             http_client = world._http_client
         http_client._restore_private_http_state(payload.get("private_http", {}))
         handle = world.read_only() if state["read_only"] else world
+        from .world.handler_child import guarded_builtins
+
         # The same names a check is given while authoring (`same_id`), so a proved check runs the same here.
-        namespace: dict[str, Any] = check_namespace()
+        allowed_imports = (
+            () if payload["entry"] == "check" else ("fi.alk.harness.world.errors",)
+        )
+        namespace: dict[str, Any] = {
+            **check_namespace(),
+            "__builtins__": guarded_builtins(allowed=allowed_imports),
+        }
         exec(compile(payload["source"], "<scenario-phase>", "exec"), namespace)  # noqa: S102 - isolated scenario execution
         args = [handle]
         if "calls" in payload:

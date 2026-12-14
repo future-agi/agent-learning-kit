@@ -1,13 +1,62 @@
 from __future__ import annotations
 
+import contextlib
 import json
-from pathlib import Path
-
 import os
+import sys
+import types
+from pathlib import Path
+from typing import Any
+from unittest import mock
 
 import pytest
 
 from fi.alk.harness import hosted_authoring_entrypoint as entrypoint
+
+_NAMES_AUTHORING_DOES_NOT_USE = (
+    "FI_API_KEY",
+    "FI_BASE_URL",
+    "FI_HARNESS_PROJECT",
+    "FI_SECRET_KEY",
+)
+
+
+def _values_for_unused_names(prefix: str) -> dict[str, str]:
+    return {name: f"{prefix}-{name.lower()}" for name in _NAMES_AUTHORING_DOES_NOT_USE}
+
+
+@contextlib.contextmanager
+def _process_environment_without(*names: str):
+    """The process environment with `names` removed, restored afterwards: `main` writes the
+    values it passes through into it."""
+    with mock.patch.dict(os.environ):
+        for name in names:
+            os.environ.pop(name, None)
+        yield
+
+
+def _record_tracing_registrations(monkeypatch) -> list[dict[str, Any]]:
+    """Stand in for the tracing package and record every attempt to start tracing.
+
+    The stand-in offers everything the tracing module imports, so an attempt reaches `register`
+    rather than stopping at an import error, and `register` refuses so nothing is exported.
+    """
+    registered: list[dict[str, Any]] = []
+
+    def register(**kwargs: Any) -> Any:
+        registered.append(kwargs)
+        raise RuntimeError("tracing is not available in this test")
+
+    package = types.ModuleType("fi_instrumentation")
+    package.register = register
+    for name in ("FITracer", "using_metadata", "using_session", "using_tags", "using_user"):
+        setattr(package, name, lambda *args, **kwargs: None)
+    kinds = types.ModuleType("fi_instrumentation.fi_types")
+    kinds.ProjectType = types.SimpleNamespace(OBSERVE="observe")
+    package.fi_types = kinds
+    monkeypatch.setitem(sys.modules, "fi_instrumentation", package)
+    monkeypatch.setitem(sys.modules, "fi_instrumentation.fi_types", kinds)
+    return registered
 
 
 @pytest.fixture(autouse=True)
@@ -94,6 +143,120 @@ def test_authoring_hears_the_platform_noise_catalogue(tmp_path, monkeypatch) -> 
     assert gateway.is_file()
 
 
+def test_fallback_authoring_environment_has_only_the_values_authoring_uses(
+    tmp_path, monkeypatch
+) -> None:
+    """Neither values document adds the names authoring does not use to the process environment,
+    and the ones it does use still arrive."""
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text(json.dumps(_values_for_unused_names("job")), encoding="utf-8")
+    gateway.write_text(
+        json.dumps(
+            {
+                "AGENTCC_API_KEY": "gateway-key-placeholder",
+                "AGENTCC_BASE_URL": "https://gateway.example.test",
+                "HARNESS_OBSERVABILITY": "off",
+                **_values_for_unused_names("simulator"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    seen_by_authoring: list[list[str]] = []
+
+    def authoring_main(argv, *, validate_runtime):
+        seen_by_authoring.append(
+            sorted(name for name in _NAMES_AUTHORING_DOES_NOT_USE if name in os.environ)
+        )
+        return 0
+
+    monkeypatch.setattr(entrypoint, "authoring_main", authoring_main)
+
+    with _process_environment_without(
+        *_NAMES_AUTHORING_DOES_NOT_USE,
+        "AGENTCC_API_KEY",
+        "AGENTCC_BASE_URL",
+        "HARNESS_OBSERVABILITY",
+    ):
+        assert entrypoint.main([]) == 0
+        left_in_environment = sorted(
+            name for name in _NAMES_AUTHORING_DOES_NOT_USE if name in os.environ
+        )
+        gateway_url = os.environ.get("AGENTCC_BASE_URL")
+        tracing_switch = os.environ.get("HARNESS_OBSERVABILITY")
+
+    assert seen_by_authoring == [[]]
+    assert left_in_environment == []
+    assert gateway_url == "https://gateway.example.test"
+    assert tracing_switch == "off"
+    assert gateway.is_file()
+
+
+def test_fallback_authoring_stays_untraced_when_the_values_document_names_values_it_does_not_use(
+    tmp_path, monkeypatch
+) -> None:
+    registered = _record_tracing_registrations(monkeypatch)
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    job = tmp_path / "job.json"
+    secrets.write_text("{}", encoding="utf-8")
+    # No tracing switch at all: leaving these names out has to be enough on its own.
+    gateway.write_text(
+        json.dumps(
+            {
+                "AGENTCC_API_KEY": "gateway-key-placeholder",
+                "AGENTCC_BASE_URL": "https://gateway.example.test",
+                **_values_for_unused_names("simulator"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    # A job document gives authoring a job id, which is what opens a traced session.
+    job.write_text(json.dumps({"job_id": "job-1", "run_id": "run-1"}), encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    monkeypatch.setattr(
+        entrypoint, "authoring_main", lambda argv, *, validate_runtime: 0
+    )
+    entrypoint.observability.end()
+
+    with _process_environment_without(
+        *_NAMES_AUTHORING_DOES_NOT_USE,
+        "AGENTCC_API_KEY",
+        "AGENTCC_BASE_URL",
+        "HARNESS_OBSERVABILITY",
+    ):
+        assert entrypoint.main([str(job)]) == 0
+        tracing_enabled = entrypoint.observability.enabled()
+
+    assert registered == []
+    assert tracing_enabled is False
+
+
+def test_fallback_authoring_still_passes_the_tracing_switch(tmp_path, monkeypatch) -> None:
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text("{}", encoding="utf-8")
+    gateway.write_text(json.dumps({"HARNESS_OBSERVABILITY": "off"}), encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    monkeypatch.setattr(
+        entrypoint, "authoring_main", lambda argv, *, validate_runtime: 0
+    )
+
+    with _process_environment_without("HARNESS_OBSERVABILITY"):
+        assert entrypoint.main([]) == 0
+        tracing_switch = os.environ.get("HARNESS_OBSERVABILITY")
+
+    assert tracing_switch == "off"
+    assert gateway.is_file()
+
+
 def test_vertex_generation_region_is_not_copied_from_google_location(
     tmp_path, monkeypatch
 ) -> None:
@@ -139,7 +302,11 @@ def test_exhausted_runtime_repair_returns_nonretryable_exit(tmp_path, monkeypatc
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     monkeypatch.setattr(entrypoint, "_FAILURE_CAUSE_PATH", tmp_path / "cause.json")
     assert entrypoint.main([]) == 78
-    assert json.loads((tmp_path / "cause.json").read_text()) == {"cause": None}
+    cause_payload = json.loads((tmp_path / "cause.json").read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 @pytest.mark.parametrize(
@@ -170,7 +337,13 @@ def test_runtime_validation_exit_records_only_the_closed_cause(
 
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text()) == {"cause": cause}
+    raw_cause = cause_path.read_text()
+    assert "HELD-BACK CASE" not in raw_cause
+    cause_payload = json.loads(raw_cause)
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == cause
+    assert "reason" not in cause_payload
+    assert isinstance(cause_payload["kit_version"], str) and cause_payload["kit_version"]
 
 
 def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
@@ -193,7 +366,9 @@ def test_runtime_validation_exit_replaces_what_the_agent_left_at_the_cause_path(
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
     assert entrypoint.main([]) == 78
     assert not cause_path.is_symlink()
-    assert json.loads(cause_path.read_text()) == {"cause": None}
+    cause_payload = json.loads(cause_path.read_text())
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] is None
     assert elsewhere.read_text() == "untouched"
 
 
@@ -733,9 +908,150 @@ def test_unsupported_chat_ingress_exits_78_with_closed_cause_and_no_refusal_file
     monkeypatch.setattr(entrypoint, "authoring_main", failed)
 
     assert entrypoint.main([]) == 78
-    assert json.loads(cause_path.read_text(encoding="utf-8")) == {
-        "cause": "chat_ingress_unsupported"
+    cause_payload = json.loads(cause_path.read_text(encoding="utf-8"))
+    assert cause_payload["schema_version"] == 2
+    assert cause_payload["cause"] == "chat_ingress_unsupported"
+    assert cause_payload["reason"] == {
+        "code": "unsupported_chat_ingress",
+        "owner": "unsupported",
+        "candidates": [],
     }
+    assert "Interactive console REPL" not in cause_path.read_text(encoding="utf-8")
     assert not (output / "failure.json").exists()
     assert SHOWN_CODE.fullmatch("unsupported_chat_ingress")
     assert SHOWN_CODE.fullmatch(FailureCause.CHAT_INGRESS_UNSUPPORTED.value)
+
+
+def test_authoring_never_copies_customer_fi_secrets_into_controller_env(
+    tmp_path, monkeypatch
+):
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text(
+        json.dumps(
+            {
+                "FI_API_KEY": "customer-fi-key-12345678",
+                "FI_SECRET_KEY": "customer-fi-secret-12345678",
+                "FI_BASE_URL": "https://customer-fi.example",
+                "FI_HARNESS_PROJECT": "customer-project",
+                "HARNESS_OBSERVABILITY": "on",
+            }
+        ),
+        encoding="utf-8",
+    )
+    gateway.write_text(
+        json.dumps(
+            {
+                "HARNESS_OBSERVABILITY": "off",
+                "HARNESS_OBSERVABILITY_URL": "https://platform-obs.example",
+                "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-prod",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_HARNESS_PROJECT",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    all_values, gateway_values = entrypoint.configure_authoring_credentials()
+
+    assert all_values["FI_API_KEY"] == "customer-fi-key-12345678"
+    assert "FI_API_KEY" not in entrypoint.os.environ
+    assert "FI_SECRET_KEY" not in entrypoint.os.environ
+    assert "FI_BASE_URL" not in entrypoint.os.environ
+    assert "FI_HARNESS_PROJECT" not in entrypoint.os.environ
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY"] == "off"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_URL"] == "https://platform-obs.example"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+    assert gateway_values["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+
+
+def test_authoring_normalizes_legacy_gateway_fi_observability_keys_for_span_masking(
+    tmp_path, monkeypatch
+):
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from fi.alk.harness import observability
+
+    secrets = tmp_path / "secrets.json"
+    gateway = tmp_path / "simulator-secrets.json"
+    secrets.write_text(
+        json.dumps(
+            {
+                "FI_API_KEY": "customer-fi-key-value-9988",
+                "FI_SECRET_KEY": "customer-fi-secret-value-7766",
+                "FI_BASE_URL": "https://customer-private-endpoint.example",
+            }
+        ),
+        encoding="utf-8",
+    )
+    gateway.write_text(
+        json.dumps(
+            {
+                "FI_BASE_URL": "https://collector.example.test",
+                "FI_HARNESS_PROJECT": "hosted-harness-prod",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(entrypoint, "_SECRETS_PATH", secrets)
+    monkeypatch.setattr(entrypoint, "_SIMULATOR_SECRETS_PATH", gateway)
+    monkeypatch.setattr(entrypoint, "_ADC_PATH", tmp_path / "adc.json")
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_HARNESS_PROJECT",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    all_values, gateway_values = entrypoint.configure_authoring_credentials()
+
+    assert "FI_BASE_URL" not in entrypoint.os.environ
+    assert "FI_HARNESS_PROJECT" not in entrypoint.os.environ
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_URL"] == "https://collector.example.test"
+    assert entrypoint.os.environ["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+    assert "FI_BASE_URL" not in gateway_values
+    assert "FI_HARNESS_PROJECT" not in gateway_values
+    assert gateway_values["HARNESS_OBSERVABILITY_PROJECT"] == "hosted-harness-prod"
+
+    handed = entrypoint._span_secret_values(all_values, gateway_values)
+    memory = InMemorySpanExporter()
+    provider = TracerProvider(resource=Resource({"project_name": "hosted-harness-prod"}))
+    provider.add_span_processor(SimpleSpanProcessor(memory))
+    with provider.get_tracer("test").start_as_current_span(
+        "llm",
+        attributes={
+            "input.value": (
+                "a customer-fi-key-value-9988 b customer-fi-secret-value-7766 "
+                "c https://customer-private-endpoint.example"
+            )
+        },
+    ):
+        pass
+    sink = InMemorySpanExporter()
+    observability._CleaningExporter(sink, handed).export(memory.get_finished_spans())
+    (copy,) = sink.get_finished_spans()
+    assert copy.resource.attributes["project_name"] == "hosted-harness-prod"
+    assert copy.attributes["input.value"] == "a *** b *** c ***"

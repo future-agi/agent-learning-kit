@@ -182,3 +182,135 @@ def test_another_organizations_run_reads_as_unknown() -> None:
     transport = _Recorder((404, {"error": "run_not_found", "message": "No such run."}))
     with pytest.raises(TrainerError, match="404"):
         run_episodes("r9", transport=transport, **KEYS)
+
+
+def test_start_run_sends_optional_labels_in_body() -> None:
+    transport = _Recorder((201, {"run_id": "r3", "state": "queued"}))
+    start_run(
+        "Northwind",
+        policy_base_url="https://gw.example/v1",
+        policy_api_key="model-key",
+        training_run="qwen-grpo-dec10",
+        round=4,
+        checkpoint="ckpt-4",
+        transport=transport,
+        **KEYS,
+    )
+    _, _, _, body = transport.sent[0]
+    assert body["training_run"] == "qwen-grpo-dec10"
+    assert body["round"] == 4
+    assert body["checkpoint"] == "ckpt-4"
+
+
+def test_finish_training_run_with_and_without_policy() -> None:
+    from fi.alk.trainer import finish_training_run
+
+    transport = _Recorder(
+        (200, {"training_run": "qwen-grpo-dec10", "state": "finished", "evaluation_id": None}),
+        (200, {"training_run": "qwen-grpo-dec10", "state": "finished", "evaluation_id": "eval-1"}),
+    )
+    res1 = finish_training_run("Northwind", "qwen-grpo-dec10", checkpoint="ckpt-1", transport=transport, **KEYS)
+    assert res1["evaluation_id"] is None
+    method1, url1, _, body1 = transport.sent[0]
+    assert (method1, url1) == ("POST", f"{BASE}/training_runs/finish")
+    assert body1 == {"env_name": "Northwind", "training_run": "qwen-grpo-dec10", "checkpoint": "ckpt-1"}
+
+    res2 = finish_training_run(
+        "Northwind",
+        "qwen-grpo-dec10",
+        checkpoint="ckpt-2",
+        policy_base_url="https://gw.example/v1",
+        policy_api_key="model-key",
+        policy_model="qwen-ckpt-2",
+        transport=transport,
+        **KEYS,
+    )
+    assert res2["evaluation_id"] == "eval-1"
+    _, _, _, body2 = transport.sent[1]
+    assert body2["policy"] == {
+        "base_url": "https://gw.example/v1",
+        "api_key": "model-key",
+        "model": "qwen-ckpt-2",
+    }
+
+    with pytest.raises(ValueError, match="policy_base_url"):
+        finish_training_run(
+            "Northwind",
+            "qwen-grpo-dec10",
+            checkpoint="ckpt-2",
+            policy_base_url="https://gw.example/v1",
+            transport=transport,
+            **KEYS,
+        )
+
+
+def test_episode_sends_label_headers_and_validates_inputs() -> None:
+    from fi.alk.trainer import episode
+    from tests.harness.trainer_fakes import Service
+
+    class _HeaderService(Service):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stream_headers: list[tuple[str, dict[str, str]]] = []
+
+        def stream(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None) -> Iterator[tuple[str, str]]:
+            self.stream_headers.append((url, dict(headers)))
+            return super().stream(method, url, headers=headers, json_body=json_body)
+
+    svc = _HeaderService()
+    with episode(
+        "Northwind",
+        index=0,
+        training_run="qwen-run",
+        round=3,
+        checkpoint="step-3",
+        transport=svc,
+        keepalive_seconds=None,
+        **KEYS,
+    ) as ep:
+        ep.finish()
+
+    create_session = [hdrs for url, hdrs in svc.stream_headers if url.endswith("/create_session")][0]
+    assert create_session["X-FI-Training-Run"] == "qwen-run"
+    assert create_session["X-FI-Round"] == "3"
+    assert create_session["X-FI-Checkpoint"] == "step-3"
+
+    svc_unlabelled = _HeaderService()
+    with episode("Northwind", index=0, transport=svc_unlabelled, keepalive_seconds=None, **KEYS) as ep:
+        ep.finish()
+    unlabelled_headers = [hdrs for url, hdrs in svc_unlabelled.stream_headers if url.endswith("/create_session")][0]
+    assert "X-FI-Training-Run" not in unlabelled_headers
+    assert "X-FI-Round" not in unlabelled_headers
+    assert "X-FI-Checkpoint" not in unlabelled_headers
+
+    for bad_kwargs in (
+        {"training_run": ""},
+        {"training_run": "   "},
+        {"training_run": "x" * 129},
+        {"training_run": "тест"},
+        {"training_run": "bad\nrun"},
+        {"round": -1},
+        {"round": True},
+        {"checkpoint": ""},
+        {"checkpoint": "  \t "},
+        {"checkpoint": "y" * 129},
+        {"checkpoint": "ckpt-тест"},
+    ):
+        with pytest.raises(ValueError):
+            with episode("Northwind", index=0, transport=Service(), keepalive_seconds=None, **bad_kwargs, **KEYS):
+                pass
+
+    svc_padded = _HeaderService()
+    with episode(
+        "Northwind",
+        index=0,
+        training_run="  qwen-run  ",
+        checkpoint=" step-3 ",
+        transport=svc_padded,
+        keepalive_seconds=None,
+        **KEYS,
+    ) as ep:
+        ep.finish()
+    padded_headers = [hdrs for url, hdrs in svc_padded.stream_headers if url.endswith("/create_session")][0]
+    assert padded_headers["X-FI-Training-Run"] == "qwen-run"
+    assert padded_headers["X-FI-Checkpoint"] == "step-3"

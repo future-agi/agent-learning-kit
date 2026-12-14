@@ -19,7 +19,7 @@ from typing import Any
 
 from . import session
 from .agent_type_check import EXIT_REFUSED
-from .backends import CallBudgetSpent, StageDone
+from .backends import READ_LOOP, CallBudgetSpent, StageDone
 from .cli import guidance_text
 from .failure_file import FAILURE_FILE
 from .job import (
@@ -221,8 +221,11 @@ def _reminder_due(stage: _ReadingStage, output: Path, stopping: asyncio.Event) -
         return False
     opened = stage.done[-1] if stage.done else None
     # An error flag with no status may have passed; one nudge costs less than a whole retry.
+    # A read-loop stop still has turn/call budget left, so give the model one chance to save
+    # (ClaudeSession.send keeps the streak so another redundant Read stops immediately on call 1).
     return opened is None or (
-        opened.api_error_status is None and not out_of_turns(opened)
+        opened.api_error_status is None
+        and (opened.outcome == READ_LOOP or not out_of_turns(opened))
     )
 
 

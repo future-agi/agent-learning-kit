@@ -137,7 +137,7 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
-      --extra livekit --extra harness-ui --extra harness-stores --extra hosted-tracing \
+      --extra livekit --extra harness-browser --extra harness-ui --extra harness-stores --extra hosted-tracing \
       --extra documents --extra environment-inputs \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
@@ -151,6 +151,14 @@ COPY mcp-servers/filesystem/package.json mcp-servers/filesystem/package-lock.jso
 RUN cd /opt/mcp-servers/filesystem \
     && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && chmod -R a-w /opt/mcp-servers
+
+# Pre-installed React/Vite frontend template for `build_site_bundle`: baked with locked
+# dependencies so authoring builds run completely offline with zero runtime npm egress.
+COPY src/fi/alk/harness/url_gym/frontend_template/ /opt/url-gym-frontend-template/
+RUN cd /opt/url-gym-frontend-template \
+    && npm22 ci --ignore-scripts --no-audit --no-fund \
+    && chmod -R a+rX,a-w /opt/url-gym-frontend-template
+ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a

@@ -4118,9 +4118,10 @@ def test_a_failed_turn_does_not_use_up_an_idle_turn(tmp_path):
 
 
 def _stub_fail_turn(runtime):
-    runtime._end_turn = lambda message_id, outcome: {
+    runtime._end_turn = lambda message_id, outcome, **detail: {
         "command_message_id": message_id,
         "outcome": outcome,
+        **detail,
     }
     runtime._journal_unsuccessful = lambda journal, message_id: None
 
@@ -4809,7 +4810,7 @@ def test_a_crafted_script_does_not_hold_up_the_conversation(tmp_path, monkeypatc
         "real_use_cases": ["o"],
         "hard_constraints": ["be polite"],
         "data_store": {"kind": "none"},
-        "runtime": {"language": "python"},
+        "runtime": {"language": "python", "required_environment": {"agent": []}},
         "tools": [{"name": "add", "args": ["i"]}],
     }
     beat = threading.Event()
@@ -5127,7 +5128,7 @@ def test_a_chain_of_nested_packages_does_not_hold_up_a_folder_save(tmp_path):
         "real_use_cases": ["o"],
         "hard_constraints": ["be polite"],
         "data_store": {"kind": "none"},
-        "runtime": {"language": "python"},
+        "runtime": {"language": "python", "required_environment": {"agent": []}},
         "tools": [{"name": "add", "args": ["i"]}],
     }
 
@@ -6411,7 +6412,10 @@ def test_the_pyprojects_read_up_the_folders_parents_share_one_total(
         folder.mkdir()
         (folder / "pyproject.toml").symlink_to(repo / "big.toml")
     parsed: list[int] = []
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
 
     real = tomllib.loads
     monkeypatch.setattr(

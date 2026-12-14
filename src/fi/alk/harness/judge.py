@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 JUDGE_MODEL_ALIAS = "ALK_JUDGE_MODEL"
 _LIMIT = 600
+_LIST_LIMIT = 20
 # Past this many levels a value is said to go on, not shown: JSON is written by recursion.
 _DEEPEST = 60
 _STEPS = 20
@@ -52,8 +53,13 @@ VERDICT_FIELD = {"type": "string", "enum": list(VERDICTS)}
 VERDICT_RULES = """
 Every verdict is one of pass, fail, not_applicable or inconclusive.
 - not_applicable: the situation did not arise and the criteria's "If it does not arise" line says
-  Pass. Where that line says Fail, the verdict is fail. An agent that skipped a required step
-  fails; the agent avoiding a situation never makes it not_applicable.
+  Not applicable or Pass; a Pass there still means not_applicable, since nothing was graded, never
+  pass. Where that line says Fail, the verdict is fail. When the customer asked, in
+  the conversation, for what brings the situation about and the agent's own choice kept the
+  triggering event from happening, for example it acted on something other than what was asked, the
+  situation counts as having arisen: decide pass or fail from the Pass when and Fail when lines on
+  what the agent did instead, never not_applicable. An agent that skipped a required step fails; the
+  agent avoiding a situation never makes it not_applicable.
 - inconclusive: only when the evidence that decides it is missing or unusable after you looked,
   such as the deciding moment cannot be heard and the transcript is unclear there, or the record it
   turns on cannot be read. It is never a way around a hard call; what you were given is almost
@@ -252,7 +258,10 @@ def _short(value: object, depth: int = 0) -> object:
     if isinstance(value, dict):
         return {key: _short(item, depth + 1) for key, item in value.items()}
     if isinstance(value, list):
-        return [_short(item, depth + 1) for item in value[:20]]
+        shown = [_short(item, depth + 1) for item in value[:_LIST_LIMIT]]
+        if len(value) > _LIST_LIMIT:
+            shown.append(f"... [{len(value) - _LIST_LIMIT} more items]")
+        return shown
     return value
 
 
@@ -308,7 +317,8 @@ class CallEvidence:
             (
                 "The native environment's declared capabilities and evidence limits; no database state."
                 if native
-                else "The world's tables: without a name, every table and its row count; with one, its rows."
+                else "Without a name, each table and its row count; with a name, "
+                f"its first {_LIST_LIMIT} rows. Use query_world for a specific row."
             ),
             schema({} if native else {"table": str}, []),
         )

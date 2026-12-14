@@ -75,6 +75,7 @@ HOSTED_RUNTIME_ENV = {
     "PIP_CERT": "/etc/ssl/certs/ca-certificates.crt",
     "PYTHONDONTWRITEBYTECODE": "1",
     "XDG_RUNTIME_DIR": "/run/user/2000",
+    "ALK_HANDLER_ISOLATION": "namespace",
 }
 
 
@@ -234,6 +235,15 @@ def _desktop_checks() -> list[tuple[str, str]]:
             (
                 "command -v dbus-daemon >/dev/null && "
                 "/usr/bin/python3 -c \"import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi\""
+            ),
+        ),
+        (
+            "desktop-app-inventory",
+            (
+                '/opt/alk-venv/bin/python -c "import shutil,sys; '
+                "from fi.alk.harness.desktop_apps import DESKTOP_APPS; "
+                "m=[a.binary for a in DESKTOP_APPS if shutil.which(a.binary) is None]; "
+                "sys.exit('missing desktop apps: '+' '.join(m)) if m else None\""
             ),
         ),
     ]
@@ -416,6 +426,17 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             (
                 "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
                 "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
+            ),
+        ),
+        (
+            # The marker that tells the platform this image runs each customer process as its own
+            # OS user (Dockerfile.hosted). A template without it would be started without that
+            # isolation, so its absence fails certification instead of passing silently.
+            "process-isolation-marker",
+            (
+                "test -f /opt/alk/process-isolation && "
+                "test ! -L /opt/alk/process-isolation && "
+                "test \"$(stat -c '%a:%U' /opt/alk/process-isolation)\" = 444:root"
             ),
         ),
         (

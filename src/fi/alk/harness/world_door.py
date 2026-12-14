@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import re
 import threading
 import time
@@ -66,6 +67,33 @@ REFUSED_RECORD = "the world refuses this record: "
 REFUSED_RECORD_DETAIL_CHARS = 300
 # How a tools service learns which person an actor's call is from: the actor's identity in that service.
 IDENTITY_HEADER = "X-ALK-Actor-Identity"
+CALL_EXECUTION_ID_HEADER = "X-ALK-Call-Execution-Id"
+_CALL_EXECUTION_FILE_ENVS = ("FI_SIMULATION_CALL_FILE", "ALK_CALL_EXECUTION_FILE")
+
+
+def read_call_execution_id_file(
+    path: str | None = None, *, fallback_paths: Iterable[str] = ()
+) -> str | None:
+    """Read the active call execution id from line 1 of the call file; fail-open on errors."""
+    candidates: list[str] = []
+    if path:
+        candidates.append(path)
+    for env_name in _CALL_EXECUTION_FILE_ENVS:
+        env_path = os.environ.get(env_name, "").strip()
+        if env_path:
+            candidates.append(env_path)
+    for extra in fallback_paths:
+        if extra:
+            candidates.append(extra)
+    for candidate in candidates:
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
 # HTTP methods that only read: a call made with one changes nothing in the world.
 READ_METHODS = ("GET", "HEAD", "OPTIONS")
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
@@ -204,6 +232,7 @@ class ToolCall:
     effect: str = ""
     # Allowlisted transport headers forwarded upstream by HttpExecutor; never logged.
     headers: Mapping[str, str] = field(default_factory=dict)
+    call_execution_id: str | None = None
 
 
 @dataclass
@@ -319,8 +348,8 @@ class ActionLog(Protocol):
         ...
 
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
-        """The agent's calls of this action logged so far, a door mark counting every call it stands for; with
-        `method`, only the calls made with it."""
+        """The agent's calls of this action logged so far that reached the scenario's faults (`numbered_call`), a
+        door mark counting every call it stands for; with `method`, only the calls made with it."""
         ...
 
 
@@ -406,6 +435,19 @@ def calls_in(row: Mapping[str, Any]) -> int:
                 int(Decimal(str(count)).quantize(Decimal(1), rounding=ROUND_HALF_UP)), 1
             )
     return 1
+
+
+# Why the door turns the agent's call away before it looks for the scenario's faults: such a call takes no fault's
+# number (`on_call`), and neither does a keyed retry answered from its first call. A call the door held because it
+# could not read the faults or the approval still counts: the trial is unmeasured either way.
+REFUSED_BEFORE_FAULTS = frozenset(
+    {APPROVAL_MISSING, "idempotency_conflict", KEY_UNKNOWN, "identity_conflict", "not_permitted", "deadline_passed"}
+)
+
+
+def numbered_call(row: Mapping[str, Any]) -> bool:
+    """Whether a log row is a call that reached the scenario's faults, so a fault's `on_call` counts it."""
+    return row.get("outcome") != "duplicate" and row.get("refusal_code") not in REFUSED_BEFORE_FAULTS
 
 
 def _response(outcome: Outcome) -> Response:
@@ -1685,6 +1727,7 @@ class WorldDoor:
             "fault": outcome.fault,
             # The HTTP path the call went to, so readiness can tell which declared service a call reached.
             "endpoint": (call.path or "").split("?", 1)[0] or None,
+            "call_execution_id": (call.call_execution_id or "").strip() or None,
         }
         if wait:
             self._write_row(row)
@@ -1739,6 +1782,12 @@ class HttpExecutor:
                 **(
                     {IDENTITY_HEADER: call.identity}
                     if call.identity and call.actor != AGENT
+                    else {}
+                ),
+                **(
+                    {CALL_EXECUTION_ID_HEADER: call.call_execution_id.strip()}
+                    if isinstance(call.call_execution_id, str)
+                    and call.call_execution_id.strip()
                     else {}
                 ),
             },
@@ -2540,10 +2589,10 @@ _ATTRIBUTION = "attribution"
 _BASIC = "name, arguments, result, ok, error, at"
 _OUTCOME = "outcome"
 # Written when the table has them: how a call was made, the path it went to, and the scenario's fault the door applied on it.
-_CALL_COLUMNS = ("method", "fault", "endpoint")
+_CALL_COLUMNS = ("method", "fault", "endpoint", "call_execution_id")
 _CALL_COLUMNS_DDL = (
     "ALTER TABLE IF EXISTS public._alk_tool_trace ADD COLUMN IF NOT EXISTS method text, ADD COLUMN IF NOT EXISTS fault jsonb, "
-    "ADD COLUMN IF NOT EXISTS endpoint text"
+    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text"
 )
 # Each actor key a door claimed before its action ran, so no later door runs it again; beside the log, which a
 # failed write can leave without the row.
@@ -2665,11 +2714,23 @@ class PostgresLog:
                 values,
             )
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self, *, call_execution_id: str | None = None) -> list[dict[str, Any]]:
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         with self._connect(options="-c default_transaction_read_only=on") as connection:
-            cursor = connection.execute(
-                "SELECT * FROM public._alk_tool_trace ORDER BY at ASC"
-            )
+            if active_call_id and "call_execution_id" in self._table_columns():
+                cursor = connection.execute(
+                    "SELECT * FROM public._alk_tool_trace "
+                    "WHERE call_execution_id = %s OR call_execution_id IS NULL ORDER BY at ASC",
+                    (active_call_id,),
+                )
+            else:
+                cursor = connection.execute(
+                    "SELECT * FROM public._alk_tool_trace ORDER BY at ASC"
+                )
             columns = [one[0] for one in cursor.description or []]
             return logged_rows(
                 dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
@@ -2757,13 +2818,27 @@ class PostgresLog:
     def agent_calls(self, action: str, name: str, method: str | None = None) -> int:
         clause = " AND actor_id = 'agent'" if self.records_actors() else ""
         extra: tuple[str, ...] = ()
+        cols = self._table_columns()
+        if self.records_actors() or "refusal_code" in cols:
+            # Only the calls that reached the scenario's faults (`numbered_call`): exclude duplicates and
+            # door refusals that occurred before faults ran.
+            if "outcome" in cols:
+                clause += " AND outcome IS DISTINCT FROM 'duplicate'"
+            if "refusal_code" in cols:
+                refused = tuple(sorted(REFUSED_BEFORE_FAULTS))
+                clause += (
+                    " AND COALESCE(refusal_code, '') NOT IN ("
+                    + ", ".join("%s" for _ in refused)
+                    + ")"
+                )
+                extra = (*extra, *refused)
         if method:
             self._ensure_call_columns()
             if "method" not in self._table_columns():
                 # A log that keeps no method cannot tell a GET of the route from its DELETE: this door's count numbers.
                 return 0
             clause += " AND upper(method) = %s"
-            extra = (method.upper(),)
+            extra = (*extra, method.upper())
         if self._records_action() and "{" in action:
             # A route with a part: every call of the route, whichever part it named.
             match, params = "action ~ %s", ("^" + action_pattern(action) + "$",)
@@ -2862,9 +2937,27 @@ class MemoryLog:
         with self._lock:
             self._rows.append(dict(row))
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self, *, call_execution_id: str | None = None) -> list[dict[str, Any]]:
+        active_call_id = (
+            call_execution_id.strip()
+            if isinstance(call_execution_id, str) and call_execution_id.strip()
+            else None
+        )
         with self._lock:
-            return logged_rows(self._rows)
+            rows = logged_rows(self._rows)
+        if active_call_id:
+            return [
+                row
+                for row in rows
+                if (
+                    row["call_execution_id"].strip()
+                    if isinstance(row.get("call_execution_id"), str)
+                    and row["call_execution_id"].strip()
+                    else None
+                )
+                in (None, active_call_id)
+            ]
+        return rows
 
     def committed(
         self, key: str, actor: str
@@ -2890,6 +2983,7 @@ class MemoryLog:
             calls_in(one)
             for one in self.rows()
             if one.get("actor_id") == AGENT
+            and numbered_call(one)
             and (
                 action_matches(str(one["action"]), action)
                 if one.get("action")
@@ -2918,7 +3012,9 @@ class TeeLog:
             except Exception:  # noqa: BLE001 - the mirror is evidence only
                 pass
 
-    def rows(self) -> list[dict[str, Any]]:
+    def rows(self, *, call_execution_id: str | None = None) -> list[dict[str, Any]]:
+        if call_execution_id:
+            return self.primary.rows(call_execution_id=call_execution_id)
         return self.primary.rows()
 
     def committed(

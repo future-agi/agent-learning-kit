@@ -20,6 +20,7 @@ hosted verdict means:
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -42,13 +43,13 @@ from .call_runner import (
 )
 from .catalogue import Catalogue, load_catalogue
 from .chat_call_runner import chat_door
-from .checks import reference_of, run_check
+from .checks import reference_of, run_check, takes_reference
 from .contract import AgentContract
 from .episode_driver import Customer, EndReason, Episode, PublicTool, default_step_limit
 from .folder import read_folder
 from .hosted_scheduler import JUDGE_MODE_ENV, SubGoalResult
 from .job import actors_on, current_actors_switch
-from .joint_judge import OFF_SCRIPT
+from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, UNMEASURED, judge_sub_goal
 from .ors_adapter import Split, SplitType
 from .prove import executes, has_actors, prepared
@@ -65,7 +66,7 @@ from .releases import (
 from .scenario import Scenario
 from .simulator import SIMULATOR
 from .suite_splits import split_suite
-from .terminal_verdict import Decision, Status, decide, task_results
+from .terminal_verdict import Decision, Status, decide, off_script_view, task_results
 from .world.runtime import Call, GeneratedWorld, settled
 from .world.snapshot import restore
 from .world_door import Outcome, ToolCall, routed_faults
@@ -167,6 +168,7 @@ class _Trial:
         *,
         checked: Any = None,
         door: Callable[[list[Any]], Any] | None = None,
+        user_built: bool = False,
     ) -> None:
         self.scenario = scenario
         # What this trial plays: the releases by digest, the task and its split. Stamped on its grade.
@@ -177,6 +179,9 @@ class _Trial:
         self.catalogue = catalogue
         self.faults = routed_faults([one.model_dump(mode="json") for one in scenario.faults], None)
         self.door = chat_door(world, None, {}, self.faults) if door is None else door(self.faults)
+        self.user_built = bool(user_built)
+        self.sub_goal_reasons: dict[str, str] | None = None
+        self.episode_log_snapshot: dict[str, Any] | None = None
         # A check reading `world.events` reads this trial's action log, as a hosted world's does.
         self.checked.events = lambda actor_id=None, outcome=None: self.door.events(actor_id, outcome)
 
@@ -290,6 +295,9 @@ def _decision_parts(
     parts: dict[str, bool | None] = {}
     pending: list[tuple[int, Any]] = []  # judged sub-goals still to decide, by their place in `results`
     lacking: set[str] = set()
+    # Each sub-goal whose code check failed, and whether the check reads the scenario's fixed facts.
+    failed_checks: dict[str, bool] = {}
+    failed_said: dict[str, str] = {}
     for name in scenario.sub_goals:
         goal = trial.catalogue.named(name)
         if goal is None:
@@ -310,6 +318,9 @@ def _decision_parts(
                 return Decision(Status.ERRORED, "check_broken", f"{name}: {checked.said}"), parts
             held, why = checked.held, checked.said or None
             parts[name] = checked.held
+            if checked.held is False:
+                failed_checks[name] = takes_reference(goal.check)
+                failed_said[name] = checked.said or ""
         if judged and held is not False:
             if not messages and goal.conversation_only():
                 # The agent had no way to speak in this episode, so a zero here would be ours, not its.
@@ -321,9 +332,11 @@ def _decision_parts(
                 pending.append((len(results), goal))
         results.append(SubGoalResult(name, held, why, judged, subject=goal.subject))
     off_script = ""
+    caused: frozenset[str] = frozenset()
     if pending:
-        together, off_script = _judged_together(
-            joint_judge, [goal for _, goal in pending], world, calls, messages, scenario
+        shown = [{"name": name, "said": failed_said[name]} for name, fact_based in failed_checks.items() if fact_based]
+        together, off_script, caused = _judged_together(
+            joint_judge, [goal for _, goal in pending], world, calls, messages, scenario, shown
         )
         for place, goal in pending:
             held, why = together.get(goal.name) or _judged(judge, goal, world, calls, messages, scenario)
@@ -336,10 +349,30 @@ def _decision_parts(
         duplicates=duplicate_commits(log, scenario.solution),
         lacking_evidence=frozenset(lacking),
         off_script=off_script or None,
+        failed_checks=failed_checks,
+        caused_by_contradiction=caused,
     )
     if not decision.graded:
         # An ungraded trial carries no label, so none of its parts may be read as one either.
+        trial.sub_goal_reasons = None
         return decision, parts
+    if off_script:
+        # Graded on what the contradiction cannot explain: the rest is neither the agent's pass nor its failure.
+        results = off_script_view(
+            results, off_script=off_script, failed_checks=failed_checks, caused_by_contradiction=caused
+        )
+    # Fail closed: expose failure reasons only on train-split episodes of user-built environments.
+    if trial.user_built and str(trial.provenance.get("split") or "") == TRAIN:
+        reasons: dict[str, str] = {}
+        for result in task_results(results):
+            if result.held is not False:
+                continue
+            raw_reason = (result.reason or "").strip()
+            if raw_reason:
+                reasons[result.name] = raw_reason
+        trial.sub_goal_reasons = reasons
+    else:
+        trial.sub_goal_reasons = None
     return replace(decision, sub_goals={result.name: result.held for result in task_results(results)}), parts
 
 
@@ -357,17 +390,29 @@ def _judged_together(
     calls: list[Call],
     messages: list[dict[str, str]],
     scenario: Scenario,
-) -> tuple[dict[str, tuple[bool | None, str]], str]:
-    """The joint judge's verdicts by sub-goal name, and its report of a customer who left the scenario."""
+    failed_checks: Sequence[Mapping[str, str]] = (),
+) -> tuple[dict[str, tuple[bool | None, str]], str, frozenset[str]]:
+    """The joint judge's verdicts by sub-goal name, its report of a customer who left the scenario, and the
+    failed fact-based checks it said that caused. A joint judge that takes ``failed_checks`` is shown them."""
     if joint_judge is None or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate":
-        return {}, ""
+        return {}, "", frozenset()
     try:
-        decided = settled(joint_judge(goals, world, calls, messages=messages, scenario=scenario))
+        try:
+            accepted = inspect.signature(joint_judge).parameters
+        except (TypeError, ValueError):
+            accepted = {}
+        shown = {"failed_checks": list(failed_checks)} if "failed_checks" in accepted else {}
+        decided = settled(joint_judge(goals, world, calls, messages=messages, scenario=scenario, **shown))
         off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
+        caused = frozenset(str(one) for one in decided.get(OFF_SCRIPT_CAUSED) or ())
     except Exception:  # noqa: BLE001 - a failed shared judge falls back to judging each alone
         _log.warning("judging %d sub-goals together failed, judging each alone", len(goals), exc_info=True)
-        return {}, ""
-    return {goal.name: decided[goal.name] for goal in goals if goal.name in decided}, off_script
+        return {}, "", frozenset()
+    return (
+        {goal.name: decided[goal.name] for goal in goals if goal.name in decided},
+        off_script,
+        caused if off_script else frozenset(),
+    )
 
 
 def _judged(
@@ -444,12 +489,15 @@ class BundleReleases(Served):
         judge: Judge = judge_sub_goal,
         joint_judge: Judge | None = None,
         customer: CustomerFactory | None = None,
+        user_built: bool = False,
     ) -> None:
         self._judge = judge
         # As the hosted scheduler: judged sub-goals go to one judge together, which also reports a customer
         # who left the scenario. Sub-goals it leaves out, or a judge that fails, fall back to `judge` alone.
         self._joint_judge = joint_judge
         self._customer = customer
+        # False for sealed/ready-made bundles; set by explicit user-built bundle callers/tests (hosted user-built uses LaneReleases).
+        self._user_built = bool(user_built)
         self._scratch = tempfile.TemporaryDirectory(prefix="bundle-releases-")
         self._releases: dict[str, _Release] = {}
         rosters = dict(rosters or {})
@@ -557,6 +605,7 @@ class BundleReleases(Served):
                     release.catalogue,
                     speech,
                     provenance={**release.identity, "task": task, "split": release.splits[task]},
+                    user_built=self._user_built,
                 ),  # type: ignore[arg-type]  # door-shaped, plus the trial
                 catalogue=release.tools,
                 customer=customer,

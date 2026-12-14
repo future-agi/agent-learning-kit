@@ -463,3 +463,109 @@ def test_health_reports_isolation_mode(sandbox_root, monkeypatch):
     monkeypatch.setenv(privilege.ISOLATION_ENV, "required")
     monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
     assert tc.get("/health").json()["isolation"] == "per_user"
+
+
+def test_rl_lanes_work_directory_is_traversable_by_runtime_children(tmp_path, monkeypatch):
+    """`sandbox_root` and `rl-lanes-*` must be 0o711 for svc-* traversal, with staged `bundle/` locked owner-only."""
+    import os
+    import shutil
+    import stat
+
+    import lane_fixture
+    from fi.alk.harness import lane_releases, privilege, process_runtime
+    from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeEndpoint, RuntimeState
+
+    sandbox = tmp_path / "rl-sandbox"
+    sandbox.mkdir()
+    built = lane_fixture.build(sandbox / "authoring")
+
+    # Simulate E2B staging: sandbox_root starts at 0o700 and sandbox_root/bundle has loose 0o755/0o644 modes
+    # plus a source/ directory that svc-agent must reach and import from.
+    bundle_dir = sandbox / "bundle"
+    shutil.copytree(built.bundle, bundle_dir)
+    bundle_source = bundle_dir / "source"
+    bundle_source.mkdir(exist_ok=True)
+    (bundle_source / "agent.py").write_text("VALUE = 1\n", encoding="utf-8")
+    scenarios_dir = bundle_dir / "scenarios"
+    scenarios_dir.mkdir(exist_ok=True)
+    (scenarios_dir / "held_out.json").write_text('{"secret": true}', encoding="utf-8")
+    contract_file = bundle_dir / "contract.json"
+    contract_file.write_text("{}", encoding="utf-8")
+    credentials_file = bundle_dir / "credentials.json"
+    credentials_file.write_text('{"token": "x"}', encoding="utf-8")
+    bundle_dir.chmod(0o755)
+    for root_dir, dirs, files in os.walk(bundle_dir):
+        for name in dirs:
+            (Path(root_dir) / name).chmod(0o755)
+        for name in files:
+            (Path(root_dir) / name).chmod(0o644)
+    # Start bundle/source at 0o700/0o600 to prove /rl/serve explicitly opens it to a+rx / a+r.
+    bundle_source.chmod(0o700)
+    (bundle_source / "agent.py").chmod(0o600)
+    sibling_dirs = [sandbox / name for name in ("jobs", "artifacts", "uploads")]
+    for sibling in sibling_dirs:
+        sibling.mkdir()
+        sibling.chmod(0o700)
+    sandbox.chmod(0o700)
+
+    seen: dict = {}
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, manifest, *, source, bundle_dir, work_directory, instances):
+            process_runtime._open_for_declared_users(work_directory, instances)
+            seen["work"] = work_directory
+            endpoint = RuntimeEndpoint(capability="tool_proxy", protocol="http", address="http://127.0.0.1:9")
+            return [
+                EnvironmentRuntime(
+                    runtime_id="lane-0",
+                    world_index=0,
+                    bundle_digest="sha256:" + "0" * 64,
+                    state=RuntimeState.READY,
+                    endpoints={"tool_proxy": endpoint, "tools_api": endpoint},
+                )
+            ]
+
+        async def close(self, *, work_directory):
+            pass
+
+    monkeypatch.setattr(lane_releases, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(lane_releases, "hosted_user_resolution", lambda: {})
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", TOKEN)
+    client = TestClient(create_app(root=sandbox, serve_rl=True))
+
+    served = client.post(
+        "/rl/serve",
+        json={"environment": "orders", "bundle_root": str(built.authoring), "roster": _built_roster(built)},
+        headers=AUTH,
+    )
+    assert served.status_code == 200, served.text
+
+    work = seen["work"]
+    assert work.name.startswith("rl-lanes-")
+    for ancestor in (work, sandbox):
+        mode = stat.S_IMODE(ancestor.stat().st_mode)
+        assert mode == 0o711, f"{ancestor} mode {oct(mode)} != 0o711"
+        assert (mode & 0o001) != 0 and (mode & 0o004) == 0 and (mode & 0o002) == 0
+
+    assert stat.S_IMODE(bundle_dir.stat().st_mode) == 0o711
+    source_dir_mode = stat.S_IMODE(bundle_source.stat().st_mode)
+    assert (source_dir_mode & 0o555) == 0o555 and (source_dir_mode & 0o022) == 0
+    source_file_mode = stat.S_IMODE((bundle_source / "agent.py").stat().st_mode)
+    assert (source_file_mode & 0o444) == 0o444 and (source_file_mode & 0o022) == 0
+    for protected in (scenarios_dir, scenarios_dir / "held_out.json", contract_file, credentials_file):
+        assert (stat.S_IMODE(protected.stat().st_mode) & 0o077) == 0
+    for root_dir, dirs, files in os.walk(bundle_dir):
+        if Path(root_dir) == bundle_dir:
+            dirs[:] = [name for name in dirs if name != "source"]
+        for name in dirs:
+            mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
+            assert mode == 0o700 and (mode & 0o077) == 0
+        for name in files:
+            mode = stat.S_IMODE((Path(root_dir) / name).stat().st_mode)
+            assert mode == 0o600 and (mode & 0o077) == 0
+    for sibling in sibling_dirs:
+        assert (stat.S_IMODE(sibling.stat().st_mode) & 0o077) == 0

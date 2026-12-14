@@ -368,7 +368,10 @@ def test_a_reading_leaves_the_contract_the_document_and_the_cost(tmp_path, model
     ).model_dump(mode="json")
     framework = detect_framework(source / SUPPORT, repo_root=source, package_dir=None)
     assert agent == build_authored_agent(
-        contract, subfolder=SUPPORT, framework=framework
+        contract,
+        subfolder=SUPPORT,
+        framework=framework,
+        tool_binding={"tools": [{"name": "add", "binding": "no_entrypoint"}]},
     )
     _assert_cost(output, 0.25, True)
 
@@ -498,6 +501,7 @@ def test_an_agent_the_kits_python_reads_whole_gets_the_document_it_got_before(
         (output / "contract.json").read_text(encoding="utf-8"),
         subfolder=None,
         framework=framework,
+        source=tmp_path / "source",
     )
     assert written == json.dumps(
         before, ensure_ascii=False, separators=(",", ":")
@@ -974,6 +978,7 @@ def test_the_contract_checked_is_the_contract_used(tmp_path, model, monkeypatch)
         framework=detect_framework(
             source / SUPPORT, repo_root=source, package_dir=None
         ),
+        tool_binding={"tools": [{"name": "add", "binding": "no_entrypoint"}]},
     )
     assert detect_framework(
         source / "agents/graph", repo_root=source, package_dir=None
@@ -2171,9 +2176,10 @@ def _submit_contract(spec):
     )
 
 
-# Saved on its first call: no tools to nudge for, and one hard constraint.
+# Saved on its first call: no tools to nudge for, one hard constraint, and the settings answered.
 SCAN_PAYLOAD = {k: v for k, v in CHAT.items() if k != "tools"} | {
-    "hard_constraints": ["Never share another customer's order."]
+    "hard_constraints": ["Never share another customer's order."],
+    "runtime": {"language": "python", "required_environment": {"agent": []}},
 }
 
 
@@ -2319,6 +2325,264 @@ def test_the_readings_gemini_tools_run_on_its_loop(tmp_path, monkeypatch):
     # A second tripwire, for a later ADK that reads it outside live mode.
     assert run_configs and run_configs[0] is not None
     assert run_configs[0].tool_thread_pool_config is None
+
+
+def _beside_the_source(tmp_path: Path) -> tuple[Path, Path]:
+    """A package installed beside a reading's source, and a link to it from inside."""
+    package = tmp_path / "site-packages" / "framework"
+    package.mkdir(parents=True)
+    (package / "agents.py").write_text("MARK = 'package'\n", encoding="utf-8")
+    source = tmp_path / "source"
+    (source / "lib").symlink_to(tmp_path / "site-packages")
+    return package, source
+
+
+def test_a_reading_and_its_readers_refuse_a_file_outside_the_source(
+    tmp_path, monkeypatch
+):
+    """The reading reads the uploaded source and nothing beside it, the session and its
+    readers alike, and a refusal says which folder it may read instead."""
+    from fi.alk.harness.backends.claude import ClaudeBackend
+    from fi.alk.harness.understand import READER
+
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", "local-fake-not-a-key")
+    spec, _ = _reading_spec(tmp_path, _job())
+    package, source = _beside_the_source(tmp_path)
+    # A link inside the source to a folder inside it: through it, `..` resolves
+    # inside the source with links followed, but climbs out of it by text alone.
+    (source / "inner").symlink_to(source / SUPPORT)
+    climbs = "../" * len(Path(SUPPORT).parts)
+    options = ClaudeBackend()._options(spec)
+    prompt = options.system_prompt
+    if isinstance(prompt, dict) and prompt.get("path"):
+        Path(prompt["path"]).unlink(missing_ok=True)
+    refuse = options.hooks["PreToolUse"][0].hooks[0]
+
+    def reason(tool, arguments, caller):
+        payload = {"tool_name": tool, "tool_input": arguments, "cwd": str(source)}
+        answer = asyncio.run(refuse({**payload, **caller}, None, None))
+        said = answer.get("hookSpecificOutput") or {}
+        return str(said.get("permissionDecisionReason") or "")
+
+    outside = [
+        ("Read", {"file_path": f"inner/{climbs}site-packages/framework/agents.py"}),
+        ("Grep", {"pattern": "MARK", "path": f"inner/{climbs}site-packages"}),
+        ("Read", {"file_path": str(package / "agents.py")}),
+        ("Read", {"file_path": "../site-packages/framework/agents.py"}),
+        ("Read", {"file_path": "lib/framework/agents.py"}),
+        ("Grep", {"pattern": "MARK", "path": str(package)}),
+        ("Glob", {"pattern": "**/*.py", "path": str(package.parent)}),
+        ("Glob", {"pattern": "../site-packages/**/*.py"}),
+        ("Glob", {"pattern": "{agents,..}/**/*.py"}),
+        ("Glob", {"pattern": f"{package.parent}/**/*.py"}),
+        ("Glob", {"pattern": "lib/**/*.py"}),
+        ("Glob", {"pattern": ".{.,}/site-packages/**/*.py"}),
+        ("Glob", {"pattern": ".{a,.}/site-packages/**"}),
+        ("Glob", {"pattern": f"{{{package.parent},x}}/**/*.py"}),
+    ]
+    inside = [
+        ("Read", {"file_path": f"{SUPPORT}/agent.py"}),
+        ("Read", {"file_path": str(source / SUPPORT / "agent.py")}),
+        ("Grep", {"pattern": "x", "path": SUPPORT}),
+        ("Glob", {"pattern": "**/*.py", "path": SUPPORT}),
+        ("Glob", {"pattern": "**/*.{py,ts}", "path": SUPPORT}),
+    ]
+    # The source holds lib, a link out of it: a search whose folder holds it may
+    # follow it, whatever its pattern names.
+    through_a_link = [
+        ("Grep", {"pattern": "MARK"}),
+        ("Glob", {"pattern": "**/*.py"}),
+        ("Glob", {"pattern": "*/framework/*.py"}),
+        ("Glob", {"pattern": "l?b/**"}),
+    ]
+    # Where a backslash escapes, the last two climb to ../site-packages.
+    unjudged = [
+        ".{-..0}/site-packages/**/*.py",
+        "{-..0}{-..0}/site-packages/**",
+        ".{\\},.}/site-packages/**",
+        ".\\./site-packages/**/*.py",
+    ]
+    for caller in ({}, {"agent_id": "reader-1", "agent_type": READER}):
+        for tool, arguments in outside:
+            said = reason(tool, arguments, caller)
+            assert f"outside {source}, the agent's source" in said, (arguments, said)
+            assert "Work from the files under that folder" in said
+        for tool, arguments in inside:
+            assert reason(tool, arguments, caller) == "", (tool, arguments, caller)
+        for tool, arguments in through_a_link:
+            said = reason(tool, arguments, caller)
+            assert f"reach a link that leads outside {source}" in said, (arguments, said)
+    # A link inside the source to another folder of it, which holds the link out:
+    # a search under the first reaches the second, and through it the package.
+    chained = source / "chained"
+    chained.mkdir()
+    (chained / "to-lib-holder").symlink_to(source)
+    for caller in ({}, {"agent_id": "reader-1", "agent_type": READER}):
+        said = reason("Grep", {"pattern": "MARK", "path": "chained"}, caller)
+        assert f"reach a link that leads outside {source}" in said, said
+        many = {"pattern": "{a,b}" * 7 + "/*.py"}
+        assert "fewer alternatives" in reason("Glob", many, caller)
+        for pattern in unjudged:
+            said = reason("Glob", {"pattern": pattern}, caller)
+            assert f"cannot be checked against {source}" in said, (pattern, said)
+
+
+def test_a_reading_refuses_a_file_call_it_cannot_judge(tmp_path, monkeypatch):
+    """A file call that names no folder of its own, or a path that cannot be
+    resolved, is refused rather than judged as if it were inside the source."""
+    from fi.alk.harness.backends.claude import ClaudeBackend
+    from fi.alk.harness.understand import READER
+
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", "local-fake-not-a-key")
+    spec, _ = _reading_spec(tmp_path, _job())
+    _package, source = _beside_the_source(tmp_path)
+    options = ClaudeBackend()._options(spec)
+    prompt = options.system_prompt
+    if isinstance(prompt, dict) and prompt.get("path"):
+        Path(prompt["path"]).unlink(missing_ok=True)
+    refuse = options.hooks["PreToolUse"][0].hooks[0]
+
+    def reason(payload):
+        answer = asyncio.run(refuse(payload, None, None))
+        said = answer.get("hookSpecificOutput") or {}
+        assert said.get("permissionDecision") == "deny", (payload, answer)
+        return str(said.get("permissionDecisionReason") or "")
+
+    for caller in ({}, {"agent_id": "reader-1", "agent_type": READER}):
+        # No folder for the call: a relative path is not judged as the source's.
+        no_folder = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": f"{SUPPORT}/agent.py"},
+            **caller,
+        }
+        said = reason(no_folder)
+        assert f"outside {source}, the agent's source" in said, said
+        # A path no check can resolve is not made at all.
+        unresolvable = {
+            "tool_name": "Read",
+            "tool_input": {"file_path": f"{SUPPORT}/agent\x00.py"},
+            "cwd": str(source),
+            **caller,
+        }
+        assert "could not be checked" in reason(unresolvable)
+
+
+def test_the_readings_gemini_file_tools_refuse_a_file_outside_the_source(
+    tmp_path, monkeypatch
+):
+    """The same where the file tools are the kit's own: what is beside the source is
+    never read, and what is in it still is, whether the source's folder is named
+    absolutely or relative to where the harness runs."""
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+    from fi.alk.harness.config import read_only_session
+
+    spec, _ = _reading_spec(tmp_path, _job())
+    package, source = _beside_the_source(tmp_path)
+
+    def run_in(opened):
+        offered = {
+            tool.name: tool
+            for tool in VertexGeminiSession(opened, model="gemini-2.5-flash")._tools()
+        }
+
+        def run(name, **args):
+            answer = asyncio.run(offered[name].run_async(args=args, tool_context=None))
+            return answer["content"][0]["text"]
+
+        return run
+
+    run = run_in(spec)
+    for name, arguments in (
+        ("Read", {"file_path": str(package / "agents.py")}),
+        ("Read", {"file_path": "lib/framework/agents.py"}),
+        ("Grep", {"pattern": "MARK", "path": str(package)}),
+        ("Glob", {"pattern": "*.py", "path": "../site-packages"}),
+    ):
+        said = run(name, **arguments)
+        assert "MARK" not in said, (arguments, said)
+        assert f"outside {source}, the agent's source" in said, (arguments, said)
+    assert "x = 1" in run("Read", file_path=f"{SUPPORT}/agent.py")
+    assert f"{SUPPORT}/agent.py" in run("Grep", pattern="x = 1")
+
+    monkeypatch.chdir(tmp_path)
+    run = run_in(read_only_session(system_prompt="Read.", cwd="source"))
+    for name, arguments in (
+        ("Glob", {"pattern": "*.py", "path": "../site-packages"}),
+        ("Glob", {"pattern": "*.py", "path": "../site-packages/framework"}),
+        ("Grep", {"pattern": "MARK", "path": "../site-packages"}),
+        ("Grep", {"pattern": "MARK", "path": "lib"}),
+    ):
+        said = run(name, **arguments)
+        assert "MARK" not in said and "agents.py" not in said, (arguments, said)
+        assert "outside source, the agent's source" in said, (arguments, said)
+    assert f"{SUPPORT}/agent.py" in run("Grep", pattern="x = 1")
+    assert f"{SUPPORT}/agent.py" in run("Glob", pattern="*.py")
+
+
+def test_a_builders_readers_read_only_the_source_before_there_is_a_contract(
+    tmp_path, monkeypatch
+):
+    """The conversation that builds before a contract exists runs in a folder of its
+    own and briefs the reading's readers, and they still read the source and nothing
+    beside it, on either backend."""
+    from fi.alk.harness.backends.claude import ClaudeBackend
+    from fi.alk.harness.backends.vertex_gemini import VertexGeminiSession
+    from fi.alk.harness.builder import open_for_building
+    from fi.alk.harness.sources import RepoSource
+    from fi.alk.harness.understand import READER
+
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALK_CLAUDE_GATEWAY_API_KEY", "local-fake-not-a-key")
+    source = _repo(tmp_path)
+    out = tmp_path / "out"
+    spec = open_for_building(
+        None, out=out, source=RepoSource(name="agent", root=source)
+    ).spec
+    package, _ = _beside_the_source(tmp_path)
+    options = ClaudeBackend()._options(spec)
+    prompt = options.system_prompt
+    if isinstance(prompt, dict) and prompt.get("path"):
+        Path(prompt["path"]).unlink(missing_ok=True)
+    refuse = options.hooks["PreToolUse"][0].hooks[0]
+
+    def reason(tool, arguments):
+        payload = {
+            "tool_name": tool,
+            "tool_input": arguments,
+            "cwd": str(out),
+            "agent_id": "reader-1",
+            "agent_type": READER,
+        }
+        answer = asyncio.run(refuse(payload, None, None))
+        said = answer.get("hookSpecificOutput") or {}
+        return str(said.get("permissionDecisionReason") or "")
+
+    reader = next(
+        agent
+        for agent in VertexGeminiSession(spec, model="gemini-2.5-flash")._workers()
+        if agent.name == READER
+    )
+    offered = {tool.name: tool for tool in reader.tools}
+
+    def run(name, **args):
+        answer = asyncio.run(offered[name].run_async(args=args, tool_context=None))
+        return answer["content"][0]["text"]
+
+    for name, arguments in (
+        ("Read", {"file_path": "../site-packages/framework/agents.py"}),
+        ("Read", {"file_path": str(package / "agents.py")}),
+        ("Grep", {"pattern": "MARK"}),
+    ):
+        said = reason(name, arguments)
+        assert f"outside {source}, the agent's source" in said, (arguments, said)
+        said = run(name, **arguments)
+        assert "MARK" not in said, (arguments, said)
+        assert f"outside {source}, the agent's source" in said, (arguments, said)
+    inside = str(source / SUPPORT / "agent.py")
+    assert reason("Read", {"file_path": inside}) == ""
+    assert "x = 1" in run("Read", file_path=inside)
 
 
 def test_a_saved_contract_wins_over_an_error_flag(tmp_path, model):
@@ -3399,3 +3663,61 @@ def test_a_phone_or_livekit_agent_is_read_from_its_config(
         "reading_inputs"
     ]
     assert record["source"]["profile_sha256"] == _sha(profile)
+
+
+def test_a_reading_of_a_js_factory_folder_flags_tools_in_agent_json(tmp_path, model):
+    source = _repo(tmp_path)
+    (source / "src").mkdir(parents=True, exist_ok=True)
+    (source / "src" / "tools.ts").write_text(
+        """import { defineTool } from "@futureagi/omega";
+
+export function createTools(backend: unknown, state: unknown) {
+  return [
+    defineTool({ name: "verify_requester", description: "Verify requester" }),
+  ];
+}
+""",
+        encoding="utf-8",
+    )
+    model(
+        _writes(
+            {
+                "agent": "hr-payroll-desk",
+                "modality": "chat",
+                "real_use_cases": ["check leave balance"],
+                "runtime": {"language": "node", "command": ["node", "dist/index.js"]},
+                "tools": [{"name": "verify_requester", "args": ["employee_id"]}],
+                "tool_entrypoints": [
+                    {
+                        "tool": "verify_requester",
+                        "mode": "unreachable",
+                        "module": "src/tools.ts",
+                        "callable": "createTools",
+                    }
+                ],
+            }
+        )
+    )
+
+    assert _run(tmp_path) == 0
+
+    document = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
+    assert document["agent"]["extension"]["tool_binding"] == {
+        "tools": [
+            {
+                "name": "verify_requester",
+                "binding": "factory_created",
+                "path": "src/tools.ts",
+                "line": 3,
+            }
+        ]
+    }
+    Agent.model_validate(document["agent"])
+
+    contract_text = (tmp_path / "reading" / "contract.json").read_text(encoding="utf-8")
+    without_source = scenario_source.authored_agent_document(
+        contract_text, subfolder=None, framework=None, source=None
+    )
+    assert "tool_binding" not in without_source["agent"]["extension"]

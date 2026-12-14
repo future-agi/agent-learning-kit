@@ -1336,6 +1336,11 @@ _SECTION_2F_CODES = frozenset(
         "port_not_consumable",
         "resource_capacity_unknown",
         "resource_capacity_unavailable",
+        # `host_engine_binary_missing` (TH-11282 local certified lane): a managed engine's binary
+        # (postgres, redis-server, rabbitmq-server) is not on the host's PATH, found before any
+        # build or repair. A host setup gap the user fixes by installing it, never a bundle defect:
+        # `environment` stage, `infrastructure` domain. Hosted images ship every engine.
+        "host_engine_binary_missing",
         "policy_unsupported_sdk",
     }
 )

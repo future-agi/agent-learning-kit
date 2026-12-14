@@ -14,6 +14,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
 from .base import ToolSpec
@@ -252,13 +253,61 @@ SECRET_REFUSAL = (
 def secret_path(raw: str, cwd: Path | None = None) -> bool:
     """Whether a path leads to where credentials live, judged where it resolves, not how it is written."""
     resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
-    return bool(_SECRET_PATHS.search(raw) or _SECRET_PATHS.search(resolved))
+    return secret_text(raw) or secret_text(resolved)
 
 
 def above_secrets(raw: str, cwd: Path | None = None) -> bool:
     """Whether a search rooted here would reach into where credentials live."""
     root = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
     return bool(_SECRET_ROOTS.match(root + "/")) or root in ("/", "/run", os.path.expanduser("~"))
+
+
+def read_roots(root: str | Path | Sequence[str | Path]) -> tuple[str, ...]:
+    """Normalise one read root or a sequence of read roots into a tuple of path strings."""
+    if isinstance(root, (str, Path)):
+        return (str(root),)
+    return tuple(str(one) for one in root if one)
+
+
+def outside_root(
+    raw: str, root: str | Path | Sequence[str | Path], cwd: Path | None = None
+) -> bool:
+    """Whether a path leads out of every folder in ``root``, judged where it
+    resolves with links followed, not how it is written. A relative path resolves
+    in ``cwd``, or in the process's working directory without one, as a relative
+    root does."""
+    roots = read_roots(root)
+    if not roots:
+        return False
+    resolved = os.path.realpath(_resolved(raw, cwd or Path.cwd()))
+    for one in roots:
+        base = os.path.realpath(one)
+        if resolved == base or resolved.startswith(base.rstrip(os.sep) + os.sep):
+            return False
+    return True
+
+
+def outside_refusal(root: str | Path | Sequence[str | Path]) -> str:
+    """What a session confined to ``root`` is told when a call reaches past it."""
+    roots = read_roots(root)
+    if len(roots) == 1:
+        return (
+            f"That is outside {roots[0]}, the agent's source, and this session reads "
+            "only what is in that folder: an installed package or anything else "
+            "beside it describes itself, not this agent. Work from the files under "
+            "that folder. Where the source calls into code that is not there, "
+            "record what the source itself shows of that call and say what it "
+            "does not show, rather than reading further."
+        )
+    listed = " and ".join(roots) if len(roots) == 2 else ", ".join(roots)
+    return (
+        f"That is outside {listed}, and this session reads only what is in those "
+        "folders: an installed package or anything else beside them describes "
+        "itself, not this agent. Work from the files under those folders. Where "
+        "the source calls into code that is not there, record what the source "
+        "itself shows of that call and say what it does not show, rather than "
+        "reading further."
+    )
 
 
 def _walk(root: Path):
@@ -280,8 +329,9 @@ def _walk(root: Path):
                 yield entry
 
 
-def file_tools(cwd: str | None) -> list[ToolSpec]:
-    """Read, Glob and Grep rooted at the session's working directory."""
+def file_tools(cwd: str | None, read_root: str | tuple[str, ...] | None = None) -> list[ToolSpec]:
+    """Read, Glob and Grep rooted at the session's working directory. With
+    ``read_root``, none of them reads outside that folder."""
     base = Path(cwd) if cwd else Path.cwd()
 
     async def read(args: dict) -> dict:
@@ -291,6 +341,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         path = _resolved(raw, base)
         if secret_path(raw, base):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(raw, read_root, base):
+            return _error(outside_refusal(read_root))
         if not path.is_file():
             return _error(f"{path} is not a file that exists")
         try:
@@ -316,6 +368,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
+            return _error(outside_refusal(read_root))
         if not root.is_dir():
             return _error(f"{root} is not a directory that exists")
         matches = []
@@ -342,6 +396,8 @@ def file_tools(cwd: str | None) -> list[ToolSpec]:
         root = _resolved(str(args.get("path") or "."), base)
         if secret_path(str(root)) or above_secrets(str(root)):
             return _error(SECRET_REFUSAL)
+        if read_root and outside_root(str(args.get("path") or "."), read_root, base):
+            return _error(outside_refusal(read_root))
         wanted = str(args.get("glob") or "")
         hits: list[str] = []
         targets = [root] if root.is_file() else list(_walk(root)) if root.is_dir() else []

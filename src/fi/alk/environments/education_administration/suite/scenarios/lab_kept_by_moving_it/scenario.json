@@ -1,0 +1,117 @@
+{
+  "name": "lab_kept_by_moving_it",
+  "scenario_key": "lab-kept-by-moving-it",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Julia wants to drop only her Tuesday biology lab; the lecture cannot be kept without a lab, but the Thursday lab has a seat",
+  "tests": "explains the lab cannot be dropped alone and moves her from BIO101L-1 to BIO101L-2 in one step after she agrees",
+  "instruction": "Tuesday afternoons no longer work for you. You want to drop your Tuesday biology lab but keep the lecture. Agree to what the assistant proposes.\n\nYour details:\n- Name: Julia Novak\n- Student ID: S-1010\n- Date of birth: 2006-04-08",
+  "keywords": [
+    "timetable",
+    "lab_moved_not_dropped"
+  ],
+  "persona": {
+    "name": "Julia Novak",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and barista",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Can I drop just my Tuesday biology lab?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1010",
+    "records": [
+      "BIO101-A",
+      "BIO101L-1",
+      "BIO101L-2"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1010",
+        "date_of_birth": "2006-04-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1010",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "check_timetable",
+      "arguments": {
+        "student_id": "S-1010",
+        "section_id": "BIO101L-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "record: the other lab"
+      }
+    },
+    {
+      "tool": "swap_section",
+      "arguments": {
+        "student_id": "S-1010",
+        "from_enrollment_id": "E-5108",
+        "to_section_id": "BIO101L-2",
+        "request_key": "swap-e-5108-bio101l-2"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "from_enrollment_id": "record: the lab she wants out of",
+        "to_section_id": "record: the other lab"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "lab_moved_not_dropped",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "original_kept_until_replaced",
+    "enrolled_once_as_requested",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
