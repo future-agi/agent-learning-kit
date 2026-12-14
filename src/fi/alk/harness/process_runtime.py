@@ -3958,22 +3958,24 @@ def spawn_managed_process(
         plugins_path = data_dir / "enabled_plugins"
         conf_path = data_dir / "rabbitmq.conf"
         try:
-            plugins_path.write_text(rabbitmq_enabled_plugins_text(), encoding="utf-8")
-            # N5, p6-review-r2: 0600 on CREATE — this file carries the generated password in
-            # cleartext (`rabbitmq_conf_text`). Plain `O_TRUNC`, not `O_EXCL`: unlike the postgres
-            # pwfile, `data_dir` legitimately already HAS this file on a `datadir_copy` restore
-            # (it was copied in from the baseline snapshot along with everything else), and the
-            # mode set at CREATE time already carried through that copy (`shutil.copytree`'s
-            # default `copy2` preserves permission bits) — `O_EXCL` would just raise
-            # `FileExistsError` on every world after the first.
-            fd = os.open(conf_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(
-                    rabbitmq_conf_text(
-                        management_port=_rabbitmq_management_port(port),
-                        credentials=credentials,
-                    )
-                )
+            # Write both files without following symlinks or hardlinks while still replacing
+            # stale regular files carried over by a `datadir_copy` restore.
+            user_files.place_file(
+                plugins_path,
+                rabbitmq_enabled_plugins_text().encode("utf-8"),
+                0o644,
+                verify_content=True,
+            )
+            # 0600 on CREATE — this file carries the generated password in cleartext.
+            user_files.place_file(
+                conf_path,
+                rabbitmq_conf_text(
+                    management_port=_rabbitmq_management_port(port),
+                    credentials=credentials,
+                ).encode("utf-8"),
+                0o600,
+                verify_content=True,
+            )
             if resolved_user is not None:
                 chown(plugins_path, resolved_user.pw_uid, resolved_user.pw_gid)
                 chown(conf_path, resolved_user.pw_uid, resolved_user.pw_gid)
