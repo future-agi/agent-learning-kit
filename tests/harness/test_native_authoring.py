@@ -182,7 +182,7 @@ def native_api():
         thread.join()
 
 
-def test_real_api_fixture_setup_readiness_and_read_only(native_api):
+def test_real_api_fixture_setup_readiness_and_read_only(native_api, scenario_launcher):
     address, records = native_api
     world = ObservationWorld(0, random.Random(1), {"agent": address})
     scenario = Scenario(

@@ -323,36 +323,54 @@ async def _run_json_worker(
     parent_end,
     child_end,
 ) -> dict[str, Any]:
-    with tempfile.TemporaryDirectory(prefix="worker-", dir=work_directory) as directory:
+    with contextlib.ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="worker-", dir=work_directory))
         root = Path(directory)
         result_path = root / "result.json"
-        child_env = dict(environ)
-        # Runtime scratch is invocation-private, including libraries using tempfile.
-        child_env.update(
-            TMPDIR=str(root),
-            TMP=str(root),
-            TEMP=str(root),
-            HOME=str(root),
-            XDG_CACHE_HOME=str(root / "cache"),
-        )
-        # The worker logs into this process's stream, tagged with the same job id.
-        child_env.setdefault("ALK_LOG_JOB_ID", _job_id())
-        # It imports the same harness code as this process, wherever that code was loaded from.
-        if os.environ.get("PYTHONPATH"):
-            child_env.setdefault("PYTHONPATH", os.environ["PYTHONPATH"])
+        identity: dict[str, Any] = {}
+        if module == "fi.alk.harness.phase_worker":
+            from .world.handler_host import namespace_command, scenario_identity
+
+            # The worker cannot open the controller's private result directory.
+            cwd = Path("/")
+            result_file = stack.enter_context(result_path.open("xb"))
+            pass_fds = (*pass_fds, result_file.fileno())
+            command = [sys.executable, "-I", "-m", module, str(result_file.fileno())]
+            child_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+            identity = scenario_identity()
+            command = namespace_command(
+                command,
+                network=payload["world"]["kind"] == "native_observation",
+                mapped_user=bool(identity),
+            )
+        else:
+            child_env = dict(environ)
+            # Runtime scratch is invocation-private, including libraries using tempfile.
+            child_env.update(
+                TMPDIR=str(root),
+                TMP=str(root),
+                TEMP=str(root),
+                HOME=str(root),
+                XDG_CACHE_HOME=str(root / "cache"),
+            )
+            # The worker logs into this process's stream, tagged with the same job id.
+            child_env.setdefault("ALK_LOG_JOB_ID", _job_id())
+            # It imports the same harness code as this process, wherever that code was loaded from.
+            if os.environ.get("PYTHONPATH"):
+                child_env.setdefault("PYTHONPATH", os.environ["PYTHONPATH"])
+            cwd = root
+            command = [sys.executable, "-m", module, str(result_path)]
         if child_end is not None:
             child_env[CHANNEL_FD_ENV] = str(child_end.fileno())
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
-                sys.executable,
-                "-m",
-                module,
-                str(result_path),
+                *command,
+                **identity,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL if suppress_output else None,
                 stderr=asyncio.subprocess.DEVNULL if suppress_output else None,
                 env=child_env,
-                cwd=root,
+                cwd=cwd,
                 start_new_session=True,
                 pass_fds=(
                     *pass_fds,

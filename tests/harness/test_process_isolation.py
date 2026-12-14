@@ -217,6 +217,17 @@ def test_an_entrypoint_that_cannot_isolate_exits_as_infrastructure(
 # --- the declared-user seams -------------------------------------------------------------------
 
 
+def test_scenarios_drop_to_the_agent_before_creating_the_namespace(per_user):
+    from fi.alk.harness.world.handler_host import namespace_command, scenario_identity
+
+    identity = scenario_identity()
+    assert identity["user"] == identity["group"] == "svc-agent"
+    assert identity["extra_groups"] == []
+    command = namespace_command(["python"], mapped_user=True)
+    assert "--map-root-user" in command
+    assert "--no-new-privs" in command
+
+
 def test_a_declared_user_runs_with_no_groups_and_the_usual_umask(per_user, monkeypatch):
     seen = {}
     monkeypatch.setattr(
@@ -552,7 +563,7 @@ phases = [
         "    import os\n"
         "    try:\n"
         f"        os.listdir({str(root)!r})\n"
-        "    except PermissionError:\n"
+        "    except (PermissionError, FileNotFoundError):\n"
         "        return world.read_file('project', 'native.txt') == 'from child'\n"
         "    return 'the phase worker opened the workspace itself'\n"
     ), world.read_only()),

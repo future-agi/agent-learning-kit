@@ -332,7 +332,7 @@ def test_world_mcp_endpoint_binds_for_live_proving_and_marks_suite_proven(monkey
 
 @real_postgres
 def test_prove_live_with_real_world_mcp_and_tool_entrypoints_marks_scenario_proved(
-    monkeypatch, tmp_path, door_worlds  # noqa: F811
+    monkeypatch, tmp_path, door_worlds, scenario_launcher  # noqa: F811
 ):
     """Proving with a real `world-mcp` subprocess and a real `AgentContract.tool_entrypoints`
     plays the stood-in tool through `prove_live` and marks the scenario `proved=True`. world-mcp

@@ -22,6 +22,7 @@ from .http_session import (
 class HttpObservationHandle:
     """Forward declared HTTP operations to the handle's scoped observation client."""
 
+    requires_namespace = True
     _http_client: ObservationWorld
 
     @property
@@ -39,6 +40,8 @@ class HttpObservationHandle:
 
 
 class ObservationWorld:
+    requires_namespace = True
+
     def __init__(
         self,
         world_index: int,

@@ -249,7 +249,7 @@ async def run_frozen_bundle(
     call_runner = None
     try:
         await pool.start()
-        scenarios = load_scenarios(active_bundle)
+        scenarios = load_scenarios(active_bundle, defer_execution=True)
         execution_manifest = job.metadata.get("execution_manifest")
         if isinstance(execution_manifest, list) and execution_manifest:
             scenarios = _scenarios_for_execution_manifest(scenarios, execution_manifest)

@@ -31,6 +31,7 @@ from .proof_records import ProofEntry
 from .proofs import proof_entry, proof_key, unprovable_entry
 from .prove import BlockedReason, distinctive_goals, load_proof_contract, load_world_actors, prove, shared_goals
 from .scenario_tools import load_scenarios
+from .world.handler_host import proving_bundle
 
 logger = logging.getLogger(__name__)
 EXIT_UNREADABLE = 3
@@ -85,6 +86,7 @@ def agent_tools(document: Path | None) -> set[str] | None:
         return None
 
 
+@proving_bundle()
 def prove_suite(
     authoring: Path,
     output: Path,

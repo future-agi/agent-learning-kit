@@ -1262,7 +1262,6 @@ async def _invoke(
     async def _call() -> object:
         from .isolated_process import run_json_worker
         from .phase_worker import tuples
-        from .process_runtime import _allowlisted_ambient_env
         from .world.handle import HostedWorld, ReadOnlyWorld as HostedReadOnlyWorld
 
         from .world.observation import ObservationWorld
@@ -1284,7 +1283,13 @@ async def _invoke(
             http_client = (
                 world if isinstance(world, ObservationWorld) else world._http_client
             )
-            payload["private_http"] = http_client._private_http_state()
+            serve = None
+            if isinstance(world, ObservationWorld):
+                payload["private_http"] = http_client._private_http_state()
+            else:
+                from .world.workspace_channel import phase_service
+
+                serve = phase_service(world)
             if len(args) > 1:
                 payload["calls"] = [asdict(call) for call in args[1]]
             if len(args) > 2:
@@ -1292,26 +1297,26 @@ async def _invoke(
             result = await run_json_worker(
                 "fi.alk.harness.phase_worker",
                 payload,
-                environ=_allowlisted_ambient_env(dict(os.environ)),
+                environ={},
                 work_directory=Path(tempfile.gettempdir()) / "alk-phase-workers",
                 # Authored phases can print private login responses before redaction.
                 suppress_output=True,
-                # This process opens the workspace files for the worker, which cannot.
-                serve=(
-                    world._workspace_service()
-                    if isinstance(world, (HostedWorld, HostedReadOnlyWorld))
-                    else None
-                ),
+                serve=serve,
             )
             world.rng.setstate(tuples(result["rng"]))
             from .world.http_session import validate_events
 
-            events = validate_events(
-                result.get("http_events", []), http_client._endpoints
-            )
+            if isinstance(world, ObservationWorld):
+                raw_events = result.get("http_events", [])
+            else:
+                raw_events = http_client._drain_http_events()
+                if isinstance(result.get("value"), str):
+                    result["value"] = http_client._redact_http_text(result["value"])
+            events = validate_events(raw_events, http_client._endpoints)
+            if isinstance(world, ObservationWorld):
+                http_client._restore_private_http_state(result.get("private_http", {}))
             if http_events is not None:
                 http_events.extend(events)
-            http_client._restore_private_http_state(result.get("private_http", {}))
             for event in events:
                 logger.info(
                     "native_http phase=%s evidence=%s",

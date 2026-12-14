@@ -16,12 +16,12 @@ round it), so the code runs in a child process instead. `ALK_HANDLER_ISOLATION` 
 - `in-process`: the code runs in the calling process, with nothing between it and the caller.
   Only for a host that runs nothing it did not write, such as a test suite; never the default.
 
-Any other value is refused. A world whose handlers are bound to an agent's own code, rather than
-the environment's, is not isolated and runs in process whatever the setting.
+Any other value is refused. Outside bundle proofs, a local world's own agent bindings may run in process.
 
 The setting covers what reaches this module: an isolated world's handler calls, a release's tool
-server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. A
-hosted run's scenario phases run in `phase_worker` instead and do not read it.
+server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. Hosted
+proofs always require the namespace. Scheduled phases run in `phase_worker` with a separate
+OS identity. Only native HTTP phases need the world's network.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -33,6 +33,8 @@ its nested `world.call()` uses a separate handler process and cannot deadlock.
 from __future__ import annotations
 
 import atexit
+import contextlib
+import contextvars
 import json
 import os
 import pwd
@@ -41,10 +43,11 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from .handler_child import AuthoredOutcome, decode, encode
+from .handler_child import HOSTED_METHODS, AuthoredOutcome, decode, encode
 
 MODES = ("namespace", "process")
 # The explicit opt-out: the environment's code runs in the calling process.
@@ -101,6 +104,25 @@ def isolation_mode() -> str | None:
             f"use one of {', '.join((*MODES, IN_PROCESS))}"
         )
     return mode
+
+
+proving = contextvars.ContextVar("proving_bundle", default=False)
+
+
+@contextlib.contextmanager
+def proving_bundle():
+    """Offline proofs restore ordinary worlds whose manifest cannot decide our trust boundary."""
+    token = proving.set(True)
+    try:
+        yield
+    finally:
+        proving.reset(token)
+
+
+def execution_mode(world: Any) -> str | None:
+    if getattr(world, "requires_namespace", False) is True:
+        return "namespace"
+    return isolation_mode() if getattr(world, "isolated", False) else None
 
 
 def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
@@ -179,21 +201,42 @@ def _subordinate_id(ranges: Path) -> int:
     )
 
 
-def _command(mode: str) -> list[str]:
+def scenario_identity() -> dict[str, Any]:
+    from ..privilege import IsolationMode, isolation_mode
+
+    if isolation_mode() is not IsolationMode.PER_USER:
+        return {}
+    from ..bundle_v2 import ProcessUser
+    from ..process_runtime import _as_declared_user
+
+    user = ProcessUser.SVC_AGENT.value
+    return _as_declared_user({"user": user, "group": user})
+
+
+def _command(mode: str, *, mapped_user: bool = False) -> list[str]:
     python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
     if mode == "process":
         return python
+    return namespace_command(python, mapped_user=mapped_user)
+
+
+def namespace_command(
+    python: list[str], *, network: bool = False, mapped_user: bool = False
+) -> list[str]:
     hide = "; ".join(
         f"mount -t tmpfs -o size=1m,mode=0755 none {path}" for path in _HIDDEN
     )
-    return [
-        "unshare",
-        "--user",
+    mapping = ["--map-root-user"] if mapped_user else [
         f"--map-users=0:{_subordinate_id(_SUBUID)}:1",
         f"--map-groups=0:{_subordinate_id(_SUBGID)}:1",
         "--setuid=0",
         "--setgid=0",
-        "--net",
+    ]
+    return [
+        "unshare",
+        "--user",
+        *mapping,
+        *([] if network else ["--net"]),
         "--mount",
         "--",
         "/bin/sh",
@@ -202,16 +245,19 @@ def _command(mode: str) -> list[str]:
         "handler-child",
         "setpriv",
         "--no-new-privs",
+        "--bounding-set=-all",
         *python,
     ]
 
 
 class _Child:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, authored: bool = False) -> None:
         self.mode = mode
+        identity = scenario_identity() if authored and mode == "namespace" else {}
         try:
             self.process = subprocess.Popen(
-                _command(mode),
+                _command(mode, mapped_user=True) if identity else _command(mode),
+                **identity,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -354,27 +400,17 @@ def _answer(db: Any, request: dict[str, Any]) -> dict[str, Any]:
 
 
 def _call_record(value: Any) -> dict[str, Any]:
-    return {
-        "name": str(getattr(value, "name", "") or ""),
-        "arguments": dict(getattr(value, "arguments", {}) or {}),
-        "result": getattr(value, "result", None),
-        # None says the step was recorded without running, which is neither outcome.
-        "ok": None if (ok := getattr(value, "ok", True)) is None else bool(ok),
-        "error": str(getattr(value, "error", "") or ""),
-        "refused": bool(getattr(value, "refused", False)),
-        "at": float(getattr(value, "at", 0.0) or 0.0),
-        "refusal_code": str(getattr(value, "refusal_code", "") or ""),
-        "worker_id": str(getattr(value, "worker_id", "") or ""),
-        "worker_label": str(getattr(value, "worker_label", "") or ""),
-        "task_id": str(getattr(value, "task_id", "") or ""),
-        "task_label": str(getattr(value, "task_label", "") or ""),
-        "delegated_to": str(getattr(value, "delegated_to", "") or ""),
-    }
+    from .runtime import Call
+
+    return {item.name: getattr(value, item.name) for item in fields(Call) if hasattr(value, item.name)}
 
 
 def _answer_world(world: Any, request: dict[str, Any]) -> dict[str, Any]:
     method = request.get("method")
-    if method not in {"state", "query", "put", "change", "drop", "call", "events"}:
+    if not isinstance(method, str) or method not in {
+        "state", "query", "put", "change", "drop", "call", "events",
+        *HOSTED_METHODS,
+    }:
         return {
             "error": {"type": "AttributeError", "message": f"world has no {method!r}"}
         }
@@ -467,7 +503,7 @@ def run_authored(
     outcome; a child that could not run it (HandlerHostError) or finish it in time (HandlerTimeout)
     is raised, because it is no verdict: read as a check that failed, it would also prove a check
     that has to fail."""
-    child = _Child(mode)
+    child = _Child(mode, authored=True)
     deadline = time.monotonic() + timeout
     try:
         authored: dict[str, Any] = {
@@ -477,6 +513,8 @@ def run_authored(
             "calls": [encode(_call_record(one)) for one in calls],
             "reference": encode(list(reference)),
         }
+        if hasattr(world, "capabilities"):
+            authored["capabilities"] = list(world.capabilities)
         if hasattr(world, "world_index"):
             authored.update(
                 has_world_index=True,

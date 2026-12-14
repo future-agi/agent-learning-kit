@@ -26,7 +26,7 @@ from typing import Any, Collection, Mapping, Sequence
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
 # Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
 from .handler_child import agent_instance, call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
-from .handler_host import HandlerHostError
+from .handler_host import HandlerHostError, proving
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -555,6 +555,7 @@ class GeneratedWorld(EnvironmentAdapter):
         # than bound to an agent's code: those run in the isolated child, in a user namespace
         # unless ALK_HANDLER_ISOLATION says otherwise (see `handler_host`).
         self.isolated = False
+        self.requires_namespace = proving.get()
 
     @property
     def connection(self) -> Any:
@@ -596,6 +597,9 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = str(source_root or "")
         if subfolder:
             self.source_subfolder = subfolder
+        # A proof must never put uploaded modules on the controller's import path.
+        if self.requires_namespace:
+            return
         for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
                 sys.path.insert(0, path)
@@ -786,9 +790,9 @@ class GeneratedWorld(EnvironmentAdapter):
         the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
         means is `_call`'s."""
         from .handler_child import run_handler as run_in_process
-        from .handler_host import isolation_mode, run_handler
+        from .handler_host import execution_mode, run_handler
 
-        mode = isolation_mode() if self.isolated else None
+        mode = execution_mode(self)
         if mode is not None:
             return run_handler(self.handlers[name], name, args, db, mode=mode)
         return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)

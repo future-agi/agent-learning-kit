@@ -431,7 +431,7 @@ async def validate_native(
         raise RuntimeValidationError(
             "environment", "native tool inventory contains unreachable declarations"
         )
-    scenarios = [] if readiness_only else load_scenarios(bundle)
+    scenarios = [] if readiness_only else load_scenarios(bundle, defer_execution=True)
     if not readiness_only and (not scenarios or len(scenarios) != job.scenario_count):
         raise RuntimeValidationError("environment", "native scenario count mismatch")
     owner = provider(values, authoring / "generic-harness" / "compose-logs")
