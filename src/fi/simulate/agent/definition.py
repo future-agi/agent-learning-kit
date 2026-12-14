@@ -158,6 +158,13 @@ class TelephonyTransport(BaseModel):
                 raise ValueError(
                     "sip_inbound dispatch_rule_name must be non-empty when set"
                 )
+            if (
+                self.sip_inbound_trunk_id is not None
+                and not self.sip_inbound_trunk_id.strip()
+            ):
+                raise ValueError(
+                    "sip_inbound sip_inbound_trunk_id must be non-empty when set"
+                )
         elif self.kind in {"webrtc", "vapi_websocket", "retell_webcall"}:
             if any(
                 [

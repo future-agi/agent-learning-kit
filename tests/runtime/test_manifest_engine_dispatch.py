@@ -443,6 +443,30 @@ def test_livekit_manifest_rejects_sip_inbound_empty_dispatch_rule(
         asyncio.run(cli._run_manifest(manifest, tmp_path / "m.json"))
 
 
+@pytest.mark.parametrize("trunk_id", ["", "   "])
+def test_livekit_manifest_rejects_sip_inbound_blank_trunk_id(
+    tmp_path: Path, trunk_id: str
+) -> None:
+    manifest = {
+        "scenario": _scenario(),
+        "agent_definition": {
+            "name": "phone-agent",
+            "url": "ws://127.0.0.1:7880",
+            "room_name": "sdk-{test_case_id}",
+            "room_mode": "managed",
+            "system_prompt": "Help.",
+            "transport": {
+                "kind": "sip_inbound",
+                "dispatch_rule_name": "inbound-rule",
+                "sip_inbound_trunk_id": trunk_id,
+            },
+        },
+        "simulation": {"engine": "livekit"},
+    }
+    with pytest.raises(ManifestError, match="sip_inbound_trunk_id"):
+        asyncio.run(cli._run_manifest(manifest, tmp_path / "m.json"))
+
+
 def test_livekit_manifest_without_transport_defaults_to_webrtc(
     monkeypatch, tmp_path: Path
 ) -> None:
