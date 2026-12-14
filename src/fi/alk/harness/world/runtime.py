@@ -791,7 +791,7 @@ class GeneratedWorld(EnvironmentAdapter):
         the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
         means is `_call`'s."""
         from .handler_child import run_handler as run_in_process
-        from .handler_host import execution_mode, run_handler
+        from .handler_host import execution_mode, mountable_source, run_handler
 
         mode = execution_mode(self)
         if mode is not None:
@@ -810,9 +810,10 @@ class GeneratedWorld(EnvironmentAdapter):
                         os.path.relpath(path, source)
                         for path in import_paths(str(source), self.source_subfolder)
                     ]
-            return run_handler(
-                self.handlers[name], name, args, db, mode=mode, source_root=source, paths=paths
-            )
+            with mountable_source(source) as root:
+                return run_handler(
+                    self.handlers[name], name, args, db, mode=mode, source_root=root, paths=paths
+                )
         return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:

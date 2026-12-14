@@ -41,6 +41,7 @@ import pwd
 import selectors
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import fields
@@ -71,9 +72,9 @@ _MOST_MESSAGE_BYTES = 32 * 1024 * 1024
 _STDERR_TAIL_BYTES = 4096
 # Idle handler children kept for the next call; one more concurrent call than this starts its own.
 _MOST_IDLE = 4
-# Said when the namespace cannot be made: the setting that runs the child without one.
 _NO_NAMESPACE_HINT = (
-    "on a host without user namespaces set ALK_HANDLER_ISOLATION=process"
+    "Bundle proofs require working user namespaces. "
+    "ALK_HANDLER_ISOLATION=process is only an option for trusted local runs."
 )
 
 
@@ -211,6 +212,25 @@ def scenario_identity() -> dict[str, Any]:
 
     user = ProcessUser.SVC_AGENT.value
     return _as_declared_user({"user": user, "group": user})
+
+
+@contextlib.contextmanager
+def mountable_source(source: Path | None):
+    if source is None or source.stat().st_mode & 0o005 == 0o005:
+        yield source
+        return
+
+    from ..user_files import copy_tree
+
+    # Only the child gets the inner tree as its cwd, behind a private temporary directory.
+    with tempfile.TemporaryDirectory() as private:
+        staged = Path(private) / "source"
+        copy_tree(source, staged, ignore=frozenset())
+        staged.chmod(0o755)
+        for path in staged.rglob("*"):
+            if not path.is_symlink():
+                path.chmod(0o755 if path.stat().st_mode & 0o111 else 0o644)
+        yield staged
 
 
 def _command(mode: str, *, mapped_user: bool = False, source: bool = False) -> list[str]:

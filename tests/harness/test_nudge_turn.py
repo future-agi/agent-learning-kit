@@ -1981,7 +1981,7 @@ def _old_suite(tmp_path: Path) -> Path:
     return root
 
 
-def test_a_validate_keeps_an_old_suite_without_controls_runnable_and_a_build_holds_it(tmp_path):
+def test_a_validate_keeps_an_old_suite_without_controls_runnable_and_a_build_holds_it(tmp_path, hosted_namespace):
     from fi.alk.harness.prove_suite import prove_suite
 
     root = _old_suite(tmp_path)

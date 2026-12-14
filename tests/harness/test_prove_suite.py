@@ -42,7 +42,8 @@ def test_writes_every_key_and_survives_one_crash(monkeypatch, tmp_path):
     assert proofs["two"]["why"] == "ValueError: the world exploded"
 
 
-def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path, scenario_launcher):
+@pytest.mark.parametrize("source_mode", [0o755, 0o750, 0o700])
+def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path, scenario_launcher, source_mode):
     import os
     import sys
 
@@ -55,6 +56,7 @@ def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path,
     source = tmp_path / "source"
     folder = source / "shop"
     folder.mkdir(parents=True)
+    source.chmod(source_mode)
     (folder / "shoptools.py").write_text(
         "import os\ndef lookup_order(order_id):\n    return [order_id, os.getpid()]\n"
     )
@@ -75,13 +77,29 @@ def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path,
     goal = check(
         "if not calls or not calls[0].ok: return 'missing lookup'\n"
         "order, pid = calls[0].result\n"
-        f"if order != 'O-10' or pid == {os.getpid()}: return 'wrong order or process'"
+        f"if not same_id(order, 'O-10') or pid == {os.getpid()}: return 'wrong order or process'"
     )
     monkeypatch.setattr(suite_module, "load_catalogue", lambda path: catalogue(looked_up=goal))
     proof = prove_suite(tmp_path, tmp_path / "proofs.json")["lookup"]
     assert proof["solvable"] and not proof["assumed"], proof
     assert proof["kept_as_written"], proof
+    assert source.stat().st_mode & 0o777 == source_mode
     assert str(folder) not in sys.path and "shoptools" not in sys.modules
+
+
+def test_private_source_staging_leaves_external_links_alone(tmp_path):
+    from fi.alk.harness.world.handler_host import mountable_source
+
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    outside = tmp_path / "outside"
+    outside.touch(mode=0o600)
+    (source / "link").symlink_to(outside)
+    with mountable_source(source) as staged:
+        assert staged != source and (staged / "link").is_symlink()
+        assert staged.parent.stat().st_mode & 0o077 == 0
+    assert not staged.exists()
+    assert outside.stat().st_mode & 0o777 == 0o600
 
 
 def test_missing_record_reads_not_ready(monkeypatch, tmp_path):
