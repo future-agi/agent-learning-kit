@@ -32,6 +32,8 @@ VERTICALS = {
     "logistics_delivery": "v14",
     "finance_operations": "v18",
     "procurement": "v19",
+    "travel_aviation": "v06",
+    "education_administration": "v10",
 }
 
 

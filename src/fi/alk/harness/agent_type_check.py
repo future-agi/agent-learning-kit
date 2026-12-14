@@ -15,6 +15,14 @@ import logging
 import os
 import re
 import tokenize
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from functools import lru_cache
@@ -66,6 +74,8 @@ BROWSER_IMPORTS = frozenset(
         "nodriver",
         "botasaurus",
         "browser_use",
+        "browser_use_sdk",
+        "playwright_mcp",
         "stagehand",
         "browserbase",
         "steel",
@@ -83,6 +93,9 @@ BROWSER_IMPORTS = frozenset(
         "pywinauto",
         "e2b_desktop",
         "nova_act",
+        "cua_agent",
+        "computer_agent",
+        "gui_agents",
     }
 )
 BROWSER_PACKAGES = frozenset(
@@ -90,11 +103,15 @@ BROWSER_PACKAGES = frozenset(
         "playwright",
         "playwright-core",
         "@playwright/mcp",
+        "playwright-mcp",
         "patchright",
         "puppeteer",
         "puppeteer-core",
+        "selenium",
         "selenium-webdriver",
+        "seleniumbase",
         "browser-use",
+        "browser-use-sdk",
         "stagehand",
         "@browserbasehq/stagehand",
         "@browserbasehq/sdk",
@@ -105,6 +122,13 @@ BROWSER_PACKAGES = frozenset(
         "puppeteer-extra",
         "playwright-extra",
         "webdriverio",
+        "cua-agent",
+        "computer-agent",
+        "gui-agents",
+        "pyautogui",
+        "pywinauto",
+        "e2b-desktop",
+        "nova-act",
     }
 )
 # Every package in these scopes drives a browser.
@@ -120,18 +144,48 @@ NOT_THE_AGENT = frozenset(
     {"docs", "doc", "examples", "example", "samples", "vendor", "third_party", "evals"}
 )
 # The three kinds a reading tells apart. A browser agent drives a web browser with a browser
-# library, and runs in an environment that gives it one. A computer-use agent acts through a screen
-# (pixels, mouse and keyboard), and a crawler fetches pages by rule with no model choosing each
-# step: both are refused.
+# library; a computer-use agent acts through a screen (pixels, mouse and keyboard) and runs in a
+# desktop environment; a crawler fetches pages by rule with no model choosing each step and is
+# refused.
 BROWSER = "browser"
 COMPUTER_USE = "computer_use"
+DESKTOP = "desktop"
 CRAWLER = "crawler"
-REFUSED_KINDS = (COMPUTER_USE, CRAWLER)
+REFUSED_KINDS = (CRAWLER,)
+SUPPORTED_WORK_KINDS = (COMPUTER_USE, BROWSER)
+ENVIRONMENT_NEED_FOR_KIND = {BROWSER: BROWSER, COMPUTER_USE: DESKTOP}
 # The answers a reading may give for each kind, beside the conversation modalities.
-_KIND_ANSWERS = {COMPUTER_USE: (COMPUTER_USE, "cua"), CRAWLER: (CRAWLER,), BROWSER: (BROWSER,)}
+_KIND_ANSWERS = {
+    COMPUTER_USE: (COMPUTER_USE, "cua", DESKTOP),
+    CRAWLER: (CRAWLER,),
+    BROWSER: (BROWSER,),
+}
 # What the code check finds, by kind, as `browser_tools_found` names them. Every other name is a
 # browser tool.
-COMPUTER_USE_TOOLS = frozenset({"computer-use tool", "pyautogui", "pywinauto", "e2b-desktop"})
+COMPUTER_USE_TOOLS = frozenset(
+    {
+        "computer-use tool",
+        "pyautogui",
+        "pywinauto",
+        "e2b-desktop",
+        "cua-agent",
+        "computer-agent",
+        "gui-agents",
+    }
+)
+_PEP503_NORMALIZE = re.compile(r"[-_.]+")
+_PEP508_NAME = re.compile(r"^\s*([A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?)")
+_PYTHON_PACKAGE_CANONICAL: dict[str, str] = {
+    **{
+        _PEP503_NORMALIZE.sub("-", name).lower(): name.replace("_", "-")
+        for name in BROWSER_IMPORTS
+    },
+    **{
+        _PEP503_NORMALIZE.sub("-", name).lower(): name
+        for name in BROWSER_PACKAGES
+        if not name.startswith("@")
+    },
+}
 CRAWLER_TOOLS = frozenset(
     {
         "scrapy",
@@ -273,8 +327,13 @@ def _listed(folder: str) -> tuple[list[str], list[str]]:
             if entry.is_dir(follow_symlinks=False):
                 if not _not_the_agent_dir(entry.name):
                     folders.append(entry.name)
-            elif entry.is_file() and entry.name != "__init__.py" and (
-                entry.name == "package.json" or os.path.splitext(entry.name)[1] in _CODE_SUFFIXES
+            elif (
+                entry.is_file()
+                and entry.name != "__init__.py"
+                and (
+                    entry.name == "package.json"
+                    or os.path.splitext(entry.name)[1] in _CODE_SUFFIXES
+                )
             ):
                 code.append(entry.name)
     return code, folders
@@ -332,7 +391,9 @@ def _unpacked_at_top(
     """
     names: set[str] = set()
     try:
-        records = sorted(entry for entry in root.iterdir() if entry.name.endswith(".dist-info"))
+        records = sorted(
+            entry for entry in root.iterdir() if entry.name.endswith(".dist-info")
+        )
     except OSError:
         return names
     if left is None:
@@ -369,7 +430,9 @@ def _unpacked_at_top(
                 whole = False
                 break
             names.update(
-                row[0] for row in csv.reader(io.StringIO(record.read_text(encoding="utf-8"))) if row
+                row[0]
+                for row in csv.reader(io.StringIO(record.read_text(encoding="utf-8")))
+                if row
             )
         except (OSError, ValueError, csv.Error):
             # Rows left out: another folder with this key must read its own.
@@ -450,14 +513,98 @@ def _packages_used(path: Path) -> set[str] | None:
         return set()
     names: set[str] = set()
     # A test-automation agent usually lists its browser library as a dev dependency.
-    for field in ("dependencies", "devDependencies"):
+    for field in ("dependencies", "devDependencies", "optionalDependencies"):
         listed = manifest.get(field)
         if isinstance(listed, dict):
             names.update(listed)
     found = names & BROWSER_PACKAGES
     # The scope, not the key: the rest of a scoped name is the customer's, of any length, and only
     # names from these lists reach the message, its details and the second look.
-    found.update(f"{scope}*" for scope in BROWSER_SCOPES for name in names if name.startswith(scope))
+    found.update(
+        f"{scope}*"
+        for scope in BROWSER_SCOPES
+        for name in names
+        if name.startswith(scope)
+    )
+    return found
+
+
+def _is_python_manifest(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "pyproject.toml" or (
+        name.startswith("requirements") and name.endswith(".txt")
+    )
+
+
+def _match_python_requirement(spec: str) -> str | None:
+    match = _PEP508_NAME.match(spec)
+    if not match:
+        return None
+    normalized = _PEP503_NORMALIZE.sub("-", match.group(1)).lower()
+    return _PYTHON_PACKAGE_CANONICAL.get(normalized)
+
+
+def _python_manifest_packages(path: Path) -> set[str] | None:
+    """Browser/CUA packages declared in ``pyproject.toml`` or ``requirements*.txt``."""
+    try:
+        if not path.is_file():
+            return set()
+        text = path.read_text(encoding="utf-8", errors="replace").removeprefix("\ufeff")
+    except (OSError, RecursionError):
+        return None
+    found: set[str] = set()
+    if path.name.lower() == "pyproject.toml":
+        if tomllib is None:
+            return set()
+        try:
+            doc = tomllib.loads(text)
+        except (ValueError, tomllib.TOMLDecodeError):
+            return set()
+        if not isinstance(doc, dict):
+            return set()
+        specs: list[str] = []
+        project = doc.get("project")
+        if isinstance(project, dict):
+            deps = project.get("dependencies")
+            if isinstance(deps, list):
+                specs.extend(item for item in deps if isinstance(item, str))
+            opt = project.get("optional-dependencies")
+            if isinstance(opt, dict):
+                for group in opt.values():
+                    if isinstance(group, list):
+                        specs.extend(item for item in group if isinstance(item, str))
+        dep_groups = doc.get("dependency-groups")
+        if isinstance(dep_groups, dict):
+            for group in dep_groups.values():
+                if isinstance(group, list):
+                    specs.extend(item for item in group if isinstance(item, str))
+        tool = doc.get("tool")
+        if isinstance(tool, dict):
+            poetry = tool.get("poetry")
+            if isinstance(poetry, dict):
+                pdeps = poetry.get("dependencies")
+                if isinstance(pdeps, dict):
+                    specs.extend(str(k) for k in pdeps if str(k).lower() != "python")
+                pgroups = poetry.get("group")
+                if isinstance(pgroups, dict):
+                    for g in pgroups.values():
+                        if isinstance(g, dict) and isinstance(
+                            g.get("dependencies"), dict
+                        ):
+                            specs.extend(str(k) for k in g["dependencies"])
+        for spec in specs:
+            matched = _match_python_requirement(spec)
+            if matched:
+                found.add(matched)
+        return found
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        matched = _match_python_requirement(line)
+        if matched:
+            found.add(matched)
     return found
 
 
@@ -479,7 +626,9 @@ def _largest_read(path: Path) -> int:
     return _LARGEST_CODE_FILE
 
 
-def _modules_at_top(root: Path, unpacked: set[str] | frozenset[str] | None = None) -> set[str]:
+def _modules_at_top(
+    root: Path, unpacked: set[str] | frozenset[str] | None = None
+) -> set[str]:
     """What sits ahead of an installed package on the import path, so isn't that package.
 
     ``unpacked`` is the folder's record rows, when the caller has read them already.
@@ -515,7 +664,9 @@ def _python_markers(text: str, tokens: TokenBudget, path: Path) -> set[str] | No
         found = tokens.tokens(text)
     except (ValueError, SyntaxError, SystemError, tokenize.TokenError) as error:
         # The type only: the error can quote a line of the customer's file.
-        logger.debug("agent type scan read no markers from %s: %s", path, type(error).__name__)
+        logger.debug(
+            "agent type scan read no markers from %s: %s", path, type(error).__name__
+        )
         return set()
     # Past the work, too, the file's markers aren't read.
     return None if found is None else _markers(_python_code(found))
@@ -536,7 +687,9 @@ def _markers_in(path: Path) -> set[str]:
         # As Node reads it: a stray byte that isn't UTF-8 becomes a replacement character.
         text = path.read_text(encoding="utf-8", errors="replace")
     except (OSError, ValueError) as error:
-        logger.debug("agent type scan read no markers from %s: %s", path, type(error).__name__)
+        logger.debug(
+            "agent type scan read no markers from %s: %s", path, type(error).__name__
+        )
         return set()
     return _markers(_SCRIPT_COMMENT_OR_STRING.sub(_script_kept, text))
 
@@ -563,7 +716,7 @@ def _may_name_a_tool(path: Path, size: int, left: list[int]) -> bool:
     ``_UNREAD_SEARCH_TOTAL``, one that can't be read, or a path that isn't a regular file. So may
     a ``package.json``: the packages it lists aren't among these names.
     """
-    if path.name == "package.json":
+    if path.name == "package.json" or _is_python_manifest(path):
         return True
     if size > _LARGEST_UNREAD_SEARCHED or size > left[0]:
         return True
@@ -604,7 +757,9 @@ def browser_tools_found(source_root: Path | None) -> list[str]:
 
 
 def browser_scan(
-    source_root: Path | None, subfolder: str | None = None, reached: list[Path] | None = None
+    source_root: Path | None,
+    subfolder: str | None = None,
+    reached: list[Path] | None = None,
 ) -> tuple[list[str], frozenset[str]]:
     """What ``browser_tools_found``, or with ``subfolder`` ``browser_tools_in_agent``, finds, and
     the limits that cut the scan (see ``_tools_in``), from one walk: a second walk would cost the
@@ -623,7 +778,12 @@ def browser_scan(
 
 
 def _is_read(path: Path) -> bool:
-    return path.name == "package.json" or path.suffix == ".py" or path.suffix in _SCRIPT_SUFFIXES
+    return (
+        path.name == "package.json"
+        or _is_python_manifest(path)
+        or path.suffix == ".py"
+        or path.suffix in _SCRIPT_SUFFIXES
+    )
 
 
 def _reading_order(path: Path) -> tuple[bool, str]:
@@ -711,7 +871,10 @@ def _tools_in(
     unread = [_UNREAD_SEARCH_TOTAL]
     ordered = sorted(
         filter(_is_read, paths),
-        key=lambda path: (first is not None and not is_within(path, first), *_reading_order(path)),
+        key=lambda path: (
+            first is not None and not is_within(path, first),
+            *_reading_order(path),
+        ),
     )
     for at, path in enumerate(ordered):
         size = _file_size(path)
@@ -744,11 +907,22 @@ def _tools_in(
                     cut["package_unreadable"] += 1
                 else:
                     found |= packages
+            elif _is_python_manifest(path):
+                packages = _python_manifest_packages(path)
+                if packages is None:
+                    cut["package_unreadable"] += 1
+                else:
+                    found |= packages
             elif path.suffix != ".py":
                 found |= _markers_in(path)
             elif (
                 text := read_module(
-                    path, _largest_read(path), _PYTHON_NAMES, undecoded := [], escapes, also := []
+                    path,
+                    _largest_read(path),
+                    _PYTHON_NAMES,
+                    undecoded := [],
+                    escapes,
+                    also := [],
                 )
             ) is not None:
                 # An import and `python file.py` can read a crafted file two ways: each reading
@@ -791,7 +965,9 @@ def _tools_in(
             # the cut line.
             cut["skipped"] += 1
             if cut["skipped"] == 1:
-                logger.warning("agent type scan skipped a file: %s", type(error).__name__)
+                logger.warning(
+                    "agent type scan skipped a file: %s", type(error).__name__
+                )
             logger.debug("agent type scan skipped %s: %s", path, type(error).__name__)
             continue
     if escapes.left < 0:
@@ -811,7 +987,9 @@ def _tools_in(
 def _files_in(folder: Path) -> list[Path]:
     try:
         return [
-            path for path in sorted(folder.iterdir()) if path.is_file() and not path.is_symlink()
+            path
+            for path in sorted(folder.iterdir())
+            if path.is_file() and not path.is_symlink()
         ]
     except OSError:
         return []
@@ -909,7 +1087,10 @@ def _scanned_agent(
     # Nearest first.
     rows_of = {
         parent: _unpacked_at_top(parent, left)
-        for parent in (folder, *(parent for parent in folder.parents if is_within(parent, root)))
+        for parent in (
+            folder,
+            *(parent for parent in folder.parents if is_within(parent, root)),
+        )
     }
     holding = [(parent, rows) for parent, rows in rows_of.items() if rows]
 
@@ -938,9 +1119,13 @@ def _scanned_agent(
         and not unpacked(path)
         # Only the folders the agent reaches it through: a whole repository under `e2e/` is
         # still the agent's own code.
-        and not any(_TEST_FOLDER.fullmatch(part.lower()) for part in _below_shared(path, folder))
+        and not any(
+            _TEST_FOLDER.fullmatch(part.lower()) for part in _below_shared(path, folder)
+        )
     ]
-    local = _modules_at_top(folder, rows_of[folder]) | _modules_at_top(root, rows_of[root])
+    local = _modules_at_top(folder, rows_of[folder]) | _modules_at_top(
+        root, rows_of[root]
+    )
     if left[0] < 0:
         # Records left unread can't say a package there is installed, not the customer's, and no
         # read order keeps both the folder's and the root's whole: so every import counts, as in
@@ -961,7 +1146,9 @@ def _scanned_agent(
         if is_within(parent, root) and (parent / "package.json").is_file()
     ]
     names, cut = _tools_in(
-        dict.fromkeys((*_agent_files(folder), *above, *shared, *manifests)), local, folder
+        dict.fromkeys((*_agent_files(folder), *above, *shared, *manifests)),
+        local,
+        folder,
     )
     if walk_cut:
         # A budget or limit left code the walk reached unread, so what it would have led to is
@@ -986,9 +1173,9 @@ def is_browser(text: str) -> bool:
 def reading_kind(text: str) -> str:
     """The kind the reading names: ``computer_use``, ``crawler``, ``browser``, or "" for a
     conversation. Whole list items only: free text such as "not a browser" names none. Where a
-    reading names more than one, a refused kind wins."""
+    reading names more than one, a refused kind wins, then ``computer_use`` (superset of browser)."""
     items = set(text.split("\n"))
-    for kind in (*REFUSED_KINDS, BROWSER):
+    for kind in (*REFUSED_KINDS, *SUPPORTED_WORK_KINDS):
         if items & set(_KIND_ANSWERS[kind]):
             return kind
     return ""
@@ -1047,7 +1234,9 @@ class SecondLook:
     known to have read it.
     """
 
-    def __init__(self, *, browser_stood: bool = False) -> None:
+    def __init__(
+        self, *, browser_stood: bool = False, env_need_stood: str = ""
+    ) -> None:
         self._receipts: set[str] = set()
         # Whether the latest look has had no value back yet. A model that never sends one back
         # must still be able to answer, or every submission earns another look until the turns run
@@ -1055,12 +1244,14 @@ class SecondLook:
         self._unanswered = False
         # The kind of the answer a value came back on ("" for a conversation), once one has.
         self._answered: str | None = None
-        # Whether a browser answer stands (in this reading, or in the contract it starts over). It
-        # is saved as chat that needs a browser, so a later chat answer would quietly take the
-        # browser away: that answer gets a look of its own first, and only the values of looks
-        # given since count (``_since_browser``).
-        self._browser_stood = browser_stood
-        self._since_browser: set[str] | None = set() if browser_stood else None
+        # Whether a browser or computer_use answer stands (in this reading, or in the contract it
+        # starts over). Both are saved as chat with an environment_need, so a later chat answer
+        # would quietly take the browser/desktop away: that answer gets a look of its own first,
+        # and only the values of looks given since count (``_since_browser``).
+        stood_kind = env_need_stood or (BROWSER if browser_stood else "")
+        self._env_need_stood: str = stood_kind
+        self._browser_stood = bool(stood_kind)
+        self._since_browser: set[str] | None = set() if stood_kind else None
 
     @property
     def given(self) -> bool:
@@ -1093,14 +1284,16 @@ class SecondLook:
         if self._browser_stood and not kind and not looked_again:
             return "second_look"
         decision = decide(claimed, found, looked_again=looked_again, cut=cut)
-        if decision == "keep" and kind == BROWSER:
-            # The browser answer stands. The looks before it are answered and their values spent,
-            # so a later answer of another kind needs a look given after this one.
+        if decision == "keep" and kind in SUPPORTED_WORK_KINDS:
+            # The browser/desktop answer stands. The looks before it are answered and their values
+            # spent, so a later answer of another kind needs a look given after this one.
+            self._env_need_stood = kind
             self._browser_stood = True
-            self._answered = BROWSER
+            self._answered = kind
             self._unanswered = False
             self._since_browser = set()
         elif decision == "keep" and not kind:
+            self._env_need_stood = ""
             self._browser_stood = False
         return decision
 
@@ -1113,12 +1306,18 @@ class SecondLook:
         cut: frozenset[str] = frozenset(),
     ) -> str:
         """The look's text, with ``receipt`` as the value to send back."""
-        earlier = (
-            " An earlier answer of this reading recorded browser, saved as a chat agent that needs "
-            "a browser; this answer takes the browser away."
-            if self._browser_stood and not reading_kind(claimed)
-            else ""
-        )
+        if self._env_need_stood == COMPUTER_USE and not reading_kind(claimed):
+            earlier = (
+                " An earlier answer of this reading recorded computer_use, saved as a chat agent "
+                "that needs a desktop; this answer takes the desktop away."
+            )
+        elif self._browser_stood and not reading_kind(claimed):
+            earlier = (
+                " An earlier answer of this reading recorded browser, saved as a chat agent that "
+                "needs a browser; this answer takes the browser away."
+            )
+        else:
+            earlier = ""
         self._receipts.add(receipt)
         if self._since_browser is not None:
             self._since_browser.add(receipt)
@@ -1129,19 +1328,27 @@ class SecondLook:
         )
 
     @staticmethod
-    def prompt(claimed: str, found: Sequence[str], *, cut: frozenset[str] = frozenset()) -> str:
+    def prompt(
+        claimed: str, found: Sequence[str], *, cut: frozenset[str] = frozenset()
+    ) -> str:
         # What was found already says what to decide, cut or not, so its text is the same.
         kind = reading_kind(claimed)
         if found:
             others = _other_kinds(kind, found)
-            evidence = f"the source uses {', '.join(found)}" + (f" ({others})" if others else "")
+            evidence = f"the source uses {', '.join(found)}" + (
+                f" ({others})" if others else ""
+            )
             helper = " A chat or voice agent can list one for its tests or use one in a helper script."
         elif cut:
             # Nothing found in code left unread isn't nothing found.
             evidence = _CHECK_STOPPED
-            helper = " A chat or voice agent can use one in its tests or a helper script."
+            helper = (
+                " A chat or voice agent can use one in its tests or a helper script."
+            )
         else:
-            evidence = "no browser, crawling or computer-use tool was found in the source"
+            evidence = (
+                "no browser, crawling or computer-use tool was found in the source"
+            )
             helper = ""
         if kind:
             return (
@@ -1162,16 +1369,18 @@ class SecondLook:
 
 _WHAT_IT_DOES = {
     BROWSER: (
-        "which runs this agent only in an environment that gives it a browser and a list of sites"
+        "which runs this agent in an environment that gives it a browser and a list of sites "
+        "or a local world"
     ),
-    COMPUTER_USE: "which stops this build as not supported",
+    COMPUTER_USE: (
+        "which runs this agent in a desktop environment (Linux screen, mouse, keyboard, and browser)"
+    ),
     CRAWLER: "which stops this build as not supported",
 }
 _WORK = (
-    "by driving a web browser with a browser library, submit again as browser, which runs it "
-    "only in an environment that gives it a browser and a list of sites; through a screen "
+    "by driving a web browser with a browser library, submit again as browser; through a screen "
     "(pixels, mouse and keyboard), as computer_use; by fetching pages by rule with no model "
-    "choosing each step, as crawler. computer_use and crawler stop this build as not supported."
+    "choosing each step, as crawler. crawler stops this build as not supported."
 )
 _DECIDE = "Decide this from the source; don't ask anyone."
 
@@ -1186,11 +1395,15 @@ _TOOLS_OF = {
 def _other_kinds(kind: str, found: Sequence[str]) -> str:
     """Which kind each found tool belongs to, said only where some differ from the reading (for a
     conversation, from a browser agent: browser libraries alone need no telling apart)."""
-    groups = [(other, tools_of(other, found)) for other in (BROWSER, COMPUTER_USE, CRAWLER)]
+    groups = [
+        (other, tools_of(other, found)) for other in (BROWSER, COMPUTER_USE, CRAWLER)
+    ]
     groups = [(other, names) for other, names in groups if names]
     if all(other == (kind or BROWSER) for other, _ in groups):
         return ""
-    return "; ".join(f"{', '.join(names)}: {_TOOLS_OF[other]}" for other, names in groups)
+    return "; ".join(
+        f"{', '.join(names)}: {_TOOLS_OF[other]}" for other, names in groups
+    )
 
 
 _REFUSED_JOB = {
@@ -1199,19 +1412,16 @@ _REFUSED_JOB = {
 }
 
 
-def agent_type_failure(found: Sequence[str], kind: str = COMPUTER_USE) -> HarnessFailure:
-    """The refusal of a computer-use or crawler agent. ``found`` is every tool the check found."""
+def agent_type_failure(found: Sequence[str], kind: str = CRAWLER) -> HarnessFailure:
+    """The refusal of an unsupported agent kind (crawler). ``found`` is every tool the check found."""
     job = _REFUSED_JOB[kind]
     if found:
         message = (
-            f"This agent's main job is {job} (found: {', '.join(found)}). Computer-use and crawler "
-            "agents are not supported yet."
+            f"This agent's main job is {job} (found: {', '.join(found)}). Crawler agents "
+            "are not supported yet."
         )
     else:
-        message = (
-            f"This agent's main job was read as {job}. Computer-use and crawler agents are not "
-            "supported yet."
-        )
+        message = f"This agent's main job was read as {job}. Crawler agents are not supported yet."
     return HarnessFailure(
         domain=FailureDomain.AGENT,
         stage=HarnessStage.UNDERSTANDING_AGENT,

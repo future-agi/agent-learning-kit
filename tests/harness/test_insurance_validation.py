@@ -717,6 +717,28 @@ def test_nobody_verified_reads_nothing(v: Vertical) -> None:
         world.close()
 
 
+def test_a_failed_verification_is_counted(v: Vertical) -> None:
+    # A refused call rolls back what it wrote unless the refusal keeps it: each failed attempt is
+    # recorded on the session, not undone with the refusal.
+    world = restore(v.world_root)
+    try:
+        world.change(
+            "session_caller",
+            "default",
+            {"policyholder_id": "PH-60001", "verified": 0, "failed_attempts": 0},
+            by="id",
+        )
+        for attempt in range(1, 4):
+            assert not world.call(
+                "verify_policyholder",
+                {"policy_number": "MOT-7001", "date_of_birth": "1985-12-04"},
+            ).ok
+            assert world.state()["session_caller"][0]["failed_attempts"] == attempt
+        assert not world.state()["session_caller"][0]["verified"]
+    finally:
+        world.close()
+
+
 def test_mail_is_closed_to_other_policyholders_and_lookalike_addresses(
     v: Vertical,
 ) -> None:

@@ -166,3 +166,45 @@ def test_visible_text_repeating_an_evaluator_only_attached_file_leaks(tmp_path):
     (tmp_path / KNOWLEDGE_ROLES).write_text(json.dumps({"knowledge/answers.md": "evaluator_only"}), encoding="utf-8")
     [leak] = leaks(case, catalogue, world_root=tmp_path)
     assert leak.grader_field == "evaluator_only:knowledge/answers.md"
+
+
+def test_shared_world_index_matches_unindexed_leaks():
+    from fi.alk.harness.leaks import TextIndex
+
+    world_state = {
+        "orders": {
+            "O-123": {"status": "delayed premium express", "note": "priority priority", "total": 18.0},
+            "O-999": {"status": "express delayed", "tag": "alpha beta"},
+        }
+    }
+    catalogue = _catalogue(
+        match_check={
+            "what": "Checks literal matching against preindexed world state.",
+            "check": _check(
+                "status = world.state()['orders']['O-123']['status']\n"
+                "assert status == 'delayed premium express'\n"
+                "assert 'express delayed' in str(world.state())\n"
+                "assert 'delayed express' != status\n"
+                "assert 'priority priority' != ''\n"
+                "assert 'missing multi token' != status\n"
+            ),
+        }
+    )
+    case_missing_contiguous = _case(
+        instruction="Check delayed express and missing multi token with priority priority.",
+        sub_goals=["match_check"],
+        setup_code="def setup(world):\n    world.put('notes', {'body': 'injected setup secret'})\n",
+    )
+    case_with_setup_secret = _case(
+        instruction="Mention injected setup secret alongside O-123.",
+        sub_goals=["match_check"],
+        setup_code="def setup(world):\n    world.put('notes', {'body': 'injected setup secret'})\n",
+        solution=[_step("add_note", order_id="O-123", text="injected setup secret")],
+    )
+    index = TextIndex.from_world_state(world_state)
+    assert index is not None
+
+    for case in (case_missing_contiguous, case_with_setup_secret):
+        expected = leaks(case, catalogue, None, world_state)
+        indexed = leaks(case, catalogue, None, world_state, world_index=index)
+        assert indexed == expected

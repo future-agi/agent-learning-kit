@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from .agent_type_check import EXIT_REFUSED
-from .backends import CALL_BUDGET_SPENT, StageDone
+from .backends import CALL_BUDGET_SPENT, READ_LOOP, StageDone
 from .contract import CONTRACT_FILE
 from .failure_file import FAILURE_FILE
 from .framework_detection import detect_framework, named_framework_folder
@@ -50,7 +50,7 @@ _DOCUMENT_LIMIT_BYTES = 1_048_576
 _CONTRACT_LIMIT_BYTES = 5 * 1_048_576
 
 # A model out of turns can't save, so a reminder after one only adds cost.
-_TURN_LIMITS = frozenset({"max_turns", "error_max_turns", CALL_BUDGET_SPENT})
+_TURN_LIMITS = frozenset({"max_turns", "error_max_turns", CALL_BUDGET_SPENT, READ_LOOP})
 # Matched only, never repeated in a message: these are ADK's words, not ours.
 _CALL_LIMIT = re.compile(r"Max number of llm calls limit of `\d+` exceeded")
 # Statuses a retry may get past; any other 4xx would only be refused again.
@@ -170,16 +170,28 @@ def classify(
             status,
             retryable=not _refusing(status),
         )
+    last_outcome = stage.done[-1].outcome if stage.done else ""
+    read_loop_done = next(
+        (done for done in reversed(stage.done) if done.outcome == READ_LOOP), None
+    )
+    details: dict[str, Any] = {
+        "outcome": last_outcome,
+        "turns": sum(int(done.turns or 0) for done in stage.done),
+    }
+    if read_loop_done is not None and read_loop_done.errors:
+        details["reasons"] = list(read_loop_done.errors)
     write_reading_failure(
         reading_failure(
             FailureDomain.INFRASTRUCTURE,
             AGENT_READING_INCOMPLETE,
-            "The model finished without saving the agent's description.",
+            (
+                "We stopped reading this agent because the model kept re-reading the same file "
+                "lines without saving the agent's description."
+                if read_loop_done is not None
+                else "The model finished without saving the agent's description."
+            ),
             retryable=False,
-            details={
-                "outcome": stage.done[-1].outcome if stage.done else "",
-                "turns": sum(int(done.turns or 0) for done in stage.done),
-            },
+            details=details,
         ),
         output,
     )

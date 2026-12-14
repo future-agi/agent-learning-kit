@@ -69,13 +69,16 @@ WORKER_ENVIRONMENT_NAMES: frozenset[str] = frozenset(
         "CLOUD_ML_REGION",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "GOOGLE_CLOUD_PROJECT",
-        # Runner-owned result delivery credentials, mounted independently of customer source.
+        # Runner-owned result delivery and self-tracing credentials, mounted independently of customer source.
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
         "HARNESS_PLATFORM_URL",
         "HARNESS_PLATFORM_API_KEY",
         "HARNESS_PLATFORM_SECRET_KEY",
-        "FI_BASE_URL",
-        "FI_API_KEY",
-        "FI_SECRET_KEY",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
     }
 )
 
@@ -84,12 +87,15 @@ WORKER_ENVIRONMENT_NAMES: frozenset[str] = frozenset(
 RUNNER_RESERVED_ENVIRONMENT: frozenset[str] = frozenset(
     {
         "DOCKER_HOST",
-        "FI_API_KEY",
-        "FI_BASE_URL",
-        "FI_SECRET_KEY",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
         "HARNESS_PLATFORM_API_KEY",
         "HARNESS_PLATFORM_SECRET_KEY",
         "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
         "HARNESS_WEBHOOK_HOST",
         "HARNESS_WEBHOOK_PORT",
         "HOME",
@@ -97,6 +103,21 @@ RUNNER_RESERVED_ENVIRONMENT: frozenset[str] = frozenset(
         "PYTHONPATH",
     }
 )
+
+
+def runner_name_reserved(name: str) -> bool:
+    """True for any runner-owned or ALK_* environment variable, case-insensitively."""
+    key = str(name).strip().upper()
+    return key in RUNNER_RESERVED_ENVIRONMENT or key.startswith("ALK_")
+
+
+def is_hosted_or_sandbox_process(environ: Mapping[str, str] | None = None) -> bool:
+    """True inside any hosted controller or sandbox_server worker process."""
+    source = os.environ if environ is None else environ
+    return (
+        source.get("ALK_HOSTED_EXECUTION", "").strip() == "1"
+        or RUNTIME_CONFIGURATION_NAMES_ENV in source
+    )
 
 # The names the call stage and the endpoint originators read from the controller's own environment
 # (never a base URL, never a host-owned name). Each is read by the code named beside it.
@@ -390,6 +411,15 @@ def worker_environment(
         "ALK_DOCKER_BIND_HOST",
         "ALK_DOCKER_PUBLISHED_HOST",
         "ALK_RUNNER_CONTAINER",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
         "HARNESS_WEBHOOK_HOST",
         "HARNESS_WEBHOOK_PORT",
         "HARNESS_WEBHOOK_URL",
@@ -414,7 +444,9 @@ __all__ = [
     "CONTROLLER_CONNECTION_NAMES",
     "RUNNER_RESERVED_ENVIRONMENT",
     "RUNTIME_CONFIGURATION_NAMES_ENV",
+    "is_hosted_or_sandbox_process",
     "mark_controller_process",
+    "runner_name_reserved",
     "SecretResolutionError",
     "TARGET_PROVIDER_ALIASES_ENV",
     "WORKER_ENVIRONMENT_NAMES",
