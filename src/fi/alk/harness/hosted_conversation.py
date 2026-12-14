@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import tarfile
 import tempfile
 import uuid
@@ -20,10 +21,15 @@ EVENT_SCHEMA_VERSION = "futureagi.harness-conversation-event.v1"
 DEFAULT_CAPABILITIES_PATH = Path("/run/futureagi/conversation.json")
 # Finish retries before the platform's 90-second heartbeat expiry can replace this process.
 _UNAVAILABLE_BUDGET_SECONDS = 60.0
+logger = logging.getLogger(__name__)
 
 
 class ConversationTransportError(RuntimeError):
-    pass
+    """`status` is the HTTP status the platform refused with; None when nothing answered."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class ConversationEndpoints(BaseModel):
@@ -132,6 +138,9 @@ def load_conversation_capabilities(
         except OSError:
             pass
     return capabilities
+
+
+FAILED_SCENARIOS_LIMIT = 200
 
 
 class ConversationClient:
@@ -257,8 +266,14 @@ class ConversationClient:
     async def scenarios(self, query: dict[str, Any]) -> dict[str, Any]:
         return await self._platform("scenarios", query)
 
-    async def publish(self, digest: str) -> dict[str, Any]:
-        return await self._platform("publish", {"digest": digest})
+    async def publish(self, digest: str, *, failed_scenarios: list[dict[str, str]] | None = None) -> dict[str, Any]:
+        """Publish a checkpoint. `failed_scenarios` ({scenario_key, reason}) names cases left out of the
+        seal because a run could not load them; sent only when there are any, at most the platform's
+        200 so a larger set never refuses the whole save."""
+        body: dict[str, Any] = {"digest": digest}
+        if failed_scenarios:
+            body["failed_scenarios"] = list(failed_scenarios)[:FAILED_SCENARIOS_LIMIT]
+        return await self._platform("publish", body)
 
     async def runs(self, run_id: str = "", limit: int = 10) -> dict[str, Any]:
         return await self._platform(
@@ -374,7 +389,8 @@ class ConversationClient:
                 )
                 raise ConversationTransportError(
                     f"conversation endpoint returned HTTP {response.status_code}"
-                    + (f": {said}" if said else "")
+                    + (f": {said}" if said else ""),
+                    status=response.status_code,
                 )
             if loop.time() + delay > deadline:
                 status = response.status_code if response is not None else "unreachable"
@@ -412,6 +428,20 @@ class PlatformSessionStore:
 
 
 def _workspace_archive(workspace: Path) -> bytes:
+    """The workspace as a gzipped tar, packed again once if a file changed while it was packed.
+
+    A file that shrinks after its size is read fails the pack after its header is written, so the
+    file cannot be skipped: the archive would be corrupt. A second failure is left to the next
+    checkpoint.
+    """
+    try:
+        return _pack(workspace)
+    except OSError as exc:
+        logger.warning("the workspace changed while it was packed, packing it again: %s", exc)
+        return _pack(workspace)
+
+
+def _pack(workspace: Path) -> bytes:
     root = workspace.resolve()
     with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as file:
         with tarfile.open(fileobj=file, mode="w:gz") as archive:

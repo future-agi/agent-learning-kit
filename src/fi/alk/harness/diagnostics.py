@@ -73,6 +73,16 @@ _POLICIES = MappingProxyType(
             owner=RepairOwner.COMPILER,
             repair_strategy="recompile_with_discovered_type",
         ),
+        "source_model_digest_conflict": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.COMPILER,
+            repair_strategy="regenerate_source_model_for_current_source",
+        ),
+        "source_model_conflict": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.COMPILER,
+            repair_strategy="regenerate_source_model_for_current_source",
+        ),
         "source_model_fingerprint_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.COMPILER,
@@ -80,13 +90,19 @@ _POLICIES = MappingProxyType(
         ),
         "generated_column_authored": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
-            owner=RepairOwner.COMPILER,
-            repair_strategy="mark_generated_column_absent",
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="leave_generated_column_unset",
         ),
         "value_shape_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
-            owner=RepairOwner.COMPILER,
-            repair_strategy="normalize_value_to_discovered_type",
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="author_value_in_declared_shape",
+        ),
+        # A corrupt generated world-ir.json ends the candidate: nothing regenerates it yet,
+        # and authoring would have to parse it to patch it.
+        "world_ir_artifact_invalid": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.UNSUPPORTED,
         ),
         "unknown_table": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
@@ -115,8 +131,8 @@ _POLICIES = MappingProxyType(
         ),
         "array_shape_mismatch": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
-            owner=RepairOwner.COMPILER,
-            repair_strategy="normalize_logical_array",
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="author_value_in_declared_shape",
         ),
         "enum_value_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
@@ -147,6 +163,30 @@ _POLICIES = MappingProxyType(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.AUTHORING,
             repair_strategy="regenerate_setup_artifact",
+        ),
+        "generated_storage_declaration_missing": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="inspect_repository_and_declare_storage",
+        ),
+        "chat_ingress_configuration_invalid": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.AUTHORING,
+            repair_strategy="inspect_repository_and_revise_runtime_plan",
+        ),
+        "chat_ingress_timeout": DiagnosticPolicy(
+            domain=FailureDomain.INFRASTRUCTURE,
+            owner=RepairOwner.INFRASTRUCTURE,
+            retryable=True,
+            repair_strategy="retry_chat_ingress_request",
+        ),
+        "chat_ingress_failed": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
+        ),
+        "chat_tool_evidence_unverified": DiagnosticPolicy(
+            domain=FailureDomain.AGENT,
+            owner=RepairOwner.SOURCE,
         ),
         "generated_runtime_plan_invalid": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
@@ -209,6 +249,10 @@ _POLICIES = MappingProxyType(
         "unsupported_source_construct": DiagnosticPolicy(
             domain=FailureDomain.ENVIRONMENT,
             owner=RepairOwner.UNSUPPORTED,
+        ),
+        "source_data_invariant_violated": DiagnosticPolicy(
+            domain=FailureDomain.ENVIRONMENT,
+            owner=RepairOwner.AUTHORING,
         ),
     }
 )

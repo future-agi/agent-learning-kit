@@ -1,15 +1,26 @@
 import asyncio
 import json
+import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from fi.alk.harness.bundle_author_v2 import world_ir_is_imported
+from fi.alk.harness.compile.postgres import compile_postgres
+from fi.alk.harness.world_import.sqlite import (
+    SQLiteWorldImportError,
+    import_sqlite_world,
+)
 from fi.alk.harness.authoring_runtime_validation import (
+    _database_lanes,
     _fallback_diagnostic,
     _make_local_seed_files_readable,
+    _provider_owns_tool_execution,
     RuntimeValidationError,
     _setup_check_keys,
     _generic_candidate_hash,
+    _stored_in_world,
     _world_isolation_status,
     _write_generic_certificate,
     _write_runtime_evidence,
@@ -22,8 +33,9 @@ from fi.alk.harness.certification import (
     GenericHarnessArtifactStore,
     RuntimeValidationEvidence,
 )
-from fi.alk.harness.job import HarnessJob
-from fi.alk.harness.diagnostics import HarnessDiagnostic
+from fi.alk.harness.job import HarnessJob, ProviderExecutionMode
+from fi.alk.harness.bundle_v2 import BundleRuntimeV2, EvidenceSeam, RuntimeKindV2
+from fi.alk.harness.diagnostics import DiagnosticLocation, HarnessDiagnostic
 from fi.alk.harness.job import HarnessStage
 from fi.alk.harness.repair_controller import (
     CandidateObservation,
@@ -35,6 +47,7 @@ from fi.alk.harness.repair_controller import (
 from fi.alk.harness.repair_patch import (
     RepairPatchOp,
     RepairPatchOperation,
+    RepairPatchRejected,
     WorldIRRepairPatch,
 )
 from fi.alk.harness.runtime_repair import RuntimePlanPatch, _contract_hash
@@ -52,6 +65,43 @@ from fi.alk.harness.world_ir import (
     WorldValue,
     validate_world_ir,
 )
+
+
+@pytest.mark.parametrize(
+    ("connector", "mode"),
+    [
+        ("retell", ProviderExecutionMode.CONNECT_ONLY),
+        ("retell", ProviderExecutionMode.ENVIRONMENT_BACKED),
+        ("retell", ProviderExecutionMode.PROVIDER_IMPORT),
+        ("retell_chat", ProviderExecutionMode.PROVIDER_IMPORT),
+        ("vapi", ProviderExecutionMode.CONNECT_ONLY),
+        ("vapi", ProviderExecutionMode.ENVIRONMENT_BACKED),
+        ("vapi", ProviderExecutionMode.PROVIDER_IMPORT),
+    ],
+)
+def test_provider_connector_owns_tool_execution(connector, mode) -> None:
+    job = SimpleNamespace(agent=SimpleNamespace(connector=connector, mode=mode))
+
+    assert _provider_owns_tool_execution(job)
+
+
+def test_database_lanes_default_to_one_per_cpu(monkeypatch):
+    from fi.alk.harness import process_runtime
+
+    monkeypatch.delenv("ALK_VALIDATION_DB_LANES", raising=False)
+    monkeypatch.setattr("os.sched_getaffinity", lambda _pid: {0, 1, 2}, raising=False)
+    monkeypatch.setattr("os.cpu_count", lambda: 64)
+    monkeypatch.setattr(process_runtime, "_cgroup_cpu_quota", lambda: None)
+    assert _database_lanes() == 3
+    monkeypatch.setenv("ALK_VALIDATION_DB_LANES", "")
+    assert _database_lanes() == 3
+    monkeypatch.setattr(process_runtime, "_cgroup_cpu_quota", lambda: 2.0)
+    assert _database_lanes() == 2
+    monkeypatch.setenv("ALK_VALIDATION_DB_LANES", "16")
+    assert _database_lanes() == 16
+    monkeypatch.setenv("ALK_VALIDATION_DB_LANES", "abc")
+    with pytest.raises(ValueError, match="ALK_VALIDATION_DB_LANES"):
+        _database_lanes()
 
 
 def test_local_seed_handoff_opens_only_generated_seed_files(tmp_path):
@@ -98,6 +148,39 @@ def test_validation_repairs_then_revalidates_and_records_scope(tmp_path):
     proof = json.loads((tmp_path / "runtime-validation.json").read_text())
     assert proof["setup_ready_scenarios"] == 10
     assert proof["reference_tools_proven"] is False
+
+
+def test_the_whole_repair_guidance_is_masked_against_the_sources_listed_files(tmp_path):
+    # A diagnostic's own text can echo process output, not just the process logs.
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text("DB_PASSWORD=canary-source-password-7781\nPORT=8080\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    calls = []
+
+    async def validate(*args):
+        calls.append("validate")
+        if len(calls) == 1:
+            error = RuntimeValidationError(
+                "environment", "login failed for canary-source-password-7781 on 8080"
+            )
+            error.process_evidence = "agent.log\nusing canary-source-password-7781\n"
+            raise error
+        return 10
+
+    seen = []
+
+    async def repair(phase, guidance):
+        seen.append(guidance)
+        return 0
+
+    asyncio.run(
+        validate_and_repair(None, source, authoring, validate=validate, repair=repair)
+    )
+    assert seen and "canary-source-password-7781" not in seen[0]
+    assert "<redacted>" in seen[0]
+    assert "8080" in seen[0]
 
 
 def test_validation_stops_after_two_repairs_without_false_certificate(tmp_path):
@@ -173,8 +256,10 @@ def test_runtime_validation_error_carries_structured_diagnostics() -> None:
     assert error.diagnostics == (diagnostic,)
 
 
+@pytest.mark.parametrize("readiness_only", [False, True])
 def test_generic_validation_uses_typed_patch_policy_and_persists_history(
     tmp_path,
+    readiness_only,
 ) -> None:
     source = tmp_path / "source"
     authoring = tmp_path / "authoring"
@@ -208,6 +293,136 @@ def test_generic_validation_uses_typed_patch_policy_and_persists_history(
 
     job = SimpleNamespace(metadata={"generic_harness_v1": True})
     asyncio.run(
+        validate_and_repair(
+            job,
+            source,
+            authoring,
+            validate=validate,
+            repair=repair,
+            readiness_only=readiness_only,
+        )
+    )
+
+    assert calls == ["validate", "repair", "validate"]
+    history = json.loads(
+        (
+            authoring
+            / "generic-harness"
+            / (
+                "readiness-repair-history.json"
+                if readiness_only
+                else "repair-history.json"
+            )
+        ).read_text()
+    )
+    assert [item["action"] for item in history["decisions"]] == [
+        RepairAction.PATCH_ENVIRONMENT.value,
+        RepairAction.CERTIFY.value,
+    ]
+    if readiness_only:
+        assert not (authoring / "runtime-validation.json").exists()
+        assert not (authoring / "generic-harness/certification.json").exists()
+        return
+    proof = json.loads((authoring / "runtime-validation.json").read_text())
+    assert proof["generic_harness"] == "v1"
+    assert proof["setup_ready_scenarios"] == 5
+
+
+@pytest.mark.parametrize(
+    ("logical_type", "code"),
+    [
+        (LogicalType.JSON, "value_shape_mismatch"),
+        (LogicalType.ARRAY, "array_shape_mismatch"),
+    ],
+)
+def test_a_seed_value_in_the_wrong_shape_is_rewritten_by_authoring_repair(
+    tmp_path, logical_type, code
+) -> None:
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+    model = SourceModel.create(
+        source_digest="sha256:" + "a" * 64,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="users",
+                primary_key=("id",),
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                    SourceColumn(
+                        name="labels",
+                        logical_type=logical_type,
+                        native_type=logical_type.value,
+                        nullable=False,
+                        has_default=False,
+                        element_type=LogicalType.STRING
+                        if logical_type is LogicalType.ARRAY
+                        else None,
+                    ),
+                ),
+            ),
+        ),
+    )
+    world = authoring / "world.sqlite"
+    with sqlite3.connect(world) as database:
+        database.execute("CREATE TABLE users (id TEXT, labels TEXT)")
+        database.execute("INSERT INTO users VALUES ('u1', 'blue')")
+    calls = []
+
+    async def validate(*args):
+        calls.append("validate")
+        with sqlite3.connect(world) as database:
+            try:
+                imported = import_sqlite_world(database, model)
+            except SQLiteWorldImportError as error:
+                raise RuntimeValidationError(
+                    "environment",
+                    "invalid",
+                    diagnostics=(
+                        HarnessDiagnostic.create(
+                            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                            component="world_import",
+                            code="array_shape_mismatch"
+                            if error.code == "array_value_invalid"
+                            else "value_shape_mismatch",
+                            message=f"reason={error.code},expected="
+                            f"{error.logical_type.value},sqlite_type={error.sqlite_type}",
+                            location=DiagnosticLocation(
+                                table=error.table, column=error.column
+                            ),
+                        ),
+                    ),
+                ) from error
+        row = imported.world.tables[0].rows[0]
+        assert row.values["labels"].value == ["blue"]
+        return 1
+
+    async def repair(phase, guidance):
+        calls.append("repair")
+        assert phase == "environment"
+        assert f"{code}@world_import" in guidance
+        assert "strategy=author_value_in_declared_shape" in guidance
+        assert '"column":"labels"' in guidance
+        assert '"table":"users"' in guidance
+        assert f"expected={logical_type.value},sqlite_type=str" in guidance
+        with sqlite3.connect(world) as database:
+            database.execute(
+                "UPDATE users SET labels = ? WHERE id = 'u1'",
+                ('["blue"]',),
+            )
+        return 0
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True})
+    asyncio.run(
         validate_and_repair(job, source, authoring, validate=validate, repair=repair)
     )
 
@@ -219,9 +434,6 @@ def test_generic_validation_uses_typed_patch_policy_and_persists_history(
         RepairAction.PATCH_ENVIRONMENT.value,
         RepairAction.CERTIFY.value,
     ]
-    proof = json.loads((authoring / "runtime-validation.json").read_text())
-    assert proof["generic_harness"] == "v1"
-    assert proof["setup_ready_scenarios"] == 5
 
 
 def test_generic_repair_without_typed_patch_keeps_validation_failure(
@@ -244,7 +456,7 @@ def test_generic_repair_without_typed_patch_keeps_validation_failure(
         GenericHarnessArtifactStore, "read_world_ir", lambda self: object()
     )
 
-    async def no_patch(*args):
+    async def no_patch(*args, **kwargs):
         raise repair_authoring.RepairPatchNotSubmittedError("no patch submitted")
 
     monkeypatch.setattr(repair_authoring, "request_world_ir_patch", no_patch)
@@ -264,7 +476,10 @@ def test_generic_repair_without_typed_patch_keeps_validation_failure(
     assert history["results"][0]["outcome"] == "failed"
 
 
-def test_generic_validation_applies_typed_world_patch_transactionally(tmp_path) -> None:
+@pytest.mark.parametrize("saved_world", [False, True])
+def test_generic_validation_applies_typed_world_patch_transactionally(
+    tmp_path, saved_world
+) -> None:
     source_root = tmp_path / "source"
     authoring = tmp_path / "authoring"
     source_root.mkdir()
@@ -297,9 +512,16 @@ def test_generic_validation_applies_typed_world_patch_transactionally(tmp_path) 
             ),
         ),
     )
+    if saved_world:
+        # The world.sqlite the IR was imported from: the hashed world.
+        with sqlite3.connect(authoring / "world.sqlite") as database:
+            database.execute("CREATE TABLE accounts (id INTEGER)")
+            database.execute("INSERT INTO accounts VALUES (NULL)")
+            world = import_sqlite_world(database, source_model, validate=False).world
     store = GenericHarnessArtifactStore(authoring / "generic-harness")
     store.write_source_model(source_model)
     store.write_world_ir(world)
+    identity = world.tables[0].rows[0].identity
     diagnostic = HarnessDiagnostic.create(
         stage=HarnessStage.VALIDATING_ENVIRONMENT,
         component="world_ir",
@@ -324,7 +546,7 @@ def test_generic_validation_applies_typed_world_patch_transactionally(tmp_path) 
                 RepairPatchOperation(
                     op=RepairPatchOp.SET_VALUE,
                     table="accounts",
-                    row_identity="account-1",
+                    row_identity=identity,
                     column="id",
                     value=WorldValue.present(LogicalType.INTEGER, 1),
                     reason="required_value_missing",
@@ -342,11 +564,329 @@ def test_generic_validation_applies_typed_world_patch_transactionally(tmp_path) 
 
     validate_world_ir(store.read_world_ir(), source_model)
     assert (authoring / "generic-harness" / "repair-patch-0001.json").is_file()
+    if saved_world:
+        # The repair is in the hashed world too, and the IR is what it imports to.
+        with sqlite3.connect(authoring / "world.sqlite") as database:
+            assert database.execute("SELECT id FROM accounts").fetchall() == [(1,)]
+        assert world_ir_is_imported(authoring)
     history = store.read_repair_history()
     assert (
         history.results[0].after_candidate_hash
         != history.results[0].before_candidate_hash
     )
+
+
+def test_a_repair_world_sqlite_cannot_hold_fails_with_the_validation_error(
+    tmp_path,
+) -> None:
+    source_root = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source_root.mkdir()
+    authoring.mkdir()
+    (source_root / "agent.py").write_text("agent", encoding="utf-8")
+    source_model = SourceModel.create(
+        source_digest="sha256:" + "a" * 64,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="accounts",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.INTEGER,
+                        native_type="integer",
+                        nullable=False,
+                        has_default=False,
+                    ),
+                ),
+            ),
+        ),
+    )
+    path = authoring / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE accounts (id INTEGER CHECK (id IS NULL))")
+        database.execute("INSERT INTO accounts VALUES (NULL)")
+        world = import_sqlite_world(database, source_model, validate=False).world
+    before = path.read_bytes()
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    store.write_source_model(source_model)
+    store.write_world_ir(world)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="accounts.id is missing",
+    )
+
+    async def validate(*args):
+        raise RuntimeValidationError("environment", "invalid", diagnostics=(diagnostic,))
+
+    async def repair(*args):
+        return WorldIRRepairPatch.create(
+            base_world_ir_hash=world.fingerprint,
+            operations=(
+                RepairPatchOperation(
+                    op=RepairPatchOp.SET_VALUE,
+                    table="accounts",
+                    row_identity=world.tables[0].rows[0].identity,
+                    column="id",
+                    value=WorldValue.present(LogicalType.INTEGER, 1),
+                    reason="required_value_missing",
+                    evidence_refs=("source-model:accounts.id",),
+                ),
+            ),
+        )
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True})
+    with pytest.raises(RuntimeValidationError, match="invalid"):
+        asyncio.run(
+            validate_and_repair(
+                job, source_root, authoring, validate=validate, repair=repair
+            )
+        )
+
+    assert path.read_bytes() == before
+    assert store.read_world_ir() == world
+    assert store.read_repair_history().results[0].outcome.value == "failed"
+
+
+@pytest.mark.parametrize("repair", ["a_value_sqlite_changes", "a_null_over_a_default"])
+def test_a_repair_world_sqlite_cannot_hold_is_rejected_and_writes_nothing(
+    tmp_path, repair
+) -> None:
+    source_model = SourceModel.create(
+        source_digest="sha256:" + "a" * 64,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="accounts",
+                columns=(
+                    SourceColumn(
+                        name="zip",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=True,
+                        has_default=True,
+                        default_expression="'00000'",
+                    ),
+                    SourceColumn(
+                        name="note",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=True,
+                        has_default=False,
+                    ),
+                ),
+            ),
+        ),
+    )
+    path = tmp_path / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE accounts (zip INTEGER)")
+        database.execute("INSERT INTO accounts VALUES (NULL)")
+        world = import_sqlite_world(database, source_model, validate=False).world
+    before = path.read_bytes()
+    [row] = world.tables[0].rows
+    zip_code = (
+        WorldValue.present(LogicalType.STRING, "02134")
+        if repair == "a_value_sqlite_changes"
+        else WorldValue.null(LogicalType.STRING)
+    )
+    repaired = world.model_copy(
+        update={
+            "tables": (
+                WorldTable(
+                    source_name="accounts",
+                    rows=(
+                        WorldRow(
+                            identity=row.identity,
+                            values={
+                                "zip": zip_code,
+                                # A column world.sqlite lacks: added, then undone.
+                                "note": WorldValue.present(LogicalType.STRING, "x"),
+                            },
+                        ),
+                    ),
+                ),
+            )
+        }
+    )
+
+    with pytest.raises(RepairPatchRejected, match="repair_patch_not_storable"):
+        _stored_in_world(tmp_path, repaired, source_model)
+
+    assert path.read_bytes() == before
+
+
+def _users_with_a_role_default(
+    id_default: str | None, role_default: str
+) -> SourceModel:
+    return SourceModel.create(
+        source_digest="sha256:" + "a" * 64,
+        engine="postgres",
+        tables=(
+            SourceTable(
+                name="users",
+                columns=(
+                    SourceColumn(
+                        name="id",
+                        logical_type=LogicalType.INTEGER
+                        if id_default
+                        else LogicalType.STRING,
+                        native_type="integer" if id_default else "text",
+                        nullable=False,
+                        has_default=id_default is not None,
+                        default_expression=id_default,
+                    ),
+                    SourceColumn(
+                        name="role",
+                        logical_type=LogicalType.STRING,
+                        native_type="text",
+                        nullable=False,
+                        has_default=True,
+                        default_expression=role_default,
+                    ),
+                ),
+                primary_key=("id",),
+            ),
+        ),
+    )
+
+
+def _with_a_row_added(world: WorldIR, values: dict[str, WorldValue]) -> WorldIR:
+    [table] = world.tables
+    return WorldIR.create(
+        source_model_fingerprint=world.source_model_fingerprint,
+        tables=(
+            WorldTable(
+                source_name=table.source_name,
+                rows=tuple(
+                    sorted(
+                        (*table.rows, WorldRow(identity="added", values=values)),
+                        key=lambda row: row.identity,
+                    )
+                ),
+            ),
+        ),
+    )
+
+
+def _seeded_columns(source_model: SourceModel, world: WorldIR) -> list[tuple]:
+    return sorted(
+        operation.columns
+        for operation in compile_postgres(source_model, world).operations
+        if operation.table == "users"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_default", "sqlite_default"),
+    [("'user'::text", "'admin'"), ("now()", "CURRENT_TIMESTAMP")],
+)
+@pytest.mark.parametrize("left_out", [False, True])
+def test_a_repaired_row_keeps_the_source_default_for_a_value_left_absent(
+    tmp_path, source_default, sqlite_default, left_out
+) -> None:
+    source_model = _users_with_a_role_default(None, source_default)
+    path = tmp_path / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, "
+            f"role TEXT DEFAULT {sqlite_default})"
+        )
+        database.execute("INSERT INTO users VALUES ('u1', 'staff')")
+        world = import_sqlite_world(database, source_model).world
+    values = {"id": WorldValue.present(LogicalType.STRING, "u2")}
+    if not left_out:
+        values["role"] = WorldValue.absent()
+    repaired = _with_a_row_added(world, values)
+
+    stored = _stored_in_world(tmp_path, repaired, source_model)
+
+    # The seed still leaves role to the source's default, not SQLite's.
+    assert _seeded_columns(source_model, stored) == [("id",), ("id", "role")]
+    assert _seeded_columns(source_model, stored) == _seeded_columns(
+        source_model, repaired
+    )
+    with sqlite3.connect(path) as database:
+        assert database.execute(
+            "SELECT role FROM users WHERE id = 'u2'"
+        ).fetchall() == [(None,)]
+
+
+def test_a_repaired_row_sqlite_must_fill_with_its_own_default_is_rejected(
+    tmp_path,
+) -> None:
+    source_model = _users_with_a_role_default(None, "'user'::text")
+    path = tmp_path / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute(
+            "CREATE TABLE users (id TEXT PRIMARY KEY, "
+            "role TEXT NOT NULL DEFAULT 'admin')"
+        )
+        database.execute("INSERT INTO users VALUES ('u1', 'staff')")
+        world = import_sqlite_world(database, source_model).world
+    before = path.read_bytes()
+    repaired = _with_a_row_added(
+        world,
+        {
+            "id": WorldValue.present(LogicalType.STRING, "u2"),
+            "role": WorldValue.absent(),
+        },
+    )
+
+    with pytest.raises(RepairPatchRejected, match="repair_patch_not_storable"):
+        _stored_in_world(tmp_path, repaired, source_model)
+
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("autoincrement", ["", " AUTOINCREMENT"])
+def test_a_repaired_row_left_without_its_serial_key_takes_the_next_rowid(
+    tmp_path, autoincrement
+) -> None:
+    source_model = _users_with_a_role_default(
+        "nextval('users_id_seq'::regclass)", "'user'::text"
+    )
+    path = tmp_path / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute(
+            f"CREATE TABLE users (id INTEGER PRIMARY KEY{autoincrement}, role TEXT)"
+        )
+        database.execute("INSERT INTO users VALUES (1, 'staff')")
+        world = import_sqlite_world(database, source_model).world
+    repaired = _with_a_row_added(
+        world, {"role": WorldValue.present(LogicalType.STRING, "admin")}
+    )
+
+    stored = _stored_in_world(tmp_path, repaired, source_model)
+
+    assert sorted(
+        (row.values["id"].value, row.values["role"].value)
+        for row in stored.tables[0].rows
+    ) == [(1, "staff"), (2, "admin")]
+
+
+@pytest.mark.parametrize("id_default", ["100", "'100'::integer"])
+def test_a_repaired_row_left_without_a_plain_integer_default_is_rejected(
+    tmp_path, id_default
+) -> None:
+    """Only a sequence numbers an omitted key; SQLite's rowid would override 100."""
+    source_model = _users_with_a_role_default(id_default, "'user'::text")
+    path = tmp_path / "world.sqlite"
+    with sqlite3.connect(path) as database:
+        database.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, role TEXT)")
+        database.execute("INSERT INTO users VALUES (1, 'staff')")
+        world = import_sqlite_world(database, source_model).world
+    before = path.read_bytes()
+    repaired = _with_a_row_added(
+        world, {"role": WorldValue.present(LogicalType.STRING, "admin")}
+    )
+
+    with pytest.raises(RepairPatchRejected, match="repair_patch_not_storable"):
+        _stored_in_world(tmp_path, repaired, source_model)
+
+    assert path.read_bytes() == before
 
 
 def test_generic_validation_rejects_unchanged_compiler_failure(tmp_path) -> None:
@@ -357,9 +897,9 @@ def test_generic_validation_rejects_unchanged_compiler_failure(tmp_path) -> None
     (source / "agent.py").write_text("agent", encoding="utf-8")
     diagnostic = HarnessDiagnostic.create(
         stage=HarnessStage.VALIDATING_ENVIRONMENT,
-        component="world_import",
-        code="array_shape_mismatch",
-        message="malformed array",
+        component="world_ir",
+        code="schema_type_mismatch",
+        message="expected array, got string",
     )
     calls = []
 
@@ -441,6 +981,79 @@ def test_generic_validation_retries_infrastructure_without_reauthoring(
     ]
 
 
+@pytest.mark.parametrize("changing_evidence", [False, True])
+@pytest.mark.parametrize(
+    "code", ["external_service_unavailable", "chat_ingress_timeout"]
+)
+def test_initial_materialization_does_not_grant_extra_infrastructure_retries(
+    tmp_path,
+    changing_evidence,
+    code,
+):
+    source, authoring = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    calls = []
+
+    async def validate(*args):
+        calls.append("validate")
+        generated = authoring / "generic-harness"
+        generated.mkdir(exist_ok=True)
+        for name in ("source-model.json", "world-ir.json"):
+            (generated / name).write_text(
+                json.dumps(
+                    {
+                        "fingerprint": len(calls) if changing_evidence else "stable",
+                    }
+                )
+            )
+        raise RuntimeValidationError(
+            "environment",
+            "temporary outage",
+            diagnostics=[
+                HarnessDiagnostic.create(
+                    stage=HarnessStage.CONNECTING_AGENT,
+                    component="chat_ingress",
+                    code=code,
+                    message="temporary outage",
+                ),
+            ],
+        )
+
+    async def repair(*args):
+        pytest.fail("Infrastructure retries must not rewrite the candidate")
+
+    async def sleeper(seconds):
+        pass
+
+    controller = RepairController(
+        RepairBudgets(
+            environment_patches=0,
+            infrastructure_retries_per_candidate=2,
+            infrastructure_initial_backoff_seconds=0,
+            infrastructure_jitter_ratio=0,
+        )
+    )
+    with pytest.raises(RuntimeValidationError, match="temporary outage"):
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                controller=controller,
+                sleeper=sleeper,
+            )
+        )
+    assert len(calls) == 3
+    assert [item.action for item in controller.history.decisions] == [
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.RETRY_INFRASTRUCTURE,
+        RepairAction.REJECT,
+    ]
+
+
 def test_generic_candidate_hash_ignores_repository_metadata_and_own_artifacts(
     tmp_path,
 ) -> None:
@@ -461,8 +1074,9 @@ def test_generic_candidate_hash_ignores_repository_metadata_and_own_artifacts(
     assert _generic_candidate_hash(source, authoring) == before
 
 
+@pytest.mark.parametrize("invariants_status", ["passed", "not_applicable"])
 def test_runtime_evidence_reads_generic_models_when_world_isolation_not_run(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, invariants_status
 ) -> None:
     from fi.alk.harness import certification
 
@@ -491,6 +1105,9 @@ def test_runtime_evidence_reads_generic_models_when_world_isolation_not_run(
     authoring = tmp_path / "authoring"
     authoring.mkdir()
     (authoring / "contract.json").write_text("{}", encoding="utf-8")
+    from fi.alk.harness.source_data_invariants import ARTIFACT
+
+    (authoring / ARTIFACT).write_text(json.dumps({"status": invariants_status}))
     report = SimpleNamespace(certified_or_runtime_only=1, total=1)
     action_report = SimpleNamespace(passed=1, certified=1, executable=1, total=1)
     manifest = SimpleNamespace(
@@ -508,6 +1125,7 @@ def test_runtime_evidence_reads_generic_models_when_world_isolation_not_run(
         action_report=action_report,
         reset_equivalence=CheckStatus.PASSED,
         world_isolation=CheckStatus.NOT_RUN,
+        chat_ingress=CheckStatus.PASSED,
     )
 
     evidence = captured["evidence"]
@@ -516,6 +1134,9 @@ def test_runtime_evidence_reads_generic_models_when_world_isolation_not_run(
     assert evidence.compiler_version == "futureagi.no-state-compiler.v1"
     assert evidence.checks.schema_and_seed is CheckStatus.PASSED
     assert evidence.checks.world_isolation is CheckStatus.NOT_RUN
+    assert evidence.checks.source_invariants.value == invariants_status
+    if invariants_status == "not_applicable":
+        assert any("private application state" in item for item in evidence.limitations)
 
 
 def test_fixed_port_single_world_marks_concurrent_isolation_not_applicable() -> None:
@@ -583,6 +1204,7 @@ def test_external_provider_runtime_evidence_marks_state_checks_not_applicable(
         action_report=action_report,
         reset_equivalence=CheckStatus.NOT_APPLICABLE,
         world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.NOT_APPLICABLE,
     )
 
     checks = captured["evidence"].checks
@@ -592,9 +1214,17 @@ def test_external_provider_runtime_evidence_marks_state_checks_not_applicable(
     assert checks.world_isolation is CheckStatus.NOT_APPLICABLE
 
 
+@pytest.mark.parametrize(
+    "source_invariants", [CheckStatus.PASSED, CheckStatus.NOT_APPLICABLE]
+)
 def test_generic_certificate_combines_runtime_evidence_and_repair_history(
     tmp_path,
+    source_invariants,
+    monkeypatch,
 ) -> None:
+    import fi.alk
+
+    monkeypatch.setattr(fi.alk, "__version__", "0.3.1")
     authoring = tmp_path / "authoring"
     store = GenericHarnessArtifactStore(authoring / "generic-harness")
 
@@ -614,6 +1244,7 @@ def test_generic_certificate_combines_runtime_evidence_and_repair_history(
                 static=CheckStatus.PASSED,
                 schema_and_seed=CheckStatus.PASSED,
                 scenario_setup_ready="2/2",
+                source_invariants=source_invariants,
             ),
             limitations=("tool trajectories not run",),
         )
@@ -627,14 +1258,25 @@ def test_generic_certificate_combines_runtime_evidence_and_repair_history(
         metadata={"daytona_snapshot": "snapshot-r1"},
     )
 
-    _write_generic_certificate(job, authoring, controller.history)
+    agent = tmp_path / "agent"
+    info = agent / ".venv/lib/python3.11/site-packages/langchain_core-0.3.12.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: langchain-core\nVersion: 0.3.12\n", encoding="utf-8"
+    )
+
+    _write_generic_certificate(job, authoring, controller.history, agent)
 
     certificate = store.read_certification()
     assert certificate.status.value == "certified"
     assert certificate.source.repository == "future-agi/example"
+    # The frameworks are read from the agent's own source, beside the job's repository.
+    assert certificate.runtime.frameworks == {"langchain-core": "0.3.12"}
+    assert certificate.runtime.harness_version == "0.3.1"
     assert certificate.runtime.snapshot == "snapshot-r1"
     assert certificate.runtime.validation_attempts == 1
     assert certificate.checks.scenario_setup_ready == "2/2"
+    assert certificate.checks.source_invariants is source_invariants
     assert (
         json.loads((authoring / "runtime-validation.json").read_text())["fingerprint"]
         == certificate.fingerprint
@@ -676,8 +1318,9 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
                 cpu_observer=lambda: None, mem_observer=lambda: None
             )
             assert actual_provider._run_admission(1, kwargs["work_directory"]) == 1
+            assert process_runtime._read_job_id(kwargs["work_directory"]) == "job-123"
             calls.append("provision")
-            return [SimpleNamespace(endpoints={})]
+            return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def reset(self, *args, **kwargs):
             calls.append("reset")
@@ -690,7 +1333,7 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
             return self
 
     class Factory:
-        def __init__(self, work):
+        def __init__(self, work, bundle):
             pass
 
         async def create(self, *args, **kwargs):
@@ -704,7 +1347,16 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
     provider_type = process_runtime.ProcessRuntimeProvider
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
-    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", lambda **kwargs: object())
+    monkeypatch.setattr(
+        bundle_author_v2,
+        "author_bundle_v2",
+        lambda **kwargs: SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            )
+        ),
+    )
     monkeypatch.setattr(
         process_preflight, "preflight_bundle", lambda *args, **kwargs: None
     )
@@ -726,6 +1378,7 @@ def test_runtime_gate_resets_each_scenario_and_preserves_execution_secrets(
         ],
     )
     job = SimpleNamespace(
+        job_id="job-123",
         agent=SimpleNamespace(secret_refs={}),
         scenario_count=2,
         seed=0,
@@ -801,7 +1454,7 @@ def test_connect_only_provider_validation_does_not_invent_source_data_review(
 
         async def provision(self, *_args, **_kwargs):
             calls.append("provision")
-            return [SimpleNamespace(endpoints={})]
+            return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def reset(self, *_args, **_kwargs):
             calls.append("reset")
@@ -814,7 +1467,7 @@ def test_connect_only_provider_validation_does_not_invent_source_data_review(
             return self
 
     class Factory:
-        def __init__(self, _work):
+        def __init__(self, _work, _bundle):
             pass
 
         async def create(self, *_args, **_kwargs):
@@ -823,7 +1476,14 @@ def test_connect_only_provider_validation_does_not_invent_source_data_review(
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
     monkeypatch.setattr(
-        bundle_author_v2, "author_bundle_v2", lambda **_kwargs: object()
+        bundle_author_v2,
+        "author_bundle_v2",
+        lambda **_kwargs: SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            )
+        ),
     )
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *_a, **_k: None)
     monkeypatch.setattr(
@@ -879,7 +1539,9 @@ def _sourced(entry, source):
 
 
 def _noop(entry):
-    return _sourced(entry, f'def {entry}(world):\n    """Nothing beyond the base world."""\n')
+    return _sourced(
+        entry, f'def {entry}(world):\n    """Nothing beyond the base world."""\n'
+    )
 
 
 def test_does_nothing_reads_only_a_bare_function_as_a_no_op():
@@ -931,7 +1593,7 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
 
         async def provision(self, *_args, **_kwargs):
             calls.append("provision")
-            return [SimpleNamespace(endpoints={})]
+            return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def reset(self, *_args, **_kwargs):
             calls.append("reset")
@@ -944,7 +1606,7 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
             return self
 
     class Factory:
-        def __init__(self, _work):
+        def __init__(self, _work, _bundle):
             pass
 
         async def create(self, *_args, **_kwargs):
@@ -953,7 +1615,14 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
     monkeypatch.setattr(
-        bundle_author_v2, "author_bundle_v2", lambda **_kwargs: object()
+        bundle_author_v2,
+        "author_bundle_v2",
+        lambda **_kwargs: SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            )
+        ),
     )
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *_a, **_k: None)
     monkeypatch.setattr(
@@ -964,17 +1633,25 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     monkeypatch.setattr(
         scenario_source,
         "load_scenarios",
-        lambda _bundle: [
-            SimpleNamespace(scenario_key=f"quiet-{index}", setup=_noop("setup"), ready=_noop("ready"))
-            for index in range(3)
-        ]
-        + [
-            SimpleNamespace(
-                scenario_key="seeds",
-                setup=_sourced("setup", "def setup(world):\n    world.insert('t', {})\n"),
-                ready=_noop("ready"),
-            )
-        ],
+        lambda _bundle: (
+            [
+                SimpleNamespace(
+                    scenario_key=f"quiet-{index}",
+                    setup=_noop("setup"),
+                    ready=_noop("ready"),
+                )
+                for index in range(3)
+            ]
+            + [
+                SimpleNamespace(
+                    scenario_key="seeds",
+                    setup=_sourced(
+                        "setup", "def setup(world):\n    world.insert('t', {})\n"
+                    ),
+                    ready=_noop("ready"),
+                )
+            ]
+        ),
     )
     job = HarnessJob(
         job_id="job-provider",
@@ -1003,9 +1680,226 @@ def test_connect_only_validation_walks_only_scenarios_whose_setup_does_something
     assert calls == ["provision", "reset", "close"]
 
 
-def test_local_runtime_validation_does_not_require_hosted_capabilities(
-    tmp_path, monkeypatch
+def _validate_with_stubs(tmp_path, monkeypatch, *, runtime=None, certified=None):
+    """validate_once over a generic voice contract with every collaborator stubbed; the clones made."""
+    from fi.alk.harness import (
+        action_certification,
+        authoring_runtime_validation,
+        bundle_author_v2,
+        certification,
+        contract,
+        hosted_entrypoint,
+        outbound,
+        process_preflight,
+        process_runtime,
+        scenario_source,
+        source_data_invariants,
+        tool_certification,
+    )
+
+    original = tmp_path / "execution-secrets.json"
+    original.write_text("{}")
+    authoring = tmp_path / "authoring"
+    (authoring / "generic-harness").mkdir(parents=True)
+    (authoring / "contract.json").write_text("{}")
+    clones = []
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, work_directory, **kwargs):
+            (work_directory / "artifacts").mkdir()
+            (work_directory / "artifacts" / "build.json").write_text("{}")
+            return [SimpleNamespace(endpoints={}, world_index=0)]
+
+        async def clone_world_database(self, runtime, name):
+            clones.append(name)
+            return runtime
+
+        async def reset(self, *args, **kwargs):
+            pass
+
+        async def close(self, **kwargs):
+            pass
+
+    class World:
+        def read_only(self):
+            return self
+
+    class Factory:
+        def __init__(self, work, bundle=None):
+            pass
+
+        async def create(self, *args, **kwargs):
+            return World()
+
+    class Store:
+        RUNTIME_EVIDENCE = CERTIFICATION = "unused"
+
+        def __init__(self, root):
+            pass
+
+        def read_source_model(self):
+            return SimpleNamespace(actions=[])
+
+        def write_action_certification(self, report):
+            pass
+
+    async def no_invariants(*args, **kwargs):
+        return []
+
+    def author_bundle(**kwargs):
+        kwargs["output"].mkdir()
+        (kwargs["output"] / "contract.json").write_text("{}")
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            )
+        )
+
+    for module, name, value in (
+        (authoring_runtime_validation, "_database_lanes", lambda: 3),
+        (authoring_runtime_validation, "_world_isolation_status", lambda output: None),
+        (authoring_runtime_validation, "world_state_digest", lambda world: "baseline"),
+        (
+            authoring_runtime_validation,
+            "_GeneratedWorldActionAdapter",
+            lambda world: None,
+        ),
+        (
+            authoring_runtime_validation,
+            "_setup_check_keys",
+            lambda *args: [str(i) for i in range(10)],
+        ),
+        (
+            authoring_runtime_validation,
+            "_write_runtime_evidence",
+            lambda **kwargs: None,
+        ),
+        (authoring_runtime_validation, "_freeze_certified_bundle", lambda *args: None),
+        (process_runtime, "ProcessRuntimeProvider", Provider),
+        (hosted_entrypoint, "ProcessWorldFactory", Factory),
+        (certification, "GenericHarnessArtifactStore", Store),
+        (
+            contract,
+            "AgentContract",
+            SimpleNamespace(
+                model_validate_json=lambda text: SimpleNamespace(
+                    modality="voice", runtime=runtime
+                )
+            ),
+        ),
+        (
+            tool_certification,
+            "certify_tool_inventory",
+            lambda *args, **kwargs: (
+                certified.append(kwargs) if certified is not None else None,
+                SimpleNamespace(tools=[]),
+            )[1],
+        ),
+        (
+            action_certification,
+            "certify_actions",
+            lambda *args, **kwargs: SimpleNamespace(actions=[]),
+        ),
+        (bundle_author_v2, "author_bundle_v2", author_bundle),
+        (process_preflight, "preflight_bundle", lambda *args, **kwargs: None),
+        (
+            outbound,
+            "load_capabilities",
+            lambda *, unlink: SimpleNamespace(attempt_id="test", expires_at=None),
+        ),
+        (source_data_invariants, "author_invariants", no_invariants),
+        (source_data_invariants, "check_invariants", no_invariants),
+        (
+            scenario_source,
+            "load_scenarios",
+            lambda bundle: [
+                SimpleNamespace(
+                    scenario_key=str(i),
+                    setup=lambda world: None,
+                    ready=lambda world: True,
+                )
+                for i in range(10)
+            ],
+        ),
+    ):
+        monkeypatch.setattr(module, name, value)
+    job = SimpleNamespace(
+        agent=SimpleNamespace(secret_refs={}),
+        scenario_count=10,
+        seed=0,
+        runtime=SimpleNamespace(cpu_units=4, memory_mb=8192),
+        metadata={"generic_harness_v1": True},
+    )
+
+    assert (
+        asyncio.run(validate_once(job, tmp_path, authoring, secrets_path=original))
+        == 10
+    )
+    return clones
+
+
+def test_a_build_whose_live_proof_crashes_leaves_its_cases_unplayed(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation, live_proof, scenario_tools
+
+    async def crash(**kwargs):
+        raise RuntimeError("seed/seed_failed (world-db): Permission denied")
+
+    monkeypatch.setattr(authoring_runtime_validation, "play_this_attempt", crash)
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda root: [SimpleNamespace(scenario_key="a", name="a")])
+
+    _validate_with_stubs(tmp_path, monkeypatch)
+
+    # Not one case was played live: the offline proof reads each unplayed, never kept as written on assumed steps.
+    assert live_proof.load_unplayed(tmp_path / "authoring") == {
+        "a": "RuntimeError: seed/seed_failed (world-db): Permission denied"
+    }
+
+
+def test_database_clone_checks_use_the_lane_count(tmp_path, monkeypatch):
+    clones = _validate_with_stubs(tmp_path, monkeypatch)
+
+    assert sorted(set(clones)) == ["lane0", "lane1", "lane2"]
+
+
+@pytest.mark.parametrize(
+    ("project", "reads"),
+    [
+        (None, "agents/a"),
+        ("agents/a/pyproject.toml", "agents/a"),
+        ("agents/pyproject.toml", "agents"),
+        ("pyproject.toml", "."),
+    ],
+)
+def test_voice_certification_reads_what_the_folder_can_import(
+    tmp_path, monkeypatch, project, reads
 ):
+    (tmp_path / "agents" / "a").mkdir(parents=True)
+    if project:
+        (tmp_path / project).write_text("[project]\nname='x'\nversion='0'\n")
+    from fi.alk.harness.contract import Runtime
+
+    folder = Runtime(source_subfolder="agents/a", workdir="agents/a")
+    certified: list = []
+
+    _validate_with_stubs(tmp_path, monkeypatch, runtime=folder, certified=certified)
+
+    assert [call["source"] for call in certified] == [(tmp_path / reads).resolve()]
+
+
+def test_voice_certification_reads_the_whole_source_without_a_folder(tmp_path, monkeypatch):
+    certified: list = []
+
+    _validate_with_stubs(tmp_path, monkeypatch, certified=certified)
+
+    assert [call["source"] for call in certified] == [tmp_path]
+
+
+def _stub_local_validation(tmp_path, monkeypatch, check_invariants, fixed_user=False):
+    """validate_once's collaborators for a local run of one scenario; returns its arguments."""
     from fi.alk.harness import (
         bundle_author_v2,
         hosted_entrypoint,
@@ -1016,6 +1910,7 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
         source_data_invariants,
     )
 
+    monkeypatch.setenv("ALK_FIXED_SANDBOX_USER", "1" if fixed_user else "0")
     secrets = tmp_path / "secrets.json"
     secrets.write_text("{}", encoding="utf-8")
     authoring = tmp_path / "authoring"
@@ -1031,12 +1926,18 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
 
     class Provider:
         def __init__(self, **kwargs):
+            expected = (
+                process_runtime.fixed_sandbox_user_resolver
+                if fixed_user
+                else process_runtime.default_user_resolver
+            )
+            assert kwargs["user_resolver"] is expected
             assert kwargs["public_url_resolver"] is None
             assert kwargs["provider_attempt_id"] is None
             assert kwargs["provider_expires_at"] is None
 
         async def provision(self, *_args, **_kwargs):
-            return [SimpleNamespace(endpoints={})]
+            return [SimpleNamespace(endpoints={}, world_index=0)]
 
         async def reset(self, *_args, **_kwargs):
             return None
@@ -1049,7 +1950,7 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
             return self
 
     class Factory:
-        def __init__(self, _work):
+        def __init__(self, _work, _bundle):
             pass
 
         async def create(self, *_args, **_kwargs):
@@ -1058,7 +1959,14 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
     monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
     monkeypatch.setattr(hosted_entrypoint, "ProcessWorldFactory", Factory)
     monkeypatch.setattr(
-        bundle_author_v2, "author_bundle_v2", lambda **_kwargs: object()
+        bundle_author_v2,
+        "author_bundle_v2",
+        lambda **_kwargs: SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+            )
+        ),
     )
     monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *_a, **_k: None)
     monkeypatch.setattr(
@@ -1076,9 +1984,6 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
     async def author_invariants(*_args, **_kwargs):
         return []
 
-    async def check_invariants(*_args, **_kwargs):
-        return None
-
     monkeypatch.setattr(source_data_invariants, "author_invariants", author_invariants)
     monkeypatch.setattr(source_data_invariants, "check_invariants", check_invariants)
     job = SimpleNamespace(
@@ -1087,6 +1992,19 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
         metadata={},
         scenario_count=1,
         seed=0,
+    )
+    return job, authoring, secrets
+
+
+@pytest.mark.parametrize("fixed_user", [False, True])
+def test_local_runtime_validation_does_not_require_hosted_capabilities(
+    tmp_path, monkeypatch, fixed_user
+):
+    async def check_invariants(*_args, **_kwargs):
+        return None
+
+    job, authoring, secrets = _stub_local_validation(
+        tmp_path, monkeypatch, check_invariants, fixed_user
     )
 
     assert (
@@ -1100,6 +2018,40 @@ def test_local_runtime_validation_does_not_require_hosted_capabilities(
             )
         )
         == 1
+    )
+
+
+@pytest.mark.parametrize("certify_only", [True, False])
+@pytest.mark.parametrize(
+    ("violated_at", "phase"), [(None, "environment"), ("one", "scenarios")]
+)
+def test_certify_only_rejects_a_violated_invariant_with_a_typed_diagnostic(
+    tmp_path, monkeypatch, certify_only, violated_at, phase
+):
+    async def check_invariants(*_args, scenario_key=None, **_kwargs):
+        if scenario_key == violated_at:
+            raise ValueError("Source data invariants failed:\n- 'wallets' failed")
+
+    job, authoring, secrets = _stub_local_validation(
+        tmp_path, monkeypatch, check_invariants
+    )
+
+    with pytest.raises(RuntimeValidationError) as raised:
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=secrets,
+                local_runtime=True,
+                reuse_invariants_only=certify_only,
+            )
+        )
+
+    assert raised.value.phase == phase
+    assert "Source data invariants failed" in str(raised.value)
+    assert [item.code for item in raised.value.diagnostics] == (
+        ["source_data_invariant_violated"] if certify_only else []
     )
 
 
@@ -1187,6 +2139,7 @@ def test_provider_lifecycle_transient_failure_is_retryable_infrastructure(detail
     "detail",
     (
         "GeneratedRuntimeError: generated_runtime_component_ambiguous",
+        "BundleAuthorError: generated_runtime_extra_omitted: sdk/pyproject.toml requires cloud",
         "ProcessRuntimeError: no runnable shipped entrypoint was identified",
         "docker build failed while installing dependencies",
         "agent process exited before readiness probe passed",
@@ -1244,7 +2197,11 @@ def test_generic_validation_applies_runtime_plan_patch_and_revalidates(tmp_path)
         calls.append("repair")
         return RuntimePlanPatch(
             base_contract_hash=_contract_hash(contract),
-            runtime=Runtime(language="python", command=["python", "server.py"]),
+            runtime=Runtime(
+                language="python",
+                command=["python", "server.py"],
+                interface={"kind": "http", "port": 8080, "path": "/chat"},
+            ),
             evidence_paths=("pyproject.toml", "server.py"),
             diagnostic_codes=("generated_runtime_plan_invalid",),
             summary="Use the repository's server entrypoint.",
@@ -1286,11 +2243,25 @@ def test_default_generic_repair_dispatches_unknown_runtime_to_repository_inspect
     )
     inspected = []
 
-    async def inspect(source_root, current_contract, diagnostics):
+    async def inspect(
+        source_root,
+        current_contract,
+        diagnostics,
+        *,
+        guidance="",
+        available_secret_aliases=frozenset(),
+        allow_ingress_repair=False,
+    ):
+        assert "Preserve the submitted identifiers." in guidance
+        assert "require_tool_workflow" in guidance
         inspected.append((source_root, current_contract.agent, diagnostics[0].code))
         return RuntimePlanPatch(
             base_contract_hash=_contract_hash(current_contract),
-            runtime=Runtime(language="python", command=["python", "worker.py"]),
+            runtime=Runtime(
+                language="python",
+                command=["python", "worker.py"],
+                interface={"kind": "command", "protocol": "fi.alk"},
+            ),
             evidence_paths=("pyproject.toml", "worker.py"),
             diagnostic_codes=("generated_runtime_plan_invalid",),
             summary="Use the discovered worker entrypoint.",
@@ -1308,7 +2279,16 @@ def test_default_generic_repair_dispatches_unknown_runtime_to_repository_inspect
             )
         return 1
 
-    job = SimpleNamespace(metadata={"generic_harness_v1": True})
+    job = HarnessJob(
+        job_id="repair",
+        run_id="repair",
+        execution="local",
+        source={"kind": "local_repository", "local_path": str(source)},
+        agent={"connector": "auto"},
+        metadata={"generic_harness_v1": True},
+        guidance=["Preserve the submitted identifiers."],
+        require_tool_workflow=True,
+    )
     asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
 
     assert inspected == [
@@ -1361,7 +2341,9 @@ def test_declared_invariants_survive_a_review_that_forgot_to_finish(
 
     class Stage:
         def __init__(self, spec, **kwargs):
-            self.tools = {tool.name: tool.handler for tool in spec.servers["source_data"].tools}
+            self.tools = {
+                tool.name: tool.handler for tool in spec.servers["source_data"].tools
+            }
 
         async def __aenter__(self):
             return self
@@ -1374,7 +2356,9 @@ def test_declared_invariants_survive_a_review_that_forgot_to_finish(
                 {
                     "name": "aliases resolve",
                     "violations_sql": "SELECT target FROM aliases",
-                    "evidence": [{"path": "lookup.py", "quote": "return records[alias.target]"}],
+                    "evidence": [
+                        {"path": "lookup.py", "quote": "return records[alias.target]"}
+                    ],
                 }
             )
 
@@ -1424,7 +2408,9 @@ def test_rejected_scenario_repair_is_undone_and_repaired_again(
     monkeypatch.setattr(
         scenario_tools,
         "write_scenarios",
-        lambda scenarios, path: restored.append(scenarios) or suite.update(value=scenarios),
+        lambda scenarios, path: (
+            restored.append(scenarios) or suite.update(value=scenarios)
+        ),
     )
 
     def certify(before, after, **kwargs):
@@ -1478,7 +2464,9 @@ def test_scenario_repair_rejected_every_time_keeps_the_original_failure(
     suite = {"value": "original"}
     monkeypatch.setattr(scenario_tools, "load_scenarios", lambda path: suite["value"])
     monkeypatch.setattr(
-        scenario_tools, "write_scenarios", lambda scenarios, path: suite.update(value=scenarios)
+        scenario_tools,
+        "write_scenarios",
+        lambda scenarios, path: suite.update(value=scenarios),
     )
 
     def certify(before, after, **kwargs):
@@ -1498,7 +2486,1800 @@ def test_scenario_repair_rejected_every_time_keeps_the_original_failure(
     job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=3)
     with pytest.raises(ValueError, match="scenario_repair_weakened_checks"):
         asyncio.run(
-            validate_and_repair(job, source, authoring, validate=validate, repair=repair)
+            validate_and_repair(
+                job, source, authoring, validate=validate, repair=repair
+            )
         )
     assert len(repairs) == RepairBudgets().scenario_patches + 1
     assert suite["value"] == "original"
+
+
+@pytest.mark.parametrize(
+    "declared_kind,legacy_world,expected_storage_repair",
+    [
+        (None, True, True),
+        ("postgres", True, False),
+        (None, False, False),
+        ("filesystem", False, False),
+    ],
+)
+@pytest.mark.parametrize("candidate_kind", ["filesystem", None, ""])
+def test_missing_storage_routes_to_understanding_only_when_metadata_can_help(
+    tmp_path,
+    monkeypatch,
+    declared_kind,
+    legacy_world,
+    expected_storage_repair,
+    candidate_kind,
+):
+    from fi.alk.harness import cli, runtime_repair
+    from fi.alk.harness.bundle_author_v2 import (
+        BundleAuthorError,
+        _generic_postgres_seed_artifacts,
+    )
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    staging = tmp_path / "staging"
+    source.mkdir()
+    authoring.mkdir()
+    (staging / "seed").mkdir(parents=True)
+    (source / "notes.py").write_text(
+        "from pathlib import Path\ndef read_note(name):\n"
+        '    return (Path("workspace") / name).read_text()\n'
+    )
+    contract = AgentContract(
+        agent="note-reader",
+        tools=[{"name": "read_note", "args": ["name"]}],
+        runtime=Runtime(execution="native", command=["python", "notes.py"]),
+        data_store={"kind": declared_kind} if declared_kind else None,
+    )
+    contract_path = authoring / "contract.json"
+    contract_path.write_text(contract.model_dump_json())
+    if legacy_world:
+        with sqlite3.connect(authoring / "world.sqlite") as connection:
+            connection.execute("CREATE TABLE task_state (id TEXT PRIMARY KEY)")
+    else:
+        (authoring / "generic-harness").mkdir()
+        (authoring / "generic-harness" / "world-ir.json").write_text("{}")
+    calls = []
+
+    async def understand(args):
+        calls.append(Path(args.out))
+        assert args.path == str(source)
+        assert "Keep the note identifiers." in "\n".join(args.guidance)
+        candidate = contract.model_dump()
+        candidate["data_store"] = (
+            {"kind": candidate_kind} if candidate_kind is not None else None
+        )
+        candidate["agent"] = "must-not-be-promoted"
+        Path(args.out, "contract.json").write_text(json.dumps(candidate))
+        return 0
+
+    async def unexpected_runtime_repair(*args, **kwargs):
+        pytest.fail("storage failure incorrectly dispatched to runtime repair")
+
+    monkeypatch.setattr(
+        runtime_repair, "request_runtime_plan_patch", unexpected_runtime_repair
+    )
+    monkeypatch.setattr(cli, "_understand", understand)
+
+    async def validate(*_args):
+        try:
+            _generic_postgres_seed_artifacts(
+                authoring,
+                staging,
+                source=source,
+                contract=json.loads(contract_path.read_text()),
+                prefix="",
+            )
+        except BundleAuthorError as exc:
+            raise RuntimeValidationError(
+                "runtime", f"{type(exc).__name__}: {exc}"
+            ) from exc
+        return 1
+
+    job = HarnessJob(
+        job_id="storage-repair",
+        run_id="storage-repair",
+        execution="local",
+        source={"kind": "local_repository", "local_path": str(source)},
+        agent={"connector": "auto"},
+        metadata={"generic_harness_v1": True},
+        guidance=["Keep the note identifiers."],
+    )
+    if expected_storage_repair and not candidate_kind:
+        with pytest.raises(RuntimeValidationError):
+            asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
+        assert AgentContract.model_validate_json(contract_path.read_text()) == contract
+        assert len(calls) == 1 and not calls[0].exists()
+    elif expected_storage_repair:
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
+        expected = contract.model_dump()
+        expected["data_store"] = AgentContract(
+            agent="note-reader", data_store={"kind": "filesystem"}
+        ).data_store.model_dump()
+        assert json.loads(contract_path.read_text()) == expected
+        assert len(calls) == 1 and not calls[0].exists()
+    else:
+        error = None
+        try:
+            asyncio.run(validate(job, source, authoring))
+        except RuntimeValidationError as exc:
+            error = exc
+        assert error is not None
+        diagnostic = _fallback_diagnostic(error, authoring=authoring)
+        assert diagnostic.code != "generated_storage_declaration_missing"
+        assert not calls
+        assert AgentContract.model_validate_json(contract_path.read_text()) == contract
+
+
+@pytest.mark.parametrize(
+    "prefix,storage_repair",
+    [
+        ("", True),
+        ("BundleAuthorError: ", True),
+        ("OtherError: ", False),
+        ("BundleAuthorError: BundleAuthorError: ", False),
+    ],
+)
+def test_storage_diagnostic_accepts_only_known_exception_wrapper(
+    tmp_path, prefix, storage_repair
+):
+    (tmp_path / "world.sqlite").touch()
+    (tmp_path / "contract.json").write_text('{"data_store": null}')
+    diagnostic = _fallback_diagnostic(
+        RuntimeValidationError(
+            "runtime",
+            prefix
+            + "generic_pipeline_source_schema_required: no source-owned PostgreSQL schema found",
+        ),
+        authoring=tmp_path,
+    )
+    assert (
+        diagnostic.code == "generated_storage_declaration_missing"
+    ) is storage_repair
+
+
+@pytest.mark.parametrize("repair_result", [None, 0, 1])
+def test_dependency_investigation_rejects_untyped_repair_results(
+    tmp_path, repair_result
+):
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="application failed",
+    )
+    calls = []
+
+    async def validate(*_args):
+        calls.append("validate")
+        raise RuntimeValidationError(
+            "environment", "application failed", diagnostics=(diagnostic,)
+        )
+
+    async def repair(*_args):
+        calls.append("repair")
+        return repair_result
+
+    with pytest.raises(RuntimeValidationError, match="application failed"):
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+            )
+        )
+    assert calls == ["validate", "repair"]
+
+
+def test_runtime_repairs_leave_budget_for_real_chat_setup(tmp_path):
+    source, authoring = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    controller = RepairController(
+        RepairBudgets(
+            compiler_candidates=0,
+            environment_patches=1,
+            scenario_patches=0,
+            infrastructure_retries_per_candidate=0,
+        )
+    )
+    attempts = []
+
+    async def validate(*args):
+        attempts.append(len(attempts))
+        if len(attempts) <= 5:
+            phase = "runtime" if len(attempts) <= 4 else "environment"
+            raise RuntimeValidationError(
+                phase,
+                "setup incomplete",
+                diagnostics=[
+                    HarnessDiagnostic.create(
+                        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+                        component="test",
+                        code="ready_condition_invalid",
+                        message="setup incomplete",
+                    ),
+                ],
+            )
+        return 1
+
+    async def repair(*args):
+        (authoring / "contract.json").write_text(json.dumps({"attempt": len(attempts)}))
+        return 0
+
+    asyncio.run(
+        validate_and_repair(
+            SimpleNamespace(metadata={"generic_harness_v1": True}),
+            source,
+            authoring,
+            validate=validate,
+            repair=repair,
+            controller=controller,
+        )
+    )
+    assert len(attempts) == 6
+    assert controller.history.runtime_patches_used == 4
+    assert controller.history.environment_patches_used == 1
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+def test_repair_exception_preserves_runtime_failure_without_secret_text(
+    tmp_path, capsys, readiness_only
+):
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="missing value",
+    )
+    original = RuntimeValidationError(
+        "environment", "invalid runtime", diagnostics=(diagnostic,)
+    )
+
+    class LlmCallsLimitExceededError(Exception):
+        pass
+
+    async def validate(*args):
+        raise original
+
+    async def repair(*args):
+        raise LlmCallsLimitExceededError("private-secret-token")
+
+    with pytest.raises(RuntimeValidationError) as caught:
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+                readiness_only=readiness_only,
+            )
+        )
+    assert caught.value is original
+    history_path = (
+        authoring
+        / "generic-harness"
+        / ("readiness-repair-history.json" if readiness_only else "repair-history.json")
+    )
+    history = json.loads(history_path.read_text())
+    assert len(history["results"]) == 1
+    result = history["results"][0]
+    assert result["outcome"] == "failed"
+    assert result["after_candidate_hash"] == result["before_candidate_hash"]
+    output = capsys.readouterr().out
+    assert "LlmCallsLimitExceededError" in output
+    assert "private-secret-token" not in output + history_path.read_text() + str(
+        caught.value
+    )
+    assert caught.value.__suppress_context__
+
+
+def test_repair_cancellation_is_not_reclassified(tmp_path):
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="world_ir",
+        code="required_value_missing",
+        message="missing value",
+    )
+
+    async def validate(*args):
+        raise RuntimeValidationError(
+            "environment", "invalid", diagnostics=(diagnostic,)
+        )
+
+    async def repair(*args):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                repair=repair,
+            )
+        )
+    history = json.loads(
+        (authoring / "generic-harness/repair-history.json").read_text()
+    )
+    assert history["results"] == []
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+def test_default_validator_is_resolved_at_call_time(
+    tmp_path, monkeypatch, readiness_only
+):
+    from fi.alk.harness import authoring_runtime_validation as validation
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    calls = []
+
+    async def replacement(job, source, authoring, **kwargs):
+        calls.append(kwargs)
+        return 0
+
+    monkeypatch.setattr(validation, "validate_once", replacement)
+    asyncio.run(
+        validation.validate_and_repair(
+            SimpleNamespace(metadata={"generic_harness_v1": True}),
+            source,
+            authoring,
+            readiness_only=readiness_only,
+        )
+    )
+    assert calls == ([{"readiness_only": True}] if readiness_only else [{}])
+
+
+@pytest.mark.parametrize("compile_failure", [False, True])
+def test_startup_failure_preserves_redacted_process_logs_for_repair(
+    tmp_path, monkeypatch, compile_failure
+):
+    from fi.alk.harness import bundle_author_v2, process_preflight, process_runtime
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text('{"KEY":"private-startup-token"}')
+    logs = authoring / "generic-harness" / "process-logs"
+    logs.mkdir(parents=True)
+    (logs / "previous.log").write_text("stale failure must not be reused")
+    started = []
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, **kwargs):
+            started.append(True)
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on", "depends_on_timeout", "readiness probe timed out"
+            )
+
+        async def close(self, **kwargs):
+            if started:
+                (logs / ("worlds-w0-agent-" + "a" * 32 + ".log")).write_text(
+                    "API Server: aiohttp not installed\nprivate-startup-token\n"
+                )
+
+    def compile_bundle(**kwargs):
+        if compile_failure:
+            raise ValueError("compiler rejected candidate")
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+                control_service="agent",
+            )
+        )
+
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError) as caught:
+        asyncio.run(
+            validate_once(
+                job,
+                tmp_path,
+                authoring,
+                secrets_path=secrets,
+                local_runtime=True,
+            )
+        )
+    failure = caught.value
+    assert failure.phase == "runtime"
+    if compile_failure:
+        assert "compiler rejected candidate" in str(failure)
+        assert not failure.process_evidence
+        assert not failure.target_process_evidence
+    else:
+        assert "readiness probe timed out" in str(failure)
+        for evidence in (failure.process_evidence, failure.target_process_evidence):
+            assert "aiohttp not installed" in evidence
+            assert "private-startup-token" not in evidence
+            assert "stale failure" not in evidence
+
+
+def test_startup_failure_masks_the_sources_listed_files_in_both_process_logs(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import bundle_author_v2, process_preflight, process_runtime
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text("DB_PASSWORD=canary-source-password-7781\nPORT=8080\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text('{"KEY":"private-startup-token"}')
+    logs = authoring / "generic-harness" / "process-logs"
+    logs.mkdir(parents=True)
+    started = []
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, **kwargs):
+            started.append(True)
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on", "depends_on_timeout", "readiness probe timed out"
+            )
+
+        async def close(self, **kwargs):
+            (logs / ("worlds-w0-agent-" + "a" * 32 + ".log")).write_text(
+                "connecting with canary-source-password-7781 on port 8080\n"
+            )
+
+    def compile_bundle(**kwargs):
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+                control_service="agent",
+            )
+        )
+
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError) as caught:
+        asyncio.run(
+            validate_once(job, source, authoring, secrets_path=secrets, local_runtime=True)
+        )
+    for evidence in (caught.value.process_evidence, caught.value.target_process_evidence):
+        assert "connecting with <redacted> on port 8080" in evidence
+        assert "canary-source-password-7781" not in evidence
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+def test_ingress_repair_capability_is_private_and_revalidates_candidate(
+    tmp_path, monkeypatch, readiness_only
+):
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.contract import RuntimeInterface
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cli.py").write_text("from agent import interactive\ninteractive()\n")
+    (source / "server.py").write_text("from agent import chat\nROUTE = '/chat'\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    contract = AgentContract(
+        agent="same-agent",
+        runtime=Runtime(
+            language="python",
+            execution="native",
+            command=["python", "cli.py"],
+            interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+        ),
+    )
+    path = authoring / "contract.json"
+    path.write_text(contract.model_dump_json())
+    calls = []
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="chat_ingress",
+        code="chat_ingress_failed",
+        message="selected CLI did not return a chat response",
+    )
+
+    async def validate(*args):
+        current = AgentContract.model_validate_json(path.read_text())
+        calls.append(("validate", current.runtime.command))
+        if current.runtime.interface.kind == "command":
+            raise RuntimeValidationError(
+                "environment", "wrong ingress", diagnostics=(diagnostic,)
+            )
+        return 1
+
+    async def inspect(
+        root, current, diagnostics, *, allow_ingress_repair=False, **kwargs
+    ):
+        calls.append(("capability", allow_ingress_repair))
+        return RuntimePlanPatch(
+            mode="chat_ingress",
+            base_contract_hash=_contract_hash(current),
+            runtime=current.runtime.model_copy(
+                update={
+                    "command": ["python", "server.py"],
+                    "interface": RuntimeInterface(
+                        kind="http", protocol="fi.alk", port=8080, path="/chat"
+                    ),
+                }
+            ),
+            evidence_paths=("cli.py", "server.py"),
+            diagnostic_codes=("chat_ingress_failed",),
+            summary="Correct the source-backed ingress declaration",
+        )
+
+    monkeypatch.setattr(runtime_repair, "request_runtime_plan_patch", inspect)
+    job = SimpleNamespace(metadata={"generic_harness_v1": True})
+    run = validate_and_repair(
+        job, source, authoring, validate=validate, readiness_only=readiness_only
+    )
+    if readiness_only:
+        asyncio.run(run)
+        assert calls == [
+            ("validate", ["python", "cli.py"]),
+            ("capability", True),
+            ("validate", ["python", "server.py"]),
+        ]
+        patch = json.loads(
+            (authoring / "generic-harness/runtime-plan-repair-1.json").read_text()
+        )
+        assert patch["mode"] == "chat_ingress"
+    else:
+        with pytest.raises(ValueError, match="ingress_repair_not_allowed"):
+            asyncio.run(run)
+        assert calls == [("validate", ["python", "cli.py"]), ("capability", False)]
+        assert AgentContract.model_validate_json(path.read_text()) == contract
+
+
+def test_ingress_repair_replays_same_private_chat_over_http(tmp_path, monkeypatch):
+    import threading
+    from http.server import ThreadingHTTPServer
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.chat_readiness import probe_chat_ingress
+    from fi.alk.harness.contract import RuntimeInterface
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "cli.py").write_text("def interactive():\n    return ''\n")
+    server_source = source / "server.py"
+    server_source.write_text("""import json
+from http.server import BaseHTTPRequestHandler
+requests = []
+def chat(message):
+    return str(sum(int(value) for value in message.split()))
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        requests.append((self.path, request))
+        content = chat(request['new_message']['content']) if self.path == '/chat' else ''
+        body = json.dumps({'content': content}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+""")
+    namespace = {}
+    exec(compile(server_source.read_text(), str(server_source), "exec"), namespace)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), namespace["Handler"])
+    except PermissionError:
+        pytest.skip("loopback listener unavailable in this sandbox")
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        authoring = tmp_path / "authoring"
+        authoring.mkdir()
+        contract = AgentContract(
+            agent="fixture-agent",
+            runtime=Runtime(
+                language="python",
+                execution="native",
+                command=["python", "cli.py"],
+                interface=RuntimeInterface(kind="command", protocol="fi.alk"),
+            ),
+        )
+        path = authoring / "contract.json"
+        path.write_text(contract.model_dump_json())
+        source_before = {entry.name: entry.read_bytes() for entry in source.iterdir()}
+        tools = [
+            {
+                "name": "calculate",
+                "description": "Add numbers",
+                "parameters": {"type": "object"},
+            }
+        ]
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+
+        async def validate(*args):
+            current = AgentContract.model_validate_json(path.read_text())
+            await probe_chat_ingress(
+                interface=current.runtime.interface,
+                endpoint=endpoint,
+                opening_message="2 3",
+                authoring=authoring,
+                candidate_hash=_contract_hash(current),
+                bundle_digest="sha256:" + "0" * 64,
+                secret_values={},
+                redaction_values={},
+                tools=tools,
+                scenario_key="private-same-request",
+                timeout=5,
+            )
+            return 1
+
+        async def inspect(
+            root, current, diagnostics, *, allow_ingress_repair=False, **kwargs
+        ):
+            assert allow_ingress_repair
+            assert {item.code for item in diagnostics} == {"chat_ingress_failed"}
+            return RuntimePlanPatch(
+                mode="chat_ingress",
+                base_contract_hash=_contract_hash(current),
+                runtime=current.runtime.model_copy(
+                    update={
+                        "command": ["python", "server.py"],
+                        "interface": RuntimeInterface(
+                            kind="http",
+                            protocol="fi.alk",
+                            port=server.server_port,
+                            path="/chat",
+                        ),
+                    }
+                ),
+                evidence_paths=("cli.py", "server.py"),
+                diagnostic_codes=("chat_ingress_failed",),
+                summary="Use the source HTTP handler for the same private conversation",
+            )
+
+        monkeypatch.setattr(runtime_repair, "request_runtime_plan_patch", inspect)
+        asyncio.run(
+            validate_and_repair(
+                SimpleNamespace(metadata={"generic_harness_v1": True}),
+                source,
+                authoring,
+                validate=validate,
+                readiness_only=True,
+            )
+        )
+        requests = namespace["requests"]
+        assert [route for route, _ in requests] == ["/invoke", "/chat"]
+        assert (
+            requests[0][1]["messages"]
+            == requests[1][1]["messages"]
+            == [{"role": "user", "content": "2 3"}]
+        )
+        assert requests[0][1]["tools"] == requests[1][1]["tools"] == tools
+        assert {
+            entry.name: entry.read_bytes() for entry in source.iterdir()
+        } == source_before
+        receipts = [
+            json.loads(item.read_text())
+            for item in (authoring / "generic-harness/chat-readiness").glob("*.json")
+        ]
+        assert sorted(item["status"] for item in receipts) == ["failed", "passed"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_startup_failure_withholds_both_process_logs_when_the_masks_cannot_be_built(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import bundle_author_v2, process_diagnostics, process_preflight, process_runtime
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text("DB_PASSWORD=canary-source-password-7782\nPORT=8080\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text('{"KEY":"private-startup-token"}')
+    logs = authoring / "generic-harness" / "process-logs"
+    logs.mkdir(parents=True)
+
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        async def provision(self, *args, **kwargs):
+            raise process_runtime.ProcessRuntimeError(
+                "depends_on", "depends_on_timeout", "readiness probe timed out"
+            )
+
+        async def close(self, **kwargs):
+            (logs / ("worlds-w0-agent-" + "a" * 32 + ".log")).write_text(
+                "connecting with canary-source-password-7782 on port 8080\n"
+            )
+
+    def compile_bundle(**kwargs):
+        return SimpleNamespace(
+            runtime=BundleRuntimeV2(
+                kind=RuntimeKindV2.PROCESS,
+                evidence_seam=EvidenceSeam.HTTP_TOOL,
+                control_service="agent",
+            )
+        )
+
+    def unreadable(root):
+        raise OSError("cannot scan")
+
+    monkeypatch.setattr(process_diagnostics, "source_secret_masks", unreadable)
+    monkeypatch.setattr(process_runtime, "ProcessRuntimeProvider", Provider)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    monkeypatch.setattr(process_preflight, "preflight_bundle", lambda *a, **k: None)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError) as caught:
+        asyncio.run(
+            validate_once(job, source, authoring, secrets_path=secrets, local_runtime=True)
+        )
+    assert caught.value.process_evidence == ""
+    assert caught.value.target_process_evidence == ""
+
+
+def test_the_repair_gets_no_evidence_when_the_masks_cannot_be_built(tmp_path, monkeypatch):
+    from fi.alk.harness import process_diagnostics
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text("DB_PASSWORD=canary-source-password-7783\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    calls = []
+
+    def unreadable(root):
+        raise OSError("cannot scan")
+
+    monkeypatch.setattr(process_diagnostics, "source_secret_masks", unreadable)
+
+    async def validate(*args):
+        calls.append("validate")
+        if len(calls) == 1:
+            error = RuntimeValidationError(
+                "environment", "login failed for canary-source-password-7783"
+            )
+            error.process_evidence = "agent.log\nusing canary-source-password-7783\n"
+            raise error
+        return 10
+
+    seen = []
+
+    async def repair(phase, guidance):
+        seen.append(guidance)
+        return 0
+
+    asyncio.run(
+        validate_and_repair(None, source, authoring, validate=validate, repair=repair)
+    )
+    assert seen and "canary-source-password-7783" not in seen[0]
+    assert "agent.log" not in seen[0] and "login failed" not in seen[0]
+    assert "evidence was withheld" in seen[0]
+
+
+def test_typed_diagnostics_are_masked_before_the_plan_patch_briefing_is_built(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import runtime_repair
+
+    value = "canary-typed-diagnostic-8841"
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / ".env").write_text(f"DB_PASSWORD={value}\nPORT=8080\n")
+    (source / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    contract = AgentContract(agent="unknown-framework", runtime=Runtime())
+    (authoring / "contract.json").write_text(
+        contract.model_dump_json(indent=2) + "\n", encoding="utf-8"
+    )
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="runtime_validation",
+        code="generated_runtime_plan_invalid",
+        message=f"agent exited: auth failed for {value} on 8080",
+        evidence_refs=(f"log: password {value}",),
+    )
+    briefings = []
+
+    class CapturingStage:
+        def __init__(self, spec, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, *, on_event=None):
+            briefings.append(briefing)
+
+    monkeypatch.setattr(runtime_repair, "Stage", CapturingStage)
+    attempts = []
+
+    async def validate(*_args):
+        attempts.append(1)
+        if len(attempts) > 1:
+            return 1
+        raise RuntimeValidationError("runtime", "launcher", diagnostics=(diagnostic,))
+
+    job = HarnessJob(
+        job_id="repair",
+        run_id="repair",
+        execution="local",
+        source={"kind": "local_repository", "local_path": str(source)},
+        agent={"connector": "auto"},
+        metadata={"generic_harness_v1": True},
+        guidance=[],
+        require_tool_workflow=True,
+    )
+    with pytest.raises(RuntimeValidationError):
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=None))
+    assert briefings, "the plan-patch route was not reached"
+    assert value not in briefings[0]
+    assert "auth failed for <redacted> on 8080" in briefings[0]
+
+
+def test_typed_diagnostics_carry_the_codes_only_when_the_masks_cannot_be_built():
+    from fi.alk.harness.authoring_runtime_validation import _mask_diagnostics
+
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="runtime_validation",
+        code="generated_runtime_plan_invalid",
+        message="auth failed for canary-codes-only-8842",
+        evidence_refs=("ref canary-codes-only-8842",),
+    )
+    (withheld,) = _mask_diagnostics((diagnostic,), None)
+    assert withheld.code == "generated_runtime_plan_invalid"
+    assert "canary-codes-only-8842" not in withheld.model_dump_json()
+    assert withheld.evidence_refs == ()
+    (masked,) = _mask_diagnostics((diagnostic,), frozenset({"canary-codes-only-8842"}))
+    assert "canary-codes-only-8842" not in masked.model_dump_json()
+
+
+def test_a_value_straddling_the_diagnostic_cut_is_masked_before_it_is_cut(tmp_path):
+    value = "canary-straddle-guidance-8843"
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / ".env").write_text(f"DB_PASSWORD={value}\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    calls = []
+
+    async def validate(*args):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeValidationError("environment", "x" * 3990 + value + " tail")
+        return 10
+
+    seen = []
+
+    async def repair(phase, guidance):
+        seen.append(guidance)
+        return 0
+
+    asyncio.run(
+        validate_and_repair(None, source, authoring, validate=validate, repair=repair)
+    )
+    assert seen and value[:10] not in seen[0]
+    assert "<redacted>" in seen[0]
+
+
+def _counted_mask_walks(monkeypatch, *, fails=False):
+    from fi.alk.harness import process_diagnostics
+
+    real = process_diagnostics.source_secret_masks
+    walks = []
+
+    def counted(root):
+        walks.append(root)
+        if fails:
+            raise OSError("a listed file is too large to mask")
+        return real(root)
+
+    monkeypatch.setattr(process_diagnostics, "source_secret_masks", counted)
+    return walks
+
+
+def test_one_failed_attempt_walks_the_source_once(tmp_path, monkeypatch):
+    # The repair never changes the source, so its listed files are walked once per run.
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / ".env").write_text("DB_PASSWORD=canary-walk-once-0091\n")
+    walks = _counted_mask_walks(monkeypatch)
+    calls = []
+
+    async def validate(*args):
+        calls.append("validate")
+        if len(calls) == 1:
+            raise RuntimeValidationError("environment", "failed with canary-walk-once-0091")
+        return 10
+
+    async def repair(phase, guidance):
+        assert "canary-walk-once-0091" not in guidance
+        return 0
+
+    asyncio.run(validate_and_repair(None, source, authoring, validate=validate, repair=repair))
+    assert len(walks) == 1
+
+
+def test_each_run_walks_the_source_afresh(tmp_path, monkeypatch):
+    # The masks are kept for one run only: a later run reads the source as it is then.
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    walks = _counted_mask_walks(monkeypatch)
+    seen = []
+
+    def run():
+        calls = []
+
+        async def validate(*args):
+            calls.append("validate")
+            if len(calls) == 1:
+                raise RuntimeValidationError("environment", "failed with canary-later-0093")
+            return 10
+
+        async def repair(phase, guidance):
+            seen.append(guidance)
+            return 0
+
+        asyncio.run(validate_and_repair(None, source, authoring, validate=validate, repair=repair))
+
+    run()
+    (source / ".env").write_text("LATER_PASSWORD=canary-later-0093\n")
+    run()
+    assert len(walks) == 2
+    assert "canary-later-0093" not in seen[-1]
+
+
+def test_a_failed_mask_walk_is_logged_once_and_the_evidence_is_withheld(
+    tmp_path, monkeypatch, caplog
+):
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    walks = _counted_mask_walks(monkeypatch, fails=True)
+    calls = []
+    seen = []
+
+    async def validate(*args):
+        calls.append("validate")
+        if len(calls) <= 2:
+            raise RuntimeValidationError("environment", "failed")
+        return 10
+
+    async def repair(phase, guidance):
+        seen.append(guidance)
+        return 0
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(
+            validate_and_repair(None, source, authoring, validate=validate, repair=repair)
+        )
+    assert len(walks) == 1
+    assert all(guidance.startswith("The diagnostic evidence was withheld.") for guidance in seen)
+    warnings = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "OSError" in warnings[0].getMessage()
+
+
+def test_the_scenario_retry_guidance_is_masked(tmp_path, monkeypatch):
+    # The rejection text added on a retry comes from a check of the repaired scenarios, not from
+    # masked evidence: only the repair's own mask keeps a listed value out of it.
+    from fi.alk.harness import scenario_repair, scenario_tools
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / ".env").write_text("API_KEY=canary-retry-secret-0042\n")
+    monkeypatch.setattr(scenario_tools, "load_scenarios", lambda _authoring: [])
+    monkeypatch.setattr(scenario_tools, "write_scenarios", lambda *_args: None)
+
+    def rejects(*_args, **_kwargs):
+        raise ValueError("scenario 1 sets canary-retry-secret-0042")
+
+    monkeypatch.setattr(scenario_repair, "certify_scenario_repair", rejects)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.VALIDATING_ENVIRONMENT,
+        component="test",
+        code="ready_condition_invalid",
+        message="ready condition invalid",
+    )
+
+    async def validate(*args):
+        raise RuntimeValidationError("scenarios", "invalid", diagnostics=(diagnostic,))
+
+    seen = []
+
+    async def repair(phase, guidance):
+        seen.append(guidance)
+        return 0
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    with pytest.raises(ValueError):
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=repair))
+    assert len(seen) >= 2
+    assert "rejected and undone" in seen[1]
+    assert all("canary-retry-secret-0042" not in guidance for guidance in seen)
+    assert "<redacted>" in seen[1]
+
+
+def test_the_storage_repair_masks_the_contract_it_adds(tmp_path, monkeypatch):
+    # The storage repair adds the saved contract after the repair's own mask; a contract can
+    # quote the source, so the contract is masked too.
+    from fi.alk.harness import cli
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / ".env").write_text("API_KEY=canary-contract-secret-77\n")
+    contract = AgentContract(agent="canary-contract-secret-77", runtime=Runtime(language="python"))
+    (authoring / "contract.json").write_text(contract.model_dump_json(indent=2) + "\n")
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.BUILDING_ENVIRONMENT,
+        component="runtime_validation",
+        code="generated_storage_declaration_missing",
+        message="no storage declared",
+    )
+    seen = []
+
+    async def understand(args):
+        seen.extend(args.guidance)
+        return 1
+
+    monkeypatch.setattr(cli, "_understand", understand)
+
+    async def validate(*_args):
+        raise RuntimeValidationError("environment", "no storage", diagnostics=(diagnostic,))
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=1)
+    with pytest.raises(RuntimeValidationError):
+        asyncio.run(validate_and_repair(job, source, authoring, validate=validate))
+    assert seen
+    assert all("canary-contract-secret-77" not in text for text in seen)
+
+
+@pytest.mark.parametrize("readiness_only", [False, True])
+def test_stale_pre_run_sessions_are_written_again_before_the_bundle_is_compiled(tmp_path, monkeypatch, readiness_only):
+    from fi.alk.harness import bundle_author_v2, pre_run
+
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    secrets = tmp_path / "secrets.json"
+    secrets.write_text("{}")
+    order = []
+
+    async def refresh(root, write=None):
+        order.append(("refresh", root))
+        return []
+
+    def compile_bundle(**kwargs):
+        order.append(("compile", None))
+        raise ValueError("stop after the compile")
+
+    monkeypatch.setattr(pre_run, "refresh_stale", refresh)
+    monkeypatch.setattr(bundle_author_v2, "author_bundle_v2", compile_bundle)
+    job = SimpleNamespace(agent=SimpleNamespace(secret_refs={}))
+    with pytest.raises(RuntimeValidationError):
+        asyncio.run(
+            validate_once(job, tmp_path, authoring, secrets_path=secrets, local_runtime=True,
+                          readiness_only=readiness_only)
+        )
+    # A readiness probe seals nothing to keep, so nothing is written for it.
+    if readiness_only:
+        assert not any(step == "refresh" for step, _ in order)
+    else:
+        assert order == [("refresh", authoring), ("compile", None)]
+
+
+def _door_manifest(*users_by_name):
+    return SimpleNamespace(
+        provenance=SimpleNamespace(source_digest="a" * 64),
+        digest="sha256:" + "d" * 64,
+        processes=[
+            SimpleNamespace(name=name, user=SimpleNamespace(value=user)) for name, user in users_by_name
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "processes", "door_user"),
+    [
+        # Per-user isolation with the tool proxy in front of a tools service.
+        ("per_user", [("agent", "svc-agent"), ("tools-api", "svc-tools"), ("tool-proxy", "svc-tools")], "svc-tools"),
+        # The in-process door of an agent that runs its own tools; the harness ran every process as itself.
+        ("fixed_user", [("agent", "svc-agent"), ("world-door", "svc-tools")], "svc-tools"),
+        # No door at all (an agent with no tools service and nothing to bind).
+        ("fixed_user", [("agent", "svc-agent")], None),
+        # Door processes that disagree name no one user.
+        ("per_user", [("tool-proxy", "svc-tools"), ("world-door", "svc-agent")], None),
+        # The MCP Toolbox is a door too.
+        ("per_user", [("agent", "svc-agent"), ("mcp-toolbox", "svc-door")], "svc-door"),
+    ],
+    ids=["per-user-proxy", "fixed-user-in-process-door", "no-door", "door-users-disagree", "mcp-toolbox-door"],
+)
+def test_runtime_evidence_records_how_processes_ran_and_the_door_user(
+    tmp_path, monkeypatch, mode, processes, door_user
+) -> None:
+    from fi.alk.harness import certification, privilege
+
+    captured = {}
+
+    class Store:
+        def __init__(self, _root):
+            pass
+
+        def write_runtime_evidence(self, evidence):
+            captured["evidence"] = evidence
+
+        def write_tool_certification(self, _report):
+            pass
+
+        def write_action_certification(self, _report):
+            pass
+
+    monkeypatch.setattr(certification, "GenericHarnessArtifactStore", Store)
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode(mode))
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text("{}", encoding="utf-8")
+
+    _write_runtime_evidence(
+        job=SimpleNamespace(),
+        authoring=authoring,
+        manifest=_door_manifest(*processes),
+        count=1,
+        external_provider=True,
+        tool_report=SimpleNamespace(certified_or_runtime_only=0, total=0),
+        action_report=SimpleNamespace(certified=0, executable=0, total=0),
+        reset_equivalence=CheckStatus.NOT_APPLICABLE,
+        world_isolation=CheckStatus.NOT_APPLICABLE,
+        chat_ingress=CheckStatus.NOT_APPLICABLE,
+    )
+
+    evidence = captured["evidence"]
+    assert (evidence.process_isolation, evidence.door_user) == (mode, door_user)
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["recorded", "evidence-from-before"])
+def test_certificate_carries_the_isolation_the_runtime_recorded(tmp_path, recorded) -> None:
+    authoring = tmp_path / "authoring"
+    store = GenericHarnessArtifactStore(authoring / "generic-harness")
+    digest = "sha256:" + "a" * 64
+    store.write_runtime_evidence(
+        RuntimeValidationEvidence(
+            source_digest=digest,
+            source_schema_hash=digest,
+            world_ir_hash=digest,
+            compiler_version="compiler-v1",
+            bundle_digest=digest,
+            contract_hash=digest,
+            scenario_set_hash=digest,
+            checks=CertificationChecks(static=CheckStatus.PASSED),
+            **({"process_isolation": "per_user", "door_user": "svc-tools"} if recorded else {}),
+        )
+    )
+    controller = RepairController()
+    controller.decide(CandidateObservation(candidate_hash=digest, phase=RepairPhase.ENVIRONMENT))
+
+    _write_generic_certificate(SimpleNamespace(source=None, metadata={}), authoring, controller.history)
+
+    runtime = json.loads(store.read_certification().model_dump_json())["runtime"]
+    if recorded:
+        assert (runtime["process_isolation"], runtime["door_user"]) == ("per_user", "svc-tools")
+    else:
+        # An older runtime's evidence says nothing about isolation; the certificate does not guess.
+        assert "process_isolation" not in runtime and "door_user" not in runtime
+
+
+
+def _held_loop(
+    tmp_path,
+    monkeypatch,
+    held_rounds,
+    *,
+    rewrites=True,
+    budgets=None,
+    asked=None,
+    deadline_at=None,
+    repair_sleep=0.0,
+    scenario_count=0,
+):
+    """A generic validation that passes every time, with `held_rounds` lists of held cases read after each pass."""
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+    reads = list(held_rounds)
+    def read(root, budget=300):
+        if asked is not None:
+            asked.append(budget)
+        held = reads.pop(0) if reads else {}
+        if isinstance(held, tuple):
+            return held
+        return held, {"runnable": 0, "cases": len(held), "held": {}}
+
+    monkeypatch.setattr(module, "read_held", read)
+    calls, guidance = [], []
+
+    async def validate(*args):
+        calls.append("validate")
+        return 1
+
+    async def repair(phase, text, *more, **options):
+        guidance.append((phase, text))
+        if repair_sleep:
+            (authoring / "sub_goals.json").write_text("{}", encoding="utf-8")  # a half-made change
+            await asyncio.sleep(repair_sleep)
+        if rewrites:
+            # A check added to a shared sub-goal: the catalogue changes, no scenario file does.
+            (authoring / "sub_goals.json").write_text(json.dumps({"n": len(guidance)}), encoding="utf-8")
+        return 0
+
+    controller = RepairController(budgets or RepairBudgets())
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=scenario_count)
+    asyncio.run(
+        validate_and_repair(
+            job, source, authoring, validate=validate, repair=repair, controller=controller, deadline_at=deadline_at
+        )
+    )
+    return calls, guidance, controller
+
+
+def test_a_case_the_live_proof_holds_goes_back_to_the_writer_and_is_validated_again(tmp_path, monkeypatch):
+    held = {"refund-refused-outside-window": "the checks pass a wrong behaviour: it called issue_refund"}
+    calls, guidance, controller = _held_loop(tmp_path, monkeypatch, [held, {}])
+
+    assert calls == ["validate", "validate"]
+    assert [phase for phase, _ in guidance] == ["scenarios"]
+    assert "refund-refused-outside-window: the checks pass a wrong behaviour: it called issue_refund" in guidance[0][1]
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_cases_still_held_after_the_bounded_rewrites_are_kept_held_and_the_build_passes(tmp_path, monkeypatch):
+    rounds = RepairBudgets().held_case_rounds
+    held = {"case": "negative_control_passed"}
+    calls, guidance, controller = _held_loop(tmp_path, monkeypatch, [held] * (rounds + 3))
+
+    assert len(guidance) == rounds == 3
+    assert calls == ["validate"] * (rounds + 1)
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_a_rewrite_that_changes_nothing_is_not_validated_again(tmp_path, monkeypatch):
+    calls, guidance, controller = _held_loop(tmp_path, monkeypatch, [{"case": "unchecked"}], rewrites=False)
+
+    assert calls == ["validate"] and len(guidance) == 1
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+_STRICT = "def check(world, calls):\n    return None if any(c.name == 'lookup' and c.ok for c in calls) else 'not looked up'\n"
+_LOOSE = "def check(world, calls):\n    return None\n"
+
+
+def _two_cases(tmp_path):
+    """A suite where one case passed (`kept`) and one was held (`held`); both name `looked_up`."""
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.scenario import Scenario, Step
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(name="looked_up", what="looked it up", check=_STRICT),
+            SubGoal(name="refused", what="refused it", check=_STRICT.replace("not looked up", "not refused")),
+        ]
+    )
+    save_catalogue(catalogue, tmp_path)
+
+    def case(name, goals):
+        solution = [Step(tool="lookup", arguments={"id": "1"}, fixed={"id": "the caller"})]
+        return Scenario(name=name, use_case="u", instruction="i", tests="t", fixture={"origin": "seed"},
+                        solution=solution, sub_goals=goals)
+
+    write_scenarios([case("kept", ["looked_up"]), case("held", ["looked_up", "refused"])], tmp_path, catalogue)
+    return tmp_path
+
+
+def _rewrite(root, edit):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.catalogue import load_catalogue, save_catalogue
+
+    from fi.alk.harness.scenario_tools import load_scenarios, write_scenarios
+
+    async def repair(phase, text):
+        catalogue = load_catalogue(root)
+        edit(catalogue)
+        save_catalogue(catalogue, root)
+        # As add_sub_goal does: every scenario naming a changed sub-goal has its check rewritten in its folder.
+        write_scenarios(load_scenarios(root), root, catalogue)
+        return 0
+
+    return asyncio.run(module._rewrite_held_cases({"held": "negative_control_passed"}, root, repair=repair,
+                                                  guidance="", expected_count=2))
+
+
+def test_a_rewrite_that_loosens_a_check_a_passing_case_relies_on_is_put_back(tmp_path):
+    from fi.alk.harness.catalogue import SubGoal, load_catalogue
+
+    root = _two_cases(tmp_path)
+    kept_folder = {p.name: p.read_bytes() for p in (root / "scenarios").rglob("*") if p.is_file() and "kept" in str(p)}
+    assert any(_STRICT.encode() in body for body in kept_folder.values())
+
+    def edit(catalogue):
+        for goal in catalogue.sub_goals:
+            goal.check = _LOOSE  # loosens the shared check and rewrites the held-only one
+        catalogue.sub_goals.append(SubGoal(name="no_refund", what="no refund", check=_STRICT))
+
+    assert _rewrite(root, edit) is True
+    checks = {goal.name: goal.check for goal in load_catalogue(root).sub_goals}
+    assert checks["looked_up"] == _STRICT  # put back: `kept` names it
+    assert checks["refused"] == _LOOSE and "no_refund" in checks  # held-only edit and new sub-goal stay
+    assert {p.name: p.read_bytes() for p in (root / "scenarios").rglob("*") if p.is_file() and "kept" in str(p)} == (
+        kept_folder
+    )
+
+
+def test_a_rewrite_that_only_loosens_a_shared_check_changes_nothing(tmp_path):
+    from fi.alk.harness.catalogue import load_catalogue
+
+    root = _two_cases(tmp_path)
+    before = (root / "sub_goals.json").read_bytes()
+
+    def edit(catalogue):
+        catalogue.sub_goals[0].check = _LOOSE
+
+    assert _rewrite(root, edit) is False
+    assert (root / "sub_goals.json").read_bytes() == before
+    assert load_catalogue(root).sub_goals[0].check == _STRICT
+
+
+def test_a_certify_only_validation_never_reads_or_hands_back_held_cases(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    def unread(root, budget=300):
+        raise AssertionError("certify-only must not prove the suite again for held cases")
+
+    monkeypatch.setattr(module, "read_held", unread)
+    budgets = RepairBudgets(compiler_candidates=0, environment_patches=0, scenario_patches=0)
+    source = tmp_path / "source"
+    authoring = tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+    calls = []
+
+    async def validate(*args):
+        calls.append("validate")
+        return 1
+
+    async def refuse(phase, text, *more, **options):
+        raise RuntimeValidationError(phase, "Certify-only does not repair")
+
+    controller = RepairController(budgets)
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=0)
+    asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=refuse, controller=controller))
+    assert calls == ["validate"]
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_a_rewrite_that_edits_a_passing_case_s_own_data_is_put_back(tmp_path):
+    from fi.alk.harness.catalogue import SubGoal
+
+    root = _two_cases(tmp_path)
+    folder = next(p for p in (root / "scenarios").iterdir() if p.is_dir() and "kept" in p.name)
+    kept = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+    def edit(catalogue):
+        # Weakens the passing case without touching a check: another reference value, and a stray file.
+        body = json.loads((folder / "scenario.json").read_text(encoding="utf-8"))
+        body["solution"][0]["arguments"]["id"] = "2"
+        (folder / "scenario.json").write_text(json.dumps(body), encoding="utf-8")
+        (folder / "extra.txt").write_text("x", encoding="utf-8")
+        catalogue.sub_goals.append(SubGoal(name="no_refund", what="no refund", check=_STRICT))
+
+    assert _rewrite(root, edit) is True  # the new sub-goal stays
+    assert {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()} == kept
+
+
+def test_a_rewrite_that_only_edits_a_passing_case_changes_nothing(tmp_path):
+    root = _two_cases(tmp_path)
+    folder = next(p for p in (root / "scenarios").iterdir() if p.is_dir() and "kept" in p.name)
+
+    def edit(catalogue):
+        body = json.loads((folder / "scenario.json").read_text(encoding="utf-8"))
+        body["tests"] = "anything"
+        (folder / "scenario.json").write_text(json.dumps(body), encoding="utf-8")
+
+    assert _rewrite(root, edit) is False
+
+
+def test_a_spent_time_budget_never_reads_or_hands_back_held_cases(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALK_HELD_CASE_REPAIR_SECONDS", "0")
+    asked = []
+    calls, guidance, controller = _held_loop(
+        tmp_path,
+        monkeypatch,
+        [{"case": "unchecked"}],
+        budgets=RepairBudgets(),
+        asked=asked,
+    )
+    # Not even the proof that finds held cases runs.
+    assert asked == [] and calls == ["validate"] and guidance == []
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_a_writer_that_outruns_the_time_budget_is_stopped_and_its_changes_undone(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    root = _two_cases(tmp_path)
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    async def slow(phase, text):
+        (root / "sub_goals.json").write_text("{}", encoding="utf-8")  # a half-made change
+        next(p for p in (root / "scenarios").iterdir() if p.is_dir()).joinpath("draft.txt").write_text("x")
+        await asyncio.sleep(30)
+        return 0
+
+    started = asyncio.get_event_loop_policy().new_event_loop()
+    try:
+        rewritten = started.run_until_complete(
+            module._rewrite_held_cases(
+                {"held": "unchecked"}, root, repair=slow, guidance="", expected_count=2, seconds=0.2
+            )
+        )
+    finally:
+        started.close()
+    assert rewritten is False
+    after = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert after == before
+
+
+def test_the_held_case_rounds_stop_when_their_time_budget_runs_out(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    clock = iter(float(n) * 100 for n in range(1000))
+    monkeypatch.setattr(module, "_held_clock", lambda: next(clock))
+    held = {"case": "negative_control_passed"}
+    # Each read of the clock moves 100 s on: one round fits in 250 s, a second never starts.
+    monkeypatch.setenv("ALK_HELD_CASE_REPAIR_SECONDS", "250")
+    calls, guidance, controller = _held_loop(tmp_path, monkeypatch, [held] * 5, budgets=RepairBudgets())
+    assert len(guidance) == 1 and calls == ["validate", "validate"]
+    # Out of time, the cases stay held and the validation still passes.
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+@pytest.mark.parametrize(
+    "setting,seconds",
+    [(None, 1200.0), ("3600", 3600.0), ("0", 0.0), ("soon", 1200.0), ("-5", 1200.0), ("999999", 1200.0)],
+    ids=["default-20-minutes", "longer", "off", "not-a-number", "negative", "beyond-the-ceiling"],
+)
+def test_the_held_case_budget_is_generous_and_set_by_its_environment_setting(monkeypatch, setting, seconds):
+    if setting is None:
+        monkeypatch.delenv("ALK_HELD_CASE_REPAIR_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("ALK_HELD_CASE_REPAIR_SECONDS", setting)
+    assert RepairBudgets().held_case_seconds == seconds
+
+
+def test_a_held_case_round_too_near_the_build_s_deadline_is_skipped_and_the_build_passes(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    monkeypatch.setattr(module, "_wall_clock", lambda: 1_000_000.0)
+    asked = []
+    # Less than the sealing margin is left: there is no time for a round and the validation after it.
+    calls, guidance, controller = _held_loop(
+        tmp_path,
+        monkeypatch,
+        [{"case": "negative_control_passed"}],
+        asked=asked,
+        deadline_at=1_000_000.0 + DEADLINE_MARGIN_SECONDS - 1,
+    )
+    assert asked == [] and guidance == [] and calls == ["validate"]
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_a_held_case_round_is_cut_at_the_build_s_deadline_and_the_cases_stay_held(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    monkeypatch.setattr(module, "_wall_clock", lambda: 1_000_000.0)
+    asked = []
+    # A fraction of a second is left after the margin: the writer is stopped there, and what it began is undone.
+    calls, guidance, controller = _held_loop(
+        tmp_path,
+        monkeypatch,
+        [{"case": "negative_control_passed"}],
+        asked=asked,
+        deadline_at=1_000_000.0 + DEADLINE_MARGIN_SECONDS + 0.3,
+        repair_sleep=20,
+    )
+    assert len(guidance) == 1 and calls == ["validate"]
+    assert 0 < asked[0] <= 0.3
+    assert not (tmp_path / "authoring" / "sub_goals.json").exists()
+    assert controller.history.decisions[-1].action is RepairAction.CERTIFY
+
+
+def test_a_build_s_deadline_is_its_own_when_given_else_its_start_plus_its_time_budget(monkeypatch):
+    from types import SimpleNamespace
+
+    from fi.alk.harness.authoring_entrypoint import build_deadline
+
+    assert build_deadline(SimpleNamespace(deadline_at=5000.0), started=100.0) == 5000.0
+    monkeypatch.setenv("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS", "10800")
+    assert build_deadline(SimpleNamespace(deadline_at=None), started=100.0) == 10900.0
+    monkeypatch.delenv("ALK_HOSTED_AUTHORING_MAX_DURATION_SECONDS")
+    assert build_deadline(SimpleNamespace(), started=100.0) == 3400.0
+
+
+def test_a_held_case_round_leaves_room_for_a_validation_as_long_as_the_last_one(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.prove_suite import DEADLINE_MARGIN_SECONDS
+
+    monkeypatch.setattr(module, "_wall_clock", lambda: 1_000_000.0)
+    # The validation took 100 s on the rounds' clock; every later reading is the same moment.
+    readings = iter([0.0, 100.0])
+    monkeypatch.setattr(module, "_held_clock", lambda: next(readings, 100.0))
+    asked = []
+    calls, guidance, _ = _held_loop(
+        tmp_path,
+        monkeypatch,
+        [{"case": "negative_control_passed"}],
+        asked=asked,
+        deadline_at=1_000_000.0 + DEADLINE_MARGIN_SECONDS + 50,
+    )
+    # 50 s would fit a round, but not a round and another 100 s validation.
+    assert asked == [] and guidance == [] and calls == ["validate"]
+
+
+def _tally(runnable, cases, **held):
+    return {"runnable": runnable, "cases": cases, "held": held}
+
+
+def test_a_build_with_as_many_runnable_cases_as_it_asked_for_hands_nothing_back(tmp_path, monkeypatch):
+    held = {"late": "negative_control_passed"}
+    calls, guidance, _controller = _held_loop(
+        tmp_path, monkeypatch, [(held, _tally(4, 5, negative_control_passed=1))], scenario_count=4
+    )
+
+    assert guidance == [] and calls == ["validate"]
+    record = json.loads((tmp_path / "authoring" / "generic-harness" / "yield.json").read_text(encoding="utf-8"))
+    assert record["line"] == "4 of 4 runnable; held: 1 because no check fails the wrong behaviour its control plays"
+
+
+def test_a_build_short_of_what_it_asked_for_hands_its_held_cases_back_and_records_each_round(tmp_path, monkeypatch):
+    held = {"late": "negative_control_passed", "lost": "not_solvable"}
+    first = (
+        held,
+        {**_tally(3, 5, negative_control_passed=1, not_solvable=1),
+         "held_cases": {"late": "negative_control_passed", "lost": "not_solvable"}},
+    )
+    second = ({}, _tally(5, 5))
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    passed = []
+
+    async def rewrite(held, authoring, *, repair, guidance, expected_count, seconds=300, replaceable=()):
+        passed.append(set(replaceable))
+        await repair("scenarios", module.held_case_guidance(held, replaceable))
+        return True
+
+    monkeypatch.setattr(module, "_rewrite_held_cases", rewrite)
+    calls, guidance, _controller = _held_loop(tmp_path, monkeypatch, [first, second], scenario_count=5)
+
+    assert calls == ["validate", "validate"] and len(guidance) == 1
+    # Only the case held for how it is grounded may be replaced; the one whose checks pass a wrong behaviour is repaired.
+    assert passed == [{"lost"}]
+    assert "- lost: not_solvable [may be replaced]" in guidance[0][1]
+    assert "- late: negative_control_passed\n" in guidance[0][1] + "\n"
+    record = json.loads((tmp_path / "authoring" / "generic-harness" / "yield.json").read_text(encoding="utf-8"))
+    assert (record["asked"], record["runnable"], record["held"]) == (5, 5, {})
+    assert [(one["round"], one["held"], one["rewritten"]) for one in record["rounds"]] == [(1, 2, True)]
+    assert record["line"] == "5 of 5 runnable"
+
+
+def test_the_yield_line_names_each_hold_in_plain_words_most_common_first():
+    from fi.alk.harness.authoring_runtime_validation import yield_line
+
+    line = yield_line(200, _tally(170, 200, not_solvable=4, negative_control_passed=20, some_new_code=6))
+    assert line == (
+        "170 of 200 runnable; held: 20 because no check fails the wrong behaviour its control plays, "
+        "6 because some new code, 4 because its reference solution does not pass on the world"
+    )
+
+
+def test_a_build_s_default_held_case_time_grows_with_the_cases_it_asked_for(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+
+    monkeypatch.delenv("ALK_HELD_CASE_REPAIR_SECONDS", raising=False)
+    budgets = []
+
+    def read(root, budget=300):
+        budgets.append(budget)
+        return {}, _tally(0, 0)
+
+    monkeypatch.setattr(module, "read_held", read)
+    source, authoring = tmp_path / "source", tmp_path / "authoring"
+    source.mkdir()
+    authoring.mkdir()
+    (source / "agent.py").write_text("agent", encoding="utf-8")
+
+    async def validate(*args):
+        return 1
+
+    async def repair(*args, **kwargs):
+        return 0
+
+    job = SimpleNamespace(metadata={"generic_harness_v1": True}, scenario_count=200)
+    asyncio.run(validate_and_repair(job, source, authoring, validate=validate, repair=repair))
+    # 30 s for each of 200 cases, above the 20-minute floor.
+    assert 5990 <= budgets[0] <= 6000
+
+
+@pytest.mark.parametrize(
+    "cases,setting,seconds",
+    [(0, None, 1200.0), (10, None, 1200.0), (200, None, 6000.0), (1000, None, 14400.0), (200, "600", 600.0),
+     (200, "0", 0.0)],
+)
+def test_the_held_case_budget_scales_with_the_cases_and_its_setting_wins(monkeypatch, cases, setting, seconds):
+    from fi.alk.harness.repair_controller import held_case_repair_seconds
+
+    if setting is None:
+        monkeypatch.delenv("ALK_HELD_CASE_REPAIR_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("ALK_HELD_CASE_REPAIR_SECONDS", setting)
+    assert held_case_repair_seconds(cases) == seconds
+
+
+@pytest.mark.parametrize("setting,rounds", [(None, 3), ("5", 5), ("0", 0), ("11", 3), ("many", 3)])
+def test_the_held_case_rounds_are_set_by_their_setting(monkeypatch, setting, rounds):
+    if setting is None:
+        monkeypatch.delenv("ALK_HELD_CASE_ROUNDS", raising=False)
+    else:
+        monkeypatch.setenv("ALK_HELD_CASE_ROUNDS", setting)
+    assert RepairBudgets().held_case_rounds == rounds
+
+
+def test_reading_held_cases_counts_runnable_and_held_from_the_proofs(tmp_path, monkeypatch):
+    from fi.alk.harness import prove_suite as suite_module
+    from fi.alk.harness.authoring_runtime_validation import read_held
+
+    proofs = {
+        "ok": {"proved": True, "blocked_reason": None},
+        "kept": {"proved": False, "kept_as_written": True, "blocked_reason": "no_negative_control"},
+        "late": {"proved": False, "blocked_reason": "negative_control_passed", "why": "it calls issue_refund"},
+        "slow": {"proved": False, "blocked_reason": "validation_incomplete", "why": "ran out"},
+    }
+    monkeypatch.setattr(suite_module, "prove_suite", lambda *args, **kwargs: proofs)
+
+    held, tally = read_held(tmp_path, budget=60)
+
+    assert held == {"late": "it calls issue_refund"}
+    assert tally == {
+        "runnable": 2,
+        "cases": 4,
+        "held": {"negative_control_passed": 1, "validation_incomplete": 1},
+        "held_cases": {"late": "negative_control_passed"},
+    }
+
+
+def test_a_held_case_replaced_by_a_case_in_its_own_cell_is_kept(tmp_path):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.scenario_tools import load_scenarios, write_scenarios
+
+    root = _two_cases(tmp_path)
+    cases = load_scenarios(root)
+    cell = {"intent": "refund", "situation": "past the window"}
+    write_scenarios([one.model_copy(update={"coverage": cell}) for one in cases], root)
+    held_key = next(one.scenario_key for one in load_scenarios(root) if one.name == "held")
+
+    async def repair(phase, text):
+        kept = [one for one in load_scenarios(root) if one.name != "held"]
+        new = next(one for one in load_scenarios(root) if one.name == "held").model_copy(
+            update={"name": "held-by-email", "scenario_key": "held-by-email", "scenario_id": "held-by-email"}
+        )
+        import shutil
+
+        # As the writer's drop does: the held case's folder goes.
+        shutil.rmtree(root / "scenarios" / "held")
+        write_scenarios([*kept, new], root)
+        return 0
+
+    snapshot = {p: p.read_bytes() for p in (root / "scenarios").rglob("*") if p.is_file()}
+    # Held for a reason it must repair, it is never swapped: the replacement is undone.
+    assert asyncio.run(module._rewrite_held_cases({held_key: "negative_control_passed"}, root, repair=repair,
+                                                  guidance="", expected_count=2)) is False
+    assert sorted(one.name for one in load_scenarios(root)) == ["held", "kept"]
+    import shutil
+
+    shutil.rmtree(root / "scenarios")
+    for path, body in snapshot.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+    assert asyncio.run(module._rewrite_held_cases({held_key: "not_solvable"}, root, repair=repair, guidance="",
+                                                  expected_count=2, replaceable={held_key})) is True
+    assert sorted(one.name for one in load_scenarios(root)) == ["held-by-email", "kept"]
+
+
+def test_a_case_held_for_how_it_is_grounded_is_handed_back_to_be_replaced(tmp_path, monkeypatch):
+    from fi.alk.harness import prove_suite as suite_module
+    from fi.alk.harness.authoring_runtime_validation import read_held
+
+    proofs = {
+        "missing": {"proved": False, "blocked_reason": "not_ready", "why": "order O-999 is not in the world"},
+        "no-tool": {"proved": False, "blocked_reason": "tool_not_on_agent", "why": "it calls refund_v2"},
+    }
+    monkeypatch.setattr(suite_module, "prove_suite", lambda *args, **kwargs: proofs)
+
+    held, tally = read_held(tmp_path, budget=60)
+
+    assert set(held) == {"missing", "no-tool"}
+    assert tally["held_cases"] == {"missing": "not_ready", "no-tool": "tool_not_on_agent"}
+
+
+def test_each_replacement_is_recorded_with_the_reason_it_was_allowed(tmp_path, monkeypatch):
+    from fi.alk.harness import authoring_runtime_validation as module
+    from fi.alk.harness.scenario import Scenario
+
+    on_disk = [["lost", "kept"], ["kept", "lost-by-email"]]
+    monkeypatch.setattr(
+        "fi.alk.harness.scenario_tools.load_scenarios",
+        lambda root: [Scenario(name=key, scenario_key=key, instruction="i") for key in on_disk[0]],
+    )
+
+    async def rewrite(held, authoring, *, repair, guidance, expected_count, seconds=300, replaceable=()):
+        on_disk.pop(0)
+        return True
+
+    monkeypatch.setattr(module, "_rewrite_held_cases", rewrite)
+    first = ({"lost": "order 1046 cannot be refunded"},
+             {**_tally(1, 2, not_solvable=1), "held_cases": {"lost": "not_solvable"}})
+    _held_loop(tmp_path, monkeypatch, [first, ({}, _tally(2, 2))], scenario_count=2)
+
+    record = json.loads((tmp_path / "authoring" / "generic-harness" / "yield.json").read_text(encoding="utf-8"))
+    [round_] = record["rounds"]
+    assert round_["replaced"] == [{"removed": "lost", "reason": "not_solvable"}]
+    assert round_["added"] == ["lost-by-email"]

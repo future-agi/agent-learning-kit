@@ -10,7 +10,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
 
 from .diagnostics import HarnessDiagnostic
 from .repair_controller import RepairHistory
@@ -65,6 +65,25 @@ class CertificationRuntime(BaseModel):
 
     snapshot: str | None = None
     validation_attempts: int = Field(ge=1)
+    # The harness that made the certificate, and the agent framework distributions installed in the
+    # agent's environment, by version. Recorded only when known.
+    harness_version: str | None = None
+    frameworks: dict[str, str] = Field(default_factory=dict)
+    # Whether the check ran each process as its own OS user (`per_user`) or every process as the harness's
+    # (`fixed_user`), and the OS user the world's door processes are declared to run as (they run as it only under
+    # `per_user`). Recorded only when known.
+    process_isolation: str | None = None
+    door_user: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _without_unrecorded_versions(self, handler: Any) -> Any:
+        # A certificate made before these were recorded keeps its fingerprint and format.
+        data = handler(self)
+        if isinstance(data, dict):
+            for name in ("harness_version", "frameworks", "process_isolation", "door_user"):
+                if not getattr(self, name):
+                    data.pop(name, None)
+        return data
 
 
 class CertificationChecks(BaseModel):
@@ -73,12 +92,31 @@ class CertificationChecks(BaseModel):
     static: CheckStatus = CheckStatus.NOT_RUN
     schema_and_seed: CheckStatus = CheckStatus.NOT_RUN
     processes: CheckStatus = CheckStatus.NOT_RUN
+    chat_ingress: CheckStatus = CheckStatus.NOT_RUN
     source_invariants: CheckStatus = CheckStatus.NOT_RUN
     scenario_setup_ready: str = "0/0"
     tool_contract: str = "0/0"
     action_behavior: str = "0/0"
     reset_equivalence: CheckStatus = CheckStatus.NOT_RUN
     world_isolation: CheckStatus = CheckStatus.NOT_RUN
+    # Whether the judge answered one short request during the check; recorded only when the
+    # environment has a judged sub-goal.
+    judge_reachable: CheckStatus | None = None
+
+    @property
+    def records_chat_ingress(self) -> bool:
+        """False for a certificate made before chat readiness was certified."""
+        return "chat_ingress" in self.model_fields_set
+
+    @model_serializer(mode="wrap")
+    def _without_unrecorded_chat_ingress(self, handler: Any) -> Any:
+        # Keeps such a certificate's fingerprint and format when it is read and reissued.
+        data = handler(self)
+        if not self.records_chat_ingress and isinstance(data, dict):
+            data.pop("chat_ingress", None)
+        if self.judge_reachable is None and isinstance(data, dict):
+            data.pop("judge_reachable", None)
+        return data
 
 
 class RuntimeValidationEvidence(BaseModel):
@@ -99,6 +137,10 @@ class RuntimeValidationEvidence(BaseModel):
     scenario_set_hash: str
     checks: CertificationChecks
     limitations: tuple[str, ...] = ()
+    # How the runtime ran its processes (`privilege.isolation_mode`) and the door processes' declared OS user; absent
+    # in evidence written before they were recorded.
+    process_isolation: str | None = None
+    door_user: str | None = None
 
 
 class HarnessCertification(BaseModel):
@@ -176,11 +218,32 @@ class CertificationGateError(RuntimeError):
         super().__init__(f"{code}: {message}")
 
 
+def requires_chat_ingress(job, bundle_dir: Path) -> bool:
+    from .contract import AgentContract
+    from .job import ProviderExecutionMode, SourceKind
+
+    if (
+        job.source.kind is SourceKind.PROVIDER
+        and job.agent.mode is ProviderExecutionMode.CONNECT_ONLY
+    ):
+        return False
+    try:
+        contract = AgentContract.model_validate_json(
+            (bundle_dir / "contract.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError) as exc:
+        raise CertificationGateError(
+            "certification_invalid", "certified contract is unavailable"
+        ) from exc
+    return contract.modality != "voice"
+
+
 def verify_runtime_certification(
     path: Path,
     *,
     bundle_digest: str,
     source_digest: str,
+    chat_ingress_required: bool = True,
 ) -> HarnessCertification:
     """Fail closed unless a tamper-evident certificate matches the execution bundle."""
 
@@ -214,11 +277,20 @@ def verify_runtime_certification(
     # Every Level 1-3 prerequisite is fail-closed.  A validator may record PASSED for a
     # capability that is vacuously satisfied (for example schema_and_seed on a data-free
     # agent), but it may not dispatch while the check is merely NOT_RUN.
+    # A certificate made before chat readiness was certified carries no chat_ingress check;
+    # the environments it certified keep running.
+    chat_ingress = (
+        {"chat_ingress": certificate.checks.chat_ingress}
+        if certificate.checks.records_chat_ingress
+        else {}
+    )
     required = {
         "static": certificate.checks.static,
         "processes": certificate.checks.processes,
+        **(chat_ingress if chat_ingress_required else {}),
     }
     required_or_not_applicable = {
+        **chat_ingress,
         "schema_and_seed": certificate.checks.schema_and_seed,
         "source_invariants": certificate.checks.source_invariants,
         "reset_equivalence": certificate.checks.reset_equivalence,

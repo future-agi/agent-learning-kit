@@ -201,10 +201,16 @@ def _cartesia_tts(
     # come from a set validated against the live API rather than from the plugin's types.
     speed = config.speed
     emotion = config.emotion
+    volume = config.volume
     # The only record of what the simulator actually sounded like: call_metadata reports a constant
     # speed and voice name whatever it was given.
     logger.info(
-        "cartesia_tts voice=%s speed=%s emotion=%s", voice, speed, emotion or None
+        "cartesia_tts voice=%s speed=%s emotion=%s volume=%s language=%s",
+        voice,
+        speed,
+        emotion or None,
+        volume,
+        config.language,
     )
     return cartesia.TTS(
         **_speech_credentials("cartesia", "CARTESIA_API_KEY"),
@@ -217,6 +223,8 @@ def _cartesia_tts(
         voice=voice,
         **({"speed": float(speed)} if isinstance(speed, (int, float)) else {}),
         **({"emotion": list(emotion)} if emotion else {}),
+        **({"volume": float(volume)} if isinstance(volume, (int, float)) else {}),
+        **({"language": config.language} if config.language else {}),
     )
 
 
@@ -499,6 +507,15 @@ async def build_livekit_models(
         if http_session is not None:
             await http_session.close()
         raise
+
+
+def build_livekit_tts(
+    tts_config: TTSConfig, http_session: aiohttp.ClientSession | None
+) -> livekit_tts.TTS:
+    """A second voice for the same call, sharing the call's HTTP session."""
+    return _factory(_TTS_FACTORIES, tts_config.provider.lower(), "TTS")(
+        tts_config, http_session
+    )
 
 
 def _factory(factories: dict[str, Callable], provider: str, model_type: str):

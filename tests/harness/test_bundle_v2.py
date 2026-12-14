@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from fi.alk.harness.bundle_v2 import (
     BUNDLE_V2_SCHEMA_VERSION,
+    BundleProvenanceV2,
     BundleRuntimeV2,
     BundleV2Error,
     EnvironmentBundleV2,
@@ -539,6 +540,30 @@ def test_a_non_control_source_process_claiming_svc_agent_is_rejected() -> None:
         EnvironmentBundleV2.model_validate(manifest)
 
 
+def test_the_world_s_door_runs_as_its_own_user_and_nothing_else_may() -> None:
+    door = {**TOOLS_API_PROCESS_EXAMPLE, "name": "tool-proxy", "source_origin": "bundle", "user": "svc-door"}
+    processes = [POSTGRES_PROCESS_EXAMPLE, TOOLS_API_PROCESS_EXAMPLE, AGENT_PROCESS_EXAMPLE, door]
+    loaded = EnvironmentBundleV2.model_validate({**FULL_MANIFEST_EXAMPLE, "processes": processes})
+    assert {process.name: process.user.value for process in loaded.processes}["tool-proxy"] == "svc-door"
+    # A bundle sealed before the door had a user of its own still loads.
+    EnvironmentBundleV2.model_validate(
+        {**FULL_MANIFEST_EXAMPLE, "processes": [*processes[:3], {**door, "user": "svc-tools"}]}
+    )
+    for refused in (
+        {**TOOLS_API_PROCESS_EXAMPLE, "user": "svc-door"},
+        # The customer's own process, named like the door, is not the door.
+        {**door, "source_origin": "repository"},
+    ):
+        with pytest.raises(ValidationError, match="user_assignment_invalid"):
+            EnvironmentBundleV2.model_validate(
+                {
+                    **FULL_MANIFEST_EXAMPLE,
+                    "processes": [POSTGRES_PROCESS_EXAMPLE, AGENT_PROCESS_EXAMPLE, refused]
+                    + ([TOOLS_API_PROCESS_EXAMPLE] if refused["name"] != "tools-api" else []),
+                }
+            )
+
+
 def test_a_managed_engine_with_a_non_svc_data_user_is_rejected() -> None:
     manifest = {
         **FULL_MANIFEST_EXAMPLE,
@@ -745,7 +770,12 @@ def test_seal_bundle_v2_matches_a_hand_computed_vector() -> None:
             "digest": "sha256:" + "0" * 64,
             "name": "café",
             "runtime": {"kind": "external"},
-            "provenance": {"source_kind": "remote", "source_digest": "a" * 64},
+            "provenance": {
+                "public_material_admissions": [],
+                "public_test_fixture_admissions": [],
+                "source_kind": "remote",
+                "source_digest": "a" * 64,
+            },
             "files": [
                 {"path": "b.txt", "sha256": file_sha_b, "size": 5},
                 {"path": "a.txt", "sha256": file_sha_a, "size": 3},
@@ -756,7 +786,7 @@ def test_seal_bundle_v2_matches_a_hand_computed_vector() -> None:
     core_json = (
         '{"capabilities":{},"metadata":{},"name":"café","processes":[],"provenance":'
         '{"adopted_files":[],"commit":null,"generated_files":[],"generator":'
-        '"fi.alk.harness","generator_version":"1","repository":null,"source_digest":"'
+        '"fi.alk.harness","generator_version":"1","public_material_admissions":[],"public_test_fixture_admissions":[],"repository":null,"source_digest":"'
         + "a" * 64
         + '","source_kind":"remote"},"readiness":[],"runtime":'
         '{"control_service":null,"document":null,"evidence_seam":null,"kind":"external"},'
@@ -772,6 +802,25 @@ def test_seal_bundle_v2_matches_a_hand_computed_vector() -> None:
         expected.update(encoded)
 
     assert seal_bundle_v2(manifest) == "sha256:" + expected.hexdigest()
+
+
+def test_bundle_provenance_preserves_legacy_field_set() -> None:
+    legacy = BundleProvenanceV2.model_validate(
+        {"source_kind": "remote", "source_digest": "a" * 64}
+    )
+    current = BundleProvenanceV2.model_validate(
+        {
+            "public_material_admissions": [],
+            "public_test_fixture_admissions": [],
+            "source_kind": "remote",
+            "source_digest": "a" * 64,
+        }
+    )
+
+    assert "public_material_admissions" not in legacy.model_dump(mode="json")
+    assert "public_test_fixture_admissions" not in legacy.model_dump(mode="json")
+    assert current.model_dump(mode="json")["public_material_admissions"] == []
+    assert current.model_dump(mode="json")["public_test_fixture_admissions"] == []
 
 
 def test_seal_bundle_v2_ignores_the_manifests_own_digest_field() -> None:
