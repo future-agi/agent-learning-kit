@@ -124,10 +124,9 @@ def test_a_failing_call_cannot_undo_a_concurrent_success() -> None:
     assert [json.loads(row)["event_id"] for row in _rows(world)["events"]] == ["EV-AS2"]
 
 
-@pytest.mark.parametrize("isolation", ["", "process"])
+@pytest.mark.parametrize("isolation", ["in-process", "process"])
 def test_only_a_simulated_fault_keeps_what_it_wrote(isolation: str, monkeypatch) -> None:
-    if isolation:
-        monkeypatch.setenv("ALK_HANDLER_ISOLATION", isolation)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", isolation)
     world = _world()
     refused = world.call("rival", {"slot": "S1"})
     assert not refused.ok and _rows(world) == {"appointments": [], "events": []}

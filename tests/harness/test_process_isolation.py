@@ -1006,7 +1006,7 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
         staged = run_dir / "staged"
         here = Path(retail.__file__).parent
         with monkeypatch.context() as m:
-            m.delenv("ALK_HANDLER_ISOLATION", raising=False)
+            m.setenv("ALK_HANDLER_ISOLATION", "in-process")
             designed.build_environment(here, staged / "environment")
             designed.build_suite(here, staged / "suite", staged / "environment")
         roster = dict(split_suite(staged / "suite"))

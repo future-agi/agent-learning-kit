@@ -5193,7 +5193,7 @@ def test_a_designed_worlds_mutation_copy_is_saved_and_checked_isolated(
     from fi.alk.harness.world.snapshot import save
 
     # The child is never started here: the probe would send the real handlers to it.
-    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", "in-process")
     world, contract = _cart_world()
     menu = (
         "def check(world):\n    return None if world.state()['menu'] else 'no menu'\n"
