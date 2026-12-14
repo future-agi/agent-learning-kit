@@ -848,6 +848,12 @@ def _config(
     }
     read: set[str] = set()
     refused: set[str] = set()
+    # Compose folds ``label_file`` into ``labels`` in the resolved render; this one keeps the paths.
+    roots = _source_roots(environment)
+    for name, service in paths["services"].items():
+        listed = service.get("label_file") if isinstance(service, dict) else None
+        if not all(_inside_source(path, roots) for path in _env_file_paths(listed)):
+            refused.add(f"{name}: label_file outside the project")
     declared = _declared_env_file_services(environment, read, refused)
     value[_ENV_FILE_DECLARED_KEY] = sorted(declared)
     value[_MODEL_FILES_KEY] = sorted(read)
@@ -893,14 +899,14 @@ def _declared_env_file_services(
     because Compose could not read it either.
 
     ``read`` collects those files and their ``.env``; ``refused`` what no project may do: a file
-    that is not readable YAML, an ``include`` or ``.env`` that leads out of the job, or an
-    ``include`` with its own ``env_file``.
+    that is not readable YAML, an ``include``, ``extends`` or ``.env`` that leads out of the job,
+    or an ``include`` with its own ``env_file``.
     """
     read = set() if read is None else read
     refused = set() if refused is None else refused
     roots = _source_roots(environment)
     found: set[str] = set()
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     documents: dict[str, list[dict[str, Any]]] = {}
 
     def load(path: str) -> list[dict[str, Any]]:
@@ -959,17 +965,23 @@ def _declared_env_file_services(
             refused.add("a .env outside the project")
 
     def walk(path: str, folder: str) -> None:
+        """``folder`` is where Compose reads this file's relative paths from, which is not
+        always the file's own folder."""
         path = os.path.normpath(path)
-        if path in seen:
+        if (path, folder) in seen:
             return
-        seen.add(path)
+        seen.add((path, folder))
         read.add(path)
         for name, service in services_of(path):
             if has_env_file(path, name, frozenset()):
                 found.add(name)
             extends = service.get("extends")
             if isinstance(extends, dict) and extends.get("file"):
-                target = os.path.join(os.path.dirname(path), str(extends["file"]))
+                file = str(extends["file"])
+                if not _inside_source(file, roots, base=folder):
+                    refused.add("extends outside the project")
+                    continue
+                target = os.path.join(folder, file)
                 walk(target, os.path.dirname(target))
         for document in load(path):
             includes = document.get("include") or []
