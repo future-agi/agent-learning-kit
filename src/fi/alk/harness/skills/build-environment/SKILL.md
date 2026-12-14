@@ -603,20 +603,32 @@ def check(world, calls, reference):
     def same(a, b):
         return str(a).strip().lower() == str(b).strip().lower()
 
-    wanted = {}
-    for step in reference:
-        if step["tool"] == "set_detail" and "value" in step["arguments"]:
-            wanted[step["arguments"].get("field")] = step["arguments"]["value"]  # the later one counts
-    made = [call for call in calls if call.name == "set_detail" and call.ok]
-    for field, value in wanted.items():
-        if not made:
-            return "not done: no detail was set"
-        if not any(same(c.arguments.get("value"), value)
-                   for c in made if c.arguments.get("field") == field):
-            got = [c.arguments.get("value") for c in made if c.arguments.get("field") == field]
-            return f"done wrong: {field} expected {value!r}, got {got!r}"
+    # Collect every matching reference step in a list (never overwrite a single `wanted = {}` dict,
+    # which silently drops earlier steps when a scenario calls the same tool more than once).
+    wanted = [
+        step.get("arguments", {})
+        for step in reference
+        if step.get("tool") == "place_order"
+    ]
+    if not wanted:
+        return None
+    made = [call for call in calls if call.name == "place_order" and call.ok]
+    if not made:
+        return "not done: place_order was not called"
+    for req in wanted:
+        if not any(
+            all(same((c.arguments or {}).get(k, ""), v) for k, v in req.items())
+            for c in made
+        ):
+            return f"done wrong: expected {req!r}, got {[c.arguments for c in made]!r}"
     return None
 ```
+
+For a search/lookup tool, never compare `query` text against `reference` (an agent may legitimately
+search by author, title, or ISBN); assert on what `call.result` returned or on the record acted on
+in `world.state()`. For a refusal or forbidden-write sub-goal (`verifier: "both"`), check both
+`world.state()` and `calls` (no forbidden write committed or called) and prove it with a negative
+control that performs the forbidden change.
 
 Reading an argument is not checking it. `if not str(c.arguments.get("record_id") or "").strip()`
 passes an agent that misheard and named the wrong record; compare the value with the one the

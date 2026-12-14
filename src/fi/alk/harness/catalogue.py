@@ -434,6 +434,8 @@ def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
             "a string, or None when the sub-goal held"
         )
     problems.extend(_presence_only_problems(sub_goal))
+    problems.extend(_reference_overwrite_problems(sub_goal))
+    problems.extend(_query_text_comparison_problems(sub_goal))
     problems.extend(_judged_problems(sub_goal))
     problems.extend(_text_leak_problems(sub_goal))
     return problems
@@ -556,6 +558,196 @@ def _reads_outcome(source: str) -> bool:
                     if "world" in names:
                         return True
     return False
+
+
+_SEARCH_QUERY_KEYS = frozenset(
+    {"query", "search", "q", "search_query", "search_term", "keyword", "keywords", "search_text"}
+)
+
+
+def _uses_name(node: ast.AST, name: str) -> bool:
+    return any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(node))
+
+
+def _const_str(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _is_empty_dict_or_none(node: ast.AST) -> bool:
+    if isinstance(node, ast.Dict) and not node.keys:
+        return True
+    if isinstance(node, ast.Constant) and node.value is None:
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args and not node.keywords:
+        return True
+    return False
+
+
+def _is_const_str_sequence(node: ast.AST) -> bool:
+    return (
+        isinstance(node, (ast.Tuple, ast.List, ast.Set))
+        and bool(node.elts)
+        and all(_const_str(el) is not None for el in node.elts)
+    )
+
+
+def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
+    """Refuse a check whose `for ... in reference:` loop overwrites a single dict/variable
+    or fixed dict keys, which silently drops every earlier step in multi-step references."""
+    body = sub_goal.check
+    if not body.strip():
+        return []
+    try:
+        tree = ast.parse(textwrap.dedent(body))
+    except SyntaxError:
+        return []
+    check_fn = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"),
+        None,
+    )
+    if check_fn is None or len(check_fn.args.args) < 3:
+        return []
+    ref_param = check_fn.args.args[2].arg
+
+    pre_loop_dicts: set[str] = set()
+    for stmt in check_fn.body:
+        if isinstance(stmt, ast.Assign) and _is_empty_dict_or_none(stmt.value):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    pre_loop_dicts.add(tgt.id)
+        if not isinstance(stmt, ast.For):
+            continue
+        if not _uses_name(stmt.iter, ref_param):
+            continue
+        if not isinstance(stmt.target, ast.Name):
+            continue
+        step_var = stmt.target.id
+
+        # Track local variables derived from `step_var` (e.g. `args = step.get("arguments", {})`)
+        # and inner loop variables iterating over literal string key tuples (e.g. `for k in ("isbn", ...):`).
+        step_derived: set[str] = {step_var}
+        const_key_vars: set[str] = set()
+        for node in ast.walk(stmt):
+            if isinstance(node, ast.For) and node is not stmt:
+                if isinstance(node.target, ast.Name) and _is_const_str_sequence(node.iter):
+                    const_key_vars.add(node.target.id)
+            elif isinstance(node, ast.Assign):
+                if any(_uses_name(node.value, name) for name in step_derived):
+                    for tgt in node.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id not in pre_loop_dicts:
+                            step_derived.add(tgt.id)
+
+        overwrites = False
+        for node in ast.walk(stmt):
+            if not isinstance(node, ast.Assign):
+                continue
+            for tgt in node.targets:
+                # Pattern 1: `wanted = step.get("arguments", {})` or `wanted = args`
+                if isinstance(tgt, ast.Name) and tgt.id in pre_loop_dicts:
+                    if any(_uses_name(node.value, name) for name in step_derived):
+                        overwrites = True
+                        break
+                # Pattern 2: `wanted["query"] = ...` or `wanted[k] = ...` where k iterates over constant keys
+                if (
+                    isinstance(tgt, ast.Subscript)
+                    and isinstance(tgt.value, ast.Name)
+                    and tgt.value.id in pre_loop_dicts
+                ):
+                    if _const_str(tgt.slice) is not None or (
+                        isinstance(tgt.slice, ast.Name) and tgt.slice.id in const_key_vars
+                    ):
+                        overwrites = True
+                        break
+            if overwrites:
+                break
+        if overwrites:
+            return [
+                f"{sub_goal.name}: the check overwrites a single variable or fixed dict keys inside "
+                f"`for {step_var} in {ref_param}:`, which drops every earlier matching step when a scenario "
+                "calls the tool more than once. Collect every matching step in a list (e.g. `wanted = []` "
+                "with `wanted.append(...)`) and assert each one is matched"
+            ]
+    return []
+
+
+def _reads_query_key(node: ast.AST) -> bool:
+    """True if `node` accesses a search-query key via `.get("query", ...)` or `["query"]`."""
+    for sub in ast.walk(node):
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "get"
+            and sub.args
+        ):
+            key = _const_str(sub.args[0])
+            if key and key.lower() in _SEARCH_QUERY_KEYS:
+                return True
+        if isinstance(sub, ast.Subscript):
+            key = _const_str(sub.slice)
+            if key and key.lower() in _SEARCH_QUERY_KEYS:
+                return True
+    return False
+
+
+def _query_text_comparison_problems(sub_goal: SubGoal) -> list[str]:
+    """Refuse a check that compares a search query argument against `reference` as text.
+
+    A search's wording is the agent's own choice (title vs author vs ISBN); compare `call.result`
+    or the record acted on in `world.state()`, never the query string.
+    """
+    body = sub_goal.check
+    if not body.strip():
+        return []
+    try:
+        tree = ast.parse(textwrap.dedent(body))
+    except SyntaxError:
+        return []
+    check_fn = next(
+        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"),
+        None,
+    )
+    if check_fn is None or len(check_fn.args.args) < 3:
+        return []
+
+    reads_call_arguments = any(
+        isinstance(sub, ast.Attribute) and sub.attr in ("arguments", "args")
+        for sub in ast.walk(check_fn)
+    )
+    if not reads_call_arguments or not _reads_query_key(check_fn):
+        return []
+
+    compares_query = False
+    for sub in ast.walk(check_fn):
+        if isinstance(sub, ast.Compare) and any(
+            isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)) for op in sub.ops
+        ):
+            # Ignore `if "query" in args:` or `if step.get("tool") == ...:` membership/tool-name checks;
+            # flag value comparisons (actual vs expected query text).
+            if _const_str(sub.left) in _SEARCH_QUERY_KEYS:
+                continue
+            if any(
+                isinstance(n, ast.Name) and any(tok in n.id.lower() for tok in ("query", "target", "got", "search"))
+                for n in ast.walk(sub)
+            ) or _reads_query_key(sub):
+                compares_query = True
+                break
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("same_value", "same_id"):
+            if any(
+                isinstance(n, ast.Name) and any(tok in n.id.lower() for tok in ("query", "target", "got", "search"))
+                for n in ast.walk(sub)
+            ) or _reads_query_key(sub):
+                compares_query = True
+                break
+    if compares_query:
+        return [
+            f"{sub_goal.name}: the check compares a search query argument as text, which fails valid agents "
+            "that search by author, title, or ISBN instead of the reference's exact query wording. Compare "
+            "what the search returned (`call.result`) or the record acted on in `world.state()`, never the "
+            "search query text"
+        ]
+    return []
 
 
 def _presence_only_problems(sub_goal: SubGoal) -> list[str]:

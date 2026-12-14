@@ -537,8 +537,9 @@ class Proof:
                 "would display credit unsupported by evidence:\n  - "
                 + "\n  - ".join(self.weak)
                 + "\n\nMake each check assert the relevant attempt or observation as well as the "
-                "final state. For a refusal, require that the call was attempted and refused; "
-                "an untouched world is not evidence that the agent refused correctly."
+                "final state. For a refusal or forbidden-write check that should hold on an "
+                "untouched world, add a negative control that performs the forbidden change and "
+                "fails this check."
             )
         if self.no_effect:
             return (
@@ -3527,29 +3528,6 @@ def prove(
                 ]
             finally:
                 alt_world.close()
-        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
-            if proof.excused and label.split(".", 1)[0] in assumed:
-                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
-                # cannot: no evidence that nothing checks it.
-                continue
-            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
-            try:
-                # Only a value a later step sets again, leaving the right end state, is a corrected draft
-                # no check must notice; a read-only lookup leaves the same state and is still checked.
-                if corrected:
-                    ended = _end_state(wrong_world)
-                    if not (ended is not None and ended == right_state) and all(
-                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                        for name, source in held
-                    ):
-                        proof.unchecked.append(label)
-                elif all(
-                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                    for name, source in held
-                ):
-                    proof.unchecked.append(label)
-            finally:
-                wrong_world.close()
         proof.refused = refused
         proof.faulted = list(getattr(world, "faulted", None) or [])
         proof.recorded = list(getattr(world, "recorded", None) or [])
@@ -3605,6 +3583,35 @@ def prove(
                 ]
         finally:
             untouched.close()
+        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
+            step_tool = label.split(".", 1)[0]
+            if proof.excused and step_tool in assumed:
+                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
+                # cannot: no evidence that nothing checks it.
+                continue
+            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only a state-changing value a later step sets again, leaving the right end state, is a corrected
+                # draft no check must notice; a read-only lookup leaves the same state and is always checked.
+                step_is_write = (
+                    step_tool in state_changing
+                    if state_changing
+                    else (untouched_state is not None and right_state is not None and right_state != untouched_state)
+                )
+                if corrected and step_is_write:
+                    ended = _end_state(wrong_world)
+                    if not (ended is not None and ended == right_state) and all(
+                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                        for name, source in held
+                    ):
+                        proof.unchecked.append(label)
+                elif all(
+                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                    for name, source in held
+                ):
+                    proof.unchecked.append(label)
+            finally:
+                wrong_world.close()
         # Record every check that passes without an action. Even when another checkpoint makes the
         # overall scenario non-vacuous, showing this one as green would award unsupported credit —
         # exactly the misleading partial-pass display the proof gate exists to prevent.
@@ -3638,6 +3645,14 @@ def prove(
         proof.broken += control_broken(proof.controls)
         if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
             proof.vacuous = False
+        if proof.weak and proof.outcome == "change" and not proof.vacuous:
+            failed_by_control = {
+                name
+                for one in proof.ran_controls
+                if one.get("failed")
+                for name in (one.get("failing") or ())
+            }
+            proof.weak = [name for name in proof.weak if name not in failed_by_control]
         return proof
     finally:
         if prepared_conn is not None:
