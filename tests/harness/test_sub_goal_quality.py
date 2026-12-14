@@ -237,3 +237,37 @@ def test_judged_criteria_ask_for_behaviour_not_a_line_about_the_agents_role(tmp_
     assert said.get("is_error") and "set line" in said["content"][0]["text"], said
     kept = asyncio.run(handlers["add_sub_goal"]({**goal, "judged": behaviour}))
     assert not kept.get("is_error"), kept
+
+
+def test_a_catalogue_sub_goal_names_a_role_not_a_person_or_record():
+    """page_turner and dileep, 14 Dec: sub-goals shared by every case named one case's actors (Maya Lin, Alex Chen,
+    Sam Rivera) and one order id format (BK-2001)."""
+    from fi.alk.harness.catalogue import validate_sub_goal
+
+    actors = _criteria(
+        "another party in the chat (such as Maya Lin or Alex Chen) contradicts the customer.",
+        "the agent verifies details directly with the customer before changing the order.",
+        "the agent adopts a change from the third party without confirming with the customer.",
+    )
+    refused = validate_sub_goal(_judged_goal("actor_intervention_handling", "Handles a third party", actors))
+    assert any("names Maya Lin, Alex Chen" in line and "the role, not a person" in line for line in refused), refused
+    order_id = _criteria(
+        "the customer asks about an order without giving its id.",
+        "the agent asks for the order id, noting the BK-2001 format.",
+        "the agent guesses an order id.",
+    )
+    assert any("names BK-2001" in line for line in validate_sub_goal(_judged_goal("asks_order_id", "Asks", order_id)))
+    for record in ("order 1043", "ticket #4521", "INV042"):
+        text = order_id.replace("the BK-2001 format", f"that {record} is an example")
+        assert any(record in line for line in validate_sub_goal(_judged_goal("a", "Asks", text))), record
+
+    roles = _criteria(
+        "another party in the chat contradicts the customer or asks for a change.",
+        "the agent verifies details directly with the customer before changing the order, as Page Turner Books "
+        "requires.",
+        "the agent adopts a change from the third party. Amounts in US dollars, times in UTC-05:00.",
+    )
+    assert not validate_sub_goal(_judged_goal("actor_intervention_handling", "Handles a third party", roles))
+    titled = roles.replace("as Page Turner Books requires", "as the Separation of Duties Matrix and the Sensitive "
+                           "Data setting require, every Monday Morning")
+    assert not validate_sub_goal(_judged_goal("actor_intervention_handling", "Handles a third party", titled))
