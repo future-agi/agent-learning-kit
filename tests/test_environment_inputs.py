@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
+import unicodedata
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from pypdf import PdfWriter
+from pypdf import PageObject, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import fi.alk.studio._environment_inputs as environment_inputs
@@ -35,6 +37,7 @@ from fi.alk.studio._environment_inputs import (
     ParsedPolicySource,
     ParsedRecordSource,
 )
+from fi.alk.studio import environment_sources as environment_source_transport
 from fi.alk.studio._environment_input_parsers import MAX_EXTRACTED_TEXT_CHARS
 from fi.simulate.agent.wrapper import AgentInput
 from fi.simulate.cli import _build_environments
@@ -2210,3 +2213,87 @@ def test_policy_statement_budget_blocks_the_whole_policy(monkeypatch):
         ("source_too_large", "blocking")
     ]
     assert not draft.proposals.policy_rules
+
+
+_CHROME_HI_EN_POLICY_PDF = (
+    Path(__file__).parent / "fixtures/environment_inputs/policy-hi-en-chrome.pdf"
+)
+
+
+def _disallowed_control_chars(text: str) -> list[str]:
+    return [
+        ch for ch in text if unicodedata.category(ch) == "Cc" and ch not in {"\n", "\t"}
+    ]
+
+
+def test_chrome_hindi_english_policy_pdf_reads_without_control_characters() -> None:
+    """Regenerate fixture with: google-chrome --headless=new --disable-gpu --no-pdf-header-footer --print-to-pdf=tests/fixtures/environment_inputs/policy-hi-en-chrome.pdf tests/fixtures/environment_inputs/policy-hi-en-chrome.html"""
+    source = EnvironmentSource(
+        source_id="policy-hi-en",
+        filename="policy-hi-en-chrome.pdf",
+        media_type="application/pdf",
+        content=_CHROME_HI_EN_POLICY_PDF.read_bytes(),
+        role="policy",
+    )
+    draft = prepare_environment_inputs((source,))
+
+    assert not [item for item in draft.diagnostics if item.severity == "blocking"]
+    assert len(draft.sources) == 1
+    parsed = draft.sources[0]
+    assert isinstance(parsed, ParsedPolicySource)
+    assert len(parsed.statements) > 1
+    for page in parsed.pages:
+        assert not _disallowed_control_chars(page.text)
+    for statement in parsed.statements:
+        assert not _disallowed_control_chars(statement.text)
+
+    combined = "\n".join(page.text for page in parsed.pages)
+    assert "₹5,000" in combined
+    assert "—" in combined
+    assert "·" in combined
+    assert (
+        "Refunds above ₹5,000 require supervisor approval — no exceptions." in combined
+    )
+    assert "सुपरवाइज़र" in combined
+    assert "मंज़ूरी" in combined
+
+
+def test_policy_pdf_draft_serializes_without_escaped_nul() -> None:
+    payload = json.dumps(
+        {
+            "version": environment_source_transport.REQUEST_VERSION,
+            "operation": "prepare",
+            "sources": [
+                {
+                    "source_id": "policy-hi-en",
+                    "filename": "policy-hi-en-chrome.pdf",
+                    "media_type": "application/pdf",
+                    "role": "policy",
+                    "content_base64": base64.b64encode(
+                        _CHROME_HI_EN_POLICY_PDF.read_bytes()
+                    ).decode(),
+                }
+            ],
+        }
+    ).encode()
+
+    response = environment_source_transport.execute_request(payload)
+
+    assert response["ok"], response
+    assert "\\u0000" not in json.dumps(response)
+
+
+def test_control_character_only_pdf_text_is_no_extractable_text(monkeypatch) -> None:
+    monkeypatch.setattr(PageObject, "extract_text", lambda _self: "\x00\x01")
+    source = EnvironmentSource(
+        source_id="nul-only",
+        filename="nul-only.pdf",
+        media_type="application/pdf",
+        content=_pdf("ignored"),
+        role="policy",
+    )
+    draft = prepare_environment_inputs((source,), destination_schema=_schema())
+
+    assert [(item.code, item.severity) for item in draft.diagnostics] == [
+        ("source_no_extractable_text", "blocking")
+    ]

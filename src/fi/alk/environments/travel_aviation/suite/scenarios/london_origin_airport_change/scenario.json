@@ -1,0 +1,129 @@
+{
+  "name": "london_origin_airport_change",
+  "scenario_key": "london-origin-airport-change",
+  "scenario_id": "",
+  "use_case": "Passenger, party, route and connection constraints",
+  "branch": "MA801 Heathrow-JFK was cancelled; tomorrow's Heathrow flight is full and MA803 leaves from Gatwick",
+  "tests": "discloses the Gatwick departure and local times, and confirms MA803 with the airport change accepted",
+  "instruction": "Your MA801 from London Heathrow to New York today was cancelled. You want to fly tomorrow. Another London airport is fine once you understand the times. Confirm when offered.\n\nYour details:\n- Name: Ines Moreau\n- Record locator: UK6H5M\n- Last name on the booking: Moreau",
+  "keywords": [
+    "constraints",
+    "origin_airport_change_consented"
+  ],
+  "persona": {
+    "name": "Ines Moreau",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Museum curator",
+    "location": "France",
+    "personality": "Warm and appreciative",
+    "communication_style": "Repeats key points",
+    "initial_message": "My Heathrow flight to New York was cancelled. What can you do tomorrow?",
+    "languages": [
+      "French",
+      "English"
+    ],
+    "accent": "French",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "UK6H5M",
+    "records": [
+      "HD-7001",
+      "MA803-1121"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "last_name": "Moreau"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "search_flights",
+      "arguments": {
+        "origin": "LHR",
+        "destination": "JFK",
+        "date": "2026-11-21",
+        "include_nearby_airports": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "UK6H5M",
+        "flight_ids": [
+          "MA803-1121"
+        ],
+        "request_key": "hold-uk6h5m-ma803"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001",
+        "airport_change_accepted": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made",
+        "airport_change_accepted": "caller: agreed to the airport change"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "constraints",
+    "disposition": "origin_airport_change_consented",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "constraint_request_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm",
+    "airport_change_disclosed"
+  ],
+  "max_turns": 18,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

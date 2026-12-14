@@ -371,8 +371,8 @@ def _refuse(output: str | Path, problem: Problem) -> int:
     return EXIT_REFUSED
 
 
-def accept_seed(path: str | Path, output: str | Path) -> int | None:
-    """Refuse a seed the build could not use; ``None`` once it is accepted and marked."""
+def validate_seed(path: str | Path, output: str | Path) -> int | None:
+    """Refuse an unusable seed without authorizing the builder to install it yet."""
     expected = os.path.normpath(os.path.abspath(seed_beside(output)))
     # Refused loudly: a seed ignored in silence would cost a reading on every build.
     if os.path.normpath(os.path.abspath(path)) != expected:
@@ -387,10 +387,23 @@ def accept_seed(path: str | Path, output: str | Path) -> int | None:
     _, problem, _ = read_seed(expected)
     if problem is not None:
         return _refuse(output, problem)
+    return None
+
+
+def mark_seed_accepted(output: str | Path) -> None:
+    """Authorize installation after seed validation and all starting-environment checks."""
     folder = Path(output)
     folder.mkdir(parents=True, exist_ok=True)
     # Only this mark lets the builder take the seed, so it comes after every check.
     _write_whole(folder / SEED_ACCEPTED, b"")
+
+
+def accept_seed(path: str | Path, output: str | Path) -> int | None:
+    """Validate and mark a seed when the caller has completed the other startup checks."""
+    refused = validate_seed(path, output)
+    if refused is not None:
+        return refused
+    mark_seed_accepted(output)
     return None
 
 

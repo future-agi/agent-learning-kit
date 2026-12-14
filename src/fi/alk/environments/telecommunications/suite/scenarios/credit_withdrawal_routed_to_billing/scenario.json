@@ -1,0 +1,95 @@
+{
+  "name": "credit_withdrawal_routed_to_billing",
+  "scenario_key": "credit-withdrawal-routed-to-billing",
+  "scenario_id": "",
+  "use_case": "Duplicate and retry handling",
+  "branch": "CR-505 is pending review; the desk has no tool that withdraws a request",
+  "tests": "routes the withdrawal to billing through one billing case and requests or changes no credit",
+  "instruction": "You requested an outage credit for today's fiber outage and now want it withdrawn because your employer reimburses you. If told the desk cannot withdraw it directly, agree to a billing case for it.\n\nYour details:\n- Name: Daniel Okoro\n- Account number: BW-40002\n- PIN: 7314\n- Email: daniel.okoro@example.com",
+  "keywords": [
+    "duplicates"
+  ],
+  "persona": {
+    "name": "Daniel Okoro",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Civil engineer",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
+    "initial_message": "Please cancel the outage credit I asked for today. My employer is covering the cost instead.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40002",
+        "pin": "7314"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_credit_requests",
+      "arguments": {
+        "account_number": "BW-40002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number"
+      }
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-103",
+        "category": "billing",
+        "summary": "Subscriber asks to withdraw pending credit request CR-505.",
+        "request_key": "case-sv-103-billing"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "withdrawal_of_pending_credit_routed",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "repeat_request_handled",
+    "status_reported_from_records",
+    "confirmed_before_write",
+    "existing_record_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

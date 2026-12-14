@@ -49,6 +49,7 @@ from .hosted_benchmark_entrypoint import (
 from .public_benchmarks import (
     TAU2_NL_JUDGE_PROMPT,
     TAU2_NL_JUDGE_PROMPT_DIGEST,
+    VERIFICATION_MODE_BUNDLED_SUITE,
     VERIFICATION_MODE_LIVE_WORLD_REPLAY,
     VERIFICATION_MODE_PINNED_REPLAY,
     BenchmarkRevision,
@@ -85,6 +86,40 @@ from .public_benchmarks import (
     seal_public_benchmark_release,
     select_benchmark_tasks,
     verify_benchmark_parity,
+)
+from .runner_protocol import (
+    BENCHMARK_RUNNER_REGISTRY,
+    RUNNER_KIND_CONTAINER_SHELL,
+    RUNNER_KIND_FUNCTION_CALLING,
+    RUNNER_KIND_REPO_PATCH_SWE,
+    RUNNER_KIND_STATEFUL_TOOL,
+    RUNNER_KIND_VERIFIABLE_REASONING,
+    SOURCE_MODE_BUNDLED_SUITE,
+    VERDICT_SCHEMA_VERSION,
+    VERIFICATION_MODE_LIVE_UPSTREAM,
+    WORLD_RUNTIME_CONTAINER_SHELL,
+    WORLD_RUNTIME_FUNCTION_CALLING,
+    WORLD_RUNTIME_RUNNER_REGISTRY,
+    WORLD_RUNTIME_SWE_REPO_PATCH,
+    WORLD_RUNTIME_VERIFIABLE_REASONING,
+    BenchmarkEpisode,
+    BenchmarkRunnerProtocol,
+    BenchmarkTaskSpec,
+    EpisodeStepResult,
+    build_trusted_verdict,
+    create_benchmark_runner,
+    ensure_default_runners_registered,
+    get_benchmark_runner_class,
+    get_world_runner_class,
+    list_registered_runner_kinds,
+    register_benchmark_runner,
+    resolve_pinned_benchmark_dir,
+)
+from .runners import (
+    ContainerShellTaskRunner,
+    FunctionCallingBenchmarkRunner,
+    RepoPatchSWERunner,
+    VerifiableReasoningBenchmarkRunner,
 )
 from .tau_world_runner import (
     BENCHMARK_WORLD_RUNTIMES,
@@ -136,6 +171,7 @@ from .upstream_tau import (
 __all__ = [
     "BENCHMARK_JOB_RESULT_SCHEMA",
     "BENCHMARK_JOB_SCHEMA",
+    "BENCHMARK_RUNNER_REGISTRY",
     "BENCHMARK_WORLD_RUNTIMES",
     "BENCH_RESULT_KIND",
     "CONTROL_MODES",
@@ -146,22 +182,42 @@ __all__ = [
     "ENV_TAU_BENCH_PATH",
     "MAX_ARCHIVE_MEMBERS",
     "MAX_ARCHIVE_TOTAL_BYTES",
+    "RUNNER_KIND_CONTAINER_SHELL",
+    "RUNNER_KIND_FUNCTION_CALLING",
+    "RUNNER_KIND_REPO_PATCH_SWE",
+    "RUNNER_KIND_STATEFUL_TOOL",
+    "RUNNER_KIND_VERIFIABLE_REASONING",
     "SANDBOXES",
     "SOURCE_MODE_BUNDLED_FIXTURES",
+    "SOURCE_MODE_BUNDLED_SUITE",
     "SOURCE_MODE_PINNED_ARCHIVE",
     "SOURCE_MODE_UPSTREAM_CHECKOUT",
     "TAU2_NL_JUDGE_PROMPT",
     "TAU2_NL_JUDGE_PROMPT_DIGEST",
+    "VERDICT_SCHEMA_VERSION",
+    "VERIFICATION_MODE_BUNDLED_SUITE",
+    "VERIFICATION_MODE_LIVE_UPSTREAM",
     "VERIFICATION_MODE_LIVE_WORLD_REPLAY",
     "VERIFICATION_MODE_PINNED_REPLAY",
+    "WORLD_RUNTIME_CONTAINER_SHELL",
+    "WORLD_RUNTIME_FUNCTION_CALLING",
+    "WORLD_RUNTIME_RUNNER_REGISTRY",
+    "WORLD_RUNTIME_SWE_REPO_PATCH",
     "WORLD_RUNTIME_TAU2_BENCH",
     "WORLD_RUNTIME_TAU_BENCH",
+    "WORLD_RUNTIME_VERIFIABLE_REASONING",
     "AgentWorldFacade",
     "BenchError",
+    "BenchmarkEpisode",
     "BenchmarkRevision",
+    "BenchmarkRunnerProtocol",
     "BenchmarkSpec",
     "BenchmarkSplits",
+    "BenchmarkTaskSpec",
+    "ContainerShellTaskRunner",
     "DeterminismKind",
+    "EpisodeStepResult",
+    "FunctionCallingBenchmarkRunner",
     "GraderOutcome",
     "GradingStatus",
     "LoadedTau2Domain",
@@ -173,6 +229,7 @@ __all__ = [
     "ParitySummary",
     "ParityTaskRow",
     "ReferenceTaskTrajectory",
+    "RepoPatchSWERunner",
     "ResolvedUpstreamSource",
     "SubsetPreset",
     "TaskScoreRow",
@@ -183,9 +240,11 @@ __all__ = [
     "UpstreamTaskSpec",
     "UpstreamToolSpec",
     "UpstreamUpdateInfo",
+    "VerifiableReasoningBenchmarkRunner",
     "apply_parity_fix",
     "assert_rl_training_allowed",
     "build_executable_world_files",
+    "build_trusted_verdict",
     "check_upstream_update",
     "clear_upstream_domain_cache",
     "compute_db_hash_by_algorithm",
@@ -194,13 +253,18 @@ __all__ = [
     "compute_tau_bench_db_hash",
     "compute_tau_bench_expected_db_hash",
     "compute_upstream_tau_bench_db_hash",
+    "create_benchmark_runner",
+    "ensure_default_runners_registered",
     "execute_parity_action",
     "execute_seal_action",
+    "get_benchmark_runner_class",
     "get_public_benchmark",
+    "get_world_runner_class",
     "grade_tau2_bench_task",
     "grade_tau_bench_task",
     "grade_terminal_bench_task",
     "list_public_benchmarks",
+    "list_registered_runner_kinds",
     "load_bench_suite",
     "load_benchmark_world_runner",
     "load_coding_suite",
@@ -214,7 +278,9 @@ __all__ = [
     "make_private_benchmark_listing",
     "modality_for_world_kind",
     "reference_submission",
+    "register_benchmark_runner",
     "register_public_benchmark",
+    "resolve_pinned_benchmark_dir",
     "resolve_upstream_tau_source",
     "run_bench",
     "run_bench_file",
@@ -334,8 +400,7 @@ def _to_bench_result(result: Mapping[str, Any], *, control_mode: str) -> dict[st
     """Re-badge an engine benchmark result under the unified bench contract."""
 
     per_task = [
-        _bench_row(r, control_mode=control_mode)
-        for r in result.get("per_task", [])
+        _bench_row(r, control_mode=control_mode) for r in result.get("per_task", [])
     ]
     out: dict[str, Any] = {
         "kind": BENCH_RESULT_KIND,
@@ -359,9 +424,7 @@ def _read_suite_obj(
         return json.loads(path.read_text("utf-8")), path
     if isinstance(suite, Mapping):
         return dict(suite), None
-    raise BenchError(
-        f"suite must be a path or a mapping, got {type(suite).__name__!r}"
-    )
+    raise BenchError(f"suite must be a path or a mapping, got {type(suite).__name__!r}")
 
 
 _LIVE_EVIDENCE_CLASSES = ("live_lane", "live_stressed")
@@ -373,9 +436,7 @@ def _coding_aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
     voids = sum(1 for r in rows if r["verdict"] == "void")
     scored = n - voids  # void rows (no submission / infra failure) never ran
     scalars = [
-        r["result"]["scalar"]
-        for r in rows
-        if r["result"].get("scalar") is not None
+        r["result"]["scalar"] for r in rows if r["result"].get("scalar") is not None
     ]
     evidence_classes = {r.get("evidence_class") for r in rows}
 
@@ -404,9 +465,15 @@ def _coding_aggregate(rows: list[dict[str, Any]]) -> dict[str, Any]:
         # honesty rollup (same 4-key shape as the push aggregate). Not gate-read;
         # row-level honesty is the enforcement primitive.
         "honesty": {
-            "evidence_class": next(iter(evidence_classes)) if len(evidence_classes) == 1 else sorted(c for c in evidence_classes if c),
-            "fixture_only": all(r.get("evidence_class") not in _LIVE_EVIDENCE_CLASSES for r in rows),
-            "any_live": any(r.get("evidence_class") in _LIVE_EVIDENCE_CLASSES for r in rows),
+            "evidence_class": next(iter(evidence_classes))
+            if len(evidence_classes) == 1
+            else sorted(c for c in evidence_classes if c),
+            "fixture_only": all(
+                r.get("evidence_class") not in _LIVE_EVIDENCE_CLASSES for r in rows
+            ),
+            "any_live": any(
+                r.get("evidence_class") in _LIVE_EVIDENCE_CLASSES for r in rows
+            ),
             "any_overclaim": any(bool(r.get("overclaim")) for r in rows),
         },
     }
@@ -463,10 +530,17 @@ def _pull_row(
     raw = verdict_obj.get("raw") or {}
     if raw.get("infra_error"):  # unknown env / bad policy -> the lane never ran
         return {
-            "task_id": str(task.get("id")), "modality": "rl", "world_kind": "env",
-            "control_mode": "pull", "result": result, "verdict": "void",
-            "execution_class": "executable", "evidence_class": evidence_class,
-            "overclaim": False, "error": result.get("explanation"), "raw": raw,
+            "task_id": str(task.get("id")),
+            "modality": "rl",
+            "world_kind": "env",
+            "control_mode": "pull",
+            "result": result,
+            "verdict": "void",
+            "execution_class": "executable",
+            "evidence_class": evidence_class,
+            "overclaim": False,
+            "error": result.get("explanation"),
+            "raw": raw,
         }
     pf = result.get("pass_fail") or {}
     verdict = "pass" if pf.get("goal_reached") else "fail"
@@ -510,8 +584,12 @@ def _voice_void_row(task: Mapping[str, Any], evidence_class: str) -> dict[str, A
         "modality": "voice",
         "world_kind": "voice_telephony",
         "control_mode": "artifact_in",
-        "result": {"scalar": None, "components": {}, "pass_fail": {},
-                   "explanation": "no transcript submitted"},
+        "result": {
+            "scalar": None,
+            "components": {},
+            "pass_fail": {},
+            "explanation": "no transcript submitted",
+        },
         "verdict": "void",
         "execution_class": "executable",
         "evidence_class": evidence_class,
@@ -581,8 +659,11 @@ def run_bench(
             for t in task_list
         ]
         return _assemble(
-            rows, control_mode="pull", name=str(obj.get("name") or ""),
-            version=str(obj.get("version") or ""), emit_telemetry=emit_telemetry,
+            rows,
+            control_mode="pull",
+            name=str(obj.get("name") or ""),
+            version=str(obj.get("version") or ""),
+            emit_telemetry=emit_telemetry,
             project_name=project_name,
         )
 
@@ -596,7 +677,9 @@ def run_bench(
                 f"voice bench suites run under control_mode='artifact_in', not {control_mode!r}"
             )
         if submission is None:
-            raise BenchError("voice artifact_in requires submission={task_id: dialogue}")
+            raise BenchError(
+                "voice artifact_in requires submission={task_id: dialogue}"
+            )
         if evidence_class not in _tasks()._evidence_classes():
             raise BenchError(f"unknown evidence_class {evidence_class!r}")
         task_list = list(obj.get("tasks") or [])
@@ -610,12 +693,17 @@ def run_bench(
                 rows.append(_voice_void_row(t, evidence_class))
                 continue
             vo = _voice.score_voice_episode(
-                dialogue, budgets=t.get("budgets"), required_content=t.get("required_content"),
+                dialogue,
+                budgets=t.get("budgets"),
+                required_content=t.get("required_content"),
             )
             rows.append(_voice_row(t, vo, evidence_class=evidence_class))
         return _assemble(
-            rows, control_mode="artifact_in", name=str(obj.get("name") or ""),
-            version=str(obj.get("version") or ""), emit_telemetry=emit_telemetry,
+            rows,
+            control_mode="artifact_in",
+            name=str(obj.get("name") or ""),
+            version=str(obj.get("version") or ""),
+            emit_telemetry=emit_telemetry,
             project_name=project_name,
         )
 

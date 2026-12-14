@@ -636,6 +636,103 @@ def test_evaluation_explanation_follows_the_completion_policy(publish_policy, mo
     assert "gen_ai.evaluation.explanation" not in omitted.attributes
 
 
+@pytest.mark.parametrize("background", [False, True], ids=["blocking", "background"])
+@pytest.mark.parametrize("capture", [True, False], ids=["redacted", "omitted"])
+def test_framework_evaluator_result_and_error_text_follow_completion_policy(
+    publish_policy, background, capture
+):
+    from fi.evals.framework import BlockingEvaluator, NonBlockingEvaluator, create_evaluation
+
+    publish_policy(
+        ContentConfig(
+            capture_prompts=not capture,
+            capture_completions=capture,
+            # Filtering twice would also match the first pass's replacement.
+            redact_patterns=[rf"{ACCOUNT_PATTERN}|REDACTED"],
+            redact_pii=True,
+            max_content_length=23,
+        )
+    )
+    text = f"{ACCOUNT} {EMAIL} follows"
+    # An evaluator's text is still result content if its key matches a metadata field.
+    output = {"annotation": text, "version": text, "score": 0.25, "passed": False}
+
+    def fail(_inputs):
+        raise ValueError(text)
+
+    evaluations = [
+        SimpleNamespace(
+            name="check", version="1.2", evaluate=lambda _: output,
+            get_span_attributes=lambda result: result,
+        ),
+        SimpleNamespace(name="broken", version="1.2", evaluate=fail),
+        create_evaluation("automatic", evaluate_fn=lambda _: {EMAIL: 1.0, "score": 0.5})(),
+    ]
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("eval"):
+        if background:
+            with NonBlockingEvaluator(evaluations) as evaluator:
+                results = evaluator.evaluate({}).results(timeout=5).results
+        else:
+            results = BlockingEvaluator(evaluations).evaluate({})
+
+    completed, failed, automatic = results
+    assert completed.value["annotation"] == text
+    assert failed.failed and failed.error == text
+    assert automatic.value == {EMAIL: 1.0, "score": 0.5}
+    attrs = _only_span(exporter)
+    assert not any(EMAIL in key for key in attrs)
+    assert attrs["eval.automatic.score"] == 0.5
+    for key in ("eval.check.annotation", "eval.broken.error"):
+        if capture:
+            assert attrs[key] == "[REDACTED] [REDACTED] f"
+        else:
+            assert key not in attrs
+    assert attrs["eval.check.score"] == 0.25 and attrs["eval.check.passed"] is False
+    assert attrs["eval.check.status"] == "completed" and attrs["eval.check.version"] == "1.2"
+    assert attrs["eval.broken.status"] == "failed" and attrs["eval.broken.latency_ms"] >= 0
+
+
+@pytest.mark.parametrize("capture", [True, False], ids=["redacted", "omitted"])
+def test_framework_public_enrichment_filters_attributes_and_events(publish_policy, capture):
+    from fi.evals.framework import SpanEnricher, enrich_span
+
+    publish_policy(ContentConfig(
+        capture_completions=capture,
+        # A second application would redact inside the first replacement.
+        redact_patterns=[rf"{ACCOUNT_PATTERN}|REDACTED"],
+        max_content_length=10,
+    ))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    text = f"{ACCOUNT} details"
+    version = "1.2.3-release"
+    with provider.get_tracer("test").start_as_current_span("eval") as span:
+        assert enrich_span(span, "direct", {"version": text})
+        with pytest.raises(ValueError):
+            with SpanEnricher("check", version) as enricher:
+                assert enricher.set_result({"annotation": text, "score": 0})
+                assert enricher.set_error(text)
+                raise ValueError(text)
+
+    (finished,) = exporter.get_finished_spans()
+    attrs = finished.attributes
+    started, failed = finished.events
+    assert started.name == "eval.started" and started.attributes["eval.version"] == version
+    assert failed.name == "eval.failed" and failed.attributes["eval.name"] == "check"
+    assert attrs["eval.check.version"] == version and attrs["eval.check.status"] == "failed"
+    assert attrs["eval.check.score"] == 0
+    for fields, key in ((attrs, "eval.direct.version"), (attrs, "eval.check.annotation"),
+                        (attrs, "eval.check.error"), (failed.attributes, "error")):
+        if capture:
+            assert fields[key] == "[REDACTED]"
+        else:
+            assert key not in fields
+
+
 def test_one_shot_pattern_and_pii_iterables_are_kept_and_redact(publish_policy):
     content = ContentConfig(
         redact_pii=True,

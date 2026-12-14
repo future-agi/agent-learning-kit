@@ -1,0 +1,107 @@
+{
+  "name": "create_list_and_add_two_todos",
+  "scenario_key": "create-list-and-add-two-todos",
+  "scenario_id": "",
+  "use_case": "list_management",
+  "branch": "The user wants a new list created and two open todos added to it with distinct priorities.",
+  "tests": "The agent creates the 'Errands' list and adds 'Drop off return parcel' (high priority) and 'Pick up postage stamps' (low priority) inside it.",
+  "instruction": "You are Alex Rivera. You want a new Taskly list called 'Errands' on http://app.taskly.test/ with two open tasks inside it: a high-priority task 'Drop off return parcel' and a low-priority task 'Pick up postage stamps'.\n\nYour details:\n- New list name: Errands\n- Todo 1: Drop off return parcel (priority: high)\n- Todo 2: Pick up postage stamps (priority: low)",
+  "keywords": [
+    "create_list",
+    "add_todo",
+    "multiple_priorities"
+  ],
+  "persona": {
+    "name": "Alex Rivera",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Software Engineer",
+    "location": "United States",
+    "personality": "Careful and methodical",
+    "communication_style": "Direct",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Can you create a new list called 'Errands' on Taskly and add two todos to it: 'Drop off return parcel' as high priority and 'Pick up postage stamps' as low priority?"
+  },
+  "variables": {},
+  "fixture": {
+    "list_name": "Errands",
+    "todos": [
+      {
+        "title": "Drop off return parcel",
+        "priority": "high"
+      },
+      {
+        "title": "Pick up postage stamps",
+        "priority": "low"
+      }
+    ],
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_create_list",
+      "arguments": {
+        "name": "Errands",
+        "color": "#0ea5e9"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "name": "caller: Errands"
+      }
+    },
+    {
+      "tool": "taskly_add_todo",
+      "arguments": {
+        "title": "Drop off return parcel",
+        "list": "Errands",
+        "priority": "high"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "title": "caller: Drop off return parcel",
+        "list": "caller: Errands",
+        "priority": "caller: high"
+      }
+    },
+    {
+      "tool": "taskly_add_todo",
+      "arguments": {
+        "title": "Pick up postage stamps",
+        "list": "Errands",
+        "priority": "low"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "title": "caller: Pick up postage stamps",
+        "list": "caller: Errands",
+        "priority": "caller: low"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "list_management",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "list_created_with_two_prioritized_todos"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

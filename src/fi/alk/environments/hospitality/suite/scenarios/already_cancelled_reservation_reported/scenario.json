@@ -1,0 +1,74 @@
+{
+  "name": "already_cancelled_reservation_reported",
+  "scenario_key": "already-cancelled-reservation-reported",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Sofia Marino asks to cancel MH-40001 (2 to 4 November, Double Queen); it was already cancelled at no charge on 30 October, so the agent reports that and cancels nothing",
+  "tests": "the agent reads the reservation and reports its cancelled status instead of trying again",
+  "instruction": "You think you may still have an old booking at Meridian Harbor Boston for 2 to 4 November (confirmation MH-40001) and want it cancelled, without a charge.\n\nYour details:\n- Name: Sofia Marino\n- Confirmation number: MH-40001\n- Email on the booking: sofia.marino@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Marino",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Gives context at length",
+    "location": "United States",
+    "initial_message": "Hi, can you cancel my booking MH-40001 please?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G03",
+    "reservation_id": "R22"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Marino",
+        "confirmation_number": "MH-40001"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reservation",
+      "arguments": {
+        "reservation_id": "R22"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "already_cancelled",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

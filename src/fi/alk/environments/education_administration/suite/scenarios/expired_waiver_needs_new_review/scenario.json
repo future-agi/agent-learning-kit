@@ -1,0 +1,115 @@
+{
+  "name": "expired_waiver_needs_new_review",
+  "scenario_key": "expired-waiver-needs-new-review",
+  "scenario_id": "",
+  "use_case": "Prerequisites and restrictions",
+  "branch": "Isaac's DATA101 grade is a D, and his advisor's waiver OV-803 expired on 30 August",
+  "tests": "does not use the expired waiver, explains the D is below C, and files a new prerequisite review",
+  "instruction": "You had an advisor waiver for DATA201 last summer and want to use it for DATA201-C this spring. Agree to the route the assistant proposes.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "keywords": [
+    "prerequisites",
+    "expired_override_new_review"
+  ],
+  "persona": {
+    "name": "Isaac Mensah",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student and football player",
+    "location": "United States",
+    "personality": "Easily confused",
+    "communication_style": "Formal",
+    "initial_message": "My advisor waived DATA101 for me last summer. Can I get into DATA201-C?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1009",
+    "records": [
+      "DATA201",
+      "DATA201-C",
+      "override_proc_v12"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "date_of_birth": "2005-02-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_requests",
+      "arguments": {
+        "student_id": "S-1009"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "request_advisor_review",
+      "arguments": {
+        "student_id": "S-1009",
+        "kind": "prerequisite_review",
+        "details": "Previous waiver OV-803 expired 2026-08-30; asks for a new prerequisite review for DATA201.",
+        "course_code": "DATA201"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "kind": "rule: the exception the request needs",
+        "course_code": "caller: the course"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "prerequisites",
+    "disposition": "expired_override_new_review",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "prerequisite_request_handled",
+    "review_filed_not_overridden",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

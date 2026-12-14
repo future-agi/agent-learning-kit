@@ -25,7 +25,7 @@ COPY --from=node20 /usr/local/bin/node /opt/node20/bin/node
 COPY --from=node20 /usr/local/lib/node_modules/npm /opt/node20/lib/node_modules/npm
 COPY --from=node22 /usr/local/bin/node /opt/node22/bin/node
 COPY --from=node22 /usr/local/lib/node_modules/npm /opt/node22/lib/node_modules/npm
-# Corepack installs a Node agent's lockfile with the exact npm or pnpm its packageManager pins.
+# Corepack installs a Node agent's lockfile with the exact npm, pnpm or yarn its packageManager pins.
 COPY --from=node22 /usr/local/lib/node_modules/corepack /opt/node22/lib/node_modules/corepack
 # Keep alternate interpreters at the prefix they were compiled for. Copying the same tree under
 # /opt makes the executable start, but every venv it creates still searches /usr/local for the
@@ -98,7 +98,8 @@ RUN PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     && alk-chromium --version
 
 # The two users that run environment-authored handlers map an id from a range of their own
-# (handler_host). svc-tools' is clear of those useradd may hand out from 100000 up.
+# (handler_host). Clear useradd's automatic subuid/subgid entries for svc-* users so non-handler
+# users (svc-agent, etc.) get no range and svc-tools keeps a single explicit range.
 RUN groupadd --gid 2000 svc-control \
     && useradd --uid 2000 --gid 2000 --create-home --shell /bin/bash svc-control \
     && groupadd --gid 2001 svc-agent \
@@ -109,8 +110,12 @@ RUN groupadd --gid 2000 svc-control \
     && useradd --uid 2003 --gid 2003 --create-home --shell /usr/sbin/nologin svc-data \
     && groupadd --gid 2004 svc-door \
     && useradd --uid 2004 --gid 2004 --create-home --shell /usr/sbin/nologin svc-door \
-    && printf 'svc-control:100000:65536\nsvc-tools:524288:1\n' >> /etc/subuid \
-    && printf 'svc-control:100000:65536\nsvc-tools:524288:1\n' >> /etc/subgid \
+    && groupadd --gid 2005 svc-browser \
+    && useradd --uid 2005 --gid 2005 --create-home --shell /usr/sbin/nologin svc-browser \
+    && (grep -v '^svc-' /etc/subuid > /tmp/subuid || true) && mv /tmp/subuid /etc/subuid \
+    && (grep -v '^svc-' /etc/subgid > /tmp/subgid || true) && mv /tmp/subgid /etc/subgid \
+    && printf 'svc-control:165536:65536\nsvc-tools:655360:1\n' >> /etc/subuid \
+    && printf 'svc-control:165536:65536\nsvc-tools:655360:1\n' >> /etc/subgid \
     && install -d -o svc-control -g svc-control -m 0755 /work /work/artifacts \
     && install -d -o svc-control -g svc-control -m 0700 /run/futureagi /run/user/2000 \
     && install -d -o root -g root -m 0755 /opt/alk
@@ -132,7 +137,7 @@ ENV PIP_DEFAULT_TIMEOUT=300 \
 RUN --mount=type=cache,target=/root/.cache/uv \
     export UV_LINK_MODE=copy \
     && uv export --frozen --no-dev --no-emit-project \
-      --extra livekit --extra harness-ui --extra harness-stores --extra hosted-tracing \
+      --extra livekit --extra harness-browser --extra harness-ui --extra harness-stores --extra hosted-tracing \
       --extra documents --extra environment-inputs \
       --output-file /tmp/alk-requirements.txt \
     && uv pip install --python /opt/alk-venv/bin/python -r /tmp/alk-requirements.txt \
@@ -146,6 +151,14 @@ COPY mcp-servers/filesystem/package.json mcp-servers/filesystem/package-lock.jso
 RUN cd /opt/mcp-servers/filesystem \
     && npm22 ci --omit=dev --ignore-scripts --no-audit --no-fund \
     && chmod -R a-w /opt/mcp-servers
+
+# Pre-installed React/Vite frontend template for `build_site_bundle`: baked with locked
+# dependencies so authoring builds run completely offline with zero runtime npm egress.
+COPY src/fi/alk/harness/url_gym/frontend_template/ /opt/url-gym-frontend-template/
+RUN cd /opt/url-gym-frontend-template \
+    && npm22 ci --ignore-scripts --no-audit --no-fund \
+    && chmod -R a+rX,a-w /opt/url-gym-frontend-template
+ENV ALK_URL_GYM_TEMPLATE_DIR=/opt/url-gym-frontend-template
 
 # Daytona's direct-image builder can reuse an image when only build-context
 # files change.  Bump this source revision whenever guest code changes so a
@@ -184,6 +197,12 @@ ENV PATH="/opt/alk-venv/bin:/usr/lib/postgresql/16/bin:/opt/erlang/bin:/opt/rabb
     PYTHONDONTWRITEBYTECODE=1 \
     XDG_RUNTIME_DIR=/run/user/2000 \
     ALK_HANDLER_ISOLATION=namespace
+
+# Defence in depth: lock root's password and strip setuid from interactive elevation tools.
+RUN passwd -l root \
+    && for f in /bin/su /usr/bin/newgrp /usr/bin/chsh /usr/bin/chfn /usr/bin/gpasswd; do \
+         if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; \
+       done
 
 USER svc-control
 WORKDIR /work
