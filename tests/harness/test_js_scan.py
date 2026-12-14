@@ -570,3 +570,309 @@ def test_chained_arrows_and_nested_functions_stay_linear_and_framework_skips_sco
         b"import { StateGraph } from '@langchain/langgraph';\nnew StateGraph(x);\n"
     )
     assert ("langgraph", "builds") in found
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_builds"),
+    [
+        (
+            "import { Mastra } from '@mastra/core';\nexport const m = new Mastra({});\n",
+            (("mastra", 2),),
+        ),
+        (
+            "import { Agent } from '@mastra/core/agent';\nexport const a = new Agent({});\n",
+            (("mastra", 2),),
+        ),
+        (
+            "import { VoltAgent } from '@voltagent/core';\nexport const v = new VoltAgent({});\n",
+            (("voltagent", 2),),
+        ),
+        (
+            "import { ToolLoopAgent } from 'ai';\nexport const a = new ToolLoopAgent({ model });\n",
+            (("vercel_ai", 2),),
+        ),
+        (
+            "import { Experimental_Agent } from 'ai';\nexport const a = new Experimental_Agent({ model });\n",
+            (("vercel_ai", 2),),
+        ),
+        (
+            "import { generateText } from 'ai';\nexport const r = generateText({ model, prompt: 'x', maxSteps: 5 });\n",
+            (("vercel_ai", 2),),
+        ),
+        (
+            "import { streamText } from 'ai';\nexport const r = streamText({ model, prompt: 'x', tools: { search } });\n",
+            (("vercel_ai", 2),),
+        ),
+        (
+            "import { generateText } from 'ai';\nexport const r = generateText({ model, prompt: 'x' });\n",
+            (),
+        ),
+        (
+            "import { generateText } from 'ai';\nexport const r = generateText({ ...opts });\n",
+            (),
+        ),
+        (
+            "import { Agent } from '@openai/agents-core';\nexport const a = Agent.create({ name: 'triage' });\n",
+            (("openai_agents", 2),),
+        ),
+        (
+            "import { ClaudeSDKClient } from '@anthropic-ai/claude-agent-sdk';\nexport const c = new ClaudeSDKClient();\n",
+            (("claude_agent_sdk", 2),),
+        ),
+        (
+            "import { VoicePipelineAgent } from '@livekit/agents';\nexport const v = new VoicePipelineAgent({});\n",
+            (("livekit", 2),),
+        ),
+        (
+            "import { cli } from '@livekit/agents';\ncli.runApp(opts);\n",
+            (("livekit", 2),),
+        ),
+        (
+            "import { llm } from '@livekit/agents';\nexport const a = new llm.Agent({});\n",
+            (("livekit", 2),),
+        ),
+        (
+            "import * as lk from '@livekit/agents';\nlk.cli.runApp(opts);\n",
+            (("livekit", 2),),
+        ),
+        (
+            "import { createReactAgent } from '@langchain/core';\nexport const a = createReactAgent({ llm });\n",
+            (("langchain", 2),),
+        ),
+    ],
+    ids=[
+        "mastra",
+        "mastra_subpath",
+        "voltagent",
+        "vercel_tool_loop",
+        "vercel_experimental_agent",
+        "vercel_generate_text_max_steps",
+        "vercel_stream_text_tools",
+        "vercel_plain_generate_text_ignored",
+        "vercel_spread_generate_text_ignored",
+        "openai_agents_core_static_create",
+        "claude_sdk_client",
+        "livekit_voice_pipeline",
+        "livekit_cli_run_app",
+        "livekit_llm_agent",
+        "livekit_namespace_static_member",
+        "langchain_core_react_agent",
+    ],
+)
+def test_unified_multi_framework_and_static_member_builds(
+    source: str, expected_builds: tuple[tuple[str, int], ...]
+) -> None:
+    result = js_scan.scan_js_file(source.encode("utf-8"), "src/agent.ts")
+    assert result.builds == expected_builds
+
+
+def test_unified_sdk_implied_keys_default_subpath_and_ai_sdk_factories() -> None:
+    renamed_default = "import MyOpenAI from 'openai';\nexport const c = new MyOpenAI();\n"
+    named_helper = "import { toFile } from 'openai';\nexport const f = toFile(buf);\n"
+    cjs_member = "const OpenAI = require('openai');\nexport const f = OpenAI.toFile(buf);\n"
+    subpath_client = (
+        "import { ChatOpenAI } from '@langchain/openai/chat_models';\n"
+        "export const llm = new ChatOpenAI({ model: 'gpt-4o' });\n"
+    )
+    google_default = (
+        "import { GoogleGenAI } from '@google/genai';\n"
+        "export const g = new GoogleGenAI({});\n"
+    )
+    google_vertex = (
+        "import { GoogleGenAI } from '@google/genai';\n"
+        "export const g = new GoogleGenAI({ vertexai: true });\n"
+    )
+    ai_sdk_default = (
+        "import { openai } from '@ai-sdk/openai';\n"
+        "export const m = openai('gpt-4o');\n"
+    )
+    ai_sdk_keyed = (
+        "import { createOpenAI } from '@ai-sdk/openai';\n"
+        "const apiKey = process.env.GW_KEY ?? '';\n"
+        "const openai = createOpenAI({ apiKey });\n"
+        "export const m = openai('gpt-4o');\n"
+    )
+    second_unkeyed = (
+        "import OpenAI from 'openai';\n"
+        "const a = new OpenAI({ apiKey: process.env.K });\n"
+        "const b = new OpenAI();\n"
+    )
+
+    assert js_scan.scan_js_file(renamed_default.encode()).keys == ("OPENAI_API_KEY",)
+    assert js_scan.scan_js_file(named_helper.encode()).keys == ()
+    assert js_scan.scan_js_file(cjs_member.encode()).keys == ()
+    assert js_scan.scan_js_file(subpath_client.encode()).keys == ("OPENAI_API_KEY",)
+    assert js_scan.scan_js_file(google_default.encode()).keys == (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    )
+    assert js_scan.scan_js_file(google_vertex.encode()).keys == ()
+    assert js_scan.scan_js_file(ai_sdk_default.encode()).keys == ("OPENAI_API_KEY",)
+    assert js_scan.scan_js_file(ai_sdk_keyed.encode()).keys == ()
+    assert js_scan.scan_js_file(second_unkeyed.encode()).keys == ("OPENAI_API_KEY",)
+
+
+def test_unified_env_objects_lowercase_aliases_template_block_stack_and_guards() -> None:
+    source = """
+    const host = "example.com";
+    const url = `https://${host}/api`;
+    const g1 = globalThis.process.env.GLOBAL_ONE;
+    const g2 = global.process.env.GLOBAL_TWO;
+    const viteKey = import.meta.env.VITE_KEY;
+    const bunKey = Bun.env.BUN_KEY;
+    const denoKey = Deno.env.get("DENO_KEY");
+    const { DEST_META } = import.meta.env;
+    const { DEST_BUN = "x" } = Bun.env;
+    loadFromBun(Bun.env);
+    const envRef = process.env;
+    const lower = envRef.api_key;
+    const { mixedKey } = envRef;
+    const reg = process.env.REGION ? process.env.REGION : "us";
+    if (process.env.DEBUG_MODE) console.log("on");
+    if (!process.env.LOGGED_KEY) {
+      console.error("missing")
+      process.exit(1)
+    }
+    if (process.env.UNDEF_KEY === undefined) {
+      throw new Error("missing");
+    }
+    const k1: string | undefined = process.env.BOUND_LOG_ASI;
+    if (!k1) {
+      logger.error("missing")
+      throw new Error("missing")
+    }
+    const k2 = process.env.BOUND_OR_TRIM;
+    if (!k2 || !k2.trim()) {
+      process.exit(1);
+    }
+    const k3 = process.env.BOUND_UNDEF;
+    if (k3 === undefined) {
+      throw new Error("missing");
+    }
+    if (!process.env.COMPOUND_DIRECT && process.env.MODE === "prod") {
+      throw new Error("missing");
+    }
+    const c2 = process.env.COMPOUND_BOUND;
+    if (!c2 && !other) {
+      throw new Error("missing");
+    }
+    """
+    result = js_scan.scan_js_file(source.encode("utf-8"), "src/env.ts")
+    kinds = {name: kind for name, kind, _ in result.env_reads}
+    assert kinds["GLOBAL_ONE"] == "unclear"
+    assert kinds["GLOBAL_TWO"] == "unclear"
+    assert kinds["VITE_KEY"] == "unclear"
+    assert kinds["BUN_KEY"] == "unclear"
+    assert kinds["DENO_KEY"] == "unclear"
+    assert kinds["DEST_META"] == "unclear"
+    assert kinds["DEST_BUN"] == "optional"
+    assert ("loadFromBun", 0) in result.env_call_sites
+    assert kinds["api_key"] == "unclear"
+    assert kinds["mixedKey"] == "unclear"
+    assert kinds["REGION"] == "optional"
+    assert kinds["DEBUG_MODE"] == "optional"
+    assert kinds["LOGGED_KEY"] == "required"
+    assert kinds["UNDEF_KEY"] == "required"
+    assert kinds["BOUND_LOG_ASI"] == "required"
+    assert kinds["BOUND_OR_TRIM"] == "required"
+    assert kinds["BOUND_UNDEF"] == "required"
+    assert kinds["COMPOUND_DIRECT"] != "required"
+    assert kinds["COMPOUND_BOUND"] != "required"
+
+    # Unbalanced closing brace + template interpolation inside function never crash or break scope.
+    malformed = """
+    }
+    function init() {
+      const tag = `svc-${name}`;
+      const k = process.env.AFTER_TPL;
+      if (!k) throw new Error("missing");
+    }
+    """
+    malformed_res = js_scan.scan_js_file(malformed.encode("utf-8"), "src/malformed.ts")
+    assert {n: k for n, k, _ in malformed_res.env_reads}["AFTER_TPL"] == "required"
+
+
+def test_unified_zod_and_create_env_schemas() -> None:
+    zod_src = """
+    import { z } from "zod";
+    const envSchema: ZodType = z.object({
+      API_URL: z.string().describe("API URL :)"),
+      LOG_LEVEL: z
+        .string()
+        .optional(),
+      SECRET_KEY: z.string(),
+    });
+    envSchema.strict().parse(process.env);
+    z.object({ INLINE_KEY: z.string() }).passthrough().safeParse(process.env);
+    const toolParams = z.object({
+      CITY_NAME: z.string(),
+    });
+    """
+    zod_res = js_scan.scan_js_file(zod_src.encode("utf-8"), "src/zod.ts")
+    zod_kinds = {name: kind for name, kind, _ in zod_res.env_reads}
+    assert zod_kinds == {
+        "API_URL": "required",
+        "INLINE_KEY": "required",
+        "LOG_LEVEL": "optional",
+        "SECRET_KEY": "required",
+    }
+
+    create_env_src = """
+    import { createEnv } from "@t3-oss/env-nextjs";
+    import { z } from "zod";
+    export const env = createEnv({
+      server: {
+        DATABASE_URL: z.string().min(1),
+        OPTIONAL_FLAG: z.string().optional(),
+      },
+      runtimeEnv: {
+        DATABASE_URL: process.env.DATABASE_URL,
+        OPTIONAL_FLAG: process.env.OPTIONAL_FLAG,
+      },
+      runtimeEnvStrict: {
+        STRICT_SKIP: z.string(),
+      },
+      experimental__runtimeEnv: {
+        EXP_SKIP: z.string(),
+      },
+    });
+    """
+    ce_res = js_scan.scan_js_file(create_env_src.encode("utf-8"), "src/t3.ts")
+    ce_kinds = {name: kind for name, kind, _ in ce_res.env_reads}
+    assert ce_kinds == {
+        "DATABASE_URL": "required",
+        "OPTIONAL_FLAG": "optional",
+    }
+
+
+def test_parse_package_json_entries_bytes_and_guarded_reads_linear_scaling() -> None:
+    bom_pkg = ("\ufeff" + json.dumps({"main": "dist/main.js"})).encode("utf-8")
+    entries = js_scan.parse_package_json_entries_bytes(bom_pkg, "apps/web")
+    assert "apps/web/dist/main.js" in entries
+    assert "apps/web/src/main.ts" in entries
+    assert js_scan.parse_package_json_entries_bytes(b"[" * 3_000 + b"]" * 3_000, "") == ()
+    assert js_scan.parse_package_json_entries_bytes(b" " * (70 * 1024), "") == ()
+
+    def make_guards(count: int) -> bytes:
+        body = (
+            "const key = process.env.SERVICE_KEY;\n"
+            "if (!key) {\n  throw new Error('x');\n}\n"
+            + "".join(
+                f"const k{index} = process.env.OTHER_KEY;\n" for index in range(count)
+            )
+        )
+        return body.encode("utf-8")
+
+    p1 = make_guards(1_000)
+    p2 = make_guards(2_000)
+    w1 = framework_detection._Work(50_000_000)
+    w2 = framework_detection._Work(50_000_000)
+    r1 = js_scan.scan_js_file(p1, "src/guards.ts", work=w1)
+    r2 = js_scan.scan_js_file(p2, "src/guards.ts", work=w2)
+    assert {n: k for n, k, _ in r2.env_reads} == {
+        "OTHER_KEY": "unclear",
+        "SERVICE_KEY": "required",
+    }
+    assert w1.spent <= 40 * len(p1)
+    assert w2.spent / w1.spent < 2.5
+    assert r1.env_reads == r2.env_reads
