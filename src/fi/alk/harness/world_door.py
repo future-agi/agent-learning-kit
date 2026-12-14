@@ -150,6 +150,21 @@ def door_failure(result: Any) -> str | None:
     return None
 
 
+# The exceptions the in-process door raises in the agent's tool when it holds a call. `in_process_door_bootstrap.py`
+# defines them; it runs inside the agent and imports nothing of the kit's, so their names are kept here as well.
+HELD_CALL_ERRORS = ("ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped")
+_HELD_CALL_TEXT = re.compile(r"\b(?:" + "|".join(HELD_CALL_ERRORS) + r")(?:\(|: )")
+
+
+def door_held_error(result: Any) -> str | None:
+    """The text when `result` is one of the door's own exceptions as the agent's framework handed it back to the model
+    in place of the tool's value (LangGraph's ToolNode: `Error: ToolUnavailable('the service is unavailable (503)')`),
+    else None. Only a text naming one of those exceptions by its class is read so."""
+    if isinstance(result, str) and _HELD_CALL_TEXT.search(result):
+        return result.strip()[:2000]
+    return None
+
+
 # The code of a row that marks a call of the agent's which ran without the door deciding or recording it: the trial's
 # evidence is incomplete. Never a call or a change itself.
 EVIDENCE_INCOMPLETE = "evidence_incomplete"

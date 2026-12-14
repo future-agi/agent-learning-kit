@@ -75,7 +75,7 @@ from . import tool_evidence as evidence
 from .world.runtime import Call, GeneratedWorld, graded_calls, trace_row
 from .world.stores import StoreError
 from .world.stores.postgres import AttachedPostgresStore, attached_world_store
-from .world_door import door_failure, world_action
+from .world_door import door_failure, door_held_error, world_action
 
 logger = logging.getLogger(__name__)
 
@@ -1023,6 +1023,11 @@ def _record_completed_tool_call(
     failed = door_failure(result)
     if failed is not None:
         ok, error, result = False, failed, None
+    elif ok and (held := door_held_error(result)) is not None:
+        # The door held the call and raised in the tool; the agent's framework caught it and gave the model its text.
+        # The call failed, as the door's row and the tool's span say: read as a success it is a second call of the tool.
+        ok, error, result = False, held, None
+        refused = refused or "ToolRefused" in held
     if not ok and not error:
         from .failure_reasons import NO_ERROR_GIVEN
 

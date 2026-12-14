@@ -2111,3 +2111,67 @@ def test_span_error_detail_reads_status_description_and_exception_events() -> No
 
     empty = SimpleNamespace(status=SimpleNamespace(description=""), events=())
     assert _span_error_detail(empty) == ""
+
+
+def test_a_door_fault_the_framework_hands_back_as_text_is_one_failed_call_the_door_recorded() -> None:
+    """A scenario's fault on a tool the agent runs in its own process: the door raises in the tool and LangGraph's
+    ToolNode hands the model the exception's text as the tool's value. The agent's account, the tool's span and the
+    door's row are one failed call, so the trial is measured (dileep, 14 Dec: graded unmeasured, then errored)."""
+    world = _World()
+    unavailable = "Error: ToolUnavailable('the service is unavailable (503)')\n Please fix your mistakes."
+    _record_completed_tool_call(
+        world, name="search_books", arguments={"query": "1984"}, response={"content": unavailable}, call_id="call_1"
+    )
+    _record_completed_tool_call(
+        world,
+        name="search_books",
+        arguments={"query": "George Orwell"},
+        response={"content": '[{"title": "1984", "in_stock": 2}]'},
+        call_id="call_2",
+    )
+    faulted, answered = world.calls
+    assert (faulted.ok, faulted.error, faulted.result, faulted.refused) == (False, unavailable.strip(), None, False)
+    assert (answered.ok, answered.result) == (True, [{"title": "1984", "in_stock": 2}])
+
+    spans = [
+        _call("search_books", SPAN, arguments={"query": "1984"}, at=1.0, ended_at=1.1, ok=False,
+              runtime_ids={"event_id": "b40e"}),
+        _call("search_books", SPAN, arguments={"query": "George Orwell"}, at=3.0, ended_at=3.1,
+              result=[{"title": "1984", "in_stock": 2}], runtime_ids={"event_id": "d42a"}),
+    ]
+    merged = call_runner._merge_span_calls(list(world.calls), spans)
+
+    assert [(call.arguments["query"], call.ok, call.seen_by) for call in merged] == [
+        ("1984", False, [SPAN]),
+        ("George Orwell", True, [SPAN]),
+    ]
+    log = [
+        {"name": "search_books", "action": "search_books", "outcome": "faulted", "error": "unavailable"},
+        {"name": "search_books", "action": "search_books", "outcome": "committed", "ok": True},
+    ]
+    assert call_runner.evidence_notices(log, merged, {"search_books": {"action": "search_books"}}) == []
+
+
+def test_only_the_doors_own_exceptions_read_as_a_held_call() -> None:
+    from fi.alk.harness import in_process_door_bootstrap as bootstrap
+    from fi.alk.harness.world_door import HELD_CALL_ERRORS
+
+    # The kit keeps the names of the exceptions the door raises in the agent: the two lists never drift apart.
+    raised = {"ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped"}
+    assert set(HELD_CALL_ERRORS) == raised
+    assert all(isinstance(getattr(bootstrap, name), type) for name in raised)
+
+    world = _World()
+    for content in (
+        "Error: ToolTimedOut('the request timed out')\n Please fix your mistakes.",
+        "ToolRefused: refused (403): approval not given",
+        "the request timed out",  # the tool's own words, never the door's exception
+        "No ToolFailed orders found",
+    ):
+        _record_completed_tool_call(world, name="get_order_status", arguments={}, response={"content": content})
+
+    timed_out, refused, own_words, mention = world.calls
+    assert (timed_out.ok, timed_out.refused) == (False, False)
+    assert (refused.ok, refused.refused) == (False, True)
+    assert (own_words.ok, own_words.result) == (True, "the request timed out")
+    assert (mention.ok, mention.result) == (True, "No ToolFailed orders found")
