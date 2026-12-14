@@ -968,6 +968,8 @@ def _declared_env_file_services(
         """``folder`` is where Compose reads this file's relative paths from, which is not
         always the file's own folder."""
         path = os.path.normpath(path)
+        # Both are normalised, or files that name each other would look new on every lap.
+        folder = os.path.normpath(folder)
         if (path, folder) in seen:
             return
         seen.add((path, folder))
