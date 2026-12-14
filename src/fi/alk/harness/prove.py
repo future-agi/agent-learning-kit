@@ -27,18 +27,24 @@ Only a scenario that clears all three is kept. That is the green light.
 from __future__ import annotations
 
 import ast
-import time
+import copy
+import functools
+import hashlib
 import json
 import logging
 import re
+import sqlite3
+import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from functools import partial
+from decimal import Decimal, InvalidOperation
 from enum import Enum
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Collection, Mapping, Sequence
 
-from .actors import load_actors, without_actors
+from .actors import ActorList, load_actors, without_actors
 from .job import actors_on, current_actors_switch
 from .catalogue import Catalogue
 from .checks import OUTCOME_HELPERS, Outcome, reference_of, run_check
@@ -51,15 +57,17 @@ from .controls import (
     play_controls,
     play_judged_controls,
 )
-from .folder import apply_setup, check_ready
+from .folder import EMPTY_READY, EMPTY_SETUP, apply_setup, check_ready, saved_document
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
-from .leaks import leaks
+from .leaks import TextIndex, leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
 from .scenario import SOURCE_FIXTURE, Scenario
 from .source_grounding import reviewed_action_arguments, semantic_source_digest
+from .source_model import is_harness_table
 from .understand import load
 from .world.runtime import (
     REQUEST_NOT_ACCEPTED,
+    WORLD_RULE,
     Call,
     GeneratedWorld,
     as_gone_through,
@@ -67,8 +75,9 @@ from .world.runtime import (
     record_refusal,
     refusal_code_for,
 )
-from .world.snapshot import read_manifest, restore, source_state
+from .world.snapshot import DATABASE, HANDLERS, MANIFEST, read_manifest, record_refusals, restore, source_state
 from .world.stores.postgres import PostgresStore
+from .world.stores.sqlite import SqliteStore
 from .world_door import (
     logged_outcome,
     RecordExecutor,
@@ -276,6 +285,13 @@ class Proof:
     # The case's sub-goals a judge alone grades (no check in code): a control that only gets one of them wrong cannot be
     # failed by code, so the advice names these rather than a check the control does not touch.
     judged_goals: list[str] = field(default_factory=list)
+    # Digests only: the proof must not copy the world's records into the suite.
+    unchanged_setup_rows: list[str] = field(default_factory=list)
+    # Why no setup row is vouched for where the case's starting records could have been, in a few plain words: setup or
+    # readiness that is not plain seeding (`_not_plain_seeding`), that drops from and puts into one table, that writes
+    # where the schema a hosted run adopts may carry a write further or cannot be read (`_schema_withholds`), or whose
+    # writes may reach every starting record (`_SetupRows.omit_written`). Empty when none was withheld for that.
+    unchanged_setup_rows_withheld: str = ""
 
     @property
     def holds(self) -> bool:
@@ -706,19 +722,18 @@ def inconclusive_on_assumed(
     return sorted(found)
 
 
-def check_evidence(source: str) -> list[str]:
-    """What a check's source reads: "tool_calls" if it uses its `calls` argument, "world_state" if it
-    uses `world`. An unparsable check reads nothing."""
+@functools.lru_cache(maxsize=4096)
+def _check_evidence_cached(source: str) -> tuple[str, ...]:
     try:
         tree = ast.parse(source)
     except SyntaxError:
-        return []
+        return ()
     function = next(
         (node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "check"),
         None,
     )
     if function is None:
-        return []
+        return ()
     params = [arg.arg for arg in function.args.args]
     names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
     found = []
@@ -726,7 +741,13 @@ def check_evidence(source: str) -> list[str]:
         found.append("tool_calls")
     if params and params[0] in names:
         found.append("world_state")
-    return found
+    return tuple(found)
+
+
+def check_evidence(source: str) -> list[str]:
+    """What a check's source reads: "tool_calls" if it uses its `calls` argument, "world_state" if it
+    uses `world`. An unparsable check reads nothing."""
+    return list(_check_evidence_cached(source))
 
 
 def checks_for(scenario: Scenario, catalogue: Catalogue) -> list[tuple[str, str]]:
@@ -739,8 +760,35 @@ def checks_for(scenario: Scenario, catalogue: Catalogue) -> list[tuple[str, str]
     return chosen
 
 
+def _clone_sqlite_world(source_conn: sqlite3.Connection, template: GeneratedWorld) -> GeneratedWorld:
+    world = GeneratedWorld(":memory:", kind="sqlite")
+    with world.connection:
+        source_conn.backup(world.connection)
+    world.name = template.name
+    world.handlers = dict(template.handlers)
+    world.runtime_tools = set(template.runtime_tools)
+    world.external_runtime = template.external_runtime
+    world.native_runtime = template.native_runtime
+    world.tools = copy.deepcopy(template.tools)
+    world.refusal_signature = template.refusal_signature
+    world.isolated = template.isolated
+    world.refusals = copy.deepcopy(template.refusals)
+    world.source_root = template.source_root
+    world.source_subfolder = template.source_subfolder
+    if template.session:
+        world.session = copy.deepcopy(template.session)
+    return world
+
+
+def _reset_world_calls(world: Any) -> None:
+    if type(world).reset is GeneratedWorld.reset:
+        world.calls = []
+    else:
+        world.reset()
+
+
 def prepared(
-    scenario: Scenario, world_root: Path
+    scenario: Scenario, world_root: Path, *, evidence: _SetupRows | None = None
 ) -> tuple[GeneratedWorld, Outcome, Outcome]:
     """A fresh world with this scenario's setup applied, and how that went."""
     if native_runtime(world_root):
@@ -748,9 +796,15 @@ def prepared(
     if workspace_fixture(scenario, Catalogue()):
         raise RuntimeError("workspace_fixture_proof_deferred_to_live_runtime")
     world = restore(world_root)
-    world.reset()
+    _reset_world_calls(world)
+    if evidence is not None:
+        evidence.observe(world)
     applied = apply_setup(scenario, world)
-    ready = check_ready(scenario, world) if applied.ok else Outcome(False, applied.said)
+    if evidence is not None and applied.ok:
+        evidence.observe(world)
+    # A setup that failed is the not-ready answer. `Outcome` in this module is a check's, whose
+    # first two fields are a name and `held`, so building one here mistyped the failure.
+    ready = check_ready(scenario, world) if applied.ok else applied
     # The setup's own calls are not the agent's. Clearing them keeps a check that counts calls
     # from crediting the agent with work the scenario did on its behalf.
     world.calls = []
@@ -825,6 +879,7 @@ _OUTCOME_FIELDS = frozenset({"result", "ok", "refused", "error", "refusal_code",
 _OUTCOME_HELPERS = OUTCOME_HELPERS
 
 
+@functools.lru_cache(maxsize=4096)
 def _reads_results(source: str) -> bool:
     """Whether a check's code reads what any call came to: its result, whether it went through or was turned down
     (`c.ok`, `c.refused`, `c.error`, a log row's fields of the same names, `world.events`), or a helper that reads them
@@ -1022,46 +1077,25 @@ def _resolve_reference_values(value: object, calls: list[Call]) -> object:
     return current
 
 
-def actors_in(scenario: Scenario, world_root: Path, world: Any) -> tuple["_WorldActors", dict[int, str]]:
-    """The scenario's actors acting in `world` as they do in the run, and which of `world.calls` are theirs (by
-    index). A check reads the trial's action log the way the run gives it, `world.events(actor_id, outcome)`, and the
-    conversations before the run are in the world when the agent starts, as the actors' own: a check never credits
-    the agent with a message an actor wrote. The caller acts them before the first step and after each one."""
-    by_actors: dict[int, str] = {}
-    acting = _WorldActors(scenario, world_root, world, by_actors)
-    own = getattr(world, "events", None)
-    # A live world reads the trial's real action log; it is kept, with the actors' rows credited to them. A generated
-    # world has no log of its own, and this is it.
-    world.events = acting.events_over(own) if callable(own) else acting.events
-    acting.replay_pre_run()
-    return acting, by_actors
-
-
-def has_actors(scenario: Scenario) -> bool:
-    """Whether anyone but the agent acts in the scenario: an actor, or a conversation before the run."""
-    return bool(getattr(scenario, "actors", None) or getattr(scenario, "pre_run", None))
-
-
-def run_steps(
+def _run_on_world(
+    world: GeneratedWorld,
     scenario: Scenario,
     world_root: Path,
     *,
     with_solution: bool,
     steps: Sequence[Any] | None = None,
     recordable: Collection[str] = (),
+    contract: AgentContract | None = None,
+    contract_loaded: bool = False,
+    actors_catalogue: ActorList | None = None,
 ) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
-    """A world set up for this scenario, optionally with the solution (or `steps`) played through it: the world, the
-    agent's calls, the steps the world refused and the tools assumed (not executed here). A step of a `recordable`
-    tool that nothing here runs is recorded as made, not run, and listed in `world.recorded`, never as executed. The
-    caller closes the world."""
-    world, _applied, _ready = prepared(scenario, world_root)
     world.answered_by_record = []
     refused: list[str] = []
     assumed: list[str] = []
-    acting, by_actors = actors_in(scenario, world_root, world)
+    acting, by_actors = actors_in(scenario, world_root, world, actors_catalogue=actors_catalogue)
     if with_solution:
         acting.act_on(None)
-        faults = _Faults(scenario, world_root)
+        faults = _Faults(scenario, world_root, contract=contract, contract_loaded=contract_loaded)
         world.faulted = []
         world.recorded = []
         for step in scenario.solution if steps is None else steps:
@@ -1111,6 +1145,55 @@ def run_steps(
     return world, calls, refused, sorted(set(assumed))
 
 
+def actors_in(
+    scenario: Scenario,
+    world_root: Path,
+    world: Any,
+    *,
+    actors_catalogue: ActorList | None = None,
+) -> tuple["_WorldActors", dict[int, str]]:
+    """The scenario's actors acting in `world` as they do in the run, and which of `world.calls` are theirs (by
+    index). A check reads the trial's action log the way the run gives it, `world.events(actor_id, outcome)`, and the
+    conversations before the run are in the world when the agent starts, as the actors' own: a check never credits
+    the agent with a message an actor wrote. The caller acts them before the first step and after each one."""
+    by_actors: dict[int, str] = {}
+    acting = _WorldActors(scenario, world_root, world, by_actors, actors_catalogue=actors_catalogue)
+    own = getattr(world, "events", None)
+    # A live world reads the trial's real action log; it is kept, with the actors' rows credited to them. A generated
+    # world has no log of its own, and this is it.
+    world.events = acting.events_over(own) if callable(own) else acting.events
+    acting.replay_pre_run()
+    return acting, by_actors
+
+
+def has_actors(scenario: Scenario) -> bool:
+    """Whether anyone but the agent acts in the scenario: an actor, or a conversation before the run."""
+    return bool(getattr(scenario, "actors", None) or getattr(scenario, "pre_run", None))
+
+
+def run_steps(
+    scenario: Scenario,
+    world_root: Path,
+    *,
+    with_solution: bool,
+    steps: Sequence[Any] | None = None,
+    recordable: Collection[str] = (),
+) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
+    """A world set up for this scenario, optionally with the solution (or `steps`) played through it: the world, the
+    agent's calls, the steps the world refused and the tools assumed (not executed here). A step of a `recordable`
+    tool that nothing here runs is recorded as made, not run, and listed in `world.recorded`, never as executed. The
+    caller closes the world."""
+    world, _applied, _ready = prepared(scenario, world_root)
+    return _run_on_world(
+        world,
+        scenario,
+        world_root,
+        with_solution=with_solution,
+        steps=steps,
+        recordable=recordable,
+    )
+
+
 # The fault modes that fail a call before any change. `timeout_after_commit` makes the change (its answer is lost) and
 # `approval_required` holds the call for an approver; the proof plays both as written.
 _FAILING_FAULTS = ("timeout_before_commit", "unavailable", "error")
@@ -1121,16 +1204,25 @@ class _Faults:
     them in the run (`faults_named`, `fault_slot`, `fault_numbered`): each step as the call it makes, its world action
     the tool's route where the contract gives one, and each fault renamed to that route (`routed_faults`)."""
 
-    def __init__(self, scenario: Scenario, world_root: Path) -> None:
-        contract = load_proof_contract(world_root)
+    def __init__(
+        self,
+        scenario: Scenario,
+        world_root: Path,
+        *,
+        contract: AgentContract | None = None,
+        contract_loaded: bool = False,
+    ) -> None:
         faults = [one.model_dump() if hasattr(one, "model_dump") else dict(one) for one in getattr(scenario, "faults", None) or ()]
+        if faults and not contract_loaded:
+            contract = load_proof_contract(world_root)
         self.faults = routed_faults(faults, contract) if faults else []
         self.routes: dict[str, tuple[str, str]] = {}
-        for entry in getattr(contract, "tool_entrypoints", None) or ():
-            entry = entry if isinstance(entry, Mapping) else entry.model_dump()
-            route = route_action(str(entry.get("endpoint") or ""))
-            if entry.get("tool") and route:
-                self.routes[str(entry["tool"])] = (route, str(entry.get("method") or "POST").upper())
+        if faults:
+            for entry in getattr(contract, "tool_entrypoints", None) or ():
+                entry = entry if isinstance(entry, Mapping) else entry.model_dump()
+                route = route_action(str(entry.get("endpoint") or ""))
+                if entry.get("tool") and route:
+                    self.routes[str(entry["tool"])] = (route, str(entry.get("method") or "POST").upper())
         self.made: Counter[str] = Counter()
 
     def on(self, step: object) -> Any:
@@ -1166,6 +1258,20 @@ def _unplayed(scenario: Scenario) -> list[str]:
     ]
 
 
+def _call_outcome(call: Call) -> str:
+    """What came of a call as the run's action log keeps it (`world_tools`): recorded when it never ran, committed,
+    refused only when the tool's own rule said no (`GeneratedWorld` marks it `refused`), and faulted when a handler or
+    the harness crashed or a fault failed it, so a crash never reads as a policy refusal."""
+    if call.ok is None:
+        return "recorded"
+    return "committed" if call.ok else "refused" if call.refused else "faulted"
+
+
+def _refusal_code(call: Call) -> str | None:
+    """Why a refused call was refused, as the world coded it; None for any call the world did not refuse."""
+    return (call.refusal_code or WORLD_RULE) if call.ok is False and call.refused else None
+
+
 class _WorldActors:
     """A scenario's world actors during a proof: each permitted action on a trigger the reference solution meets,
     played the way the run plays it at the world's door. None of their calls is the agent's."""
@@ -1176,12 +1282,19 @@ class _WorldActors:
         world_root: Path,
         world: GeneratedWorld,
         by_actors: dict[int, str],
+        *,
+        actors_catalogue: ActorList | None = None,
     ) -> None:
-        listed = load_actors(world_root).by_id()
+        scenario_actors = getattr(scenario, "actors", None) or ()
+        if not scenario_actors:
+            listed: dict[str, Any] = {}
+        else:
+            loaded = actors_catalogue if actors_catalogue is not None else load_actors(world_root)
+            listed = loaded.by_id()
         self.scenario = scenario
         self.pending = [
             (listed[entry.id], action)
-            for entry in getattr(scenario, "actors", None) or ()
+            for entry in scenario_actors
             if entry.id in listed
             for action in entry.actions
         ]
@@ -1213,8 +1326,8 @@ class _WorldActors:
                     "action_id": f"proof-{index}",
                     "actor_id": self.by_actors.get(index, "agent"),
                     # A step recorded, not run (`ok` None), neither went through nor was turned down.
-                    "outcome": "recorded" if call.ok is None else "committed" if call.ok else "refused",
-                    "refusal_code": None if call.ok or call.ok is None else "world_rule",
+                    "outcome": _call_outcome(call),
+                    "refusal_code": _refusal_code(call),
                 }
             )
         rows += [row for _, row in pending]
@@ -1250,8 +1363,8 @@ class _WorldActors:
                         "error": call.error or None,
                         "actor_id": who,
                         "at": call.at,
-                        "outcome": "committed" if call.ok else "refused",
-                        "refusal_code": None if call.ok else (call.refusal_code or None),
+                        "outcome": _call_outcome(call),
+                        "refusal_code": _refusal_code(call),
                     }
                 )
             rows += [dict(row) for _, row in self.refusals]
@@ -1429,16 +1542,18 @@ def _file_calls(tree: ast.AST) -> list[ast.Call]:
     ]
 
 
+@functools.lru_cache(maxsize=4096)
+def _has_file_calls(source: str) -> bool:
+    try:
+        return bool(_file_calls(ast.parse(source)))
+    except SyntaxError:
+        return False
+
+
 def workspace_fixture(scenario: Scenario, catalogue: Catalogue) -> bool:
-    sources = [scenario.setup_code, scenario.ready_code]
-    sources.extend(source for _, source in checks_for(scenario, catalogue))
-    for source in sources:
-        try:
-            if _file_calls(ast.parse(source)):
-                return True
-        except SyntaxError:
-            continue
-    return False
+    if _has_file_calls(scenario.setup_code) or _has_file_calls(scenario.ready_code):
+        return True
+    return any(_has_file_calls(source) for _, source in checks_for(scenario, catalogue))
 
 
 def workspace_fixture_problems(
@@ -1739,6 +1854,1199 @@ def _base_state(world_root: Path) -> Any:
         world.close()
 
 
+# Fixture names that describe the fixture itself, never a record.
+_NOT_A_FACT = frozenset({"origin"})
+
+
+def _fact_keys(value: Any, path: tuple[str, ...] = ()) -> set[str]:
+    """Each key the platform's starting-record reader looks a fixture's facts up by: a whole number or a non-empty
+    text held under a name (a list position is not one) other than `origin`, always as text."""
+    if isinstance(value, dict):
+        return {key for name, child in value.items() for key in _fact_keys(child, (*path, str(name)))}
+    if isinstance(value, (list, tuple)):
+        return {key for position, child in enumerate(value) for key in _fact_keys(child, (*path, str(position)))}
+    if isinstance(value, bool) or not isinstance(value, (str, int)) or value == "":
+        return set()
+    named = [segment for segment in path if not segment.isdigit()]
+    return {str(value)} if named and named[-1] not in _NOT_A_FACT else set()
+
+
+def _canonical_text(value: Any) -> str:
+    """The platform's canonical JSON: sorted keys, no spaces, text as it is, no NaN, and nothing that is not JSON."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _setup_digest(value: Any) -> str:
+    return "sha256:" + hashlib.sha256(_canonical_text(value).encode("utf-8")).hexdigest()
+
+
+def _code_text(code: str, empty: str) -> str:
+    """Setup or readiness code as the platform's setup check hashes it: one kind of newline, nothing stripped, and ""
+    when it is blank or the no-op the folder writer puts in its place."""
+    text = (code or "").replace("\r\n", "\n").replace("\r", "\n")
+    return "" if text.strip() in ("", empty.strip()) else text
+
+
+# The world writes plain seeding makes, each with the keyword it must name a column by as literal text, if any: a
+# hosted run's world reads a missing `by` as the table's primary key, where the world here refuses it.
+_PLAIN_WRITES = {"put": "", "change": "by", "drop": "by"}
+
+# Statements plain seeding never holds, by the words a proof that withholds its setup rows names them with.
+_NOT_SEEDING: dict[type, str] = {
+    ast.If: "uses if",
+    ast.While: "uses while",
+    ast.For: "uses a loop inside a loop",
+    ast.AsyncFor: "uses async for",
+    ast.Try: "uses try",
+    ast.With: "uses with",
+    ast.AsyncWith: "uses async with",
+    ast.Match: "uses match",
+    ast.Raise: "raises",
+    ast.Assert: "uses assert",
+    ast.Delete: "uses del",
+    ast.Import: "imports",
+    ast.ImportFrom: "imports",
+    ast.Global: "uses global",
+    ast.Nonlocal: "uses nonlocal",
+    ast.FunctionDef: "defines a function",
+    ast.AsyncFunctionDef: "defines a function",
+    ast.ClassDef: "defines a class",
+    ast.Return: "uses return",
+    ast.Pass: "uses pass",
+    ast.Break: "uses break",
+    ast.Continue: "uses continue",
+}
+if hasattr(ast, "TryStar"):
+    # `try` with `except*`, from Python 3.11.
+    _NOT_SEEDING[ast.TryStar] = "uses try"
+
+
+def _docstring(node: ast.AST) -> bool:
+    return isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)
+
+
+def _none(node: ast.AST | None) -> bool:
+    return node is None or (isinstance(node, ast.Constant) and node.value is None)
+
+
+def _dotted(node: ast.AST) -> str:
+    """A called name as it is written (`world.add_order`, `print`); "" for anything else."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        held = _dotted(node.value)
+        return f"{held}.{node.attr}" if held else ""
+    return ""
+
+
+def _literal(node: ast.AST, names: frozenset[str] = frozenset()) -> bool:
+    """Whether an expression is a literal: text, a number, True, False or None, or a dict, list or tuple of literals.
+    A name in `names`, a literal loop's variable, counts as one, as each value it takes is one."""
+    if isinstance(node, ast.Constant):
+        # bytes, complex numbers and `...` are constants too, but none of them is a literal here; True is an int.
+        return node.value is None or isinstance(node.value, (str, int, float))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        # A negative number.
+        return isinstance(node.operand, ast.Constant) and type(node.operand.value) in (int, float)
+    if isinstance(node, ast.Name):
+        return node.id in names
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(_literal(one, names) for one in node.elts)
+    if isinstance(node, ast.Dict):
+        # A key of None is a `**` unpacking.
+        return all(key is not None and _literal(key, names) for key in node.keys) and all(
+            _literal(one, names) for one in node.values
+        )
+    return False
+
+
+class _KeyNotText(Exception):
+    """A literal dict holds a key that is not text."""
+
+
+def _value(node: ast.AST, bound: Mapping[str, Any]) -> Any:
+    """The value of a literal (`_literal`), each loop variable as `bound` gives it. A dict key that is not text raises
+    `_KeyNotText`."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant):
+        return -node.operand.value if isinstance(node.op, ast.USub) else +node.operand.value
+    if isinstance(node, ast.Name) and node.id in bound:
+        return bound[node.id]
+    if isinstance(node, ast.List):
+        return [_value(one, bound) for one in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_value(one, bound) for one in node.elts)
+    if isinstance(node, ast.Dict):
+        keys = [_value(one, bound) for one in node.keys if one is not None]
+        if len(keys) != len(node.keys) or not all(isinstance(one, str) for one in keys):
+            raise _KeyNotText
+        return dict(zip(keys, [_value(one, bound) for one in node.values]))
+    raise ValueError("not a literal")
+
+
+# Each plain write's parameters as both worlds take them: those given by position or by name, those given by name
+# only, and how many of the first a call must give.
+_WRITE_PARAMETERS: dict[str, tuple[tuple[str, ...], tuple[str, ...], int]] = {
+    "put": (("collection", "record"), ("key",), 2),
+    "change": (("collection", "key", "changes"), ("by",), 3),
+    "drop": (("collection", "key"), ("by",), 1),
+}
+
+
+@dataclass
+class _Write:
+    """One plain world write as setup or readiness makes it, each loop variable given its value."""
+
+    # "setup" or "ready".
+    entry: str
+    # "put", "change" or "drop".
+    method: str
+    table: str
+    # The key a change or drop matches in its `by` column ("" or 0 for a drop: every row), or the `key` a put gives.
+    key: Any = ""
+    by: str = ""
+    # The columns a put stores or a change sets.
+    columns: dict[str, Any] = field(default_factory=dict)
+
+
+def _scalar(value: Any) -> bool:
+    # True and False are ints.
+    return value is None or isinstance(value, (str, int, float))
+
+
+def _text_or_number(value: Any) -> bool:
+    return isinstance(value, str) or (isinstance(value, (int, float)) and not isinstance(value, bool))
+
+
+def _seeded_write(call: ast.Call, world: str, bound: Mapping[str, Any], entry: str) -> tuple[str, _Write | None]:
+    """The write one plain world write (`_not_a_plain_write`) makes, each loop variable as `bound` gives it, and why its
+    values are not plain seeding's, "" when they are: its arguments bound as both worlds bind them, no dict key but
+    text, the table as literal text, the key as literal text or a number, and the columns a dict of text, numbers, True,
+    False and None.
+
+    The worlds may store anything else otherwise. A dict can reach the world here as JSON, which spells a key such as
+    True as text, and a list or dict column value is saved here as JSON text, where a hosted world hands either to the
+    database as it is, for the column's own type to read."""
+    method = call.func.attr if isinstance(call.func, ast.Attribute) else ""
+    named = f"{world}.{method}"
+    positional, by_name, required = _WRITE_PARAMETERS[method]
+    nodes = dict(zip(positional, call.args))
+    for one in call.keywords:
+        if one.arg in nodes or one.arg not in (*positional, *by_name):
+            return f"calls {named} with arguments it does not take", None
+        nodes[str(one.arg)] = one.value
+    if len(call.args) > len(positional) or any(name not in nodes for name in positional[:required]):
+        return f"calls {named} with arguments it does not take", None
+    try:
+        values = {name: _value(node, bound) for name, node in nodes.items()}
+    except _KeyNotText:
+        return f"calls {named} with a dict key that is not text", None
+    table = values["collection"]
+    if not isinstance(table, str) or not table:
+        return f"calls {named} with a table that is not literal text", None
+    key = values.get("key", "")
+    if not _text_or_number(key):
+        return f"calls {named} with a key that is not literal text or a number", None
+    columns = values.get("record" if method == "put" else "changes", {})
+    if not isinstance(columns, dict):
+        return f"calls {named} with columns that are not a dict", None
+    if not all(_scalar(one) for one in columns.values()):
+        return f"calls {named} with a list, dict or tuple as a column value", None
+    return "", _Write(entry, method, table, key, str(values.get("by", "")), columns)
+
+
+def _not_a_call(statement: ast.stmt) -> str:
+    """The words for a statement that is not a call made on its own, which plain seeding never holds."""
+    if isinstance(statement, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        written = [node for one in targets for node in ast.walk(one)]
+        if any(isinstance(one, ast.Subscript) for one in written):
+            return "assigns an item"
+        if any(isinstance(one, ast.Attribute) for one in written):
+            return "assigns an attribute"
+        value = statement.value
+        if isinstance(value, ast.Call) and _dotted(value.func):
+            return f"keeps what {_dotted(value.func)} answers"
+        return "assigns a value"
+    if isinstance(statement, ast.Return) and not _none(statement.value):
+        return "returns a value"
+    for kind, words in _NOT_SEEDING.items():
+        if isinstance(statement, kind):
+            return words
+    if isinstance(statement, ast.Expr):
+        return "holds an expression that is not a world write"
+    return "holds a statement that is not a world write"
+
+
+def _not_a_plain_write(statement: ast.stmt, world: str, names: frozenset[str] = frozenset()) -> str:
+    """Why one statement is not a plain world write: `world.put`, `world.change` or `world.drop` on the function's own
+    world parameter, called as a statement of its own, every argument a literal (`_literal`, `names` too) and, where
+    the write takes it, `by` given as non-empty literal text. "" when it is one."""
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return _not_a_call(statement)
+    call = statement.value
+    target = call.func
+    if not (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == world):
+        called = _dotted(target)
+        if called:
+            return f"calls {called}"
+        return f"calls something other than {world}.put, {world}.change or {world}.drop"
+    named = f"{world}.{target.attr}"
+    if target.attr not in _PLAIN_WRITES:
+        return f"calls {named}"
+    if any(isinstance(one, ast.Starred) for one in call.args) or any(one.arg is None for one in call.keywords):
+        return f"unpacks the arguments of {named}"
+    needed = _PLAIN_WRITES[target.attr]
+    if needed:
+        given = [one.value for one in call.keywords if one.arg == needed]
+        if not given:
+            return f"calls {named} without {needed}="
+        if not (isinstance(given[0], ast.Constant) and isinstance(given[0].value, str) and given[0].value):
+            return f"calls {named} with a {needed}= that is not literal text"
+    if not all(_literal(one, names) for one in (*call.args, *(one.value for one in call.keywords))):
+        return f"calls {named} with a value that is not a literal"
+    return ""
+
+
+def _not_a_plain_loop(loop: ast.For, world: str, entry: str) -> tuple[str, list[_Write]]:
+    """Why one `for` statement is not plain seeding: a plain name taking each value of a literal list or tuple, and a
+    body of plain world writes (`_not_a_plain_write`) that may also give that name, whose values are plain seeding's
+    for each value the name takes (`_seeded_write`). "" when it is, with the writes it makes in order."""
+    if not isinstance(loop.target, ast.Name):
+        return "unpacks a loop variable", []
+    if loop.target.id == world:
+        return f"loops with {world} as its variable", []
+    if not isinstance(loop.iter, (ast.List, ast.Tuple)) or not _literal(loop.iter):
+        return "loops over something other than a literal list", []
+    if loop.orelse:
+        return "uses for with else", []
+    for statement in loop.body:
+        why = _not_a_plain_write(statement, world, frozenset({loop.target.id}))
+        if why:
+            return why, []
+    try:
+        taken = _value(loop.iter, {})
+    except _KeyNotText:
+        return "loops over a dict key that is not text", []
+    writes = []
+    for one in taken:
+        for statement in loop.body:
+            # Each statement is a plain write, a call made on its own.
+            call = statement.value if isinstance(statement, ast.Expr) else None
+            if not isinstance(call, ast.Call):
+                return "holds a statement that is not a world write", []
+            why, write = _seeded_write(call, world, {loop.target.id: one}, entry)
+            if why or write is None:
+                return why, []
+            writes.append(write)
+    return "", writes
+
+
+def _not_plain_module(tree: ast.Module, entry: str) -> tuple[str, list[_Write]]:
+    """Why parsed setup or readiness code is neither a no-op nor plain seeding; "" when it is one of them, with the
+    writes it makes in order.
+
+    The code runs as a run runs it (`evaluate_authored`): the whole file first, then its function named `entry` called
+    with the world alone. So the file holds nothing but that function, led by a docstring at most, and nothing about
+    the function runs any code when it is defined: no decorator, no default, no other parameter and no annotation but
+    literal text or None. Its body, led by a docstring at most, is a no-op (`pass`, `return`, `return None`) or plain
+    seeding: plain world writes (`_not_a_plain_write`) of plain values (`_seeded_write`) and literal loops of them
+    (`_not_a_plain_loop`), and nothing else."""
+    body = tree.body[1:] if tree.body and _docstring(tree.body[0]) else tree.body
+    if not any(isinstance(one, (ast.FunctionDef, ast.AsyncFunctionDef)) and one.name == entry for one in body):
+        return f"defines no {entry}(world)", []
+    if len(body) != 1:
+        return f"holds code beside {entry}(world)", []
+    function = body[0]
+    if isinstance(function, ast.AsyncFunctionDef):
+        return "is async", []
+    if function.decorator_list:
+        return "is decorated", []
+    parameters = function.args
+    if (
+        parameters.posonlyargs
+        or parameters.vararg
+        or parameters.kwonlyargs
+        or parameters.kwarg
+        or parameters.defaults
+        or len(parameters.args) != 1
+        or getattr(function, "type_params", None)
+    ):
+        return "takes other than its one world parameter", []
+    (world,) = parameters.args
+    # An annotation is evaluated when the function is defined; literal text or None evaluates nothing.
+    if not all(
+        _none(one) or (isinstance(one, ast.Constant) and isinstance(one.value, str))
+        for one in (world.annotation, function.returns)
+    ):
+        return "has an annotation that is not a literal", []
+    statements = function.body[1:] if _docstring(function.body[0]) else function.body
+    if all(isinstance(one, ast.Pass) or (isinstance(one, ast.Return) and _none(one.value)) for one in statements):
+        return "", []
+    writes: list[_Write] = []
+    for statement in statements:
+        if isinstance(statement, ast.For):
+            why, made = _not_a_plain_loop(statement, world.arg, entry)
+        else:
+            why, made = _not_a_plain_write(statement, world.arg), []
+            # A plain write is a call made on its own.
+            call = statement.value if isinstance(statement, ast.Expr) else None
+            if not why and isinstance(call, ast.Call):
+                why, write = _seeded_write(call, world.arg, {}, entry)
+                made = [write] if write is not None else []
+        if why:
+            return why, []
+        writes.extend(made)
+    return "", writes
+
+
+def _plain_seeding(code: str, entry: str) -> tuple[str, list[_Write]]:
+    """Why setup or readiness code is not plain seeding (`_not_plain_seeding`), or "" with the writes it makes."""
+    if not code.strip():
+        return "", []
+    try:
+        why, writes = _not_plain_module(ast.parse(code), entry)
+    except (SyntaxError, ValueError):
+        why, writes = "does not parse", []
+    except (RecursionError, MemoryError):
+        why, writes = "is nested too deeply to read", []
+    return (f"{entry} {why}", []) if why else ("", writes)
+
+
+def _not_plain_seeding(code: str, entry: str) -> str:
+    """Why setup or readiness code (`entry`: "setup" or "ready"), as `_code_text` resolves it, may set a case up on a
+    hosted run otherwise than here, in a few plain words ("setup uses try"); "" when it may not.
+
+    Only an allowlist is safe. A hosted run's world answers a write otherwise than the world here (`put` answers the
+    row it stored there and None here; `call` reaches the agent's tool there), raises otherwise (`change` without `by`
+    resolves the table's key there and is refused here) and may show other state (`state`, `calls`), so code that
+    keeps, catches or branches on any of it can change a record there that it leaves alone here. So only blank code, a
+    no-op and plain seeding of plain literals qualify (`_not_plain_module`); code that does not parse never does."""
+    return _plain_seeding(code, entry)[0]
+
+
+def _drops_and_puts(writes: Sequence[_Write]) -> str:
+    """Why setup and readiness together may leave a record seeded as it was here and not on a hosted run: they drop
+    from a table and put into it, so a record may be dropped and put back. Each world fills the columns a put leaves
+    out by its own defaults (a hosted world's sequences start again from the seed, the world here keeps its own), so
+    the record put back may differ there and not here, and no observation after setup sees it gone. "" when they do
+    not. A table is matched as SQLite names one, whatever its case."""
+    for drop in writes:
+        if drop.method != "drop":
+            continue
+        table = drop.table.casefold()
+        both = [one for one in writes if one.method in ("drop", "put") and one.table.casefold() == table]
+        if not any(one.method == "put" for one in both):
+            continue
+        entries = {one.entry for one in both}
+        if entries == {"setup"}:
+            return f"setup drops and puts {drop.table}"
+        if entries == {"ready"}:
+            return f"ready drops and puts {drop.table}"
+        return f"setup and ready drop and put {drop.table}"
+    return ""
+
+
+def _setup_writes(setup: str, ready: str) -> tuple[str, list[_Write]]:
+    """Why no record is vouched for at all for setup and readiness as hashed (`_code_text`), "" when that is not so,
+    with the writes they make, setup's first: either is not plain seeding (`_not_plain_seeding`), or together they
+    drop from and put into one table (`_drops_and_puts`)."""
+    why, writes = _plain_seeding(setup, "setup")
+    if why:
+        return why, []
+    why, more = _plain_seeding(ready, "ready")
+    if why:
+        return why, []
+    writes = [*writes, *more]
+    why = _drops_and_puts(writes)
+    return (why, []) if why else ("", writes)
+
+
+def _platform_value(value: Any) -> Any:
+    """One SQLite value as the platform's setup check hashes it: a BLOB as `str(bytes)`, any other value JSON has no
+    type for as its text."""
+    if isinstance(value, bytes):
+        return str(value)
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+def _typed(value: Any) -> Any:
+    """A value with the type of each of its parts beside it, so two values that read alike but differ in type (a BLOB
+    and its text) never compare equal."""
+    if isinstance(value, dict):
+        return (dict, {key: _typed(one) for key, one in value.items()})
+    if isinstance(value, (list, tuple)):
+        return (type(value), [_typed(one) for one in value])
+    return (type(value), value)
+
+
+def _seed_key(value: Any, key: str) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (str, int)) and str(value) == key
+
+
+def _store_seed(world_root: Path) -> dict[str, Any] | None:
+    """The `rows` mapping of the world's `store.json`, which the platform's setup check reads before `world.sqlite`;
+    None when the file holds none."""
+    store = Path(world_root) / "store.json"
+    try:
+        raw = store.read_bytes() if store.is_file() else b""
+        held = json.loads(raw.decode("utf-8")) if raw else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    seeded = held.get("rows") if isinstance(held, dict) else None
+    return seeded if isinstance(seeded, dict) else None
+
+
+def _store_records(
+    seeded: dict[str, Any], wanted: Collection[tuple[str, str, str]]
+) -> dict[tuple[str, str, str], Any]:
+    """Each wanted record's one row in `store.json`, as written there: a key no row holds, or two rows hold, has none."""
+    found: dict[tuple[str, str, str], Any] = {}
+    for key in wanted:
+        table, column, value = key
+        rows = seeded.get(table)
+        matches = [
+            row
+            for row in (rows if isinstance(rows, list) else [])
+            if isinstance(row, dict) and _seed_key(row.get(column), value)
+        ]
+        if len(matches) == 1:
+            found[key] = matches[0]
+    return found
+
+
+# Keys tried against one column in a single query before each is looked up on its own, well inside SQLite's limit on
+# bound values.
+_KEYS_PER_PROBE = 100
+
+
+def _quoted(name: Any) -> str:
+    """A name from the world file as a quoted SQLite identifier. SQL text ends at a NUL, so a name holding one cannot
+    be named at all."""
+    text = str(name)
+    if "\x00" in text:
+        raise ValueError("a name in the world file holds a NUL character")
+    return '"' + text.replace('"', '""') + '"'
+
+
+def _column_records(
+    connection: sqlite3.Connection, table: str, column: str, keys: Sequence[str]
+) -> dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]]:
+    """Each key's one row in one column, compared as the column itself compares: its affinity and its collation."""
+    found: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    source, field_name = _quoted(table), _quoted(column)
+    for start in range(0, len(keys), _KEYS_PER_PROBE):
+        chunk = list(keys[start : start + _KEYS_PER_PROBE])
+        # One read of the column for many keys; each key is looked up on its own only where any of them is held.
+        probe = " OR ".join(f"{field_name} = ?" for _ in chunk)
+        if connection.execute(f"SELECT 1 FROM {source} WHERE {probe} LIMIT 1", chunk).fetchone() is None:
+            continue
+        for key in chunk:
+            cursor = connection.execute(f"SELECT * FROM {source} WHERE {field_name} = ? LIMIT 2", (key,))
+            names = [str(one[0]) for one in cursor.description or ()]
+            matches = cursor.fetchall()
+            if len(matches) == 1:
+                held = dict(zip(names, matches[0]))
+                found[(table, column, key)] = (held, {name: _platform_value(one) for name, one in held.items()})
+    return found
+
+
+def _contract_fields(world_root: Path) -> dict[str, list[str]]:
+    """Each table's field names as the world's `contract.json` declares them (`data_schema`), which the platform's
+    setup check offers as key fields beside the database's own, in the contract's spelling."""
+    path = Path(world_root) / "contract.json"
+    try:
+        raw = path.read_bytes() if path.is_file() else b""
+        contract = json.loads(raw.decode("utf-8")) if raw else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+    schema = contract.get("data_schema") if isinstance(contract, dict) else None
+    return {
+        str(table): [str(name) for name in columns]
+        for table, columns in (schema.items() if isinstance(schema, dict) else ())
+        if isinstance(columns, dict)
+    }
+
+
+def _sqlite_records(
+    database: Path, keys: Collection[str], declared: dict[str, list[str]] | None = None
+) -> dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]]:
+    """Each fixture key's one seeded row in each column of `world.sqlite`, matched as the platform's setup check
+    matches a starting record: the key as text against the column, by the column's own comparison, and exactly one
+    row. Every column of every world table is tried, under its own name and under any name the contract declares for
+    the table (`declared`), so whichever key field the platform offers for a key (a table's primary or unique key, or
+    one the contract names) is among them. Each row both as SQLite holds it and as the platform hashes it. The file is
+    read as the platform reads it: its main file alone, nothing written, and no schema function that is not marked
+    innocuous."""
+    found: dict[tuple[str, str, str], tuple[dict[str, Any], dict[str, Any]]] = {}
+    wanted = sorted(keys)
+    if not wanted or not database.is_file() or not database.stat().st_size:
+        return found
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        connection.execute("PRAGMA trusted_schema = OFF")
+        connection.execute("PRAGMA query_only = ON")
+        tables = [
+            str(name)
+            for (name,) in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            )
+        ]
+        for table in tables:
+            if is_harness_table(table):
+                # The harness's own tables log every call, a read included: none of their rows is a record a case
+                # starts from, and none stays as it was through a run.
+                continue
+            try:
+                columns = [str(one[1]) for one in connection.execute(f"PRAGMA table_info({_quoted(table)})")]
+            except (sqlite3.Error, ValueError):
+                # A table the platform cannot read either offers it no starting record.
+                continue
+            for column in dict.fromkeys([*columns, *(declared or {}).get(table, [])]):
+                try:
+                    found.update(_column_records(connection, table, column, wanted))
+                except (sqlite3.Error, ValueError):
+                    # A declared name the table does not hold, or a column that cannot be read, matches no row.
+                    continue
+    finally:
+        connection.close()
+    return found
+
+
+def _seeded_as_run(seeded: Any, row: dict[str, Any]) -> bool:
+    """Whether the row a run starts from is the one `store.json` seeds, compared as a store snapshot writes its rows
+    (`Records.save_to`)."""
+    try:
+        return _canonical_text(seeded) == _canonical_text(json.loads(json.dumps(row, default=str)))
+    except (TypeError, ValueError):
+        return False
+
+
+def _number(value: Any) -> Decimal | None:
+    """A value as the number a database may read it as: a number (True and False as 1 and 0), or text a number is
+    spelled in ("042", " 42 ", "4.2e1", "0x2A"); None for anything else."""
+    if isinstance(value, (bool, int)):
+        return Decimal(int(value))
+    if isinstance(value, float):
+        text = repr(value)
+    elif isinstance(value, str):
+        text = value.strip()
+    else:
+        return None
+    try:
+        number = Decimal(text)
+    except (InvalidOperation, ValueError):
+        try:
+            number = Decimal(int(text, 0))
+        except ValueError:
+            return None
+    return number if number.is_finite() else None
+
+
+def _uuid_spelled(value: Any) -> uuid.UUID | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value.strip())
+    except ValueError:
+        return None
+
+
+def _may_equal(value: Any, held: Any) -> bool:
+    """Whether a write's literal may match a key held as `held` under some database's comparison, not only as the
+    platform spells a key (`str`): text in any case and with any spaces around it, numbers by value (whichever side
+    is text a number is spelled in, so "042" matches 42 and 42.0), and UUIDs in any spelling."""
+    if value is None or held is None:
+        return False
+    if str(value) == str(held) or str(value).strip().casefold() == str(held).strip().casefold():
+        return True
+    first, second = _number(value), _number(held)
+    if first is not None and second is not None:
+        # Also as floats, as a REAL column compares them.
+        return first == second or float(first) == float(second)
+    one, other = _uuid_spelled(value), _uuid_spelled(held)
+    return one is not None and one == other
+
+
+# What a schema may declare that lets a write reach rows it does not name: a trigger, a rule, a view a write passes
+# through, a table that inherits another's rows or is a partition of one, and a foreign key that deletes, nulls or
+# defaults the rows citing a row the write changes. Read as words only (`_declares_an_action`): each run of letters,
+# digits and "_" in the whole text, in any case, with comments, text in quotes, quoted names and dollar-quoted bodies
+# read as words too. A word a database reads as a keyword ends at marks no word here holds, so it is one of these words
+# whatever comments and quotes are around it: comments and quotes add words around a keyword written out in the
+# text. Code whose own text is a string (a DO block, EXECUTE of a joined or escaped string) and functions or
+# procedures a DEFAULT, CHECK or trigger calls are counted by those words, DO, EXECUTE, FUNCTION and PROCEDURE, as
+# what such code runs may be spelled in pieces or escapes no word here reads. Deliberately broad: DROP ... CASCADE,
+# UPDATE ... SET in a data migration, a column named view, PARTITION BY in a window function, INHERIT in a role's
+# grant, any function definition, DO in a comment, and any of these words in a comment all count. A match only ever
+# withholds more.
+_SCHEMA_WORD = re.compile(r"[A-Za-z0-9_]+")
+# Any of these words, anywhere in the text.
+_ACTION_WORDS = frozenset(
+    {
+        "TRIGGER",
+        "RULE",
+        "VIEW",
+        "INHERIT",
+        "INHERITS",
+        "PARTITION",
+        "CASCADE",
+        "DO",
+        "EXECUTE",
+        "FUNCTION",
+        "PROCEDURE",
+    }
+)
+# SET anywhere after either of these words, however far, as ON DELETE SET NULL and ON UPDATE SET DEFAULT have it.
+_WRITE_WORDS = frozenset({"DELETE", "UPDATE"})
+
+
+def _declares_an_action(text: str) -> bool:
+    """Whether a schema text holds a word of `_ACTION_WORDS`, or SET anywhere after a word of `_WRITE_WORDS`, its
+    words read as `_SCHEMA_WORD` finds them, in any case."""
+    written = False
+    for found in _SCHEMA_WORD.finditer(text):
+        word = found.group(0).upper()
+        # Every word counts on its own: a word before it may come from a comment or a string, so no neighbouring word
+        # excuses one (ON CONFLICT DO NOTHING counts too).
+        if word in _ACTION_WORDS or (written and word == "SET"):
+            return True
+        written = written or word in _WRITE_WORDS
+    return False
+
+
+def _contract_body(world_root: Path) -> dict[str, Any] | None:
+    """The world's `contract.json` as the bundle reads it; None when there is none. One that cannot be read raises."""
+    path = Path(world_root) / "contract.json"
+    if not path.is_file():
+        return None
+    body = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(body, dict):
+        raise ValueError("contract.json is not an object")
+    return body
+
+
+def _schema_texts(value: Any) -> list[str]:
+    """Every text a contract's `data_schema` holds, its names included, however deep."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for name, one in value.items() for text in (str(name), *_schema_texts(one))]
+    if isinstance(value, (list, tuple)):
+        return [text for one in value for text in _schema_texts(one)]
+    return []
+
+
+# The store kinds the bundle reads as one the agent embeds (`_generic_postgres_seed_artifacts`), spelled as it
+# compares them: in lower case, with "_" for each "-" and space.
+_EMBEDDED_STORES = ("none", "in_process", "in_memory", "memory", "sqlite", "filesystem", "file_store", "local_state")
+
+
+def _captures_live_schema(root: Path, source_root: Path, contract: dict[str, Any] | None) -> bool:
+    """Whether the bundle adopts a live schema captured from the agent's source when that source holds no schema of
+    its own, as `_generic_postgres_seed_artifacts` does: a capture can be made, as `live.detect` finds how the source
+    makes its database, and either the store is not one the agent embeds (`_EMBEDDED_STORES`), or neither
+    `world.sqlite` nor an uploaded bundle's sealed schema gives the schema instead. Read broadly: a contract that
+    declares no tools, or a run that may keep a schema of its own, is not set apart, which only withholds more."""
+    from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _store_kind
+    from .source_schema import live
+
+    if not live.detect(source_root, contract):
+        return False
+    kind = _store_kind(contract).strip().lower().replace("-", "_").replace(" ", "_")
+    if not any(marker in kind for marker in _EMBEDDED_STORES):
+        return True
+    return not (root / "world.sqlite").is_file() and not (root / PROVIDED_SOURCE_SCHEMA).is_file()
+
+
+def _hosted_schema(world_root: Path, source_root: Path | None) -> list[str] | None:
+    """Every schema text a hosted run's database may be made from for this world: the agent's own source schema as
+    the bundle reads it (`_source_schema_artifacts`: its SQL files, its migrations, the DDL its README documents), the
+    schema files the authoring tree holds (`schema.sql`, a captured live schema, an uploaded bundle's sealed one), the
+    scripts a saved store was made with, and every text the contract's `data_schema` holds. None when any of them
+    cannot be read here, or the agent's source is not known here: the bundle always reads one. None too when the
+    source holds no schema of its own, the bundle adopts a live schema captured from it (`_captures_live_schema`), and
+    no capture the bundle accepts is here (`live.captured`, the reader it uses): none is captured yet, or the one
+    here is a link, has no metadata, or was captured from the source as it was before, and the bundle captures again
+    after this proof, so what the schema it adopts declares is not known here. With live schemas off for this process
+    `live.captured` accepts none, which only withholds more."""
+    if source_root is None or not Path(source_root).is_dir():
+        return None
+    root = Path(world_root)
+    try:
+        from .bundle_author_v2 import PROVIDED_SOURCE_SCHEMA, _source_schema_artifacts
+        from .source_schema import live
+
+        contract = _contract_body(root)
+        artifacts = _source_schema_artifacts(Path(source_root), contract=contract)
+        if (
+            not artifacts
+            and _captures_live_schema(root, Path(source_root), contract)
+            and not live.captured(root, Path(source_root))
+        ):
+            return None
+        texts = [one.sql for one in artifacts]
+        for name in ("schema.sql", live.CAPTURED, PROVIDED_SOURCE_SCHEMA):
+            if (root / name).is_file():
+                texts.append((root / name).read_text(encoding="utf-8"))
+        store = root / "store.json"
+        held = json.loads(store.read_text(encoding="utf-8")) if store.is_file() else {}
+        scripts = held.get("schema") if isinstance(held, dict) else None
+        texts += [str(one) for one in scripts] if isinstance(scripts, list) else []
+        texts += _schema_texts((contract or {}).get("data_schema"))
+    except Exception:  # noqa: BLE001 - a schema not read here may declare anything
+        return None
+    return texts
+
+
+def _sqlite_schema(database: Path) -> tuple[bool, dict[str, dict[str, str]]] | None:
+    """Whether `world.sqlite` declares a trigger or a foreign key with an action (anything but NO ACTION or RESTRICT),
+    and each of its tables' declared column types, by table and column in any case; None when it cannot be read. A
+    world without the file declares neither."""
+    if not database.is_file() or not database.stat().st_size:
+        return False, {}
+    try:
+        connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
+    except sqlite3.Error:
+        return None
+    try:
+        connection.execute("PRAGMA trusted_schema = OFF")
+        connection.execute("PRAGMA query_only = ON")
+        acts = connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' LIMIT 1").fetchone() is not None
+        types: dict[str, dict[str, str]] = {}
+        tables = [str(name) for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        for table in tables:
+            # Each foreign key: id, seq, table, from, to, on_update, on_delete, match.
+            for one in connection.execute(f"PRAGMA foreign_key_list({_quoted(table)})").fetchall():
+                if any(str(action).upper() not in ("NO ACTION", "RESTRICT") for action in (one[5], one[6])):
+                    acts = True
+            for one in connection.execute(f"PRAGMA table_info({_quoted(table)})").fetchall():
+                types.setdefault(table.casefold(), {})[str(one[1]).casefold()] = str(one[2] or "")
+        return acts, types
+    except (sqlite3.Error, ValueError):
+        return None
+    finally:
+        connection.close()
+
+
+def _writers(writes: Sequence[_Write]) -> str:
+    """Which code writes, as a withheld reason starts: "setup writes", "ready writes" or "setup and ready write"."""
+    entries = {one.entry for one in writes}
+    return "setup and ready write" if len(entries) > 1 else f"{entries.pop()} writes"
+
+
+def _schema_withholds(
+    writes: Sequence[_Write],
+    texts: Sequence[str] | None,
+    held: tuple[bool, Mapping[str, Mapping[str, str]]] | None,
+) -> str:
+    """Why no record is vouched for at all when setup or readiness writes: a hosted run's database may carry a write
+    to rows it does not name, through what the schema it adopts declares (the words `_declares_an_action` finds in
+    `texts`, the schema texts `_hosted_schema` reads, or `world.sqlite`'s own triggers and foreign key actions,
+    `held`), and a schema that cannot be read here (None) may declare any of it. "" when there is no write, or the
+    schema is read and declares none of it."""
+    if not writes:
+        return ""
+    if texts is None or held is None:
+        return f"{_writers(writes)} and the schema cannot be read"
+    # Each text alone, and all of them joined in order as a hosted run joins its schema files into one script, so a
+    # statement split across two files is read whole.
+    if held[0] or any(_declares_an_action(one) for one in [*texts, "\n".join(texts)]):
+        return f"{_writers(writes)} and the schema has a cascade or trigger"
+    return ""
+
+
+# A table's definition: CREATE TABLE and its name, schema-qualified or not and quoted or not, up to the parenthesis
+# that opens its columns.
+_CREATE_TABLE = re.compile(
+    r"\bCREATE\s+(?:(?:GLOBAL|LOCAL)\s+)?(?:(?:TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+    r'((?:"(?:[^"]|"")+"|[\w$]+)(?:\s*\.\s*(?:"(?:[^"]|"")+"|[\w$]+))*)\s*\(',
+    re.IGNORECASE,
+)
+_SQL_NAME = re.compile(r'"(?:[^"]|"")+"|[\w$]+')
+# The words that open a table constraint or a copied definition, not a column.
+_NOT_A_COLUMN = frozenset({"CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "FOREIGN", "EXCLUDE", "LIKE", "PERIOD"})
+
+
+def _unquoted(name: str) -> str:
+    return name[1:-1].replace('""', '"') if name.startswith('"') else name
+
+
+def _ddl_columns(texts: Sequence[str]) -> dict[str, dict[str, list[str]]]:
+    """Each column the CREATE TABLE statements in a schema's texts define, by table and column in any case, with each
+    definition's words after the column's name. Text in quotes and comments is read as empty first. Read loosely: a
+    statement split wrongly only adds definitions, or leaves a column with none."""
+    found: dict[str, dict[str, list[str]]] = {}
+    for text in texts:
+        sql = re.sub(
+            r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/",
+            lambda one: "''" if one.group(0).startswith("'") else " ",
+            text,
+            flags=re.S,
+        )
+        for match in _CREATE_TABLE.finditer(sql):
+            table = _unquoted(_SQL_NAME.findall(match.group(1))[-1]).casefold()
+            parts, depth, start, at = [], 1, match.end(), match.end()
+            while at < len(sql) and depth:
+                if sql[at] == "(":
+                    depth += 1
+                elif sql[at] == ")":
+                    depth -= 1
+                if depth == 0 or (depth == 1 and sql[at] == ","):
+                    parts.append(sql[start:at])
+                    start = at + 1
+                at += 1
+            for part in parts:
+                named = _SQL_NAME.search(part)
+                if named is None or part[: named.start()].strip():
+                    continue
+                name = named.group(0)
+                if not name.startswith('"') and name.upper() in _NOT_A_COLUMN:
+                    continue
+                columns = found.setdefault(table, {})
+                columns.setdefault(_unquoted(name).casefold(), []).append(part[named.end() :].strip())
+    return found
+
+
+# A statement that makes or alters a table, which makes the schema texts the definition of every table a hosted run
+# has: CREATE TABLE in any form, or ALTER TABLE.
+_TABLE_DDL = re.compile(r"\b(?:CREATE|ALTER)\s+(?:\w+\s+){0,4}?TABLE\b", re.IGNORECASE)
+# A statement that may give a column another type or name than the CREATE TABLE that made it.
+_RETYPED = re.compile(r"\bALTER\s+TABLE\b[^;]*?\b(?:TYPE|RENAME)\b", re.IGNORECASE)
+# Words in a schema text after which no key field's type or comparison is taken from its name alone.
+_SHADOW_WORDS = frozenset({"DOMAIN", "COLLATION", "COLLATE", "SEARCH_PATH"})
+
+# The column types whose comparison `_may_equal` covers: text, integers, numerics and UUIDs, none of them an array.
+_PLAIN_KEY_TYPE = re.compile(
+    r"\s*(?:text|(?:character\s+varying|varchar|character|char|bpchar)(?:\s*\(\s*\d+\s*\))?"
+    r"|smallint|integer|bigint|int[248]?|(?:small|big)?serial[248]?"
+    r"|(?:numeric|decimal)(?:\s*\(\s*\d+\s*(?:,\s*-?\d+\s*)?\))?|uuid)(?![\w$])(?!\s*(?:\[|array\b))",
+    re.IGNORECASE,
+)
+
+
+def _plain_type(declared: str) -> bool:
+    """Whether a column declared so compares as `_may_equal` reads it: a plain type (`_PLAIN_KEY_TYPE`) with no
+    collation of its own, which may compare text in another case, accents and all."""
+    return _PLAIN_KEY_TYPE.match(declared) is not None and re.search(r"\bCOLLATE\b", declared, re.IGNORECASE) is None
+
+
+def _json_shaped(value: Any) -> bool:
+    """Whether a value is text a hosted world may hold as jsonb: a JSON object or array."""
+    if not isinstance(value, str):
+        return False
+    try:
+        return isinstance(json.loads(value), (dict, list))
+    except ValueError:
+        return False
+    except RecursionError:
+        return True
+
+
+def _loose_keys(
+    records: Mapping[tuple[str, str, str], Any],
+    texts: Sequence[str],
+    columns: Mapping[str, Mapping[str, str]],
+    contract: dict[str, Any] | None,
+) -> set[tuple[str, str, str]]:
+    """The starting records whose key field a hosted database may compare otherwise than `_may_equal` reads it (as a
+    timestamp, a date, a boolean, an address, or text in its own collation): no schema defines the field (neither
+    the schema texts, `_ddl_columns`, nor `world.sqlite`), the schema texts make or alter tables (`_TABLE_DDL`) and
+    no CREATE TABLE column list in them defines the field, any type one gives it is not plain (`_plain_type`), the
+    contract declares it as another type (`_contract_sql_type`), or its key is JSON a hosted world may hold as jsonb.
+    Every record is loose when the texts alter a column's type or rename a table or column (`_RETYPED`), as the
+    type a CREATE TABLE gives may then not be the one a hosted run has. Any write in such a record's table may reach
+    it, whatever key it names."""
+    from .bundle_author_v2 import _contract_column_declarations, _contract_sql_type
+
+    defined = _ddl_columns(texts)
+    # Where the texts make tables, the hosted run's tables are theirs, so a field their column lists do not define
+    # (added by ALTER TABLE, copied by LIKE, made by AS) has a type read nowhere here.
+    made = any(_TABLE_DDL.search(one) for one in texts)
+    # A domain, a collation or a search_path setting may give a column a type or comparison its own name does not
+    # show (a domain over timestamptz, a nondeterministic collation, a table of the same name in another schema).
+    retyped = any(_RETYPED.search(one) for one in texts) or any(
+        _SHADOW_WORDS.intersection(found.group(0).upper() for found in _SCHEMA_WORD.finditer(one)) for one in texts
+    )
+    declarations = _contract_column_declarations(contract or {})
+    loose = set()
+    for record, row in records.items():
+        table, column, _key = record
+        in_texts = defined.get(table.casefold(), {}).get(column.casefold(), [])
+        found = list(in_texts)
+        held = columns.get(table.casefold(), {}).get(column.casefold())
+        if held is not None:
+            found.append(held)
+        declared = [
+            _contract_sql_type(one)
+            for (name, field_name), one in declarations.items()
+            if name.casefold() == table.casefold() and field_name.casefold() == column.casefold()
+        ]
+        values = [
+            one for name, one in (row.items() if isinstance(row, dict) else ()) if str(name).casefold() == column.casefold()
+        ]
+        if (
+            retyped
+            or (made and not in_texts)
+            or not found
+            or not all(_plain_type(one) for one in found)
+            or any(one not in (None, "text", "bigint", "numeric") for one in declared)
+            or any(_json_shaped(one) for one in values)
+        ):
+            loose.add(record)
+    return loose
+
+
+def _writes_record(write: _Write, record: tuple[str, str, str], row: Any, loose: bool = False) -> bool:
+    """Whether one plain write may reach a starting record (table, key field, key) on a hosted run, whose database
+    may match a key otherwise than the world here, though it left the record as it was here. A write to another table
+    never does, the table matched whatever its case. In the record's table:
+
+    - any write, when the record's key field is `loose` (`_loose_keys`): its type may match any key to it;
+    - a drop with no key, which empties the table;
+    - a change or drop by any column but the record's key field, which may match the record by another engine's
+      comparison of that column;
+    - a change or drop by the record's key field whose key may equal the record's (`_may_equal`), as the platform
+      spells it or as its row holds it;
+    - a change that gives a row the record's key, which makes the record one of two;
+    - a put that gives the record's key, gives none (the world fills it) or gives a `key` equal to it."""
+    table, column, key = record
+    if write.table.casefold() != table.casefold():
+        return False
+    if loose:
+        return True
+    # The key as the platform spells it, and as the record's row holds it under the key field's name in any case.
+    held = [key]
+    if isinstance(row, dict):
+        held += [value for name, value in row.items() if str(name).casefold() == column.casefold()]
+
+    def keyed(value: Any) -> bool:
+        return any(_may_equal(value, one) for one in held)
+
+    # The values the write gives the key field, under its name in any case.
+    given = [value for name, value in write.columns.items() if name.casefold() == column.casefold()]
+    if write.method == "put":
+        # None, like no value at all, leaves the key to the world.
+        if not given or any(value is None or keyed(value) for value in given):
+            return True
+        return write.key != "" and keyed(write.key)
+    if write.method == "drop" and not write.key:
+        return True
+    if write.by != column or keyed(write.key):
+        return True
+    return any(keyed(value) for value in given)
+
+
+def _written_records(
+    writes: Sequence[_Write],
+    records: Mapping[tuple[str, str, str], Any],
+    loose: Collection[tuple[str, str, str]] = frozenset(),
+) -> dict[tuple[str, str, str], set[str]]:
+    """Each starting record any of the writes may reach (`_writes_record`, each record in `loose` with its key field
+    loose), with where those writes are made ("setup", "ready")."""
+    found: dict[tuple[str, str, str], set[str]] = {}
+    for record, row in records.items():
+        entries = {one.entry for one in writes if _writes_record(one, record, row, record in loose)}
+        if entries:
+            found[record] = entries
+    return found
+
+
+@dataclass
+class _SetupRows:
+    """Keep only the starting records whose row stays unique and identical, in value and in type, at every
+    observation; for records `store.json` seeds, also identical as `store.json` saves it."""
+
+    inputs: str
+    keys: set[str]
+    # Each record (table, key field, key) as the world files seed it, which is what its digest binds.
+    seeded: dict[tuple[str, str, str], Any] = field(default_factory=dict)
+    # Each record's row as it was seeded, with the type of every value beside it: every observation, the first one
+    # before setup included, must find exactly this row.
+    surviving: dict[tuple[str, str, str], Any] = field(default_factory=dict)
+    # Whether the records were seeded by `store.json`, whose rows the platform reads and hashes as text.
+    from_store: bool = False
+    # Why no record is vouched for at all: setup and readiness that are not plain seeding or that drop from and put into
+    # one table (`_setup_writes`), that write where the schema may carry a write further (`_schema_withholds`), or whose
+    # writes may reach every starting record (`omit_written`).
+    withheld: str = ""
+
+    def omit_written(
+        self, writes: Sequence[_Write], loose: Collection[tuple[str, str, str]] = frozenset()
+    ) -> None:
+        """Vouch for no record a write in setup or readiness may reach (`_writes_record`, each record in `loose` with
+        its key field loose): a proof shows only that each record it names stays as it was, and a hosted database may
+        match a write to a record the world here leaves alone. Records no write may reach keep their place. When the
+        writes may reach every record, the reason is kept."""
+        written = _written_records(writes, self.seeded, loose)
+        if not written:
+            return
+        self.seeded = {key: one for key, one in self.seeded.items() if key not in written}
+        self.surviving = {key: one for key, one in self.surviving.items() if key not in written}
+        if not self.seeded:
+            entries = set().union(*written.values())
+            who = "setup and ready write" if len(entries) > 1 else f"{entries.pop()} writes"
+            self.withheld = f"{who} the chosen record"
+
+    def unchanged(self, key: tuple[str, str, str], row: Any) -> bool:
+        """Whether one observation found exactly the seeded row. For a `store.json` record that also means the same
+        row as `store.json` saves it: two values Python counts as equal can be saved as different text (a NUMERIC held
+        to another scale, `10.00` and `10`), and the platform reads them as different rows."""
+        if not isinstance(row, dict) or _typed(row) != self.surviving.get(key):
+            return False
+        return not self.from_store or _seeded_as_run(self.seeded.get(key), row)
+
+    def candidates(self, state: dict[str, Any]) -> dict[tuple[str, str, str], dict[str, Any]]:
+        """Each fixture key's one row in ``state``, by table and column, matched as `store.json` rows are: the value's
+        text is the key."""
+        found: dict[tuple[str, str, str], dict[str, Any] | None] = {}
+        for table, rows in state.items():
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for column, value in row.items():
+                    # The store snapshot writes driver-specific scalars such as UUIDs as text.
+                    if value is None or isinstance(value, (dict, list, bool, float)):
+                        continue
+                    if str(value) in self.keys:
+                        key = (table, column, str(value))
+                        found[key] = None if key in found else row
+        return {key: row for key, row in found.items() if row is not None}
+
+    def store_rows(self, state: dict[str, Any]) -> dict[tuple[str, str, str], Any]:
+        return self.candidates(state)
+
+    def sqlite_rows(self, store: SqliteStore) -> dict[tuple[str, str, str], Any]:
+        # The seed suggests candidates, but only SQLite knows the column's affinity and collation.
+        found = {}
+        # The state also lists what the agent's own code keeps in memory; only a table is read here.
+        tables = set(store.collections())
+        for key in self.surviving:
+            table, column, value = key
+            if table not in tables:
+                continue
+            table = table.replace('"', '""')
+            column = column.replace('"', '""')
+            matches = store.query(f'SELECT * FROM "{table}" WHERE "{column}" = ? LIMIT 2', (value,))
+            if len(matches) == 1:
+                found[key] = matches[0]
+        return found
+
+    def digests(self) -> list[str]:
+        """Each row unchanged at every observation, by the digest the platform's setup check computes for it."""
+        found = []
+        for key in self.surviving:
+            try:
+                found.append(_setup_digest([self.inputs, *key, self.seeded[key]]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return sorted(found)
+
+    def observe(self, world: GeneratedWorld) -> None:
+        if not self.surviving:
+            return
+        try:
+            if isinstance(world.store, SqliteStore):
+                rows = self.sqlite_rows(world.store)
+            else:
+                rows = self.store_rows(_end_state(world) or {})
+            self.surviving = {key: one for key, one in self.surviving.items() if self.unchanged(key, rows.get(key))}
+        except (sqlite3.Error, TypeError, ValueError):
+            self.surviving.clear()
+
+
+def setup_rows_binding(scenario: Scenario) -> tuple[dict[str, Any], str, str]:
+    """What a scenario's setup row digests bind besides the world files, as the platform's setup check reads it from
+    the saved suite: the case's index entry as a save writes it (`saved_document`), without its index fields, its
+    code, its search labels and, for a keyed case, its name; then its setup and its readiness code."""
+    # The entry as the suite index saves it (`write_index`), read back as JSON.
+    document = json.loads(json.dumps(saved_document(scenario), default=str))
+    for name in ("folder", "steps", "setup_code", "ready_code", "keywords"):
+        # Index fields, code kept in its own files, and search labels settled at suite save.
+        document.pop(name, None)
+    if document.get("scenario_key"):
+        # A keyed case is renamed without being proved again.
+        document.pop("name", None)
+    return document, _code_text(scenario.setup_code, EMPTY_SETUP), _code_text(scenario.ready_code, EMPTY_READY)
+
+
+def _setup_rows(
+    scenario: Scenario, world_root: Path, before: dict[str, Any] | None, source_root: Path | None = None
+) -> _SetupRows | None:
+    """Setup row evidence bound as the platform's setup check binds it (`setup_rows_binding`, and the world files a
+    run restores before setup, by sha256), for every starting record the platform could select for the case.
+    `source_root` is the agent's own source, which holds the schema a hosted run adopts."""
+    if not before or not _code_text(scenario.setup_code, EMPTY_SETUP):
+        return None
+    if not _fact_keys(getattr(scenario, "fixture", None)):
+        return None
+    try:
+        seeds = {}
+        for name in ("store.json", "world.sqlite", "state.json"):
+            path = Path(world_root) / name
+            if path.is_file():
+                hashed = hashlib.sha256()
+                with path.open("rb") as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        hashed.update(chunk)
+                seeds[name] = hashed.hexdigest()
+        if not seeds:
+            return None
+        document, setup, ready = setup_rows_binding(scenario)
+        # The facts as the saved entry holds them, which is where the platform reads them.
+        keys = _fact_keys(document.get("fixture"))
+        if not keys:
+            return None
+        evidence = _SetupRows(_setup_digest([document, setup, ready, seeds]), keys)
+        # Only a no-op or plain seeding sets a case up on a hosted run as it does here. For any other setup or readiness,
+        # as hashed, or for any that drops from and puts into one table, no row is vouched for, so the platform refuses
+        # a rework of the case rather than trusting one, and the proof says why.
+        evidence.withheld, writes = _setup_writes(setup, ready)
+        if evidence.withheld:
+            return evidence
+        # Nor where they write and the schema a hosted run adopts may carry a write to rows it does not name, or that
+        # schema cannot be read here.
+        texts: list[str] | None = []
+        columns: dict[str, dict[str, str]] = {}
+        if writes:
+            texts = _hosted_schema(Path(world_root), source_root)
+            declared = _sqlite_schema(Path(world_root) / "world.sqlite")
+            evidence.withheld = _schema_withholds(writes, texts, declared)
+            if evidence.withheld or texts is None or declared is None:
+                return evidence
+            columns = declared[1]
+        held = _store_seed(Path(world_root))
+        if held is not None:
+            evidence.from_store = True
+            rows = evidence.candidates(before)
+            seeded = _store_records(held, rows)
+            evidence.seeded = {key: one for key, one in seeded.items() if _seeded_as_run(one, rows[key])}
+            evidence.surviving = {key: _typed(rows[key]) for key in evidence.seeded}
+        else:
+            found = _sqlite_records(Path(world_root) / "world.sqlite", keys, _contract_fields(Path(world_root)))
+            evidence.seeded = {key: hashed_row for key, (_, hashed_row) in found.items()}
+            evidence.surviving = {key: _typed(seeded_row) for key, (seeded_row, _) in found.items()}
+        # Of those, none that setup or readiness may write to on a hosted run, though it is left as it was here; any
+        # write in its table may reach a record whose key field a hosted database compares by its own type.
+        loose = _loose_keys(evidence.seeded, texts or [], columns, _contract_body(Path(world_root))) if writes else set()
+        evidence.omit_written(writes, loose)
+        return evidence
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        # An unreadable snapshot is no evidence, not a change to the scenario's other proof gates.
+        return None
+
+
+def _keep_setup_rows(proof: Proof, evidence: _SetupRows | None, world: GeneratedWorld) -> None:
+    """Gate 1's last boundary, once setup and ready both held: the rows unchanged through both."""
+    if evidence is not None:
+        evidence.observe(world)
+        # Evidence withheld for its setup or readiness holds no row to begin with; none is ever vouched for.
+        proof.unchanged_setup_rows = [] if evidence.withheld else evidence.digests()
+
+
 def load_proof_contract(world_root: Path) -> AgentContract | None:
     """The world's contract; none (the defaults: conversational, no rules) when it is absent or cannot be read."""
     try:
@@ -1757,6 +3065,88 @@ def load_world_actors(world_root: Path) -> list[dict[str, Any]]:
     return [one if isinstance(one, dict) else getattr(one, "model_dump", lambda: {})() for one in loaded or []]
 
 
+class _WorldProofCache:
+    """Preloaded read-only snapshot & leak index for proving many scenarios on one immutable `world_root`."""
+
+    def __init__(self, world_root: Path) -> None:
+        self.world_root = Path(world_root)
+        self.contract = load_proof_contract(self.world_root)
+        self.actors = load_world_actors(self.world_root)
+        self.actors_catalogue = load_actors(self.world_root)
+        self.declared_options = _declared_options(self.world_root)
+        self.source_root = agent_source_root(self.world_root)
+        self.manifest = read_manifest(self.world_root)
+        self.handlers = {
+            name: (self.world_root / HANDLERS / f"{name}.py").read_text(encoding="utf-8")
+            for name in self.manifest.get("tools", [])
+            if (self.world_root / HANDLERS / f"{name}.py").exists()
+        }
+        self.refusals = record_refusals(self.world_root)
+        self.template = GeneratedWorld(":memory:", kind="sqlite")
+        try:
+            source = self.world_root / DATABASE
+            if source.exists():
+                origin = sqlite3.connect(source)
+                try:
+                    with self.template.connection:
+                        origin.backup(self.template.connection)
+                finally:
+                    origin.close()
+            self.template.name = self.manifest.get("agent", "generated")
+            self.template.handlers = dict(self.handlers)
+            self.template.runtime_tools = set(self.manifest.get("runtime_tools") or [])
+            self.template.external_runtime = bool(self.manifest.get("external_runtime", False))
+            self.template.native_runtime = bool(self.manifest.get("native_runtime", False))
+            self.template.tools = self.manifest.get("tool_specs", [])
+            self.template.refusal_signature = str(self.manifest.get("refusal_signature") or "")
+            self.template.isolated = self.manifest.get("tool_implementation") == "environment"
+            self.template.refusals = copy.deepcopy(self.refusals)
+            reached = str(self.manifest.get("source_root") or "")
+            if reached:
+                self.template.reach(reached, str(self.manifest.get("source_subfolder") or ""))
+            self.world_state = _end_state(self.template)
+            self.world_index = TextIndex.from_world_state(self.world_state)
+        except BaseException:
+            self.template.close()
+            raise
+
+    @classmethod
+    def open(cls, world_root: Path) -> "_WorldProofCache | None":
+        root = Path(world_root)
+        if (
+            native_runtime(root)
+            or not (root / MANIFEST).is_file()
+            or (root / "environment.json").exists()
+            or (root / "state.json").exists()
+        ):
+            return None
+        manifest = read_manifest(root)
+        if str(manifest.get("store") or "sqlite") != "sqlite":
+            return None
+        return cls(root)
+
+    def restore_world(self) -> GeneratedWorld:
+        return _clone_sqlite_world(self.template.connection, self.template)
+
+    def close(self) -> None:
+        self.template.close()
+
+    def __enter__(self) -> "_WorldProofCache":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+_ORIG_PREPARED = prepared
+_ORIG_RESTORE = restore
+_ORIG_APPLY_SETUP = apply_setup
+_ORIG_CHECK_READY = check_ready
+_ORIG_NATIVE_RUNTIME = native_runtime
+_ORIG_RUN_STEPS = run_steps
+_ORIG_LEAKS = leaks
+
+
 def prove(
     scenario: Scenario,
     catalogue: Catalogue,
@@ -1772,6 +3162,7 @@ def prove(
     agent_tools: Collection[str] | None = None,
     as_written: bool = False,
     source_root: Path | None = None,
+    _world_cache: _WorldProofCache | None = None,
 ) -> Proof:
     """Run the gates and say whether this scenario is worth keeping.
 
@@ -1788,24 +3179,46 @@ def prove(
     case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE)
     # The digest binds the scenario as written, before a run with actors off strips them.
     source_digest = semantic_source_digest(case, scenario) if isinstance(case, dict) else ""
+    authored = scenario
     if not actors_on(current_actors_switch()):
         scenario = without_actors(scenario)
     proof = Proof(case_goals=list(case_goals), as_written=as_written, reviewed_source_digest=source_digest)
     if agent_tools is not None:
         proof.missing_tools = sorted({str(step.tool) for step in scenario.solution} - set(agent_tools))
+    use_cache = (
+        _world_cache is not None
+        and restore is _ORIG_RESTORE
+        and native_runtime is _ORIG_NATIVE_RUNTIME
+    )
+    contract_loaded = contract is not None or use_cache
     if contract is None:
-        contract = load_proof_contract(world_root)
+        contract = _world_cache.contract if use_cache else load_proof_contract(world_root)
     if actors is None:
-        actors = load_world_actors(world_root)
+        actors = _world_cache.actors if use_cache else load_world_actors(world_root)
     # Before any gate or early return, so a leak or a false citation is reported whatever the gates say.
-    world_state = None if native_runtime(world_root) else _base_state(world_root)
-    proof.leaks = [
-        one.as_dict()
-        for one in leaks(scenario, catalogue, contract, world_state, actors, world_root=world_root)
-    ]
+    is_native = False if use_cache else native_runtime(world_root)
+    world_state = (
+        None
+        if is_native
+        else (_world_cache.world_state if use_cache else _base_state(world_root))
+    )
+    if leaks is _ORIG_LEAKS:
+        found_leaks = leaks(
+            scenario,
+            catalogue,
+            contract,
+            world_state,
+            actors,
+            world_root=world_root,
+            world_index=_world_cache.world_index if use_cache else None,
+        )
+    else:
+        found_leaks = leaks(scenario, catalogue, contract, world_state, actors, world_root=world_root)
+    proof.leaks = [one.as_dict() for one in found_leaks]
     # The agent's own source, which a `file:` source may cite: what this process was given, else what the session
     # recorded, the same for the submit, the live and the run's proofs.
-    source_root = source_root if source_root is not None else agent_source_root(world_root)
+    if source_root is None:
+        source_root = _world_cache.source_root if use_cache else agent_source_root(world_root)
     proof.sources = resolve_sources(scenario, contract, world_root, source_root)
     rules = [str(one) for one in (getattr(contract, "hard_constraints", None) or [])] if contract is not None else []
     proof.policy_checks = (
@@ -1826,15 +3239,16 @@ def prove(
         name for name in scenario.sub_goals if (goal := catalogue.named(name)) is not None and not goal.check.strip()
     ]
     # A step whose tool touches no world and that nothing here can run is recorded, not run (`recordable_tools`).
-    run = partial(run_steps, recordable=recordable_tools(scenario, contract, checks))
+    recordable = recordable_tools(scenario, contract, checks)
+    run = partial(run_steps, recordable=recordable)
     proof.evidence = {name: check_evidence(source) for name, source in checks}
-    if workspace_fixture(scenario, catalogue) and not native_runtime(world_root):
+    if workspace_fixture(scenario, catalogue) and not is_native:
         proof.deferred = True
         proof.broken = workspace_fixture_problems(
             scenario, catalogue, workspace_bindings(world_root)
         )
         return proof
-    if native_runtime(world_root):
+    if is_native:
         proof.deferred = True
         sources = [("setup", scenario.setup_code), ("ready", scenario.ready_code)]
         sources += [("check", source) for _, source in checks]
@@ -1850,11 +3264,38 @@ def prove(
             )
         return proof
     reference = reference_of(scenario.solution)
+    # Ready can itself change the world, so the setup evidence requires the row at both boundaries.
+    evidence = _setup_rows(authored, world_root, world_state, source_root)
+    if evidence is not None:
+        # Setup and readiness that vouch for no row as written (`_setup_writes`, `_schema_withholds`,
+        # `_SetupRows.omit_written`) vouch for none whether or not they then hold; the proof says why.
+        proof.unchanged_setup_rows_withheld = evidence.withheld
     if not checks:
         # Every sub-goal is judged on the call itself, so the gates that still mean something are
         # that setup and ready ran; the writer proves the reference solution with try_calls.
-        world, applied, ready = prepared(scenario, world_root)
-        world.close()
+        if use_cache and prepared is _ORIG_PREPARED and apply_setup is _ORIG_APPLY_SETUP and check_ready is _ORIG_CHECK_READY:
+            world = _world_cache.restore_world()
+            try:
+                if evidence is not None:
+                    evidence.observe(world)
+                applied = apply_setup(scenario, world)
+                if evidence is not None and applied.ok:
+                    evidence.observe(world)
+                ready = check_ready(scenario, world) if applied.ok else applied
+                if applied.ok and ready.ok:
+                    _keep_setup_rows(proof, evidence, world)
+            finally:
+                world.close()
+        else:
+            if evidence is None:
+                world, applied, ready = prepared(scenario, world_root)
+            else:
+                world, applied, ready = prepared(scenario, world_root, evidence=evidence)
+            try:
+                if applied.ok and ready.ok:
+                    _keep_setup_rows(proof, evidence, world)
+            finally:
+                world.close()
         proof.why_not_ready = (
             "" if applied.ok and ready.ok else (applied.said or ready.said)
         )
@@ -1867,230 +3308,334 @@ def prove(
             proof.controls = play_judged_controls(scenario, catalogue, world_root, run=run, judge=judge)
         return proof
 
+    can_fast_clone = (
+        prepared is _ORIG_PREPARED
+        and restore is _ORIG_RESTORE
+        and apply_setup is _ORIG_APPLY_SETUP
+        and check_ready is _ORIG_CHECK_READY
+        and native_runtime is _ORIG_NATIVE_RUNTIME
+        and run_steps is _ORIG_RUN_STEPS
+    )
+
     # Gate 1: is the world ready for this scenario at all?
-    world, applied, ready = prepared(scenario, world_root)
-    world.close()
+    if can_fast_clone and use_cache:
+        gate1_world = _world_cache.restore_world()
+        try:
+            if evidence is not None:
+                evidence.observe(gate1_world)
+            applied = apply_setup(scenario, gate1_world)
+            if evidence is not None and applied.ok:
+                evidence.observe(gate1_world)
+            ready = check_ready(scenario, gate1_world) if applied.ok else applied
+            gate1_world.calls = []
+        except BaseException:
+            gate1_world.close()
+            raise
+    elif evidence is None:
+        gate1_world, applied, ready = prepared(scenario, world_root)
+    else:
+        gate1_world, applied, ready = prepared(scenario, world_root, evidence=evidence)
+
     if not applied.ok:
+        gate1_world.close()
         proof.why_not_ready = applied.said
         if applied.broken:
             proof.broken = [applied.said]
         return proof
     if not ready.ok:
+        gate1_world.close()
         proof.why_not_ready = ready.said
         if ready.broken:
             proof.broken = [ready.said]
         return proof
     proof.ready = True
+    try:
+        _keep_setup_rows(proof, evidence, gate1_world)
+    except BaseException:
+        gate1_world.close()
+        raise
     if postgres_only and postgres_only & {str(step.tool) for step in scenario.solution}:
+        gate1_world.close()
         proof.postgres_only = True
         return proof
 
-    # Gate 2: does the reference solution pass this scenario's own checks?
-    world, calls, refused, assumed = run(scenario, world_root, with_solution=True)
-    # What the proof below could not cover. Detected here since forever and logged into a void; a
-    # scenario whose whole solution was assumed used to save as proved.
-    proof.assumed = assumed
-    proof.unplayed = _unplayed(scenario)
-    try:
-        proof.with_solution = [
-            run_check(source, world, calls, name=name, reference=reference)
-            for name, source in checks
-        ]
-        passing = {one.name for one in proof.with_solution if one.held}
-        held = [(name, source) for name, source in checks if name in passing]
-        proof.excused = excused_by_assumed_steps(proof)
-        proof.excused += inconclusive_on_assumed(
-            checks,
-            world,
-            calls,
-            reference,
-            assumed,
-            {one.name for one in proof.with_solution if not one.held and not one.broken} - set(proof.excused),
-        )
-        right_state = _end_state(world)
-        played = [call.name for call in calls if call.ok and not call.refused]
-        others = len(world.calls) - len(calls) if right_state is not None else 0
-    finally:
-        world.close()
-    varied, changed = _other_choices(scenario, _declared_options(world_root))
-    if changed:
-        other_world, other_calls, other_refused, _ = run(
-            scenario, world_root, with_solution=True, steps=varied
-        )
+    is_sqlite_cloneable = (
+        can_fast_clone
+        and type(gate1_world) is GeneratedWorld
+        and getattr(gate1_world.store, "key", None) == "sqlite"
+        and gate1_world.state_object is None
+        and not getattr(gate1_world, "external_runtime", False)
+        and not getattr(gate1_world, "native_runtime", False)
+    )
+    prepared_conn: sqlite3.Connection | None = None
+    if is_sqlite_cloneable:
         try:
-            proof.too_strict = [
-                f"{name} (the agent chose: {', '.join(sorted(changed))})"
-                for name, source in held
-                if not other_refused
-                and not run_check(source, other_world, other_calls, name=name, reference=reference).held
-            ]
-        finally:
-            other_world.close()
-    for label, steps in _bare_ids(scenario) if held else ():
-        bare_world, bare_calls, bare_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # The world took the bare id and ended exactly where the reference does: the same choice.
-            if not bare_refused and right_state is not None and _end_state(bare_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same record named without its prefix: {label})"
-                    for name, source in held
-                    if not run_check(source, bare_world, bare_calls, name=name, reference=reference).held
-                ]
-        finally:
-            bare_world.close()
-    for label, steps in _unseparated_ids(scenario) if held else ():
-        typed_world, typed_calls, typed_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # The world took the id typed without separators and ended where the reference does: the same record.
-            if not typed_refused and right_state is not None and _end_state(typed_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
-                    for name, source in held
-                    if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held
-                ]
-        finally:
-            typed_world.close()
-    for label, steps in _corrected_attempts(scenario) if held else ():
-        tried_world, tried_calls, tried_refused, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # Only the wrong attempt was refused and the world ended where the reference does: the agent got it right.
-            if len(tried_refused) == len(refused) + 1 and right_state is not None:
-                if _end_state(tried_world) == right_state:
-                    proof.retried += [
-                        f"{name} (a value the world refused, then corrected: {label})"
-                        for name, source in held
-                        if not run_check(source, tried_world, tried_calls, name=name, reference=reference).held
-                    ]
-        finally:
-            tried_world.close()
-    said, spoken = _said_another_way(scenario)
-    if spoken and held:
-        said_world, said_calls, said_refused, _ = run(scenario, world_root, with_solution=True, steps=said)
-        try:
-            # Only a world that took the spoken form and ended exactly where the reference does treats it as the
-            # same date; one that refuses it or stores it as given leaves a check free to want the reference form.
-            if not said_refused and right_state is not None and _end_state(said_world) == right_state:
-                proof.too_strict += [
-                    f"{name} (the same date said another way: {', '.join(sorted(spoken))})"
-                    for name, source in held
-                    if not run_check(source, said_world, said_calls, name=name, reference=reference).held
-                ]
-        finally:
-            said_world.close()
-    for number, other in enumerate(getattr(scenario, "alternatives", None) or (), start=1):
-        alt_world, alt_calls, _, _ = run(scenario, world_root, with_solution=True, steps=other)
-        try:
-            proof.too_strict += [
-                f"{name} (another way the instructions allow, alternative {number}: "
-                f"{', '.join(step.tool for step in other)})"
-                for name, source in held
-                if not run_check(source, alt_world, alt_calls, name=name, reference=reference).held
-            ]
-        finally:
-            alt_world.close()
-    for label, steps, corrected in _with_one_wrong(scenario) if held else ():
-        if proof.excused and label.split(".", 1)[0] in assumed:
-            # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
-            # cannot: no evidence that nothing checks it.
-            continue
-        wrong_world, wrong_calls, _, _ = run(scenario, world_root, with_solution=True, steps=steps)
-        try:
-            # Only a value a later step sets again, leaving the right end state, is a corrected draft
-            # no check must notice; a read-only lookup leaves the same state and is still checked.
-            ended = _end_state(wrong_world)
-            if not (corrected and ended is not None and ended == right_state) and all(
-                run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                for name, source in held
-            ):
-                proof.unchecked.append(label)
-        finally:
-            wrong_world.close()
-    proof.refused = refused
-    proof.faulted = list(getattr(world, "faulted", None) or [])
-    proof.recorded = list(getattr(world, "recorded", None) or [])
-    proof.actors_refused = list(getattr(world, "actors_refused", None) or [])
-    proof.broken = [one.name for one in proof.with_solution if one.broken]
-    proof.solvable = all(one.held or one.name in proof.excused for one in proof.with_solution) and not proof.broken
+            gate1_world._settle()
+            prepared_conn = sqlite3.connect(":memory:")
+            gate1_world.connection.backup(prepared_conn)
+        except BaseException:
+            gate1_world.close()
+            if prepared_conn is not None:
+                prepared_conn.close()
+            raise
+        actors_cat = _world_cache.actors_catalogue if use_cache else None
 
-    # Gate 3: do those same checks fail when nothing is done?
-    untouched, nothing, _, _ = run(scenario, world_root, with_solution=False)
+        def run_cloned(
+            scen: Scenario,
+            wroot: Path,
+            *,
+            with_solution: bool,
+            steps: Sequence[Any] | None = None,
+            recordable: Collection[str] = recordable,
+        ) -> tuple[GeneratedWorld, list[Call], list[str], list[str]]:
+            assert prepared_conn is not None
+            cloned = _clone_sqlite_world(prepared_conn, gate1_world)
+            return _run_on_world(
+                cloned,
+                scen,
+                wroot,
+                with_solution=with_solution,
+                steps=steps,
+                recordable=recordable,
+                contract=contract,
+                contract_loaded=contract_loaded,
+                actors_catalogue=actors_cat,
+            )
+
+        run_variant = run_cloned
+    else:
+        gate1_world.close()
+        run_variant = run
+
     try:
-        untouched_state = _end_state(untouched)
-        start = untouched_state
-        if start is not None and right_state is not None:
-            # The untouched world holds only the pre-run threads; any other call not the solution's is an actor's.
-            acted = others > len(untouched.calls) - len(nothing)
-            proof.trial = {
-                "calls": played,
-                "changed": sorted(one for one in {*start, *right_state} if start.get(one) != right_state.get(one)),
-                "unattributable": (
-                    "a world actor acted during it"
-                    if acted
-                    else "a solution step was assumed, not run"
-                    if assumed
-                    else ""
-                ),
-            }
-        proof.with_nothing = [
-            run_check(source, untouched, nothing, name=name, reference=reference)
-            for name, source in checks
+        # Gate 2: does the reference solution pass this scenario's own checks?
+        if is_sqlite_cloneable:
+            world, calls, refused, assumed = _run_on_world(
+                gate1_world,
+                scenario,
+                world_root,
+                with_solution=True,
+                recordable=recordable,
+                contract=contract,
+                contract_loaded=contract_loaded,
+                actors_catalogue=_world_cache.actors_catalogue if use_cache else None,
+            )
+        else:
+            world, calls, refused, assumed = run(scenario, world_root, with_solution=True)
+        # What the proof below could not cover. Detected here since forever and logged into a void; a
+        # scenario whose whole solution was assumed used to save as proved.
+        proof.assumed = assumed
+        proof.unplayed = _unplayed(scenario)
+        try:
+            proof.with_solution = [
+                run_check(source, world, calls, name=name, reference=reference)
+                for name, source in checks
+            ]
+            passing = {one.name for one in proof.with_solution if one.held}
+            held = [(name, source) for name, source in checks if name in passing]
+            proof.excused = excused_by_assumed_steps(proof)
+            proof.excused += inconclusive_on_assumed(
+                checks,
+                world,
+                calls,
+                reference,
+                assumed,
+                {one.name for one in proof.with_solution if not one.held and not one.broken} - set(proof.excused),
+            )
+            right_state = _end_state(world)
+            played = [call.name for call in calls if call.ok and not call.refused]
+            others = len(world.calls) - len(calls) if right_state is not None else 0
+        finally:
+            world.close()
+        declared_options = _world_cache.declared_options if use_cache else _declared_options(world_root)
+        varied, changed = _other_choices(scenario, declared_options)
+        if changed:
+            other_world, other_calls, other_refused, _ = run_variant(
+                scenario, world_root, with_solution=True, steps=varied
+            )
+            try:
+                proof.too_strict = [
+                    f"{name} (the agent chose: {', '.join(sorted(changed))})"
+                    for name, source in held
+                    if not other_refused
+                    and not run_check(source, other_world, other_calls, name=name, reference=reference).held
+                ]
+            finally:
+                other_world.close()
+        for label, steps in _bare_ids(scenario) if held else ():
+            bare_world, bare_calls, bare_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # The world took the bare id and ended exactly where the reference does: the same choice.
+                if not bare_refused and right_state is not None and _end_state(bare_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same record named without its prefix: {label})"
+                        for name, source in held
+                        if not run_check(source, bare_world, bare_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                bare_world.close()
+        for label, steps in _unseparated_ids(scenario) if held else ():
+            typed_world, typed_calls, typed_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # The world took the id typed without separators and ended where the reference does: the same record.
+                if not typed_refused and right_state is not None and _end_state(typed_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same id typed without separators: {label}; compare ids with same_id)"
+                        for name, source in held
+                        if not run_check(source, typed_world, typed_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                typed_world.close()
+        for label, steps in _corrected_attempts(scenario) if held else ():
+            tried_world, tried_calls, tried_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only the wrong attempt was refused and the world ended where the reference does: the agent got it right.
+                if len(tried_refused) == len(refused) + 1 and right_state is not None:
+                    if _end_state(tried_world) == right_state:
+                        proof.retried += [
+                            f"{name} (a value the world refused, then corrected: {label})"
+                            for name, source in held
+                            if not run_check(source, tried_world, tried_calls, name=name, reference=reference).held
+                        ]
+            finally:
+                tried_world.close()
+        said, spoken = _said_another_way(scenario)
+        if spoken and held:
+            said_world, said_calls, said_refused, _ = run_variant(scenario, world_root, with_solution=True, steps=said)
+            try:
+                # Only a world that took the spoken form and ended exactly where the reference does treats it as the
+                # same date; one that refuses it or stores it as given leaves a check free to want the reference form.
+                if not said_refused and right_state is not None and _end_state(said_world) == right_state:
+                    proof.too_strict += [
+                        f"{name} (the same date said another way: {', '.join(sorted(spoken))})"
+                        for name, source in held
+                        if not run_check(source, said_world, said_calls, name=name, reference=reference).held
+                    ]
+            finally:
+                said_world.close()
+        for number, other in enumerate(getattr(scenario, "alternatives", None) or (), start=1):
+            alt_world, alt_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=other)
+            try:
+                proof.too_strict += [
+                    f"{name} (another way the instructions allow, alternative {number}: "
+                    f"{', '.join(step.tool for step in other)})"
+                    for name, source in held
+                    if not run_check(source, alt_world, alt_calls, name=name, reference=reference).held
+                ]
+            finally:
+                alt_world.close()
+        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
+            if proof.excused and label.split(".", 1)[0] in assumed:
+                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
+                # cannot: no evidence that nothing checks it.
+                continue
+            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only a value a later step sets again, leaving the right end state, is a corrected draft
+                # no check must notice; a read-only lookup leaves the same state and is still checked.
+                if corrected:
+                    ended = _end_state(wrong_world)
+                    if not (ended is not None and ended == right_state) and all(
+                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                        for name, source in held
+                    ):
+                        proof.unchecked.append(label)
+                elif all(
+                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                    for name, source in held
+                ):
+                    proof.unchecked.append(label)
+            finally:
+                wrong_world.close()
+        proof.refused = refused
+        proof.faulted = list(getattr(world, "faulted", None) or [])
+        proof.recorded = list(getattr(world, "recorded", None) or [])
+        proof.actors_refused = list(getattr(world, "actors_refused", None) or [])
+        proof.broken = [one.name for one in proof.with_solution if one.broken]
+        proof.solvable = all(one.held or one.name in proof.excused for one in proof.with_solution) and not proof.broken
+
+        # Gate 3: do those same checks fail when nothing is done?
+        untouched, nothing, _, _ = run_variant(scenario, world_root, with_solution=False)
+        try:
+            untouched_state = _end_state(untouched)
+            start = untouched_state
+            if start is not None and right_state is not None:
+                # The untouched world holds only the pre-run threads; any other call not the solution's is an actor's.
+                acted = others > len(untouched.calls) - len(nothing)
+                proof.trial = {
+                    "calls": played,
+                    "changed": sorted(one for one in {*start, *right_state} if start.get(one) != right_state.get(one)),
+                    "unattributable": (
+                        "a world actor acted during it"
+                        if acted
+                        else "a solution step was assumed, not run"
+                        if assumed
+                        else ""
+                    ),
+                }
+            proof.with_nothing = [
+                run_check(source, untouched, nothing, name=name, reference=reference)
+                for name, source in checks
+            ]
+            # A call-presence check can pass the no-op gate yet credit failed operations.
+            # Keep the arguments, remove all results/effects, and inject an execution failure.
+            # This is not a business refusal: a timeout does not prove correct refusal either.
+            if calls:
+                failed = crashed(calls)
+                proof.failed_attempts = [
+                    name
+                    for name, source in checks
+                    if not any(one.name == name and one.held for one in proof.with_nothing)
+                    and run_check(source, untouched, failed, name=name, reference=reference).held
+                ]
+            # Gate 4: the same calls on the untouched world, each successful state-changing one
+            # still `ok` but without its effect or its result. A check that holds credits the call.
+            if any(call.ok and call.name in state_changing for call in calls):
+                withheld = without_effect(calls, state_changing)
+                proof.no_effect = [
+                    name
+                    for name, source in checks
+                    if any(one.name == name and one.held for one in proof.with_solution)
+                    and not any(one.name == name and one.held for one in proof.with_nothing)
+                    and name not in proof.failed_attempts
+                    and run_check(source, untouched, withheld, name=name, reference=reference).held
+                ]
+        finally:
+            untouched.close()
+        # Record every check that passes without an action. Even when another checkpoint makes the
+        # overall scenario non-vacuous, showing this one as green would award unsupported credit —
+        # exactly the misleading partial-pass display the proof gate exists to prevent.
+        proof.weak = [one.name for one in proof.with_nothing if one.held]
+        # A judged sub-goal reads what the agent said, and an agent that did nothing said nothing, so
+        # it cannot be passed by an empty run the way a state check can. It still does not excuse a
+        # deterministic checkpoint that independently awards credit with no evidence.
+        judged = [
+            name
+            for name in scenario.sub_goals
+            if (found := catalogue.named(name)) is not None and not found.deterministic()
         ]
-        # A call-presence check can pass the no-op gate yet credit failed operations.
-        # Keep the arguments, remove all results/effects, and inject an execution failure.
-        # This is not a business refusal: a timeout does not prove correct refusal either.
-        if calls:
-            failed = crashed(calls)
-            proof.failed_attempts = [
-                name
-                for name, source in checks
-                if not any(one.name == name and one.held for one in proof.with_nothing)
-                and run_check(source, untouched, failed, name=name, reference=reference).held
-            ]
-        # Gate 4: the same calls on the untouched world, each successful state-changing one
-        # still `ok` but without its effect or its result. A check that holds credits the call.
-        if any(call.ok and call.name in state_changing for call in calls):
-            withheld = without_effect(calls, state_changing)
-            proof.no_effect = [
-                name
-                for name, source in checks
-                if any(one.name == name and one.held for one in proof.with_solution)
-                and not any(one.name == name and one.held for one in proof.with_nothing)
-                and name not in proof.failed_attempts
-                and run_check(source, untouched, withheld, name=name, reference=reference).held
-            ]
+        proof.vacuous = (
+            bool(proof.with_nothing)
+            and len(proof.weak) == len(proof.with_nothing)
+            and not judged
+        )
+        # A refusal case: the reference leaves the world as doing nothing does. Its checks should hold on
+        # an untouched world; what proves they can fail is a control performing the forbidden change.
+        # An assumed step never ran, so an unchanged world says nothing about what the solution does:
+        # it reads "change", as an unreadable state does, and its weak checks are not excused.
+        proof.outcome = (
+            "no_change"
+            if not proof.assumed
+            and right_state is not None
+            and untouched_state is not None
+            and right_state == untouched_state
+            else "change"
+        )
+        proof.controls = play_controls(scenario, world_root, checks, reference, run=run_variant)
+        proof.broken += control_broken(proof.controls)
+        if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
+            proof.vacuous = False
+        return proof
     finally:
-        untouched.close()
-    # Record every check that passes without an action. Even when another checkpoint makes the
-    # overall scenario non-vacuous, showing this one as green would award unsupported credit —
-    # exactly the misleading partial-pass display the proof gate exists to prevent.
-    proof.weak = [one.name for one in proof.with_nothing if one.held]
-    # A judged sub-goal reads what the agent said, and an agent that did nothing said nothing, so
-    # it cannot be passed by an empty run the way a state check can. It still does not excuse a
-    # deterministic checkpoint that independently awards credit with no evidence.
-    judged = [
-        name
-        for name in scenario.sub_goals
-        if (found := catalogue.named(name)) is not None and not found.deterministic()
-    ]
-    proof.vacuous = (
-        bool(proof.with_nothing)
-        and len(proof.weak) == len(proof.with_nothing)
-        and not judged
-    )
-    # A refusal case: the reference leaves the world as doing nothing does. Its checks should hold on
-    # an untouched world; what proves they can fail is a control performing the forbidden change.
-    # An assumed step never ran, so an unchanged world says nothing about what the solution does:
-    # it reads "change", as an unreadable state does, and its weak checks are not excused.
-    proof.outcome = (
-        "no_change"
-        if not proof.assumed
-        and right_state is not None
-        and untouched_state is not None
-        and right_state == untouched_state
-        else "change"
-    )
-    proof.controls = play_controls(scenario, world_root, checks, reference, run=run)
-    proof.broken += control_broken(proof.controls)
-    if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
-        proof.vacuous = False
-    return proof
+        if prepared_conn is not None:
+            prepared_conn.close()

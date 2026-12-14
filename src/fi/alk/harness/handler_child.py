@@ -1,12 +1,15 @@
-"""Generated tool handlers in a process of their own, as a declared user.
+"""Generated tool handlers in a process of their own: the agent's interpreter, as the agent ran.
 
-A bound handler imports the agent's own code (`GeneratedWorld.reach`). Under per-user isolation
-that code must not run as the harness, which can read held-back cases, so the control process
-starts one handler child per conversation as a declared user and the conversation's world calls
-it over a socketpair. The child gets the handler sources, the refusal convention, the world's
-database address and the import root on stdin: no model credentials, no target secrets and no
-bundle path. It runs the unchanged `GeneratedWorld.call` and returns each call's outcome; the
-world on the other side records the call and reads state itself.
+A bound handler imports the agent's own code (`GeneratedWorld.reach`). That code needs what the agent's process had: its
+interpreter and packages (the bundle's agent venv, not the harness's), its environment and the secrets it was started
+with. Under per-user isolation it must also not run as the harness, which can read held-back cases. So a conversation's
+or an episode's handlers run in one handler child: under per-user isolation always, as a declared user, and wherever the
+caller names the agent's process (`AgentProcess`), with that process's interpreter, environment and directory.
+
+The child is `world/handler_child.py`, which needs nothing beyond the standard library and the agent's own packages. It
+gets the agent's import paths on stdin and runs each handler's `handle(args, db)` as the world asks over a socketpair;
+`db` reaches the world's store through this side, so the child holds no database address and imports nothing of the
+harness. Whether an outcome is a refusal or a crash, and recording it, stay with the world on this side (`ChildWorld`).
 """
 
 from __future__ import annotations
@@ -14,29 +17,32 @@ from __future__ import annotations
 import json
 import os
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from . import containment
 from .bundle_v2 import ProcessUser
 from .hosted_scheduler import CallAborted
-from .isolated_process import encode_message, receive_message, send_message
+from .privilege import IsolationMode, isolation_mode
 from .process_runtime import (
+    AgentProcess,
     _as_declared_user,
     default_user_resolver,
     world_scratch_dir,
 )
-from .world.runtime import Call, GeneratedWorld
+from .world.handler_child import decode, encode
+from .world.handler_host import _CHILD, _answer, _rebuild
+from .world.runtime import Db, GeneratedWorld, ToolError, import_paths
 
-# The declared user a handler child runs as: the agent's own, since the agent's code is what it
-# runs. It gets no secret through its environment, so the agent's processes find nothing there.
+# The declared user a handler child runs as under per-user isolation: the agent's own, since the agent's code is what it
+# runs.
 HANDLER_USER = ProcessUser.SVC_AGENT
 MAX_MESSAGE_BYTES = 4 * 1024 * 1024
 CALL_TIMEOUT_SECONDS = 300.0
@@ -61,72 +67,102 @@ def _write_init(fd: int, payload: bytes) -> None:
 
 
 class HandlerChannel:
-    """The conversation's end of a handler child's socket: one call out, its outcome back."""
+    """The world's end of a handler child's socket: one handler run there, its database requests answered here."""
 
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
         self._sock.settimeout(CALL_TIMEOUT_SECONDS)
+        # Read straight off the socket, never through a file object of its own: one would keep the descriptor open
+        # after whoever owns the socket closes it.
+        self._pending = bytearray()
+        # Once a reply is lost or garbled the two ends no longer agree on what comes next.
+        self._broken = ""
 
-    def call(self, name: str, arguments: Mapping[str, Any]) -> Call:
-        args = dict(arguments)
-        request = encode_message({"name": name, "arguments": args})
+    def run(self, source: str, name: str, arguments: dict[str, Any], db: Db) -> Any:
+        """`handle(arguments, db)` of `source`, run in the child: its value, or what it raised (`handler_host._rebuild`).
+        `db.session` comes back as the handler left it."""
+        request = _line({"call": {"source": source, "name": name, "args": encode(arguments), "session": encode(db.session)}})
         if len(request) > MAX_MESSAGE_BYTES:
             # Arguments that large are the agent's own doing; the world did not fail.
-            return Call(
-                name=name,
-                arguments=args,
-                ok=False,
-                error="tool arguments exceed the handler message limit",
-            )
+            raise ToolError("tool arguments exceed the handler message limit", category="invalid_input")
+        if self._broken:
+            raise CallAborted(self._broken, code="call_failed")
         try:
-            send_message(self._sock, request)
-            outcome = receive_message(self._sock, limit=MAX_MESSAGE_BYTES)
-        except (OSError, EOFError, ValueError, RecursionError) as exc:
+            self._sock.sendall(request)
+            while "db" in (message := self._receive()):
+                self._sock.sendall(_line(_answer(db, message["db"])))
+            if "session" in message:
+                db.session.clear()
+                db.session.update(decode(message["session"]))
+            if "result" in message:
+                return decode(message["result"])
+            raised = _rebuild(message["raised"])
+        except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
             # The handlers' process is gone or misbehaving: the world fell over, not the agent.
-            raise CallAborted(
-                f"handler_child_failed: {type(exc).__name__}", code="call_failed"
-            ) from exc
-        # Only the outcome crosses; the call's name and arguments are this side's own.
-        return Call(
-            name=name,
-            arguments=args,
-            result=outcome.get("result"),
-            ok=bool(outcome.get("ok", False)),
-            refused=bool(outcome.get("refused", False)),
-            error=str(outcome.get("error") or ""),
-        )
+            self._broken = f"handler_child_failed: {type(exc).__name__}"
+            raise CallAborted(self._broken, code="call_failed") from exc
+        raise raised
+
+    def _receive(self) -> dict[str, Any]:
+        searched = 0
+        while (end := self._pending.find(b"\n", searched)) < 0:
+            if len(self._pending) > MAX_MESSAGE_BYTES:
+                raise ValueError("the handler child sent an oversized message")
+            searched = len(self._pending)
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise EOFError("the handler child closed its socket")
+            self._pending += chunk
+        if end > MAX_MESSAGE_BYTES:
+            raise ValueError("the handler child sent an oversized message")
+        line = bytes(self._pending[:end])
+        del self._pending[: end + 1]
+        message = json.loads(line)
+        if not isinstance(message, dict) or not ({"db", "result", "raised"} & message.keys()):
+            raise ValueError("the handler child sent a malformed message")
+        return message
 
     def close(self) -> None:
         self._sock.close()
 
 
-class ChildWorld(GeneratedWorld):
-    """A conversation's world whose tool calls run in the handler child.
+def _line(message: dict[str, Any]) -> bytes:
+    return (json.dumps(message) + "\n").encode("utf-8")
 
-    Nothing of the agent's code is imported here: `reach` is never called. State is read
-    through this side's own store connection, as the harness.
+
+class ChildWorld(GeneratedWorld):
+    """A world whose handlers run in the handler child.
+
+    Nothing of the agent's code is imported here: `reach` is never called. State is read through this side's own store
+    connection, as the harness; what the agent's code asks of `db` is answered on `handler_store`, the agent's tools'
+    own role where the world has one. Each outcome is classified and recorded here, as for any world.
     """
+
+    # The child failing (gone, timed out, out of step) is ours, never the agent's tool answering: it escapes the call.
+    harness_faults = (CallAborted,)
 
     def __init__(
         self,
         *,
         store: Any,
         channel: HandlerChannel,
-        tools: Sequence[Mapping[str, Any]],
+        tools: list[dict[str, Any]],
+        handlers: dict[str, str],
         refusal_signature: str,
+        handler_store: Any = None,
     ) -> None:
         super().__init__(store=store)
         self._channel = channel
+        self._handler_store = store if handler_store is None else handler_store
         self.tools = [dict(tool) for tool in tools]
+        self.handlers = dict(handlers)
         self.refusal_signature = refusal_signature
 
     def reach(self, source_root: str, subfolder: str = "") -> None:
-        raise RuntimeError(
-            "a handler child's world never imports the agent's code here"
-        )
+        raise RuntimeError("a handler child's world never imports the agent's code here")
 
-    def call(self, name: str, arguments: Mapping[str, Any] | None = None) -> Call:
-        return self._record(self._channel.call(name, dict(arguments or {})))
+    def _handle(self, name: str, args: dict[str, Any], db: Db) -> Any:
+        return self._channel.run(self.handlers[name], name, args, replace(db, store=self._handler_store))
 
 
 @dataclass
@@ -175,32 +211,40 @@ def _open_source_to(source: Path, gid: int) -> None:
         path.chmod(path.stat().st_mode | (0o050 if path.is_dir() else 0o040))
 
 
+def _python(environment: dict[str, str]) -> str:
+    """The interpreter the agent's process finds first: its venv's, which the provider puts first on its `PATH`."""
+    path = environment.get("PATH")
+    return shutil.which("python3", path=path) or shutil.which("python", path=path) or sys.executable
+
+
 def start_handler_child(
     *,
-    handlers: Mapping[str, str],
-    tools: Sequence[Mapping[str, Any]],
-    refusal_signature: str,
-    dsn: str,
     source: Path | None,
     work_directory: Path,
     world_index: int,
     subfolder: str = "",
+    agent: AgentProcess | None = None,
 ) -> HandlerChild:
-    """Start the child for one conversation. A user that does not resolve is refused."""
-    resolved = default_user_resolver(HANDLER_USER.value)
-    if resolved is None:
-        # The image guarantees the user; without it there is no safe place to run handlers.
-        raise CallAborted(
-            f"handler_user_unavailable: {HANDLER_USER.value} does not resolve in this sandbox",
-            code="call_failed",
-        )
+    """Start the child for one conversation or episode: as the agent's process ran when `agent` names it, else with the
+    harness's interpreter and nothing of its environment. Under per-user isolation a handler user that does not resolve
+    is refused."""
+    resolved = None
+    if isolation_mode() is IsolationMode.PER_USER:
+        resolved = default_user_resolver(HANDLER_USER.value)
+        if resolved is None:
+            # The image guarantees the user; without it there is no safe place to run handlers.
+            raise CallAborted(
+                f"handler_user_unavailable: {HANDLER_USER.value} does not resolve in this sandbox",
+                code="call_failed",
+            )
     # No bundle process can be named `_handlers`, so this never meets a process's own directory.
     scratch = world_scratch_dir(work_directory, world_index, "_handlers")
     scratch.mkdir(parents=True, exist_ok=True)
-    os.chown(scratch, resolved.pw_uid, resolved.pw_gid)
-    scratch.chmod(0o700)
-    if source is not None:
-        _open_source_to(source, resolved.pw_gid)
+    if resolved is not None:
+        os.chown(scratch, resolved.pw_uid, resolved.pw_gid)
+        scratch.chmod(0o700)
+        if source is not None:
+            _open_source_to(source, resolved.pw_gid)
     # What the agent's code prints stays out of the harness's own log. The file sits beside the
     # scratch directory, where only the harness writes: inside it the agent could plant a link.
     log = os.open(
@@ -213,26 +257,34 @@ def start_handler_child(
     except BaseException:
         os.close(log)
         raise
-    try:
+    if agent is not None:
+        # The agent's own environment, its secrets among them: its code reads them as it does in its process.
+        environment, python, directory = dict(agent.environment), _python(dict(agent.environment)), agent.cwd
+    else:
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(scratch),
             "TMPDIR": str(scratch),
             "LANG": "C.UTF-8",
         }
-        # The child runs the same harness code as this process, wherever that was loaded from.
-        if os.environ.get("PYTHONPATH"):
-            environment["PYTHONPATH"] = os.environ["PYTHONPATH"]
+        python, directory = sys.executable, scratch
+    try:
+        # `-I`: no `PYTHONPATH` (the agent's own start-up hooks stay in its process) and no user site; the venv's
+        # packages stay.
         process, leaf = containment.popen(
-            [sys.executable, "-m", __name__, str(child_end.fileno())],
+            [python, "-I", "-c", _CHILD, str(child_end.fileno())],
             stdin=subprocess.PIPE,
             stdout=log,
             stderr=log,
             env=environment,
-            cwd=scratch,
+            cwd=directory,
             pass_fds=(child_end.fileno(),),
             start_new_session=True,
-            **_as_declared_user({"user": resolved.pw_uid, "group": resolved.pw_gid}),
+            **(
+                _as_declared_user({"user": resolved.pw_uid, "group": resolved.pw_gid})
+                if resolved is not None
+                else {}
+            ),
         )
     except BaseException:
         parent_end.close()
@@ -243,67 +295,11 @@ def start_handler_child(
     try:
         assert process.stdin is not None
         with process.stdin:
-            payload = json.dumps(
-                {
-                    "handlers": dict(handlers),
-                    "tools": [dict(tool) for tool in tools],
-                    "refusal_signature": refusal_signature,
-                    "dsn": dsn,
-                    "import_root": str(source) if source is not None else None,
-                    # An agent built from a folder imports its own modules by flat name, as
-                    # it does in-process: `GeneratedWorld.reach` puts the folder first. A
-                    # build without a folder sends what it always did.
-                    **({"import_subfolder": subfolder} if subfolder else {}),
-                }
-            ).encode("utf-8")
-            _write_init(process.stdin.fileno(), payload)
+            # An agent built from a folder imports its own modules by flat name, as it does in-process.
+            paths = import_paths(str(source), subfolder) if source is not None else []
+            init = {"import_paths": paths, "most_bytes": MAX_MESSAGE_BYTES}
+            _write_init(process.stdin.fileno(), json.dumps(init).encode("utf-8"))
     except BaseException:
         HandlerChild(process, parent_end, leaf).close()
         raise
     return HandlerChild(process, parent_end, leaf)
-
-
-def serve(sock: socket.socket, world: GeneratedWorld) -> None:
-    """Answer each call until the conversation's side closes."""
-    while True:
-        try:
-            request = receive_message(sock, limit=MAX_MESSAGE_BYTES)
-        except EOFError:
-            return
-        call = world.call(
-            str(request.get("name") or ""), request.get("arguments") or {}
-        )
-        body = encode_message(
-            {
-                "result": call.result,
-                "ok": call.ok,
-                "refused": call.refused,
-                "error": call.error,
-            }
-        )
-        if len(body) > MAX_MESSAGE_BYTES:
-            body = encode_message(
-                {"ok": False, "error": "tool result exceeds the handler message limit"}
-            )
-        send_message(sock, body)
-
-
-def main() -> None:
-    from .chat_call_runner import _HostedToolStore
-
-    sock = socket.socket(fileno=int(sys.argv[1]))
-    init = json.load(sys.stdin)
-    world = GeneratedWorld(store=_HostedToolStore(init["dsn"]))
-    world.tools = list(init.get("tools") or [])
-    world.handlers = dict(init.get("handlers") or {})
-    world.refusal_signature = str(init.get("refusal_signature") or "")
-    if init.get("import_root"):
-        world.reach(init["import_root"], str(init.get("import_subfolder") or ""))
-    try:
-        serve(sock, world)
-    finally:
-        sock.close()
-
-
-if __name__ == "__main__":
-    main()

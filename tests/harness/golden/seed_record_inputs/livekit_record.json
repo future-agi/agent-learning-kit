@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "source": {
+    "kind": "provider",
+    "connector": "livekit",
+    "profile_sha256": "d59b88ef9e01dcec2e62ee41f295bb524abe54d3dee5a320564fb73ed1cff187"
+  },
+  "subfolder": "",
+  "evals_sha256": "818fb312658d3520dbc66de99c4a6be42aac4aa978c543b69626424455db8de9",
+  "generic_harness_v1": true
+}

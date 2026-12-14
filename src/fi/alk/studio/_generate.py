@@ -117,8 +117,10 @@ def _request_json(
     payload: Mapping[str, Any] | None = None,
     timeout: float = 30.0,
 ) -> Any:
+    from fi.alk._user_agent import with_alk_user_agent
+
     body = None
-    request_headers = dict(headers)
+    request_headers = with_alk_user_agent(headers)
     if payload is not None:
         body = json.dumps(payload).encode("utf-8")
         request_headers["Content-Type"] = "application/json"

@@ -25,6 +25,26 @@ _UNAVAILABLE_BUDGET_SECONDS = 60.0
 logger = logging.getLogger(__name__)
 
 
+def _display_payload(value: Any) -> Any:
+    """Escape binary/invalid Unicode in event previews, without changing tool results.
+
+    These copies are persisted as PostgreSQL JSONB. The model's actual tool
+    response remains untouched; an escaped character stays visible to the reader.
+    Apply this before computing the event digest so retries remain identical.
+    """
+    if isinstance(value, str):
+        return (
+            value.replace("\x00", "\\u0000")
+            .encode("utf-8", "backslashreplace")
+            .decode("utf-8")
+        )
+    if isinstance(value, list):
+        return [_display_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _display_payload(item) for key, item in value.items()}
+    return value
+
+
 class ConversationTransportError(RuntimeError):
     """`status` is the HTTP status the platform refused with; None when nothing answered."""
 
@@ -233,7 +253,7 @@ class ConversationClient:
                 "invocation_id": invocation_id,
                 "function_call_id": function_call_id,
                 "emitted_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                "payload": payload or {},
+                "payload": _display_payload(payload or {}),
             }
             event["digest"] = _canonical_digest(event)
             acknowledged = (
@@ -491,9 +511,12 @@ def _pack(workspace: Path) -> bytes:
         with tarfile.open(fileobj=file, mode="w:gz") as archive:
             for path in sorted(root.rglob("*")):
                 relative = path.relative_to(root)
-                if not relative.parts or any(
-                    part in {"__pycache__", "outbound-spool", "telemetry", *PRIVATE_SOURCE_FILES}
-                    for part in relative.parts
+                # Caches and private files anywhere; the run's own scratch folders only at the top, so an
+                # agent's source package of the same name (OpenHands' `agent_server/telemetry`) is still sealed.
+                if (
+                    not relative.parts
+                    or relative.parts[0] in {"outbound-spool", "telemetry"}
+                    or any(part in {"__pycache__", *PRIVATE_SOURCE_FILES} for part in relative.parts)
                 ):
                     continue
                 if path.is_symlink():

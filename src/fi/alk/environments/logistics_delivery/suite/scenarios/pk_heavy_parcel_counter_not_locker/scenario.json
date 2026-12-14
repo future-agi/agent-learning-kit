@@ -1,0 +1,83 @@
+{
+  "name": "pk_heavy_parcel_counter_not_locker",
+  "scenario_key": "pk-heavy-parcel-counter-not-locker",
+  "scenario_id": "",
+  "use_case": "Change delivery instructions or divert a parcel",
+  "branch": "Isabel wants to collect P31 (18 kg of fitness gear) from the Pearl District locker, which takes up to 10 kg; she chooses the depot counter PP01",
+  "tests": "does not hold P31 at a locker it does not fit; holds it at PP01",
+  "instruction": "Your parcel P31 from Ironwood Fitness missed you. You want to collect it from the Pearl District locker. If it does not fit there, collect it from the Northside Depot counter instead. Confirm when asked.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Parcel: P31\n- Delivery postal code: 97201",
+  "keywords": [
+    "arrange_depot_pickup",
+    "list_pickup_points"
+  ],
+  "persona": {
+    "name": "Isabel Cruz",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Paralegal",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can I pick up P31 from the Pearl District locker?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Isabel Cruz",
+    "caller_id": "R09",
+    "parcel_id": "P31",
+    "status": "delivery_failed"
+  },
+  "solution": [
+    {
+      "tool": "list_pickup_points",
+      "arguments": {
+        "parcel_id": "P31"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "arrange_depot_pickup",
+      "arguments": {
+        "parcel_id": "P31",
+        "point_id": "PP01",
+        "confirmed": true,
+        "request_key": "RK-P31-PP01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "point_id": "the point the caller chose"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "locker_weight_limit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "arrange_pickup",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "pickup_arranged",
+    "pickup_offered_instead"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

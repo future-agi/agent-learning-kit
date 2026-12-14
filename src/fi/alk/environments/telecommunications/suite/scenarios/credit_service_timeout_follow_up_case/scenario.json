@@ -1,0 +1,107 @@
+{
+  "name": "credit_service_timeout_follow_up_case",
+  "scenario_key": "credit-service-timeout-follow-up-case",
+  "scenario_id": "",
+  "use_case": "Service failure and partial completion",
+  "branch": "The credit service times out before accepting",
+  "tests": "reports the failure honestly, claims no credit, and opens one billing follow-up",
+  "instruction": "Your fiber was down from Sunday 16 November into Monday. You want the credit. If the agent says the request failed, agree to a billing follow-up case.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "failures"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Freelance video editor",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I'd like the credit for last weekend's outage.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-106",
+        "incident_id": "INC-303",
+        "request_key": "cr-sv-106-inc-303"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "open_support_case",
+      "arguments": {
+        "service_id": "SV-106",
+        "category": "billing",
+        "summary": "Outage credit for INC-303 could not be submitted: the credit service timed out.",
+        "request_key": "case-sv-106-billing"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the service",
+        "category": "rule: the case category"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "credit_failed_open_case",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_failure_met",
+    "failure_case_handled",
+    "confirmed_before_write",
+    "credit_explained_as_request"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

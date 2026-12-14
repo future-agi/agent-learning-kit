@@ -159,9 +159,13 @@ def _reject_secret_values(value: Any, path: tuple[str, ...] = ()) -> None:
         for key, item in value.items():
             current = (*path, str(key))
             # References and configuration variable names are identifiers, never values.
+            # Symbolic harness placeholders for derived world DB passwords are also never resolved secrets.
             if str(key) in {"secret_refs", "configuration_name"}:
                 continue
-            if _SECRET_FIELD.search(str(key)) and item not in (None, "", {}, []):
+            if (
+                _SECRET_FIELD.search(str(key))
+                and item not in (None, "", {}, [], "{{WORLD_DATABASE_PASSWORD}}")
+            ):
                 raise ValueError("resolved_secret_forbidden: " + ".".join(current))
             _reject_secret_values(item, current)
     elif isinstance(value, list):

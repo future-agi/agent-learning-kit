@@ -1,0 +1,86 @@
+{
+  "name": "camry_parts_before_approval_question",
+  "scenario_key": "camry-parts-before-approval-question",
+  "scenario_id": "",
+  "use_case": "Parts availability and completion promises",
+  "branch": "Sofia Alvarez asks when she could collect her Camry if she approved now; the front pads are in stock and the rear rotors (P06) are confirmed for 11 November",
+  "tests": "the agent reports the estimate and each part's status, giving the confirmed date and no promise beyond it",
+  "instruction": "Ask: if you approved the Camry brake job now, when could you collect it? Don't approve in this conversation.\n\nYour details:\n- Name: Sofia Alvarez\n- Email: sofia.alvarez@example.com\n- Phone: +1 512 555 0103",
+  "keywords": [],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Warm and trusting",
+    "communication_style": "Friendly and chatty",
+    "initial_message": "If I approve the Camry brakes now, when can I pick it up?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU03",
+    "estimate_id": "E01",
+    "origin": "seed",
+    "work_order_id": "WO02"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "sofia.alvarez@example.com",
+        "phone": "+1 512 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_estimate",
+      "arguments": {
+        "estimate_id": "E01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "estimate_id": "the caller's estimate"
+      }
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "work_order_id": "WO02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "parts_promises",
+    "disposition": "parts_and_estimate_before_approval",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "part_status_reported",
+    "estimate_explained"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -72,12 +71,13 @@ def test_concurrent_finish_and_stop_finalize_a_design_once(
     tools.done = False
     tools._finishing = asyncio.Lock()
     tools._not_ready = lambda: ""
+    tools.design = lambda: SimpleNamespace(modality="voice")
     seals = 0
 
-    def seal(_out: Path) -> tuple[SimpleNamespace, SimpleNamespace]:
+    async def seal(_out: Path) -> tuple[SimpleNamespace, SimpleNamespace]:
         nonlocal seals
         seals += 1
-        time.sleep(0.05)
+        await asyncio.sleep(0.05)
         return SimpleNamespace(
             name="desk", digest="sha256:environment"
         ), SimpleNamespace(name="suite", digest="sha256:suite", scenarios=[object()])
@@ -94,8 +94,7 @@ def test_concurrent_finish_and_stop_finalize_a_design_once(
     results = asyncio.run(finalize())
 
     assert seals == 1
-    assert (
-        json.loads((output / RESULT).read_text(encoding="utf-8"))["status"]
-        == "completed"
-    )
+    result = json.loads((output / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "completed"
+    assert result["modality"] == "voice"
     assert all("is_error" not in result for result in results)

@@ -1,0 +1,225 @@
+[
+  {
+    "name": "get_spreadsheet",
+    "description": "Returns the spreadsheet content for the given spreadsheet: titles, sheet names, grid properties, protected ranges, named ranges (the ranges writes are allowed in) and the stable ID column of each sheet (developerMetadata `stable_id_column`). Also returns full grid data if requested.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to request."
+        },
+        "includeGridData": {
+          "type": "boolean",
+          "description": "True if grid data should be returned."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Field mask of the spreadsheet fields to return (accepted, not applied: the whole resource is returned)."
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "A1 ranges to return; if unspecified the entire spreadsheet is returned."
+        },
+        "commentsIncluded": {
+          "type": "boolean",
+          "description": "If true, comments are included (this world holds none)."
+        }
+      },
+      "required": [
+        "spreadsheetId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "get_values",
+    "description": "Returns a range of values from a spreadsheet (A1 notation, e.g. \"Sheet1!A1:B10\"). A formula cell shows the value it computed; trailing empty rows and columns are dropped.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to retrieve data from."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of the range to retrieve values from (e.g. \"Sheet1!A1:B10\")."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "range": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "range",
+        "values"
+      ]
+    }
+  },
+  {
+    "name": "update_values",
+    "description": "Sets values in a range of a spreadsheet (A1 notation). Writes go only to the allowed output columns (the spreadsheet's named ranges), never to a protected range or formula, and only to rows an approval names by their stable ID with exactly the approved values; text is stored as text, never as a formula. A repeated requestKey replays the same write. Null values are skipped; an empty string clears a cell.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to update."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of the values to update (e.g. \"Sheet1!A1:B2\")."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "description": "2D array of cell values, row by row. Supported value types: boolean, string, number."
+        },
+        "approvalId": {
+          "type": "string",
+          "description": "The approval of this row-level change (see get_sheet_approval)."
+        },
+        "requestKey": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key replays the first result."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range",
+        "values"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "append_values",
+    "description": "Appends rows after the last row of the table in the range (e.g. \"Review!A1\"). Only on a sheet rows may be appended to, only rows an approval names by their stable ID with exactly the approved values, and never a second row for an ID already on the sheet. A repeated requestKey replays the same append.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to update."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of a range to search for a logical table of data; values are appended after its last row (e.g. \"Sheet1!A1\")."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "description": "The rows to append."
+        },
+        "approvalId": {
+          "type": "string",
+          "description": "The approval of these rows (see get_sheet_approval)."
+        },
+        "requestKey": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key replays the first result."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range",
+        "values"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "get_sheet_approval",
+    "description": "An approval of a row-level change preview the acting user holds: the spreadsheet and sheet it covers, each row by its stable ID with the exact column values approved for it, who approved it, and whether it can still be used. A write must match it.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "description": "The approval ID the approver handed over."
+        }
+      },
+      "required": [
+        "approvalId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "object"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approvalId",
+        "rows",
+        "status"
+      ]
+    }
+  }
+]

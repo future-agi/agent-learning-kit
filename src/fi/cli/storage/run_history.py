@@ -97,23 +97,26 @@ class RunHistory:
         run_id = self._generate_run_id()
         timestamp = datetime.now().isoformat()
 
+        from fi.cli.assertions.evaluator import is_error_result
+
         # Calculate statistics
         total = len(results.eval_results)
-        successful = len([r for r in results.eval_results if r is not None])
+        valid_results = [r for r in results.eval_results if not is_error_result(r)]
+        successful = len(valid_results)
         failed = total - successful
 
         # Calculate pass rate for boolean outputs
         boolean_results = [
-            r for r in results.eval_results
-            if r is not None and isinstance(r.output, bool)
+            r for r in valid_results
+            if isinstance(r.output, bool)
         ]
         passed = len([r for r in boolean_results if r.output is True])
         pass_rate = (passed / len(boolean_results) * 100) if boolean_results else None
 
         # Calculate average score for numeric outputs
         score_results = [
-            r for r in results.eval_results
-            if r is not None and isinstance(r.output, (int, float))
+            r for r in valid_results
+            if isinstance(r.output, (int, float)) and not isinstance(r.output, bool)
         ]
         avg_score = (
             sum(r.output for r in score_results) / len(score_results)
@@ -139,6 +142,10 @@ class RunHistory:
                     "runtime": r.runtime,
                     "output_type": r.output_type,
                     "eval_id": r.eval_id,
+                    **({"error": r.error} if r.error is not None else {}),
+                    **({"status_code": r.status_code} if r.status_code is not None else {}),
+                    **({"refusal_code": r.refusal_code} if r.refusal_code is not None else {}),
+                    **({"status": r.status} if r.status is not None else {}),
                 }
                 for r in results.eval_results
                 if r is not None

@@ -17,10 +17,16 @@ from pathlib import Path
 from typing import Any
 
 from ..binding_trajectories import derive_trajectories
-from ..bindings import UnsupportedToolBinding, agent_call_problems
+from ..bindings import (
+    MappedToolBinding,
+    UnsupportedToolBinding,
+    agent_call_problems,
+    required_input_gaps,
+)
 from ..catalogue import load_catalogue
 from ..folder import read_folder
 from ..releases import (
+    SITE_MANIFEST,
     BindingMode,
     ReleaseError,
     ScenarioOrigin,
@@ -31,6 +37,7 @@ from ..releases import (
     load_tools,
     seal_suite_release,
 )
+from ..scenario import Scenario
 from .errors import AdaptationFailure
 from .profile import (
     AgentProfile,
@@ -54,6 +61,7 @@ STATE = "state.json"
 INPUTS = "inputs.json"
 SIMULATOR_PROMPT = "simulator_prompt.md"
 _ROW_LIMIT = 200
+_DETAIL_PAGE_CHARS = 16_000
 _YES = {"yes", "y", "true", "approve", "approved", "ok"}
 
 # The person's answer to the approval question, given the question and its options.
@@ -217,17 +225,23 @@ class Workbench:
         self.finished_marker = finished_marker
         self.output.mkdir(parents=True, exist_ok=True)
         self._load_releases()
+        self.is_site_release = (self.target_root / SITE_MANIFEST).is_file()
         write_json(self.output / PROFILE, profile.document())
-        self.mode = select_mode(profile, self.environment_tools)
+        self.mode = select_mode(
+            profile, self.environment_tools, site_release=self.is_site_release
+        )
         # The pairing the person reviewed, when the platform sent one: every binding submitted
         # is held to it in code (`submit_binding`), whoever wrote it.
         self.pairing: dict[str, str | None] | None = None
         if pairing is not None:
             self.freeze_pairing(pairing)
             # A canonical binding serves every environment tool, so one the person left unpaired
-            # is served only by a routed binding, which holds to the pairing.
-            if self.mode is BindingMode.CANONICAL and any(
-                name != paired for name, paired in pairing.items()
+            # is served only by a routed binding, which holds to the pairing — except a zero-tool
+            # browser agent on a simulated site, which acts through the site's pages instead.
+            if (
+                self.mode is BindingMode.CANONICAL
+                and not (self.is_site_release and not profile.admitted)
+                and any(name != paired for name, paired in pairing.items())
             ):
                 self.mode = BindingMode.TOOL_ROUTED
         self.binding: Any = None
@@ -236,6 +250,8 @@ class Workbench:
         self.verdicts: dict[str, Any] = {}
         self.conflicts: list[dict[str, str]] | None = None
         self.declined = ""
+        self.failed_proofs = 0
+        self.recovery: dict[str, Any] | None = None
         self.done = False
         self._suite: tuple[Path, Any, bool] | None = None
         self.alignment: dict[str, Any] = {
@@ -262,18 +278,20 @@ class Workbench:
                     for one in profile.admitted
                 ]
                 # The agent calls the environment's tools by name, so a scenario whose solution
-                # needs a tool it lacks (an attached MCP server's, say) cannot be passed.
-                for entry in self.base_suite.scenarios:
-                    scenario = read_folder(self.suite_root, Path(entry.path).name)
-                    if missing := sorted(
-                        {step.tool for step in scenario.solution} - admitted
-                    ):
-                        self.alignment["unscorable"].append(
-                            {
-                                "scenario_key": entry.key,
-                                "reason": f"the agent has no {', '.join(missing)}",
-                            }
-                        )
+                # needs a tool it lacks (an attached MCP server's, say) cannot be passed — except
+                # a zero-tool browser agent on a simulated site, which drives the site's pages.
+                if not (self.is_site_release and not admitted):
+                    for entry in self.base_suite.scenarios:
+                        scenario = read_folder(self.suite_root, Path(entry.path).name)
+                        if missing := sorted(
+                            {step.tool for step in scenario.solution} - admitted
+                        ):
+                            self.alignment["unscorable"].append(
+                                {
+                                    "scenario_key": entry.key,
+                                    "reason": f"the agent has no {', '.join(missing)}",
+                                }
+                            )
             else:
                 self.alignment["unscorable"] = [
                     {
@@ -382,30 +400,35 @@ class Workbench:
 
     # --- what the session reads -----------------------------------------------------------
 
-    def brief(self) -> str:
-        """Everything the binding needs, derived: tools, policy, tables, agent, scenarios."""
+    def brief(self, *, full_scenarios: bool = True) -> str:
+        """Index for the tool-using builder; deduplicated full context for one-shot auto mode."""
         scenarios = []
+        checks = {}
         for entry in self.base_suite.scenarios:
             scenario = read_folder(self.suite_root, Path(entry.path).name)
-            scenarios.append(
-                {
-                    "scenario_key": entry.key,
-                    "instruction": scenario.instruction,
-                    "persona": scenario.persona.model_dump(mode="json")
-                    if scenario.persona
-                    else {},
-                    "setup_code": scenario.setup_code,
-                    "reference_solution": [
-                        {"tool": step.tool, "arguments": step.arguments}
-                        for step in scenario.solution
-                    ],
-                    "checks": {
-                        name: goal.check
-                        for name in scenario.sub_goals
-                        if (goal := self.catalogue.named(name)) is not None
-                    },
-                }
-            )
+            if full_scenarios:
+                scenarios.append(self._scenario_detail(entry.key, scenario))
+                for name in scenario.sub_goals:
+                    if (
+                        name not in checks
+                        and (goal := self.catalogue.named(name)) is not None
+                    ):
+                        checks[name] = goal.model_dump(mode="json")
+            else:
+                scenarios.append(
+                    {
+                        "scenario_key": entry.key,
+                        "name": scenario.name,
+                        "reference_tools": sorted(
+                            {
+                                step.tool
+                                for steps in [scenario.solution, *scenario.alternatives]
+                                for step in steps
+                            }
+                        ),
+                        "checks": scenario.sub_goals,
+                    }
+                )
         agent = self.profile.target
         lines = [
             f"Mode: {self.mode.value}.",
@@ -423,9 +446,21 @@ class Workbench:
             "\nTHE AGENT (provider profile, redacted):\n" + _agent_summary(agent),
             "\nTHE AGENT'S ADMITTED TOOLS:\n"
             + json.dumps(self.profile.agent_tools, indent=1),
-            "\nSCENARIOS (reference solutions in environment vocabulary):\n"
+            "\nSCENARIOS (references use environment vocabulary; checks are catalogue keys):\n"
             + json.dumps(scenarios, indent=1, ensure_ascii=False),
         ]
+        if full_scenarios:
+            lines.append(
+                "\nSHARED CHECK CATALOGUE:\n"
+                + json.dumps(checks, indent=1, ensure_ascii=False)
+            )
+        else:
+            lines.append(
+                "\nThis is a scenario index. Use read_adaptation_detail(kind='scenario', key=scenario_key) "
+                "for instructions, persona, setup and reference solutions, and kind='check', key=check_name "
+                "for a check's definition. Follow next_offset until null to read a complete detail. "
+                "submit_binding derives trajectories; fetch details when needed to resolve a mapping or proof failure."
+            )
         environment = {tool.name: tool.parameters for tool in self.environment_tools}
         mismatched = {
             str(tool["name"]): problems
@@ -449,6 +484,64 @@ class Workbench:
                 + json.dumps(mismatched, indent=1)
             )
         return "\n".join(lines)
+
+    @staticmethod
+    def _scenario_detail(key: str, scenario: Scenario) -> dict[str, Any]:
+        return {
+            "scenario_key": key,
+            "name": scenario.name,
+            "instruction": scenario.instruction,
+            "persona": scenario.persona.model_dump(mode="json")
+            if scenario.persona
+            else {},
+            "setup_code": scenario.setup_code,
+            "reference_solution": [
+                {"tool": step.tool, "arguments": step.arguments}
+                for step in scenario.solution
+            ],
+            "alternatives": [
+                [{"tool": step.tool, "arguments": step.arguments} for step in steps]
+                for steps in scenario.alternatives
+            ],
+            "checks": scenario.sub_goals,
+        }
+
+    def read_adaptation_detail(self, kind: str, key: str, offset: int = 0) -> str:
+        """Read sealed evaluator context by identifier, in lossless bounded pages."""
+        if type(offset) is not int or offset < 0:
+            raise ValueError("offset must be a non-negative integer")
+        if kind == "scenario":
+            entry = next(
+                (one for one in self.base_suite.scenarios if one.key == key), None
+            )
+            if entry is None:
+                raise ValueError("unknown scenario key; use a key from the brief")
+            scenario = read_folder(self.suite_root, Path(entry.path).name)
+            if scenario is None:
+                raise ValueError("the indexed scenario is missing from the suite")
+            detail = self._scenario_detail(key, scenario)
+        elif kind == "check":
+            goal = self.catalogue.named(key)
+            if goal is None:
+                raise ValueError("unknown check key; use a check name from the brief")
+            detail = goal.model_dump(mode="json")
+        else:
+            raise ValueError("kind must be scenario or check")
+        text = json.dumps(detail, ensure_ascii=False, indent=1)
+        if offset >= len(text):
+            raise ValueError("offset is past the end of this detail")
+        end = offset + _DETAIL_PAGE_CHARS
+        return json.dumps(
+            {
+                "kind": kind,
+                "key": key,
+                "offset": offset,
+                "total_chars": len(text),
+                "next_offset": end if end < len(text) else None,
+                "text": text[offset:end],
+            },
+            ensure_ascii=False,
+        )
 
     def _world_database(self) -> Path:
         return self.target_root / "world" / "world.sqlite"
@@ -488,6 +581,11 @@ class Workbench:
         }
 
     def submit_binding(self, body: Mapping[str, Any]) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return (
+                False,
+                "Waiting for the person. Call request_adaptation_help; do not revise the binding yet.",
+            )
         if self.mode is not BindingMode.TOOL_ROUTED:
             return False, f"mode is {self.mode.value}: there is no binding to write"
         try:
@@ -596,6 +694,8 @@ class Workbench:
         return True, "\n".join(lines)
 
     def run_proof(self) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return False, self.recovery_question()
         if self.mode is not BindingMode.TOOL_ROUTED:
             return False, f"mode is {self.mode.value}: there is no binding to prove"
         if self.draft is None:
@@ -610,17 +710,246 @@ class Workbench:
                 postgres_dsn=self.postgres_dsn,
             )
         except ReleaseError as exc:
+            self.proof = None
+            self.failed_proofs += 1
+            if self.failed_proofs >= 2:
+                self.pause_for_help(f"Proof could not finish: {exc.code}: {exc.detail}")
+            self._save_state()
             return False, f"{exc.code}: {exc.detail}"
         self.proof = proof.model_dump(mode="json")
         self.verdicts = binding_verdicts(proof)
+        passed = self._proved(suite.digest)
+        failed = [
+            {"scenario_key": key, "reason": verdict.reason}
+            for key, verdict in sorted(self.verdicts.items())
+            if verdict.status == "failed"
+        ]
+        proved = sum(v.status == "proved" for v in self.verdicts.values())
+        unscorable = sum(v.status == "unscorable" for v in self.verdicts.values())
+        self.failed_proofs = 0 if passed else self.failed_proofs + 1
+        if not passed:
+            if gaps := self.capability_gaps():
+                self.pause_for_help(
+                    "The reviewed tools cannot supply the required inputs: "
+                    + "; ".join(gaps),
+                    gaps=gaps,
+                )
+            elif self.failed_proofs >= 2:
+                self.pause_for_help(
+                    "The mapping still cannot be proved after a repair attempt."
+                )
         self._save_state()
         lines = [
-            f"{key}: {verdict.status}"
-            + (f": {verdict.reason}" if verdict.reason else "")
-            for key, verdict in sorted(self.verdicts.items())
+            ("Proved." if passed else "Not proved.")
+            + f" {proved} proved, {len(failed)} failed, {unscorable} unscorable.",
+            *[f"{one['scenario_key']}: failed: {one['reason']}" for one in failed],
         ]
-        passed = self._proved(suite.digest)
-        return passed, ("Proved. " if passed else "Not proved. ") + "\n".join(lines)
+        if not passed and not failed:
+            lines.append("At least one scenario must be proved.")
+        if unscorable:
+            lines.append(
+                "Unscorable cases require tools outside this binding; they are not proof failures."
+            )
+        if self.recovery is not None:
+            lines.append(
+                "Paused for the person: call request_adaptation_help. Do not keep submitting or proving."
+            )
+        elif not passed:
+            lines.append(
+                "Repair the failures once, or call request_adaptation_help if the reviewed pairing cannot satisfy them."
+            )
+        return passed, "\n".join(lines)
+
+    def capability_gaps(self) -> list[str]:
+        """Missing inputs in every allowed route cannot be repaired with this pairing.
+
+        Inspect the real schemas and references, not the model's explanation of failure.
+        A submitted binding may rename an argument or obtain it from an earlier step;
+        those are still repairable and must go through proof.
+        """
+        if self.binding is None:
+            return []
+        agents = {tool["name"]: tool for tool in self.profile.agent_tools}
+        worlds = {tool.name: tool for tool in self.environment_tools}
+        entries = [
+            entry
+            for entry in getattr(self.binding, "tools", [])
+            if isinstance(entry, MappedToolBinding)
+        ]
+        pairing = self.pairing
+        if pairing is None:
+            pairing = {
+                step.tool: entry.agent_tool for entry in entries for step in entry.steps
+            }
+        failed = {
+            key for key, verdict in self.verdicts.items() if verdict.status == "failed"
+        }
+        gaps = []
+        unpaired_gaps = []
+        has_paired_route = False
+        for entry in self.base_suite.scenarios:
+            # A partial suite can legitimately leave other cases unscorable. Only its
+            # failed cases are blockers once a proof has identified them.
+            if self.proof is not None and failed and entry.key not in failed:
+                continue
+            # The base suite is sealed; read its routes once for this workbench.
+            if not hasattr(self, "_capability_scenarios"):
+                self._capability_scenarios = {}
+            if entry.key not in self._capability_scenarios:
+                self._capability_scenarios[entry.key] = read_folder(
+                    self.suite_root, Path(entry.path).name
+                )
+            scenario = self._capability_scenarios[entry.key]
+            routes = [scenario.solution, *scenario.alternatives]
+            paired_routes = [
+                route
+                for route in routes
+                if all(pairing.get(call.tool) for call in route)
+            ]
+            has_paired_route = has_paired_route or bool(paired_routes)
+            route_gaps = []
+            for route in routes:
+                problems = []
+                for call in route:
+                    agent_name = pairing.get(call.tool)
+                    if not agent_name or agent_name not in agents:
+                        problems.append(f"no agent tool for {call.tool}")
+                        continue
+                    matching = [
+                        one
+                        for one in entries
+                        if one.agent_tool == agent_name
+                        and any(step.tool == call.tool for step in one.steps)
+                    ]
+                    if not matching:
+                        continue  # A rename may still be authored; no binding exists yet.
+                    verdict = self.verdicts.get(entry.key)
+                    missing = set.intersection(
+                        *(
+                            set(
+                                required_input_gaps(
+                                    one,
+                                    worlds[call.tool],
+                                    agents[agent_name].get("parameters") or {},
+                                    fixtures=getattr(self.binding, "fixtures", {}),
+                                    failure_reason=verdict.reason
+                                    if verdict and verdict.status == "failed"
+                                    else "",
+                                )
+                            )
+                            for one in matching
+                        )
+                    )
+                    if missing:
+                        problems.append(
+                            f"{agent_name} lacks inputs for {call.tool}: {', '.join(sorted(missing))}"
+                        )
+                route_gaps.append(problems)
+            if route_gaps and all(route_gaps):
+                # Unpaired cases are intentionally outside the selected scope. They
+                # must not block proving the remaining, paired cases.
+                detail = f"{entry.key}: " + "; ".join(
+                    dict.fromkeys(p for route in route_gaps for p in route)
+                )
+                if paired_routes:
+                    gaps.append(detail)
+                else:
+                    unpaired_gaps.append(detail)
+        return gaps or (unpaired_gaps if not has_paired_route else [])
+
+    def pause_for_help(self, reason: str, *, gaps: list[str] | None = None) -> None:
+        if self.recovery is None:
+            if gaps is None:
+                gaps = self.capability_gaps()
+            self.recovery = {
+                "kind": "adaptation_recovery",
+                "repairable": not bool(gaps),
+                "capability_gaps": gaps,
+                "reason": reason,
+                "proof_checked": self.proof is not None,
+                "failed": [
+                    {"scenario_key": key, "reason": verdict.reason}
+                    for key, verdict in sorted(self.verdicts.items())
+                    if verdict.status == "failed"
+                ],
+                "proved": sum(v.status == "proved" for v in self.verdicts.values()),
+                "unscorable": sum(
+                    v.status == "unscorable" for v in self.verdicts.values()
+                ),
+            }
+            self._save_state()
+
+    def recovery_question(self) -> str:
+        recovery = self.recovery or {}
+        lines = ["The adaptation needs your input.", recovery.get("reason", "")]
+        lines += [
+            f"• {one['scenario_key']}: {one['reason']}"
+            for one in recovery.get("failed", [])[:8]
+        ]
+        if recovery.get("proof_checked") is False:
+            lines.append("This binding has no completed proof yet.")
+        else:
+            lines.append(
+                f"{recovery.get('proved', 0)} proved; {len(recovery.get('failed', []))} failed; "
+                f"{recovery.get('unscorable', 0)} outside this agent's tool scope."
+            )
+        if recovery.get("repairable", True):
+            lines.append(
+                "You can allow another repair attempt with the current pairing, or change the mapping or agent "
+                "in a new adaptation. A revised mapping needs fresh proof. Failed cases cannot be silently excluded."
+            )
+        else:
+            lines.extend(recovery.get("capability_gaps", []))
+            lines.append(
+                "Repair cannot add capabilities to the agent. Change the mapping or agent, or cancel this adaptation."
+            )
+        return "\n".join(lines)
+
+    async def resolve_blocker(self, approve: Approve) -> tuple[bool, str]:
+        if self.done:
+            return False, "The adaptation has already ended."
+        if self.recovery is None:
+            return False, "No recovery decision is pending."
+        # Older paused attempts did not record capability gaps. Recheck their actual
+        # schemas before offering another paid attempt.
+        if "capability_gaps" not in self.recovery:
+            gaps = self.capability_gaps()
+            self.recovery.update(repairable=not bool(gaps), capability_gaps=gaps)
+            self._save_state()
+        repairable = self.recovery.get("repairable", True)
+        options = ["Change mapping or agent", "Cancel adaptation"]
+        if repairable:
+            options.insert(0, "Try repairing this mapping")
+        answer = str(await approve(self.recovery_question(), options)).strip()
+        if answer == "Try repairing this mapping" and repairable:
+            self.recovery = None
+            self.failed_proofs = 0
+            self._save_state()
+            return (
+                False,
+                "The person authorized another repair attempt. Keep the reviewed pairing and run fresh proof before approval.",
+            )
+        if answer == "Change mapping or agent":
+            self.fail(
+                "adaptation_revision_requested",
+                "The person chose to revise the mapping or agent. Start a new adaptation from this ready environment; the new pairing must be reviewed and proved.",
+            )
+            return (
+                False,
+                "Stopped at the person's request. Use Change mapping or agent on the review page to start again. No environment was created.",
+            )
+        if answer == "Cancel adaptation":
+            self.declined = answer
+            self._save_state()
+            self.fail(
+                "adaptation_declined",
+                "The person cancelled the adaptation after reviewing the proof blocker.",
+            )
+            return False, "The adaptation was cancelled. No environment was created."
+        return (
+            False,
+            "Still paused. Choose a recovery option; a typed answer does not change the reviewed pairing or approve a failed proof.",
+        )
 
     def _proved(self, suite_digest: str) -> bool:
         if self.proof is None or self.binding is None:
@@ -667,6 +996,8 @@ class Workbench:
 
     def unfinished(self) -> list[str]:
         missing: list[str] = []
+        if self.recovery is not None:
+            missing.append("waiting for the person to resolve the adaptation blocker")
         if self.mode is BindingMode.TOOL_ROUTED:
             if self.draft is None:
                 missing.append("no binding has been submitted")
@@ -776,6 +1107,8 @@ class Workbench:
         return mapped, unsupported, candidates, unscorable
 
     async def finish(self, approve: Approve) -> tuple[bool, str]:
+        if self.recovery is not None:
+            return await self.resolve_blocker(approve)
         missing = self.unfinished()
         if missing:
             return False, "Not finished:\n- " + "\n- ".join(missing)
@@ -861,6 +1194,8 @@ class Workbench:
         state["proof"] = self.proof
         state["conflicts"] = self.conflicts
         state["declined"] = self.declined
+        state["failed_proofs"] = self.failed_proofs
+        state["recovery"] = self.recovery
         write_json(self.output / STATE, state)
 
     def _read_state(self) -> dict[str, Any]:
@@ -888,6 +1223,9 @@ class Workbench:
         if isinstance(state.get("conflicts"), list):
             self.conflicts = state["conflicts"]
         self.declined = str(state.get("declined") or "")
+        self.failed_proofs = int(state.get("failed_proofs") or 0)
+        self.recovery = state.get("recovery")
+        self._save_state()
 
     def fingerprint(self) -> str:
         """Changes whenever the work moves: what the builder's idle check compares."""
@@ -912,6 +1250,33 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
     )
     async def world_rows(args: dict[str, Any]) -> dict[str, Any]:
         return _say(workbench.world_rows(str(args.get("table") or "")))
+
+    @tool(
+        "read_adaptation_detail",
+        "Read a scenario or shared check from the sealed suite. Returns a JSON text page; "
+        "pass next_offset as offset until next_offset is null to read the complete detail.",
+        {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["scenario", "check"]},
+                "key": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0},
+            },
+            "required": ["kind", "key"],
+            "additionalProperties": False,
+        },
+    )
+    async def read_adaptation_detail(args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return _say(
+                workbench.read_adaptation_detail(
+                    str(args.get("kind") or ""),
+                    str(args.get("key") or ""),
+                    args.get("offset", 0),
+                )
+            )
+        except ValueError as exc:
+            return _say(str(exc), error=True)
 
     @tool(
         "submit_binding",
@@ -963,8 +1328,27 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
         try:
             passed, said = await asyncio.to_thread(workbench.run_proof)
         except AdaptationFailure as exc:
-            return _say(f"{exc.code}: {exc.message}", error=True)
+            passed, said = False, f"{exc.code}: {exc.message}"
+            workbench.pause_for_help(said)
+        if workbench.recovery is not None:
+            _finished, decision = await workbench.resolve_blocker(approve)
+            said += "\n" + decision
         return _say(said, error=not passed)
+
+    @tool(
+        "request_adaptation_help",
+        "Pause and ask the person when the reviewed pairing or agent behavior cannot satisfy a scenario. "
+        "Explain the blocker; never change the pairing or drop a failed case yourself.",
+        schema({"reason": str}, ["reason"]),
+    )
+    async def request_adaptation_help(args: dict[str, Any]) -> dict[str, Any]:
+        if workbench.done:
+            return _say("The adaptation has already ended.")
+        workbench.pause_for_help(
+            str(args.get("reason") or "The mapping needs review.").strip()
+        )
+        _finished, said = await workbench.resolve_blocker(approve)
+        return _say(said)
 
     @tool(
         "report_conflicts",
@@ -1006,17 +1390,22 @@ def binding_server(workbench: Workbench, approve: Approve) -> Any:
     async def stop_adaptation(args: dict[str, Any]) -> dict[str, Any]:
         if workbench.done:
             return _say("The adaptation is already finished.")
-        reason = str(args.get("reason") or "").strip() or "stopped"
-        await asyncio.to_thread(workbench.fail, workbench.stop_code(), reason)
-        return _say("Stopped: the adaptation failed with that reason.")
+        reason = (
+            str(args.get("reason") or "").strip() or "The binding cannot be proved."
+        )
+        workbench.pause_for_help(reason)
+        _finished, said = await workbench.resolve_blocker(approve)
+        return _say(said)
 
     return tool_server(
         name="adaptation",
         version="0.1.0",
         tools=[
             world_rows,
+            read_adaptation_detail,
             submit_binding,
             run_proof,
+            request_adaptation_help,
             report_conflicts,
             finish_adaptation,
             stop_adaptation,

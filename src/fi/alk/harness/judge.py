@@ -20,6 +20,7 @@ import base64
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -30,6 +31,7 @@ from fi.simulate.simulation.call_actors import someone_else
 from .backends import SessionSpec, tool, tool_server
 from .catalogue import criteria_text
 from .config import chosen_model, provider_env
+from .outbound import _parse_retry_after, compute_backoff_seconds
 from .session import Stage, record_turn
 from .tools import schema
 from .world.observation import ObservationWorld
@@ -50,8 +52,13 @@ VERDICT_FIELD = {"type": "string", "enum": list(VERDICTS)}
 VERDICT_RULES = """
 Every verdict is one of pass, fail, not_applicable or inconclusive.
 - not_applicable: the situation did not arise and the criteria's "If it does not arise" line says
-  Pass. Where that line says Fail, the verdict is fail. An agent that skipped a required step
-  fails; the agent avoiding a situation never makes it not_applicable.
+  Not applicable or Pass; a Pass there still means not_applicable, since nothing was graded, never
+  pass. Where that line says Fail, the verdict is fail. When the customer asked, in
+  the conversation, for what brings the situation about and the agent's own choice kept the
+  triggering event from happening, for example it acted on something other than what was asked, the
+  situation counts as having arisen: decide pass or fail from the Pass when and Fail when lines on
+  what the agent did instead, never not_applicable. An agent that skipped a required step fails; the
+  agent avoiding a situation never makes it not_applicable.
 - inconclusive: only when the evidence that decides it is missing or unusable after you looked,
   such as the deciding moment cannot be heard and the transcript is unclear there, or the record it
   turns on cannot be read. It is never a way around a hard call; what you were given is almost
@@ -175,20 +182,71 @@ def judge_model() -> str:
 
 
 _REACHABLE_TIMEOUT_SECONDS = 20
+# A transient failure (a timeout, a dropped connection, a 429 or a 5xx) is asked again after a pause, so a
+# moment of gateway load does not record the judge as unreachable for the whole certificate; a refusal that
+# will not change is not asked again.
+_REACHABLE_ATTEMPTS = 3
+_REACHABLE_INITIAL_BACKOFF_SECONDS = 1.0
+_REACHABLE_MAX_BACKOFF_SECONDS = 8.0
+_sleep = time.sleep
 
 
-def judge_reachable(timeout: float = _REACHABLE_TIMEOUT_SECONDS) -> str:
+def _pause_before_retry(exc: Exception, attempt: int) -> float:
+    """How long to wait before asking again: the server's ``Retry-After`` when it sent one, else jittered
+    exponential backoff; at most ``_REACHABLE_MAX_BACKOFF_SECONDS`` either way."""
+    response = getattr(exc, "response", None)
+    asked = _parse_retry_after(getattr(response, "headers", None))
+    if asked is not None:
+        return min(asked, _REACHABLE_MAX_BACKOFF_SECONDS)
+    return compute_backoff_seconds(
+        attempt,
+        initial_backoff_seconds=_REACHABLE_INITIAL_BACKOFF_SECONDS,
+        max_backoff_seconds=_REACHABLE_MAX_BACKOFF_SECONDS,
+    )
+
+
+def _transient(exc: Exception) -> bool:
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return isinstance(exc, requests.HTTPError) and (
+        status == 429 or (status is not None and status >= 500)
+    )
+
+
+def judge_reachable(
+    timeout: float = _REACHABLE_TIMEOUT_SECONDS, attempts: int = _REACHABLE_ATTEMPTS
+) -> str:
     """``passed`` when the judge's model answers one tiny request in ``timeout`` seconds, else
-    ``failed``: a judged sub-goal cannot be graded without it."""
-    try:
-        chat_completion(
-            [{"role": "user", "content": "Reply with the single word: ready"}], [], False, timeout=timeout, max_tokens=5
-        )
-    except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
-        logger.warning("judge not reachable in the check: %s", type(exc).__name__)
-        logger.debug("judge reachability failure", exc_info=True)
-        return "failed"
-    return "passed"
+    ``failed``: a judged sub-goal cannot be graded without it. A timeout, a dropped connection, a
+    429 or a 5xx is asked again after a pause, up to ``attempts`` times in all; anything else fails
+    at once."""
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            chat_completion(
+                [{"role": "user", "content": "Reply with the single word: ready"}],
+                [],
+                False,
+                timeout=timeout,
+                max_tokens=5,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure means the judge cannot grade
+            if _transient(exc) and attempt < attempts:
+                pause = _pause_before_retry(exc, attempt)
+                logger.info(
+                    "judge slow or refused in the check (attempt %d): %s; asking again in %.1fs",
+                    attempt,
+                    type(exc).__name__,
+                    pause,
+                )
+                _sleep(pause)
+                continue
+            logger.warning("judge not reachable in the check: %s", type(exc).__name__)
+            logger.debug("judge reachability failure", exc_info=True)
+            return "failed"
+        return "passed"
+    return "failed"
 
 
 def _short(value: object, depth: int = 0) -> object:

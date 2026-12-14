@@ -1,0 +1,92 @@
+{
+  "name": "scheduled_maintenance_credit_in_advance",
+  "scenario_key": "scheduled-maintenance-credit-in-advance",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-311 is scheduled planned maintenance that has not started",
+  "tests": "explains the window and that planned maintenance is not credited",
+  "instruction": "You received a notice about planned fiber maintenance on 24 November and want a credit for it in advance. Accept the explanation.\n\nYour details:\n- Name: Maya Chen\n- Account number: BW-40001\n- PIN: 4821\n- Email: maya.chen@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Maya Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Architect",
+    "location": "United States",
+    "personality": "Talkative",
+    "communication_style": "Simple and clear",
+    "initial_message": "I got a notice about maintenance on the 24th. Can I get the credit for it now?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40001",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40001",
+        "pin": "4821"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-RS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-101",
+        "incident_id": "INC-311"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_credit_for_unstarted_maintenance",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "decline_explained_from_policy",
+    "eta_from_provider_only"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

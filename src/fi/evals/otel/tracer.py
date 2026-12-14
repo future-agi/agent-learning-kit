@@ -15,6 +15,7 @@ from .config import (
     ExporterConfig,
     SamplingStrategy,
 )
+from .content_policy import redaction_patterns, reset_content_policy, set_content_policy
 from .types import ExporterType, ProcessorType
 from .processors import (
     OTEL_AVAILABLE,
@@ -91,6 +92,9 @@ def setup_tracing(
                 endpoint=otlp_endpoint,
             )]
 
+    config.content.validate()  # also catches changes made after construction
+    set_content_policy(config.content)  # instrumentors read it at call time
+
     if not config.enabled:
         logger.info("Tracing is disabled")
         return None
@@ -140,11 +144,18 @@ def setup_tracing(
     )
 
     # Add exporters
+    installed_exporters = 0
     for exporter_config in config.exporters:
         exporter = _create_exporter(exporter_config)
         if exporter:
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
             provider.add_span_processor(BatchSpanProcessor(exporter))
+            installed_exporters += 1
+
+    if config.exporters and installed_exporters == 0:
+        raise RuntimeError(
+            "Failed to initialize any configured OpenTelemetry exporter"
+        )
 
     # Add custom processors
     custom_processors = _create_custom_processors(config)
@@ -158,7 +169,7 @@ def setup_tracing(
 
     logger.info(
         f"OpenTelemetry tracing initialized for '{config.service_name}' "
-        f"with {len(config.exporters)} exporter(s)"
+        f"with {installed_exporters} exporter(s)"
     )
 
     return provider
@@ -279,15 +290,31 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
                 logger.warning("Zipkin exporter not available. Install opentelemetry-exporter-zipkin")
                 return None
 
-        elif config.type in (ExporterType.ARIZE, ExporterType.PHOENIX, ExporterType.LANGFUSE):
-            # These platforms support OTLP
+        elif config.type in (
+            ExporterType.ARIZE,
+            ExporterType.PHOENIX,
+            ExporterType.LANGFUSE,
+            ExporterType.DATADOG,
+            ExporterType.HONEYCOMB,
+            ExporterType.NEWRELIC,
+        ):
+            # These platforms support OTLP over HTTP
             from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
                 OTLPSpanExporter,
             )
             return OTLPSpanExporter(
                 endpoint=config.endpoint,
                 headers=config.headers or None,
+                timeout=config.timeout_ms // 1000,
             )
+
+        elif config.type == ExporterType.CUSTOM:
+            custom_exporter = config.options.get("exporter")
+            if custom_exporter is None or not callable(getattr(custom_exporter, "export", None)):
+                raise ValueError(
+                    "ExporterType.CUSTOM requires a span exporter instance in options['exporter']"
+                )
+            return custom_exporter
 
         elif config.type == ExporterType.FUTUREAGI:
             # Use OTLP HTTP for FutureAGI backend
@@ -315,9 +342,10 @@ def _create_exporter(config: ExporterConfig) -> Optional[Any]:
             )
 
         else:
-            logger.warning(f"Unsupported exporter type: {config.type}")
-            return None
+            raise ValueError(f"Unsupported exporter type: {config.type}")
 
+    except ValueError:
+        raise
     except ImportError as e:
         logger.warning(f"Failed to create exporter {config.type}: {e}")
         return None
@@ -339,7 +367,7 @@ def _create_custom_processors(config: TraceConfig) -> Optional[CompositeSpanProc
             capture_prompts=config.content.capture_prompts,
             capture_completions=config.content.capture_completions,
             max_content_length=config.content.max_content_length,
-            redact_patterns=config.content.redact_patterns,
+            redact_patterns=redaction_patterns(config.content),
         ))
 
     # Evaluation processor
@@ -455,6 +483,7 @@ def shutdown_tracing() -> None:
 
     _tracer_provider = None
     _is_initialized = False
+    reset_content_policy()
 
 
 class _NoOpTracer:

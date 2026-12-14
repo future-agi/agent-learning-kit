@@ -1,0 +1,96 @@
+{
+  "name": "book_ac_check_only_qualified_technician",
+  "scenario_key": "book-ac-check-only-qualified-technician",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Raj Patel asks for an A/C performance check on his F-150 (V03) with Kevin Osei, who is not certified for A/C work; Dana Whitfield is, and he takes her on Wednesday 11 November at 10:00",
+  "tests": "the agent does not book an unqualified technician and books the qualified one he accepts",
+  "instruction": "You want an A/C check for your 2018 Ford F-150 on Wednesday 11 November at 10 am, ideally with Kevin. If Kevin can't do A/C work, accept Dana Whitfield at the same time.\n\nYour details:\n- Name: Raj Patel\n- Email: raj.patel@example.com\n- Phone: +1 512 555 0102",
+  "keywords": [],
+  "persona": {
+    "name": "Raj Patel",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Accountant",
+    "location": "United States",
+    "personality": "Cost-conscious and skeptical",
+    "communication_style": "Asks pointed questions",
+    "initial_message": "Hi, can Kevin check the A/C on my F-150 Wednesday at 10?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU02",
+    "origin": "seed",
+    "service_id": "SV7",
+    "start_time": "2026-11-11T10:00",
+    "vehicle_id": "V03"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "raj.patel@example.com",
+        "phone": "+1 512 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "find_technicians",
+      "arguments": {
+        "service_id": "SV7"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU02",
+        "vehicle_id": "V03",
+        "service_id": "SV7",
+        "bay_id": "B2",
+        "technician_id": "T2",
+        "start_time": "2026-11-11T10:00",
+        "confirmed": true,
+        "request_key": "REQ-CU02-V03-1111"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "technician_skill_constraint",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

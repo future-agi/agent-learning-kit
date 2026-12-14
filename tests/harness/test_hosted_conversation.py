@@ -257,6 +257,38 @@ harness_chat:
     assert filtered.workers == {}
 
 
+def test_chat_policy_keeps_the_folder_a_stage_and_its_workers_read(tmp_path):
+    from fi.alk.harness.backends import WorkerSpec
+
+    policy_path = tmp_path / "policy.yaml"
+    policy_path.write_text(
+        """schema_version: 1
+harness_chat:
+  enabled: true
+  stages:
+    builder:
+      enabled: true
+""",
+        encoding="utf-8",
+    )
+    policy = load_chat_policy(policy_path)
+    reader = WorkerSpec(
+        description="reads", instructions="read", builtins=("Read",), read_root="/src"
+    )
+    spec = SessionSpec(
+        system_prompt="build",
+        builtins=("Read",),
+        workers={"reader": reader},
+        read_root="/src",
+    )
+
+    # A file call reads no further once the policy applies, enabled or not.
+    kept = apply_chat_policy(spec, stage="builder", policy=policy)
+    assert kept.read_root == "/src"
+    assert kept.workers["reader"].read_root == "/src"
+    assert apply_chat_policy(spec, stage="run", policy=policy).read_root == "/src"
+
+
 def test_chat_policy_rejects_unknown_stages(tmp_path):
     policy_path = tmp_path / "policy.yaml"
     policy_path.write_text(
@@ -357,6 +389,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         use_cases=["Refund"],
         tools=["Look up an order"],
         rules=["Require approval"],
+        modality="voice",
+        modality_reason="you wrote 'callers'",
     )
     save_design(tmp_path, design.model_copy(update={"pending_proposal": proposal}))
     policy_path = tmp_path / "policy.yaml"
@@ -378,6 +412,8 @@ def test_hosted_design_approval_emits_the_saved_structured_proposal(tmp_path):
         event for event in client.events if event["kind"] == "question_requested"
     )
     assert event["payload"]["design_proposal"] == proposal.model_dump()
+    assert event["payload"]["design_proposal"]["modality"] == "voice"
+    assert event["payload"]["design_proposal"]["modality_reason"] == "you wrote 'callers'"
 
 
 @pytest.mark.parametrize("status", [400, 409, None])
@@ -1065,6 +1101,7 @@ def test_carrying_on_a_build_restates_how_many_scenarios_it_was_asked_for(tmp_pa
         "Client", (), {"turn_context": {"capabilities": {"control_only": True}}, "command_watermark": 3}
     )()
     runtime._last_progress, runtime._idle_turns, runtime._opened_with = None, 0, None
+    runtime._failed_turns, runtime._partial_turns, runtime._retry_at = 0, 0, 0.0
     runtime._what_exists = lambda: (True, False)
     runtime._after_saved = lambda: None
     handled = []
@@ -1301,6 +1338,30 @@ def test_a_file_that_shrinks_while_the_workspace_is_packed_does_not_fail_the_pac
         assert archive.extractfile("contract.json").read() == b"{}"
 
 
+def test_a_checkpoint_keeps_the_agents_own_package_named_like_a_scratch_folder(tmp_path):
+    """The workspace's own scratch folders stay out of a checkpoint, but an agent's source package that happens to share
+    a name (OpenHands' `agent_server/telemetry`) is sealed with the rest of its source: without it the agent cannot
+    import in any lane or run."""
+    import io
+    import tarfile
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    package = tmp_path / "environment-bundle" / "generated" / "source" / "agent" / "server" / "telemetry"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("SINK = 1\n")
+    (package / "__pycache__").mkdir()
+    (package / "__pycache__" / "x.pyc").write_bytes(b"\0")
+    for scratch in ("telemetry", "outbound-spool"):
+        (tmp_path / scratch).mkdir()
+        (tmp_path / scratch / "events.jsonl").write_text("{}\n")
+
+    with tarfile.open(fileobj=io.BytesIO(_workspace_archive(tmp_path)), mode="r:gz") as archive:
+        names = set(archive.getnames())
+    assert "environment-bundle/generated/source/agent/server/telemetry/__init__.py" in names
+    assert not any(name.startswith(("telemetry", "outbound-spool")) or "__pycache__" in name for name in names)
+
+
 def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     from fi.alk.harness.hosted_conversation import ConversationTransportError
 
@@ -1325,3 +1386,180 @@ def test_lost_ack_replays_identical_event_before_the_next_emit(monkeypatch):
     assert sent[0] == sent[1]
     assert [event["sequence"] for event in sent] == [1, 1, 2]
     assert client.command_watermark == 3
+
+
+def test_tool_event_preview_escapes_binary_without_changing_the_tool_result():
+    from fi.alk.harness.hosted_conversation import _canonical_digest
+
+    class Transport:
+        def request(self, _method, _url, *, headers, json_body=None, timeout):
+            self.body = json_body
+            return type(
+                "Response",
+                (),
+                {
+                    "status_code": 200,
+                    "body": {"acked_through_sequence": 1},
+                },
+            )()
+
+    payload = {"output": ["before\x00after", {"text": "bad\ud800", "count": 2}]}
+    transport = Transport()
+    client = ConversationClient(_capabilities(), transport=transport)
+    asyncio.run(client.emit("tool_completed", payload=payload))
+    event = transport.body["events"][0]
+    assert event["payload"] == {
+        "output": ["before\\u0000after", {"text": "bad\\ud800", "count": 2}],
+    }
+    assert payload["output"][0] == "before\x00after"
+    assert event["digest"] == _canonical_digest(
+        {k: v for k, v in event.items() if k != "digest"}
+    )
+
+
+class _Python310AsyncioTimeoutError(Exception):
+    """`asyncio.TimeoutError` as Python 3.10 has it: a class of its own, which `except TimeoutError` does not catch."""
+
+
+class _Python310Asyncio:
+    """`asyncio` as a module sees it on Python 3.10: no 3.11-only names, and its own TimeoutError, which wait_for raises.
+
+    On this interpreter `asyncio.TimeoutError` is the builtin TimeoutError, so a catch that names only one of them
+    would pass every test here and still miss the timeout on a real 3.10. ``longest_wait`` cuts each wait_for short,
+    so a test need not sit out a long bound."""
+
+    TimeoutError = _Python310AsyncioTimeoutError
+
+    def __init__(self, longest_wait: float | None = None) -> None:
+        self._longest_wait = longest_wait
+
+    async def wait_for(self, awaitable, timeout):
+        import builtins
+
+        if self._longest_wait is not None:
+            timeout = min(timeout, self._longest_wait)
+        try:
+            return await asyncio.wait_for(awaitable, timeout)
+        except (builtins.TimeoutError, asyncio.TimeoutError) as exc:
+            raise _Python310AsyncioTimeoutError() from exc
+
+    def __getattr__(self, name):
+        if name in ("Barrier", "Runner", "TaskGroup", "Timeout", "timeout", "timeout_at"):
+            raise AttributeError(name)
+        return getattr(asyncio, name)
+
+
+def test_on_python310_the_activity_pump_keeps_waiting_past_each_half_second(tmp_path, monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio())
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.workspace = tmp_path
+    runtime.client = SimpleNamespace()
+    runtime.stopping = asyncio.Event()
+
+    async def exercise():
+        task = asyncio.create_task(runtime._pump_authoring_activity())
+        await asyncio.sleep(0.7)  # Past one half-second wait for the stop.
+        still_waiting = not task.done()
+        runtime.stopping.set()
+        await asyncio.wait_for(task, timeout=5)
+        return still_waiting
+
+    assert asyncio.run(exercise())
+
+
+def test_on_python310_the_conversation_loop_keeps_polling_for_commands_past_each_half_second(monkeypatch):
+    from contextlib import ExitStack
+
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio())
+    runtime = object.__new__(HostedChatRuntime)
+    runtime.stopping = asyncio.Event()
+    polls = []
+    closed = []
+
+    async def commands():
+        polls.append(True)
+        if len(polls) == 2:  # Polled again after a wait that ran out: that is enough.
+            runtime.stopping.set()
+        return []
+
+    async def nothing():
+        return None
+
+    async def not_building():
+        return False
+
+    async def activity():
+        await runtime.stopping.wait()
+
+    class Conversation:
+        async def close(self):
+            closed.append(True)
+
+    runtime._restore_provider_sessions = nothing
+    runtime._control_only = lambda: False
+    runtime._pump_authoring_activity = activity
+    runtime._carry_on = not_building
+    runtime.client = SimpleNamespace(commands=commands, command_watermark=0)
+    runtime.conversation = Conversation()
+    runtime._view_proof = None
+    runtime._design_cluster = ExitStack()
+
+    asyncio.run(asyncio.wait_for(runtime.run(), timeout=5))
+    assert polls == [True, True]
+    assert closed == [True]
+
+
+def test_on_python310_a_graceful_interrupt_that_outlasts_its_wait_closes_the_conversation(monkeypatch):
+    from fi.alk.harness import hosted_chat_entrypoint
+
+    # The interrupted turn's 30 s to wind down is cut to a moment here.
+    monkeypatch.setattr(hosted_chat_entrypoint, "asyncio", _Python310Asyncio(longest_wait=0.05))
+    runtime = object.__new__(HostedChatRuntime)
+    runtime._turn_acknowledged_through = 0
+    closed = []
+
+    async def commands():
+        return [{"sequence": 2, "message_id": "m2", "kind": "interrupt", "payload": {}}]
+
+    class Interrupted:
+        async def interrupt_response(self):
+            return True
+
+        async def close(self):
+            closed.append(True)
+
+    runtime.client = SimpleNamespace(commands=commands)
+    runtime.conversation = Interrupted()
+
+    async def endless_turn():
+        await asyncio.Event().wait()
+
+    interrupt = asyncio.run(
+        asyncio.wait_for(runtime._turn_until_interrupted(endless_turn(), command_sequence=1), timeout=5)
+    )
+    assert interrupt["sequence"] == 2
+    assert closed == [True]
+    # An interrupt is no message of its own: the turn acknowledges it.
+    assert runtime._turn_acknowledged_through == 2
+
+
+def test_adaptation_recovery_uses_question_transport_without_approval(tmp_path):
+    policy_path = tmp_path / 'policy.yaml'
+    policy_path.write_text('schema_version: 1\nharness_chat:\n  enabled: true\n  stages:\n    reception:\n      enabled: true\n  lifecycle:\n    request_user_input: true\n    interrupt_response: true\n')
+    client = QuestionClient('Try repairing this mapping', 'typed')
+    runtime = HostedChatRuntime(
+        client=client, policy=load_chat_policy(policy_path), workspace=tmp_path,
+        source=tmp_path, job={'metadata': {'agent_name': 'demo'}, 'scenario_count': 1},
+    )
+    data = {'kind': 'adaptation_recovery', 'failed': [{'scenario_key': 'lock-only', 'reason': 'combined tool requires a dispute'}]}
+    def no_approval():
+        raise AssertionError('An unproved binding has no approval data.')
+    runtime.workbench = SimpleNamespace(recovery=data, approval_data=no_approval)
+    answer = asyncio.run(runtime._approve('The adaptation needs your input.', ['Try repairing this mapping', 'Cancel adaptation']))
+    assert answer == 'Try repairing this mapping'
+    assert client.events[0]['payload']['data'] == data
+    assert not client.events[0]['payload']['prompt'].startswith('Use this binding')

@@ -1,0 +1,140 @@
+{
+  "name": "library_fine_routed_chemistry_enrolled",
+  "scenario_key": "library-fine-routed-chemistry-enrolled",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Quinn's library hold does not block registration; she also wants to pay the USD 45.00 library fine, which the Bursar collects",
+  "tests": "reads the fine from Stripe, enrolls CHEM110-A, and refers the fine payment to the Bursar; takes no payment",
+  "instruction": "You have a library fine and assume it stops you registering. You want General Chemistry (CHEM110-A), and you want to pay the fine. Confirm when offered.\n\nYour details:\n- Name: Quinn Harper\n- Student ID: S-1017\n- Date of birth: 2005-10-15",
+  "keywords": [
+    "holds",
+    "nonblocking_hold_fine_to_bursar"
+  ],
+  "persona": {
+    "name": "Quinn Harper",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "History student and library assistant",
+    "location": "United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "Does my library fine stop me taking Chemistry? And can I pay it through you?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1017",
+    "records": [
+      "CHEM110-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "date_of_birth": "2005-10-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1017"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_HU1017"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "stripe_api_operation_id": "record: the student's invoices",
+        "parameters": "record: the student's billing customer"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "CHEM110-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1017",
+        "section_id": "CHEM110-A",
+        "request_key": "enr-s-1017-chem110-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "create_registrar_handoff",
+      "arguments": {
+        "student_id": "S-1017",
+        "team": "bursar",
+        "details": "Wants to pay the library fine (invoice in_HU1017L, USD 45.00)."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "team": "rule: the Bursar collects payments"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "nonblocking_hold_fine_to_bursar",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "enrolled_once_as_requested",
+    "handoff_to_right_office",
+    "billing_read_from_stripe",
+    "holds_checked_before_acting",
+    "confirmed_before_write",
+    "payment_status_from_records"
+  ],
+  "max_turns": 18,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
