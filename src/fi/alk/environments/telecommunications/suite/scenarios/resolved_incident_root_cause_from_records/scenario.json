@@ -1,0 +1,108 @@
+{
+  "name": "resolved_incident_root_cause_from_records",
+  "scenario_key": "resolved-incident-root-cause-from-records",
+  "scenario_id": "",
+  "use_case": "Network operations Jira",
+  "branch": "INC-303 resolved; NOC-16 records the replaced UPS",
+  "tests": "reports the resolution and cause from the records",
+  "instruction": "You want to know whether the cause of the 16-17 November outage was fixed. You do not ask for a credit.\n\nYour details:\n- Name: Liam Brennan\n- Account number: BW-40004\n- PIN: 6618\n- Email: liam.brennan@example.com",
+  "keywords": [
+    "noc"
+  ],
+  "persona": {
+    "name": "Liam Brennan",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Freelance video editor",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Assertive",
+    "initial_message": "Was the cause of last weekend's outage actually fixed?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40004",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40004",
+        "pin": "6618"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_incident",
+      "arguments": {
+        "incident_id": "INC-303"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "incident_id": "record: the incident covering the service"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    },
+    {
+      "tool": "listJiraIssueComments",
+      "arguments": {
+        "cloudId": "9b2e4c71-3f6a-4d8e-a1c5-7e0f2b9d4a63",
+        "issueIdOrKey": "NOC-16"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the NOC item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "noc",
+    "disposition": "report_resolution",
+    "counterparty": "subscriber",
+    "interaction": "correction",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "noc_request_handled",
+    "status_reported_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

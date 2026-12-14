@@ -58,6 +58,7 @@ class BundleV2Error(RuntimeError):
 
 class RuntimeKindV2(str, Enum):
     PROCESS = "process"
+    SCENARIOS_ONLY = "scenarios_only"
     EXTERNAL = "external"
     COMPOSE = "compose"
 
@@ -126,6 +127,11 @@ class SecretPurpose(str, Enum):
     SIMULATOR_PROVIDER = "simulator_provider"
     SOURCE_CHECKOUT = "source_checkout"
     OBSERVABILITY_EXPORT = "observability_export"
+    # The outside trainer's key (RL path B): read only by the policy relay, never by a customer process.
+    POLICY_ENDPOINT = "policy_endpoint"
+    # Harness-only credentials for remote browser providers and URL-to-Gym capture login; never exposed to agents.
+    BROWSER_PROVIDER = "browser_provider"
+    TARGET_SITE_LOGIN = "target_site_login"
 
 
 # §0 (v1.8): a process `name` is path-joined into `/work/build/<name>/` and
@@ -189,6 +195,11 @@ class SourceProcess(BaseModel):
     source_origin: Literal["repository", "bundle"] = "repository"
     # Compiler-only coordinate for packaging member-relative inputs after workspace promotion.
     source_component: str = Field(default=".", exclude=True)
+    # Compiler-only workspace-root-relative files required by admitted build steps (e.g. TS compile configs).
+    workspace_required_files: tuple[str, ...] = Field(default=(), exclude=True)
+    # Compiler-only marker when the build root widened for subfolder requirements.txt ancestor paths,
+    # keeping context_excludes subfolder-first without changing existing workspace precedence.
+    requirements_widened: bool = Field(default=False, exclude=True)
     build_commands: list[list[str]] = Field(default_factory=list)
     run_command: list[str] = Field(min_length=1)
     workspaces: dict[str, str] = Field(default_factory=dict)
@@ -233,6 +244,8 @@ class SourceProcess(BaseModel):
         validate_runtime_resource_paths(self.config_files, self.directories)
         _safe_relative(self.working_directory)
         _safe_relative(self.source_component)
+        for req_path in self.workspace_required_files:
+            _safe_relative(req_path)
         for step in self.build_commands:
             if not step:
                 raise ValueError("build_command_step_empty")
@@ -408,6 +421,13 @@ class ReadinessProbeV2(BaseModel):
     interval_seconds: float = Field(default=1.0, gt=0, le=60)
 
 
+def readiness_probe_path(health_path: object) -> str | None:
+    raw = str(health_path or "").strip()
+    if not raw:
+        return None
+    return raw if raw.startswith("/") else "/" + raw
+
+
 class BundleFileV2(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -514,6 +534,17 @@ class EnvironmentBundleV2(BaseModel):
         ):
             raise ValueError("processes_and_seed_forbidden: kind=external")
 
+        if self.runtime.kind is RuntimeKindV2.SCENARIOS_ONLY and (
+            self.runtime.control_service is not None
+            or self.runtime.evidence_seam is not None
+            or len(self.processes) != 1
+            or not isinstance(self.processes[0], ManagedProcess)
+            or self.processes[0].name != "world-db"
+            or self.processes[0].engine is not ManagedEngine.POSTGRES
+            or not self.metadata.get("reviewed_source")
+        ):
+            raise ValueError("bundle_manifest_invalid: scenarios_only requires a reviewed world store")
+
         for process in self.processes:
             if isinstance(process, SourceProcess) and process.local_auth:
                 target = self.capabilities.get("target_http")
@@ -549,7 +580,7 @@ class EnvironmentBundleV2(BaseModel):
         # `external` omits `processes` entirely (§2a) and `compose` addresses services through its
         # own `document`, not this array. Gating here, rather than by emptying `known_names`,
         # keeps the duplicate-name check above meaningful for every runtime kind.
-        if self.runtime.kind is RuntimeKindV2.PROCESS:
+        if self.runtime.kind in {RuntimeKindV2.PROCESS, RuntimeKindV2.SCENARIOS_ONLY}:
             service_unresolved = {
                 slug: capability.service
                 for slug, capability in self.capabilities.items()

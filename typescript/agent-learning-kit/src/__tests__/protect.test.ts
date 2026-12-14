@@ -58,7 +58,7 @@ describe('Protect', () => {
         describe('Flash Mode', () => {
             it('should return "passed" when flash mode detects no harm', async () => {
                 requestSpy.mockResolvedValue({
-                    eval_results: [{ failure: false, runtime: 50 }]
+                    eval_results: [{ failure: false, output: 'Passed', runtime: 50 }]
                 });
                 const result = await protect.protect(mockInput, null, undefined, undefined, undefined, true);
                 expect(result.status).toBe('passed');
@@ -76,7 +76,7 @@ describe('Protect', () => {
         describe('Standard Mode', () => {
             it('should return "passed" when no rules are triggered', async () => {
                 requestSpy.mockResolvedValue({
-                    eval_results: [{ data: ['Not Toxic'], failure: false, reason: '' }]
+                    eval_results: [{ data: ['Passed'], failure: false, reason: '' }]
                 });
                 const result = await protect.protect(mockInput, [{ metric: 'Toxicity' }]);
                 expect(result.status).toBe('passed');

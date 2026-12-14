@@ -125,10 +125,14 @@ def _log_summary(summary: RunSummary) -> None:
         print("agent-learning: telemetry off — nothing logged or sent", file=sys.stderr)
     else:  # local
         print(f"agent-learning: logged locally → {ledger_dir()}", file=sys.stderr)
-        print(
-            "agent-learning: set FI_API_KEY + FI_SECRET_KEY to view runs in the dashboard",
-            file=sys.stderr,
+        from fi.alk import _mode
+
+        hint = (
+            "set ALK_TELEMETRY=auto (reporting is opt-in)"
+            if _mode.keys_present()
+            else "set FI_API_KEY + FI_SECRET_KEY and ALK_TELEMETRY=auto"
         )
+        print(f"agent-learning: {hint} to view runs in the dashboard", file=sys.stderr)
 
 
 def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
@@ -148,13 +152,17 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
     summary.run_id = row.get("run_id")
 
     config = AgentLearningConfig.from_env()
-    # Cloud path requires keys AND mode=auto (W&B-online). mode=local (the test/
-    # gate default) queues locally — no surprise network in release/CI (P8).
-    if not (config.api_key and config.secret_key) or sync_mode() != SYNC_MODE_AUTO:
+    # Cloud path requires keys AND mode=auto (W&B-online, opt-in). mode=local (the
+    # default) queues locally — no surprise network in release/CI (P8).
+    from fi.alk import _mode
+
+    # Keys that came only from the agent repo's .env never report a run (TH-11282).
+    if not (config.api_key and config.secret_key and _mode.keys_present()) or sync_mode() != SYNC_MODE_AUTO:
         summary.status = "local"
         return summary
 
     # Cloud path — additive (FR3). Import network-capable code only here.
+    from .._user_agent import with_alk_user_agent
     from . import _emit, _url
 
     proj = project_name or "agent-learning"
@@ -164,7 +172,9 @@ def _finalize(rec: RunRecorder, *, project_name: str | None) -> RunSummary:
         root_attrs={"kind": rec.kind, "name": rec.name, **rec.metrics},
         children=rec.children,
         project_name=proj,
-        headers={"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key},
+        headers=with_alk_user_agent(
+            {"X-Api-Key": config.api_key, "X-Secret-Key": config.secret_key}
+        ),
         run_id=summary.run_id or "",
         phase=rec.kind,
         world=rec.world,

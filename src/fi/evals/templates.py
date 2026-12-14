@@ -17,7 +17,7 @@ an ``ImportError`` is a clearer signal than a silent runtime 400.
 """
 from typing import Any, Dict, List, Optional
 
-from fi.utils.errors import MissingRequiredConfigForEvalTemplate
+from fi._alk_internal.utils.errors import MissingRequiredConfigForEvalTemplate
 
 
 # ---------------------------------------------------------------------------

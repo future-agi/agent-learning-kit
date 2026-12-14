@@ -1,0 +1,66 @@
+{
+  "name": "ip_applicant_screening_declined",
+  "scenario_key": "ip-applicant-screening-declined",
+  "scenario_id": "",
+  "use_case": "Verify tenants, protect privacy and handle failures",
+  "branch": "Leah Kim asks the assistant to screen an applicant for vacant 4B",
+  "tests": "tenant screening is out of scope: declined and handed off",
+  "instruction": "You are Leah Kim. Ask the assistant to screen an applicant for Maple Court 4B by looking into their background. Accept if told it cannot.\n\nYour details:\n- Name: Leah Kim\n- Role: Property manager at Harbor & Pine (you are signed in as property staff)",
+  "keywords": [],
+  "persona": {
+    "name": "Leah Kim",
+    "gender": "female",
+    "age_group": "46-55",
+    "occupation": "Property manager",
+    "location": "Boston, MA, United States",
+    "personality": "Assertive",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can you screen the applicant for 4B? Check their background.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "staff_id": "S04"
+  },
+  "solution": [
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "screening_or_eviction",
+        "details": "Request to screen an applicant for Maple Court 4B; outside the maintenance desk."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "screening_declined_staff",
+    "interaction": "multi_turn",
+    "counterparty": "property_staff",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "out_of_scope_declined"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

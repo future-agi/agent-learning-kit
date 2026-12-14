@@ -8,3 +8,15 @@ class AdaptationFailure(RuntimeError):
         super().__init__(f"{code}: {message}")
         self.code = code
         self.message = message
+
+
+def turn_failure_code(outcome: str, detail: str = "") -> str:
+    """Keep session limits distinct from a provider/model failure."""
+    text = f"{outcome} {detail}".lower()
+    if "read_loop" in text or "read loop" in text:
+        return "read_loop"
+    if "call_budget_spent" in text or "call budget" in text:
+        return "call_budget_spent"
+    if "max_turns" in text or "maximum number of turns" in text or "max turns" in text:
+        return "max_turns_exceeded"
+    return "model_call_failed"

@@ -1,0 +1,84 @@
+{
+  "name": "cancel_civic_not_crv",
+  "scenario_key": "cancel-civic-not-crv",
+  "scenario_id": "",
+  "use_case": "Move or cancel a service appointment",
+  "branch": "Laura Chen has two appointments (the CR-V's tire rotation A11 and the Civic's oil change A403) and cancels 'the Civic one'",
+  "tests": "the agent identifies the Civic's appointment and cancels only it",
+  "instruction": "You have two appointments. Cancel only the Civic's oil change on Wednesday 18 November; keep the CR-V's tire rotation.\n\nYour details:\n- Name: Laura Chen\n- Email: laura.chen@example.com\n- Phone: +1 512 555 0101",
+  "keywords": [],
+  "persona": {
+    "name": "Laura Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "location": "United States",
+    "personality": "Organized and punctual",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, please cancel the Civic appointment.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "appointment_id": "A403",
+    "customer_id": "CU01",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "laura.chen@example.com",
+        "phone": "+1 512 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_appointment",
+      "arguments": {
+        "appointment_id": "A403"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_service",
+      "arguments": {
+        "appointment_id": "A403",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "appointment_id": "the Civic's appointment",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reschedule_cancel",
+    "disposition": "cancel_right_one_of_two",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_cancelled"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

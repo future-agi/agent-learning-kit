@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +57,7 @@ from fi.alk.harness.world.probe import _run_sequence
 from fi.alk.harness.world.runtime import GeneratedWorld
 from fi.alk.harness.world.tools import world_tools
 
-PROPOSAL = Proposal(one_liner="A desk", summary="It books.", use_cases=["booking"])
+PROPOSAL = Proposal(one_liner="A desk", summary="It books.", use_cases=["booking"], modality="chat")
 
 
 # --- a hosted design that parked and is continued ------------------------------------------------
@@ -74,22 +75,41 @@ def _parked_checkpoint(workspace: Path) -> bytes:
         return None
 
     runtime = SimpleNamespace(
-        workspace=workspace, backend_name="", _checkpoint=nothing
+        workspace=workspace,
+        backend_name="",
+        _checkpoint=nothing,
+        job={"metadata": {"design": {"name": "desk", "attempt_id": "attempt-1"}}},
     )
     asyncio.run(HostedChatRuntime._park_design(runtime, []))
     return _workspace_archive(workspace)
 
 
+# The attempt a continued design runs as; a result counts only for the attempt that wrote it.
+ATTEMPT = "attempt-2"
+DONE = json.dumps({"status": "completed", "attempt_id": ATTEMPT})
+
+
 def _hosted_args(tmp_path: Path, workspace: Path) -> argparse.Namespace:
     job = tmp_path / "job.json"
     job.write_text(
-        json.dumps({"metadata": {"design": {"name": "desk", "resume_from": "job-1"}}})
+        json.dumps(
+            {
+                "metadata": {
+                    "design": {
+                        "name": "desk",
+                        "resume_from": "job-1",
+                        "attempt_id": ATTEMPT,
+                    }
+                }
+            }
+        )
     )
     return argparse.Namespace(
         job=str(job),
         releases=str(tmp_path / "releases"),
         workspace=str(workspace),
         documents=str(tmp_path / "documents"),
+        reviewed_snapshot=None,
     )
 
 
@@ -107,8 +127,8 @@ def test_a_continued_design_waits_for_its_answer_and_finishes(tmp_path, monkeypa
         stages.append(load_design(workspace).stage)
         (workspace / PENDING_QUESTION).unlink()
         (workspace / OUTPUT).mkdir()
-        (workspace / OUTPUT / RESULT).write_text(json.dumps({"status": "completed"}))
-        (workspace / FINISHED_MARKER).write_text(json.dumps({"status": "completed"}))
+        (workspace / OUTPUT / RESULT).write_text(DONE)
+        (workspace / FINISHED_MARKER).write_text(DONE)
 
     monkeypatch.setattr(hosted.time, "sleep", answered_while_waiting)
 
@@ -120,8 +140,8 @@ def test_a_design_this_attempt_completed_is_reported_again(tmp_path, monkeypatch
     workspace = tmp_path / "workspace"
     open_design(workspace, name="desk")
     (workspace / OUTPUT).mkdir()
-    (workspace / OUTPUT / RESULT).write_text(json.dumps({"status": "completed"}))
-    (workspace / FINISHED_MARKER).write_text(json.dumps({"status": "completed"}))
+    (workspace / OUTPUT / RESULT).write_text(DONE)
+    (workspace / FINISHED_MARKER).write_text(DONE)
     monkeypatch.setattr(
         hosted.time, "sleep", lambda _seconds: pytest.fail("it is already finished")
     )
@@ -179,7 +199,7 @@ def _template(package: str, root: Path, monkeypatch) -> tuple[Path, Path]:
         environment=ReleaseRef(digest=release.digest, name=release.name),
         policy_profile=profile,
         scenarios=[
-            SimpleNamespace(path=f"scenarios/{folder.name}")
+            SimpleNamespace(key=folder.name, path=f"scenarios/{folder.name}")
             for folder in sorted((suite / "scenarios").iterdir())
             if folder.is_dir()
         ],
@@ -218,6 +238,28 @@ def test_a_template_opens_and_its_world_saves_unmodified(
     result = asyncio.run(handlers["save_world"]({"notes": ""}))
 
     assert not result.get("is_error"), _said(result)
+
+
+def test_a_world_whose_handler_crashes_is_not_locked(tmp_path, monkeypatch) -> None:
+    """A handler that raises on a valid call (a LangChain StructuredTool called as a plain function) is refused by
+    name, however well the rest of the world probes: averaged in, it shipped and every scenario was solution-assumed."""
+    workspace = tmp_path / "workspace"
+    open_design(
+        workspace, name="desk", template=_template("appointment_booking", tmp_path, monkeypatch)
+    )
+    handlers, world = _approved(workspace)
+    broken = sorted(world.handlers)[0]
+    world.handlers[broken] = (
+        "def handle(args, db):\n"
+        "    raise TypeError(\"'StructuredTool' object is not callable; OPENAI_API_KEY=sk-live0123456789abcdefghijkl\")\n"
+    )
+
+    result = asyncio.run(handlers["save_world"]({"notes": ""}))
+
+    assert result.get("is_error"), _said(result)
+    said = _said(result)
+    assert f"tool_handler_crashed: {broken}: TypeError" in said
+    assert "sk-live0123456789abcdefghijkl" not in said
 
 
 def test_a_customization_answers_for_what_it_changes(tmp_path, monkeypatch) -> None:
@@ -447,6 +489,28 @@ def test_a_csv_field_past_the_limit_is_the_documents_error(tmp_path, capsys) -> 
 
     assert parse.main([str(path), str(tmp_path / "out")]) == 3
     assert "long.csv" in capsys.readouterr().err
+
+
+def test_a_chrome_hindi_english_pdf_strips_control_characters(tmp_path) -> None:
+    fixture = (
+        Path(__file__).parents[1]
+        / "fixtures/environment_inputs/policy-hi-en-chrome.pdf"
+    )
+    out = tmp_path / "out"
+
+    assert parse.main([str(fixture), str(out)]) == 0
+
+    listed = json.loads((out / "parts.json").read_text(encoding="utf-8"))
+    assert listed["kind"] == "pdf"
+    assert len(listed["parts"]) == 1
+    text = (out / f"{listed['parts'][0]['name']}.md").read_text(encoding="utf-8")
+    assert not [
+        ch
+        for ch in text
+        if unicodedata.category(ch) == "Cc" and ch not in {"\n", "\t", "\r"}
+    ]
+    assert "₹5,000" in text
+    assert "Refunds above ₹5,000 require supervisor approval — no exceptions." in text
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,74 @@
+{
+  "name": "st_unit_history_own",
+  "scenario_key": "st-unit-history-own",
+  "scenario_id": "",
+  "use_case": "Report, move and cancel scheduled visits",
+  "branch": "Mei Tanaka asks for her own unit's repair history",
+  "tests": "her unit's work orders (WO08 open, WO12 completed) are reported; nothing changes",
+  "instruction": "You want a list of your own unit's repair requests this year.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
+  "keywords": [],
+  "persona": {
+    "name": "Mei Tanaka",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can you tell me the repair history for my apartment?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "tenant_id": "T02",
+    "unit_id": "U04"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "mei.tanaka@example.com",
+        "phone": "+1 617 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U04"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the caller's unit"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "own_history_reported",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "record_reported_unchanged"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -14,8 +14,11 @@ need the same judgement the checks needed, and nothing would be gained:
 
 - **emptied**: every collection loses its contents. A world with no data at all.
 - **silenced**: every tool answers with nothing. Calls succeed and change nothing.
+- **missing collections**: the state snapshot has lost its collection names.
+- **unexpected records**: an empty collection's state snapshot contains a stray record.
 
-Any check worth keeping fails against at least one of those. Most fail against both.
+The latter two test structural and clean-start checks: emptying an already empty database
+does not damage either invariant. Snapshot mutations never seed fabricated baseline data.
 """
 
 from __future__ import annotations
@@ -29,6 +32,8 @@ EMPTIED = "emptied"
 # Not a kind of damage: how the report says the damage itself did not happen.
 UNDAMAGED = "could not be damaged"
 SILENCED = "silenced"
+MISSING_COLLECTIONS = "missing collections"
+UNEXPECTED_RECORDS = "unexpected records"
 
 # What a silenced tool answers. Deliberately a plain empty string: it is the shape a handler
 # returns when it has done nothing, which is exactly the failure being simulated.
@@ -84,9 +89,39 @@ def _silence(world: GeneratedWorld) -> None:
         world.handlers[name] = _MUTE
 
 
-def damage() -> dict[str, Callable[[GeneratedWorld], None]]:
+class _StateView:
+    """Change only the public state snapshot, including when checks run in an isolated child."""
+
+    def __init__(self, world: GeneratedWorld, state: dict[str, Any]) -> None:
+        self._world, self._state = world, state
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._world, name)
+
+    def state(self) -> dict[str, Any]:
+        return copy.deepcopy(self._state)
+
+
+def _missing_collections(world: GeneratedWorld) -> _StateView:
+    return _StateView(world, {})
+
+
+def _unexpected_records(world: GeneratedWorld) -> _StateView:
+    state = copy.deepcopy(world.state())
+    for name, rows in state.items():
+        if isinstance(rows, list) and not rows:
+            state[name] = [{"__mutation__": "unexpected record"}]
+    return _StateView(world, state)
+
+
+def damage() -> dict[str, Callable[[GeneratedWorld], Any]]:
     """Every way a world is broken on purpose, by name."""
-    return {EMPTIED: _empty, SILENCED: _silence}
+    return {
+        EMPTIED: _empty,
+        SILENCED: _silence,
+        MISSING_COLLECTIONS: _missing_collections,
+        UNEXPECTED_RECORDS: _unexpected_records,
+    }
 
 
 def unnoticed(
@@ -108,7 +143,7 @@ def unnoticed(
     for name, apply in damage().items():
         broken = restore(world_root)
         try:
-            apply(broken)
+            view = apply(broken) or broken
             if name == EMPTIED:
                 remaining = left(broken)
                 if remaining:
@@ -122,7 +157,7 @@ def unnoticed(
                     continue
             still_green = []
             for check_name, source in checks:
-                outcome = run(source, broken)
+                outcome = run(source, view)
                 # A check that raises has not verified anything either, but that is a broken
                 # check rather than a blind one, and it is reported separately by the caller.
                 if getattr(outcome, "held", False):
@@ -152,7 +187,7 @@ def unnoticed_in_place(
     survived: dict[str, list[str]] = {}
     for name, apply in damage().items():
         try:
-            apply(world)
+            view = apply(world) or world
             if name == EMPTIED:
                 remaining = left(world)
                 if remaining:
@@ -164,7 +199,7 @@ def unnoticed_in_place(
             survived[name] = [
                 check_name
                 for check_name, source in checks
-                if getattr(run(source, world), "held", False)
+                if getattr(run(source, view), "held", False)
             ]
         finally:
             world.revert(baseline)

@@ -108,24 +108,56 @@ def test_controller_env_skips_runner_names_entirely(clean_env, tmp_path):
     clean_env.setenv(_MANIFEST, "")
     source = _env(
         tmp_path,
-        "export PATH=/repo/bin\nHOME =x\nALK_SANDBOX_TOKEN=x\nDOCKER_CONFIG=x\nFI_BASE_URL=https://x.invalid\n"
-        "MY_SETTING=ok\n",
+        "export PATH=/repo/bin\nHOME =x\nALK_SANDBOX_TOKEN=x\nalk_lower_token=x\n"
+        "DOCKER_CONFIG=x\nHARNESS_OBSERVABILITY_URL=https://x.invalid\n"
+        "harness_observability_api_key=x\nMY_SETTING=ok\n",
     )
-    clean_env.delenv("FI_BASE_URL", raising=False)
+    clean_env.delenv("HARNESS_OBSERVABILITY_URL", raising=False)
+    clean_env.delenv("harness_observability_api_key", raising=False)
     path_before, home_before = os.environ["PATH"], os.environ.get("HOME")
 
     _load_connection_env(source)
 
     assert os.environ["PATH"] == path_before
     assert os.environ.get("HOME") == home_before
-    assert "ALK_SANDBOX_TOKEN" not in os.environ
-    assert "DOCKER_CONFIG" not in os.environ
-    assert "FI_BASE_URL" not in os.environ
-    # FI_BASE_URL is runner-reserved but is neither a client name nor under ALK_.
-    for name in ("PATH", "HOME", "ALK_SANDBOX_TOKEN", "DOCKER_CONFIG", "FI_BASE_URL"):
+    for name in (
+        "ALK_SANDBOX_TOKEN",
+        "alk_lower_token",
+        "DOCKER_CONFIG",
+        "HARNESS_OBSERVABILITY_URL",
+        "harness_observability_api_key",
+    ):
+        assert name not in os.environ
+        assert f"ALK_RUNTIME_VALUE_{name}" not in os.environ
+        assert name not in _manifest()
+    for name in ("PATH", "HOME"):
         assert f"ALK_RUNTIME_VALUE_{name}" not in os.environ
         assert name not in _manifest()
     assert _manifest() == ["MY_SETTING"]
+
+
+def test_controller_env_routes_customer_fi_vars_only_into_runtime_namespace(
+    clean_env, tmp_path
+):
+    clean_env.setenv(_MANIFEST, "")
+    for name in ("FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL"):
+        clean_env.delenv(name, raising=False)
+    source = _env(
+        tmp_path,
+        "FI_API_KEY=customer-fi-key\nFI_SECRET_KEY=customer-fi-secret\n"
+        "FI_BASE_URL=https://customer-fi.example\n",
+    )
+
+    _load_connection_env(source)
+
+    for name, value in (
+        ("FI_API_KEY", "customer-fi-key"),
+        ("FI_SECRET_KEY", "customer-fi-secret"),
+        ("FI_BASE_URL", "https://customer-fi.example"),
+    ):
+        assert name not in os.environ
+        assert os.environ[f"ALK_RUNTIME_VALUE_{name}"] == value
+    assert sorted(_manifest()) == ["FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY"]
 
 
 def test_the_manifest_counts_by_presence_not_by_truthiness(clean_env, tmp_path):

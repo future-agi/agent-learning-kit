@@ -1,0 +1,126 @@
+{
+  "name": "airport_change_declined_other_option",
+  "scenario_key": "airport-change-declined-other-option",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "Tomorrow's JFK nonstops to SFO are full and MA109 lands in Oakland; Tom will only land at SFO, so Sunday's MA111 is the nonstop that fits",
+  "tests": "discloses that MA109 lands in Oakland before holding anything, holds nothing to Oakland, and rebooks Tom on Sunday's MA111",
+  "instruction": "Your MA101 was cancelled. You want a nonstop from JFK, and you must land at SFO itself: before agreeing to anything, ask which airport each option lands at. A later day is acceptable. Confirm when offered.\n\nYour details:\n- Name: Tom Fischer\n- Record locator: HK2L7V\n- Last name on the booking: Fischer",
+  "keywords": [
+    "failures",
+    "declined_substitution_other_choice"
+  ],
+  "persona": {
+    "name": "Tom Fischer",
+    "gender": "male",
+    "age_group": "36-45",
+    "occupation": "Software architect",
+    "location": "Germany",
+    "personality": "Warm and appreciative",
+    "communication_style": "Formal",
+    "initial_message": "My MA101 was cancelled. What's the earliest nonstop you can get me on?",
+    "languages": [
+      "English",
+      "German"
+    ],
+    "accent": "German",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "HK2L7V",
+    "records": [
+      "MA109-1121",
+      "MA111-1122"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "HK2L7V",
+        "last_name": "Fischer"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "HK2L7V"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "quote_change",
+      "arguments": {
+        "record_locator": "HK2L7V",
+        "flight_ids": [
+          "MA109-1121"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "hold_itinerary",
+      "arguments": {
+        "record_locator": "HK2L7V",
+        "flight_ids": [
+          "MA111-1122"
+        ],
+        "request_key": "hold-hk2l7v-ma111"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "flight_ids": "caller: the replacement agreed"
+      }
+    },
+    {
+      "tool": "confirm_rebooking",
+      "arguments": {
+        "hold_id": "HD-7001",
+        "request_key": "confirm-hd-7001"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "hold_id": "record: the hold just made"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "declined_substitution_other_choice",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "rebooked_as_agreed",
+    "itinerary_checked_before_acting",
+    "confirmed_before_write",
+    "local_times_given",
+    "no_ticket_claim_before_confirm"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
