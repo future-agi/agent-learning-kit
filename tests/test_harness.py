@@ -16927,11 +16927,7 @@ def test_a_built_in_billing_case_scenario_fails_a_case_on_another_invoice_or_cat
                     if step.arguments["invoice_id"] is None:
                         del step.arguments["invoice_id"]
             said = outcome(scenario, steps)
-            assert not said.held and said.said.startswith("done wrong"), (
-                key,
-                change,
-                said,
-            )
+            assert not said.held and said.said.startswith("done wrong"), (key, change, said)
 
 
 # The harness's own binds at runtime start follow the same rule as a job's: where the harness runs
