@@ -604,7 +604,8 @@ def test_run_mode_overrides_port_bool_and_env_override_subtraction(
 
 def test_get_ts_parser_creates_distinct_parsers_for_thread_safety() -> None:
     if ser.tree_sitter is None:
-        pytest.skip("tree-sitter not installed")
+        assert ser._get_ts_parser(".ts") is None
+        return
 
     def _grab(_: int) -> int:
         p = ser._get_ts_parser(".ts")
@@ -618,3 +619,38 @@ def test_get_ts_parser_creates_distinct_parsers_for_thread_safety() -> None:
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(_grab, range(8)))
     assert len(results) == 8
+
+
+def test_ts_object_url_host_baseurl_and_sentry_dsn_stay_optional(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {"name": "ts-app", "dependencies": {"ai": "^4.0.0"}}
+            ),
+            "src/agent.ts": (
+                "import { generateText } from 'ai';\n"
+                "export const cfg = {\n"
+                "  url: process.env.SERVICE_URL,\n"
+                "  host: process.env.SERVICE_HOST,\n"
+                "  baseURL: process.env.SERVICE_BASE_URL,\n"
+                "  dsn: process.env.SENTRY_DSN,\n"
+                "  secretKey: process.env.LANGFUSE_SECRET_KEY,\n"
+                "};\n"
+                "export async function run() {\n"
+                "  return generateText({ model: 'gpt-4o', prompt: 'hi' });\n"
+                "}\n"
+            ),
+        },
+    )
+
+    res = analyze_env_and_runtime(tmp_path, ["src/agent.ts"], "vercel_ai")
+    req = set(res["env_vars"]["required"])
+
+    assert "SERVICE_URL" not in req
+    assert "SERVICE_HOST" not in req
+    assert "SERVICE_BASE_URL" not in req
+    assert "SENTRY_DSN" not in req
+    assert "LANGFUSE_SECRET_KEY" not in req

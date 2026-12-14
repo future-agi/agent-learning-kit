@@ -10585,6 +10585,7 @@ def extract_tools_and_prompts(
             "tools": [],
             "tool_names": [],
             "tools_confidence": "high",
+            "budget_expired": False,
             "prompt": {
                 "has_prompt": False,
                 "prompt_text": "",
@@ -10666,6 +10667,7 @@ def extract_tools_and_prompts(
             "tools": [],
             "tool_names": [],
             "tools_confidence": "low",
+            "budget_expired": False,
             "prompt": {
                 "has_prompt": False,
                 "prompt_text": "",
@@ -10685,6 +10687,22 @@ def extract_tools_and_prompts(
             "tools": [],
             "tool_names": [],
             "tools_confidence": "low",
+            "budget_expired": False,
+            "prompt": {
+                "has_prompt": False,
+                "prompt_text": "",
+                "prompt_files": [],
+                "prompt_source": "none",
+                "evidence": [],
+                "confidence": "low",
+            },
+        }
+    if budget_seconds is not None and float(budget_seconds) <= 0.0:
+        return {
+            "tools": [],
+            "tool_names": [],
+            "tools_confidence": "low",
+            "budget_expired": True,
             "prompt": {
                 "has_prompt": False,
                 "prompt_text": "",
@@ -10702,6 +10720,7 @@ def extract_tools_and_prompts(
     )
     idx_deadline = t_start + min(_INDEX_TIME_BUDGET_S, total_budget * 0.6)
     deadline = t_start + total_budget
+    budget_expired = False
     (
         py_primary,
         py_examples,
@@ -11170,6 +11189,19 @@ def extract_tools_and_prompts(
 
     tools = _dedupe_tools(all_tools, ep_exact, prim_ep_exact)
     tool_names = [t["name"] for t in tools]
+    if time.monotonic() >= deadline or (
+        not tools
+        and time.monotonic() >= idx_deadline
+        and (
+            (py_first and len(py_indexes) < min(_MAX_CODE_FILES, len(py_first)))
+            or (
+                has_ts_parser
+                and js_first
+                and len(js_indexes) < min(_MAX_JS_CODE_FILES, len(js_first))
+            )
+        )
+    ):
+        budget_expired = True
 
     if tools:
         valid_prios = [h.priority for h in all_tools if _is_valid_tool_name(h.name)]
@@ -11181,7 +11213,7 @@ def extract_tools_and_prompts(
             tools_confidence = "high"
         else:
             tools_confidence = "medium"
-    elif unres_t or has_mcp_config:
+    elif unres_t or has_mcp_config or budget_expired:
         tools_confidence = "low"
     else:
         tools_confidence = "high"
@@ -11194,5 +11226,6 @@ def extract_tools_and_prompts(
         "tools": tools,
         "tool_names": tool_names,
         "tools_confidence": tools_confidence,
+        "budget_expired": budget_expired,
         "prompt": prompt_result,
     }

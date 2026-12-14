@@ -1087,3 +1087,31 @@ def test_ts_ast_thread_safe_parser_iterative_walk_var_guards_and_retell() -> Non
         build_names = {fw for fw, _ in retell_facts.builds}
         assert "retell" in build_names
         assert retell_facts.is_mcp_server_only is False
+
+
+def test_scan_and_preflight_reconcile_env_tiers_identically(tmp_path: Path) -> None:
+    _write_files(
+        tmp_path,
+        {
+            "agent.py": (
+                "import os\n"
+                "import sentry_sdk\n"
+                "from langgraph.graph import StateGraph\n"
+                'sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"))\n'
+                "try:\n"
+                '    opt_client = Client(api_key=os.environ["OPTIONAL_CLIENT_KEY"])\n'
+                "except Exception:\n"
+                "    opt_client = None\n"
+                'hard_key = os.environ["REQUIRED_AGENT_KEY"]\n'
+                "graph = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+
+    res = sa.analyze_target(tmp_path)
+
+    assert res["agent_found"] is True
+    assert "REQUIRED_AGENT_KEY" in res["env_vars"]["required"]
+    assert "SENTRY_DSN" not in res["env_vars"]["required"]
+    assert "OPTIONAL_CLIENT_KEY" not in res["env_vars"]["required"]
+    assert "OPTIONAL_CLIENT_KEY" in res["env_vars"]["optional"]

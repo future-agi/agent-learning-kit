@@ -412,8 +412,6 @@ _SECRET_ARGUMENTS = frozenset(
         "secret_key",
         "token",
         "azure_endpoint",
-        "dsn",
-        "connection_string",
         "signing_secret",
         "webhook_secret",
         "account_sid",
@@ -423,6 +421,62 @@ _SECRET_ARGUMENTS = frozenset(
         "groq_api_key",
         "tavily_api_key",
     }
+)
+_OBSERVABILITY_OPTIONAL_ENVS = frozenset(
+    {
+        "LANGCHAIN_API_KEY",
+        "LANGSMITH_API_KEY",
+        "LANGCHAIN_TRACING_V2",
+        "LANGSMITH_TRACING",
+        "LANGSMITH_TRACING_V2",
+        "LANGSMITH_PROJECT",
+        "LANGCHAIN_PROJECT",
+        "LANGSMITH_ENDPOINT",
+        "LANGCHAIN_ENDPOINT",
+        "LANGCHAIN_CALLBACKS_BACKGROUND",
+        "LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY",
+        "LANGFUSE_HOST",
+        "LANGFUSE_BASE_URL",
+        "LANGFUSE_ADMIN_PASSWORD",
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "OTEL_SERVICE_NAME",
+        "OTEL_SDK_DISABLED",
+        "CREWAI_DISABLE_TELEMETRY",
+        "CREWAI_TELEMETRY_OPT_OUT",
+        "LOGFIRE_TOKEN",
+        "AGENTOPS_API_KEY",
+        "HELICONE_API_KEY",
+        "BRAINTRUST_API_KEY",
+        "BRAINTRUST_APP_URL",
+        "PHOENIX_API_KEY",
+        "PHOENIX_COLLECTOR_ENDPOINT",
+        "ARIZE_API_KEY",
+        "ARIZE_PHOENIX_ENDPOINT",
+        "WEAVE_API_KEY",
+        "WANDB_API_KEY",
+        "SENTRY_DSN",
+        "DATADOG_API_KEY",
+        "DD_API_KEY",
+        "NEW_RELIC_LICENSE_KEY",
+        "OPIK_API_KEY",
+        "OPIK_WORKSPACE",
+        "APPLICATIONINSIGHTS_CONNECTION_STRING",
+    }
+)
+_OBSERVABILITY_OPTIONAL_PREFIXES = (
+    "SENTRY_",
+    "LANGSMITH_",
+    "LANGCHAIN_TRACING",
+    "LANGFUSE_",
+    "OTEL_",
+    "BRAINTRUST_",
+    "PHOENIX_",
+    "ARIZE_",
+    "LOGFIRE_",
+    "OPIK_",
+    "POSTHOG_",
 )
 _COMPAT_BASE_URL_CALLS = frozenset(
     {"ChatOpenAI", "OpenAI", "AsyncOpenAI", "OpenAIEmbeddings", "OpenAIChat"}
@@ -666,14 +720,41 @@ _JS_APP_FRAMEWORK_DEPS = frozenset(
 )
 _JS_AGENT_FRAMEWORK_DEPS = frozenset(
     {
+        "langchain",
+        "@langchain/core",
         "@langchain/langgraph",
+        "@langchain/openai",
+        "@langchain/anthropic",
+        "@langchain/community",
         "@openai/agents",
+        "@openai/agents-core",
+        "@openai/agents-realtime",
         "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "@anthropic-ai/sdk",
+        "@google/adk",
+        "@google/genai",
+        "@google/generative-ai",
+        "@voltagent/core",
         "ai",
+        "mastra",
         "@mastra/core",
         "@livekit/agents",
         "llamaindex",
+        "@llamaindex/workflow",
+        "@vapi-ai/server-sdk",
+        "retell-sdk",
     }
+)
+_JS_AGENT_FRAMEWORK_DEP_PREFIXES = (
+    "@langchain/",
+    "@ai-sdk/",
+    "@mastra/",
+    "@voltagent/",
+    "@llamaindex/",
+    "@openai/agents",
+    "@google/adk",
+    "@livekit/",
 )
 _JS_PEER_AGENT_FRAMEWORKS = frozenset(
     {
@@ -2740,8 +2821,14 @@ def _catches_fallback(handler: ast.ExceptHandler) -> bool:
     return any(_dotted(error) in _BROAD_FALLBACK_ERRORS for error in caught)
 
 
+def _is_observability_optional_env(name: str) -> bool:
+    return name in _OBSERVABILITY_OPTIONAL_ENVS or any(
+        name.startswith(prefix) for prefix in _OBSERVABILITY_OPTIONAL_PREFIXES
+    )
+
+
 def _is_required_kwarg(arg: str | None, env_name: str, call: ast.Call | None = None) -> bool:
-    if not arg:
+    if not arg or _is_observability_optional_env(env_name):
         return False
     low = arg.lower()
     if low in _SECRET_ARGUMENTS:
@@ -3473,7 +3560,7 @@ class _EnvReads:
         if not matching:
             return False
         target_key = _assigned_target_key(body_stmt)
-        if target_key is not None and self._stmt_is_env_lookup(body_stmt):
+        if target_key is not None:
             for handler in matching:
                 if _body_assigns_target(handler.body, target_key):
                     return True
@@ -5139,7 +5226,10 @@ class _Walk:
                         if proj
                         else os.path.join(self.top, _LANGGRAPH)
                     )
-                    has_agent_fw_dep = bool(dep_keys & _JS_AGENT_FRAMEWORK_DEPS)
+                    has_agent_fw_dep = bool(dep_keys & _JS_AGENT_FRAMEWORK_DEPS) or any(
+                        dep.startswith(_JS_AGENT_FRAMEWORK_DEP_PREFIXES)
+                        for dep in dep_keys
+                    )
                     is_self = bool(
                         pkg_name in _JS_SDK_SELF_PACKAGES
                         or pkg_name.startswith("@ai-sdk/")

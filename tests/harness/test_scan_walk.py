@@ -5910,3 +5910,96 @@ def test_openai_agents_and_fastmcp_hybrid_is_not_blocked_as_pure_mcp_server(
     assert result.structural_negative_reason == ""
     assert _entries(result) == ["agent.py"]
     assert _agent(result, "agent.py").builds == ("openai_agents",)
+
+
+def test_sentry_dsn_and_observability_optional_kwargs_stay_non_required(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                GRAPH
+                + "import os\n"
+                + "import sentry_sdk\n"
+                + 'sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"))\n'
+                + 'db_conn = connect(connection_string=os.getenv("DB_CONN"))\n'
+                + 'lf = Langfuse(secret_key=os.getenv("LANGFUSE_SECRET_KEY"))\n'
+                + 'hard_key = os.environ["OPENAI_API_KEY"]\n'
+            ),
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+    kinds = _kinds(agent)
+
+    assert kinds["SENTRY_DSN"] == "unclear"
+    assert kinds["DB_CONN"] == "unclear"
+    assert kinds["LANGFUSE_SECRET_KEY"] == "unclear"
+    assert kinds["OPENAI_API_KEY"] == "required"
+
+
+def test_try_constructor_with_assign_none_fallback_is_optional(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "agent.py": (
+                GRAPH
+                + "import os\n"
+                + "try:\n"
+                + '    client = SomeClient(api_key=os.environ["OPT_CLIENT_KEY"])\n'
+                + "except Exception:\n"
+                + "    client = None\n"
+            ),
+        },
+    )
+
+    [agent] = _walk(tmp_path).agents
+
+    assert _kinds(agent)["OPT_CLIENT_KEY"] == "optional"
+
+
+@pytest.mark.parametrize(
+    ("pkg", "code", "expected_build"),
+    [
+        (
+            "langchain",
+            'import { createAgent } from "langchain";\nexport const agent = createAgent({ model: "gpt-4o" });\n',
+            "langchain",
+        ),
+        (
+            "@google/adk",
+            'import { LlmAgent } from "@google/adk";\nexport const agent = new LlmAgent({ name: "helper" });\n',
+            "google_adk",
+        ),
+        (
+            "@voltagent/core",
+            'import { Agent } from "@voltagent/core";\nexport const agent = new Agent({ name: "helper" });\n',
+            "other:voltagent",
+        ),
+    ],
+    ids=["langchain", "google_adk", "voltagent_core"],
+)
+def test_js_agent_packages_with_dist_main_are_not_blocked_as_library(
+    tmp_path: Path, pkg: str, code: str, expected_build: str
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "package.json": json.dumps(
+                {
+                    "name": "my-agent-app",
+                    "main": "dist/index.js",
+                    "dependencies": {pkg: "^1.0.0"},
+                }
+            ),
+            "src/index.ts": code,
+        },
+    )
+
+    result = walk_repo(tmp_path, deadline=FOREVER, strict_static=True)
+
+    assert result.structural_negative_reason == ""
+    assert result.is_library_like_manifest is False
+    assert _entries(result) == ["src/index.ts"]
+    assert expected_build in _agent(result, "src/index.ts").builds

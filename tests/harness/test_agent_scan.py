@@ -2388,3 +2388,39 @@ def test_scan_secondary_frameworks_dedupes_canonical_primary_and_respects_walk_o
     assert expired.tools_counted is False
     assert expired.tools is None
     assert expired.tool_names is None
+
+
+def test_scan_sentry_dsn_stays_optional_and_budget_expiry_uncounted(
+    tmp_path, ai, monkeypatch
+) -> None:
+    import fi.alk.harness.static_tools_prompts as stp
+
+    source = _write(
+        tmp_path / "source",
+        {
+            "agent.py": (
+                GRAPH
+                + "import os\n"
+                + "import sentry_sdk\n"
+                + 'sentry_sdk.init(dsn=os.getenv("SENTRY_DSN"))\n'
+                + 'KEY = os.environ["OPENAI_API_KEY"]\n'
+            ),
+        },
+    )
+
+    orig_extract = stp.extract_tools_and_prompts
+
+    def expired_extract(*args, **kwargs):
+        kwargs["budget_seconds"] = 0.0
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(stp, "extract_tools_and_prompts", expired_extract)
+
+    assert _scan(_job(), source, tmp_path / "out") == 0
+
+    [agent] = _agents(tmp_path / "out")["agents"]
+    assert "OPENAI_API_KEY" in agent["required_env_names"]
+    assert "SENTRY_DSN" not in agent["required_env_names"]
+    assert agent["estimates"]["tools_counted"] is False
+    assert "tools" not in agent
+    assert "tool_names" not in agent

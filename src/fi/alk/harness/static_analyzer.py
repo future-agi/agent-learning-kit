@@ -721,7 +721,7 @@ def analyze_target(
         deadline=time.monotonic() + walk_timeout_s,
         upload=False,
         relaxed_paths=True,
-        collect_env=False,
+        collect_env=True,
         strict_static=True,
     )
 
@@ -827,7 +827,7 @@ def analyze_target(
         }
 
     try:
-        from .static_env_runtime import analyze_env_and_runtime
+        from .static_env_runtime import analyze_env_and_runtime, reconcile_env_tiers
 
         er_kwargs: dict[str, Any] = {"repo_root": root, "existing_env": None}
         if _supports_kwarg(analyze_env_and_runtime, "candidate_entrypoints"):
@@ -835,6 +835,29 @@ def analyze_target(
         er = analyze_env_and_runtime(
             target, entrypoints, detector_framework, **er_kwargs
         )
+        if agent_found and isinstance(er, dict):
+            selected_walk_reads = [
+                read
+                for cand in walk.agents
+                if cand.entry in selected_set
+                for read in cand.env_reads
+            ]
+            reconciled = reconcile_env_tiers(
+                selected_walk_reads,
+                er.get("env_vars"),
+                fallback_entry=entrypoints[0] if entrypoints else "",
+            )
+            er = {
+                **er,
+                "env_vars": {
+                    "required": reconciled["required"],
+                    "optional": reconciled["optional"],
+                    "either_or_groups": reconciled["either_or_groups"],
+                    "all_names": reconciled["all_names"],
+                    "evidence": reconciled["evidence"],
+                    "confidence": reconciled["confidence"],
+                },
+            }
     except (ImportError, OSError, ValueError, RuntimeError):
         logger.warning("static_env_runtime failed for %s", target, exc_info=True)
         existing_env = _build_existing_env(walk.agents, selected_set)

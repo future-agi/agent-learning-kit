@@ -425,7 +425,6 @@ def _write(
 
 _STATIC_ENRICH_MAX_SECONDS = 20.0
 _STATIC_ENRICH_PER_ROW_SECONDS = 1.5
-_ENV_READ_STRENGTH = {"required": 2, "unclear": 1, "optional": 0}
 
 
 def _supports_kwarg(fn: Any, name: str) -> bool:
@@ -639,63 +638,24 @@ def _merge_env_runtime_into_row(row: Row, er: Mapping[str, Any]) -> Row:
 
     env_vars = er.get("env_vars")
     if isinstance(env_vars, Mapping):
-        er_req = sanitize_required_env_names(env_vars.get("required") or ())
-        er_opt = sanitize_required_env_names(env_vars.get("optional") or ())
-        clean_groups: list[tuple[str, ...]] = []
-        for grp in env_vars.get("either_or_groups") or ():
-            cg = sanitize_required_env_names(grp)[:20]
-            if len(cg) >= 2:
-                clean_groups.append(cg)
-        er_choice_names = tuple(dict.fromkeys(k for g in clean_groups for k in g))
+        from .static_env_runtime import reconcile_env_tiers
 
-        walk_required = {
-            name for name, kind, _, _ in new_env_reads if kind == "required"
-        }
-        walk_optional_code = {
-            name
-            for name, kind, _, line in new_env_reads
-            if kind == "optional" and line > 0 and name not in walk_required
-        }
-        reads_map: dict[str, tuple[str, str, str, int]] = {}
-        for name, kind, src_p, line in new_env_reads:
-            prev = reads_map.get(name)
-            if prev is None or (
-                _ENV_READ_STRENGTH.get(kind, 0),
-                1 if line > 0 else 0,
-            ) > (
-                _ENV_READ_STRENGTH.get(prev[1], 0),
-                1 if prev[3] > 0 else 0,
-            ):
-                reads_map[name] = (name, kind, src_p, line)
-
-        for name in er_req:
-            if name in walk_optional_code:
-                continue
-            prev = reads_map.get(name)
-            if prev is not None:
-                reads_map[name] = (
-                    name,
-                    "required",
-                    prev[2] or candidate.entry,
-                    prev[3] if prev[3] > 0 else 1,
-                )
-            else:
-                reads_map[name] = (name, "required", candidate.entry, 1)
-
-        for name in er_choice_names:
-            if name not in reads_map:
-                reads_map[name] = (name, "optional", candidate.entry, 1)
-
-        for name in er_opt:
-            if name not in reads_map:
-                reads_map[name] = (name, "optional", candidate.entry, 0)
-
-        new_env_reads = tuple(reads_map.values())
-        new_env_names = tuple(
-            dict.fromkeys([*new_env_names, *er_req, *er_choice_names, *er_opt])
+        reconciled = reconcile_env_tiers(
+            new_env_reads,
+            dict(env_vars),
+            fallback_entry=candidate.entry,
+            existing_env_names=new_env_names,
+            existing_choices=row_choices,
         )
-        if clean_groups:
-            row_choices = tuple(dict.fromkeys([*row_choices, *clean_groups]))
+        new_env_reads = reconciled["env_reads"]
+        new_env_names = tuple(
+            sanitize_required_env_names(reconciled["env_names"])
+        )
+        row_choices = tuple(
+            cg
+            for grp in reconciled["choices"]
+            if len(cg := sanitize_required_env_names(grp)[:20]) >= 2
+        )
 
     rm = er.get("run_mode")
     if isinstance(rm, Mapping):
@@ -989,6 +949,7 @@ def _enrich_rows_static(
                     )
                     clean_tools = _compact_tools(tp.get("tools") or (), most=100)
                     tools_conf = tp.get("tools_confidence")
+                    budget_expired = bool(tp.get("budget_expired"))
                     if clean_names:
                         new_tools_count = max(new_tools_count, len(clean_names))
                         row_tools = clean_tools
@@ -996,7 +957,11 @@ def _enrich_rows_static(
                         row_tools_counted = True
                     elif new_tools_count > 0:
                         row_tools_counted = True
-                    elif tools_conf == "low" or fw_name in ("", "none", "unknown"):
+                    elif (
+                        budget_expired
+                        or tools_conf == "low"
+                        or fw_name in ("", "none", "unknown")
+                    ):
                         row_tools = None
                         row_tool_names = None
                         row_tools_counted = False

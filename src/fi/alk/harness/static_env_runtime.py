@@ -550,6 +550,7 @@ OBSERVABILITY_OPTIONAL_VARS = frozenset(
 )
 
 OBSERVABILITY_PREFIXES = (
+    "SENTRY_",
     "LANGSMITH_",
     "LANGCHAIN_TRACING",
     "LANGFUSE_",
@@ -737,15 +738,8 @@ REQUIRED_CALL_ARG_NAMES = frozenset(
         "api_secret",
         "client_secret",
         "password",
-        "dsn",
-        "uri",
-        "url",
-        "base_url",
-        "host",
-        "endpoint",
         "azure_endpoint",
         "account_sid",
-        "connection_string",
         "signing_secret",
         "webhook_secret",
         "openai_api_key",
@@ -772,17 +766,8 @@ TS_REQUIRED_PROP_NAMES = frozenset(
         "clientsecret",
         "client_secret",
         "password",
-        "dsn",
-        "uri",
-        "url",
-        "baseurl",
-        "base_url",
-        "host",
-        "endpoint",
         "azureendpoint",
         "azure_endpoint",
-        "connectionstring",
-        "connection_string",
         "signingsecret",
         "signing_secret",
         "webhooksecret",
@@ -3376,6 +3361,7 @@ def _extract_ts_env_fallback(
         if (
             prop_m
             and prop_m.group(1).lower() in TS_REQUIRED_PROP_NAMES
+            and not _is_observability_var(key)
             and not is_provider_file
             and not is_clients_file
         ):
@@ -3836,7 +3822,7 @@ def _extract_ts_env_ast(
             vnode = p.child_by_field_name("value")
             if knode is not None and vnode is not None and vnode.id == node.id:
                 ktxt = _strip_quotes(_ts_text(knode, src).strip()).lower()
-                if ktxt in TS_REQUIRED_PROP_NAMES:
+                if ktxt in TS_REQUIRED_PROP_NAMES and not _is_observability_var(key):
                     is_direct_prop = True
         collector.record(
             key,
@@ -8023,9 +8009,149 @@ def analyze_env_and_runtime(
     }
 
 
+_RECONCILE_READ_STRENGTH: dict[str, int] = {
+    "optional": 1,
+    "unclear": 2,
+    "required": 3,
+}
+
+
+def _clean_reconciled_names(raw: Iterable[Any]) -> tuple[str, ...]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or not ENV_VAR_RE.match(name) or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return tuple(out)
+
+
+def reconcile_env_tiers(
+    walk_env_reads: Iterable[tuple[str, str, str, int]],
+    er_env_vars: dict[str, Any] | None,
+    *,
+    fallback_entry: str = "",
+    existing_env_names: Iterable[str] = (),
+    existing_choices: Iterable[tuple[str, ...]] = (),
+) -> dict[str, Any]:
+    raw_reads = tuple(walk_env_reads)
+    reads_map: dict[str, tuple[str, str, str, int]] = {}
+    for name, kind, src_p, line in raw_reads:
+        prev = reads_map.get(name)
+        if prev is None or (
+            _RECONCILE_READ_STRENGTH.get(kind, 0),
+            1 if line > 0 else 0,
+        ) > (
+            _RECONCILE_READ_STRENGTH.get(prev[1], 0),
+            1 if prev[3] > 0 else 0,
+        ):
+            reads_map[name] = (name, kind, src_p, line)
+
+    walk_required = {name for name, kind, _, _ in raw_reads if kind == "required"}
+    walk_optional_code = {
+        name
+        for name, kind, _, line in raw_reads
+        if kind == "optional" and line > 0 and name not in walk_required
+    }
+
+    er_req: tuple[str, ...] = ()
+    er_opt: tuple[str, ...] = ()
+    clean_groups: list[tuple[str, ...]] = []
+    if isinstance(er_env_vars, dict):
+        er_req = _clean_reconciled_names(er_env_vars.get("required") or ())
+        er_opt = _clean_reconciled_names(er_env_vars.get("optional") or ())
+        for grp in er_env_vars.get("either_or_groups") or ():
+            cg = _clean_reconciled_names(grp)[:20]
+            if len(cg) >= 2:
+                clean_groups.append(cg)
+    er_choice_names = tuple(dict.fromkeys(k for g in clean_groups for k in g))
+
+    er_req_set = set(er_req)
+    er_choice_set = set(er_choice_names)
+
+    for name in list(reads_map):
+        rec_name, kind, src_p, line = reads_map[name]
+        if kind != "required":
+            continue
+        if name in er_choice_set and name not in er_req_set:
+            reads_map[name] = (rec_name, "optional", src_p, line)
+            continue
+        if name not in er_req_set and (
+            name in ENV_NOISE_VARS
+            or any(name.startswith(pref) for pref in ENV_NOISE_PREFIXES)
+            or _is_observability_var(name)
+        ):
+            reads_map[name] = (rec_name, "optional", src_p, line)
+
+    for name in er_req:
+        if name in walk_optional_code:
+            continue
+        prev = reads_map.get(name)
+        if prev is not None:
+            reads_map[name] = (
+                name,
+                "required",
+                prev[2] or fallback_entry,
+                prev[3] if prev[3] > 0 else 1,
+            )
+        else:
+            reads_map[name] = (name, "required", fallback_entry, 1)
+
+    for name in er_choice_names:
+        if name not in reads_map:
+            reads_map[name] = (name, "optional", fallback_entry, 1)
+
+    for name in er_opt:
+        if name not in reads_map:
+            reads_map[name] = (name, "optional", fallback_entry, 0)
+
+    merged_reads = tuple(reads_map.values())
+    merged_env_names = tuple(
+        dict.fromkeys(
+            [*existing_env_names, *reads_map.keys(), *er_req, *er_choice_names, *er_opt]
+        )
+    )
+    merged_choices = tuple(dict.fromkeys([*existing_choices, *clean_groups]))
+    required = sorted(name for name, kind, _, _ in merged_reads if kind == "required")
+    req_set = set(required)
+    optional = sorted(
+        {
+            *(name for name, kind, _, _ in merged_reads if kind != "required"),
+            *er_opt,
+            *er_choice_names,
+        }
+        - req_set
+    )
+    all_names = sorted(set(required) | set(optional))
+    evidence = (
+        dict(er_env_vars.get("evidence") or {}) if isinstance(er_env_vars, dict) else {}
+    )
+    confidence = (
+        str(er_env_vars.get("confidence") or "medium")
+        if isinstance(er_env_vars, dict)
+        else "medium"
+    )
+    return {
+        "required": required,
+        "optional": optional,
+        "either_or_groups": [list(g) for g in merged_choices],
+        "all_names": all_names,
+        "evidence": evidence,
+        "confidence": confidence,
+        "env_reads": merged_reads,
+        "env_names": merged_env_names,
+        "choices": merged_choices,
+    }
+
+
 __all__ = [
     "HOSTED_RUNTIME_CATALOG",
     "MAX_ENV_NAMES",
     "analyze_env_and_runtime",
     "analyze_env_vars",
+    "reconcile_env_tiers",
 ]

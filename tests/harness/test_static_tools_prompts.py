@@ -502,3 +502,29 @@ def test_linear_regexes_deep_ast_and_fresh_ts_parsers(tmp_path: Path) -> None:
         p2 = stp._get_ts_parser(".ts")
         assert p1 is not None and p2 is not None
         assert p1 is not p2
+
+
+def test_budget_expiry_marks_budget_expired_and_low_confidence(
+    tmp_path: Path,
+) -> None:
+    repo = _write(
+        tmp_path,
+        {
+            "agent.py": (
+                "from langchain_core.tools import tool\n"
+                "from langgraph.graph import StateGraph\n"
+                "@tool\n"
+                "def lookup(q: str) -> str:\n"
+                "    return q\n"
+                "graph = StateGraph(dict).compile()\n"
+            ),
+        },
+    )
+
+    res = extract_tools_and_prompts(
+        repo, ["agent.py"], "langgraph", repo_root=repo, budget_seconds=0.0
+    )
+
+    assert res["budget_expired"] is True
+    assert res["tools"] == []
+    assert res["tools_confidence"] == "low"
