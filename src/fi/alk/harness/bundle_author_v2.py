@@ -202,6 +202,10 @@ class BundleAuthorError(RuntimeError):
         self.reason: FailureReason | None = reason
 
 
+class SealedScenarioRefused(BundleAuthorError):
+    """A scenario's replayed text holds a key or a credential URL, so the suite is not sealed."""
+
+
 class AlembicSchemaUnsupported(BundleAuthorError):
     """Static Alembic AST translation encountered an unsupported construct."""
 
@@ -8664,9 +8668,16 @@ def _copy_scenarios(
             body.get("scenario_key") or body.get("name") or folder.name
         )
         body["scenario_id"] = str(body.get("scenario_id") or "")
-        from .folder import clean_scenario_document, refuse_rewriting_replayed_text
+        from .folder import (
+            ScenarioCredentialRefused,
+            clean_scenario_document,
+            refuse_rewriting_replayed_text,
+        )
 
-        refuse_rewriting_replayed_text(body, folder.name)
+        try:
+            refuse_rewriting_replayed_text(body, folder.name)
+        except ScenarioCredentialRefused as refused:
+            raise SealedScenarioRefused(str(refused)) from None
         document.write_text(
             json.dumps(clean_scenario_document(body), indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
