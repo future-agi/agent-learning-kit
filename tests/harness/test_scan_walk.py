@@ -6430,3 +6430,85 @@ def test_each_package_json_is_read_at_most_once_and_nested_sdk_self_repo_is_filt
         },
     )
     assert _entries(_walk(sdk_repo)) == []
+
+
+def test_js_google_sdks_require_their_own_default_env_vars(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        {
+            "lc_google/package.json": json.dumps(
+                {
+                    "name": "lc-google",
+                    "main": "src/agent.ts",
+                    "dependencies": {
+                        "@langchain/langgraph": "0.2.0",
+                        "@langchain/google-genai": "0.2.0",
+                    },
+                }
+            ),
+            "lc_google/src/agent.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { ChatGoogleGenerativeAI } from '@langchain/google-genai';\n"
+                "const llm = new ChatGoogleGenerativeAI({ model: 'gemini-2.0-flash' });\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+            "vercel_google/package.json": json.dumps(
+                {
+                    "name": "vercel-google",
+                    "main": "src/agent.ts",
+                    "dependencies": {"ai": "4", "@ai-sdk/google": "1"},
+                }
+            ),
+            "vercel_google/src/agent.ts": (
+                'import { ToolLoopAgent } from "ai";\n'
+                'import { google } from "@ai-sdk/google";\n'
+                'export const a = new ToolLoopAgent({ model: google("gemini-2.0-flash") });\n'
+            ),
+            "vercel_google_factory/package.json": json.dumps(
+                {
+                    "name": "vercel-google-factory",
+                    "main": "src/agent.ts",
+                    "dependencies": {"ai": "4", "@ai-sdk/google": "1"},
+                }
+            ),
+            "vercel_google_factory/src/agent.ts": (
+                'import { ToolLoopAgent } from "ai";\n'
+                'import { createGoogleGenerativeAI } from "@ai-sdk/google";\n'
+                "const provider = createGoogleGenerativeAI({});\n"
+                'export const a = new ToolLoopAgent({ model: provider("gemini-2.0-flash") });\n'
+            ),
+            "genai_google/package.json": json.dumps(
+                {
+                    "name": "genai-google",
+                    "main": "src/agent.ts",
+                    "dependencies": {
+                        "@langchain/langgraph": "0.2.0",
+                        "@google/genai": "1.0.0",
+                    },
+                }
+            ),
+            "genai_google/src/agent.ts": (
+                "import { StateGraph } from '@langchain/langgraph';\n"
+                "import { GoogleGenAI } from '@google/genai';\n"
+                "const client = new GoogleGenAI({});\n"
+                "export const g = new StateGraph<any>(s);\n"
+            ),
+        },
+    )
+
+    walked = _walk(tmp_path)
+    lc = _agent(walked, "lc_google/src/agent.ts")
+    vercel = _agent(walked, "vercel_google/src/agent.ts")
+    vercel_factory = _agent(walked, "vercel_google_factory/src/agent.ts")
+    genai = _agent(walked, "genai_google/src/agent.ts")
+
+    assert _kinds(lc) == {"GOOGLE_API_KEY": "required"}
+    assert "GEMINI_API_KEY" not in lc.env_names
+    assert _kinds(vercel) == {"GOOGLE_GENERATIVE_AI_API_KEY": "required"}
+    assert "GEMINI_API_KEY" not in vercel.env_names
+    assert _kinds(vercel_factory) == {"GOOGLE_GENERATIVE_AI_API_KEY": "required"}
+    assert "GEMINI_API_KEY" not in vercel_factory.env_names
+    assert _kinds(genai) == {
+        "GEMINI_API_KEY": "required",
+        "GOOGLE_API_KEY": "optional",
+    }

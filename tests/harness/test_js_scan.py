@@ -903,3 +903,128 @@ def test_env_alias_method_calls_and_object_prototype_props_are_not_env_reads() -
         "custom_lower_key": "unclear",
         "PORT": "optional",
     }
+
+
+def test_if_guard_throws_stays_bounded_and_charges_work() -> None:
+    class CountingTokens(list):
+        def __init__(self, items: list[tuple[str, str, int]]) -> None:
+            super().__init__(items)
+            self.reads = 0
+
+        def __getitem__(self, index: int):  # type: ignore[override]
+            self.reads += 1
+            return super().__getitem__(index)
+
+    unmatched_if = "if (!process.env.K" + " || a" * 1_000
+    toks_unmatched = CountingTokens(js_scan._tokenize_js(unmatched_if))
+    matches_unmatched = js_scan._match_brackets(toks_unmatched)
+    toks_unmatched.reads = 0
+    assert js_scan._if_guard_throws(toks_unmatched, 1, matches_unmatched) is False
+    assert toks_unmatched.reads <= 16
+
+    unmatched_body = "if (!process.env.K) { console.log(1); throw new Error('x');"
+    toks_body = CountingTokens(js_scan._tokenize_js(unmatched_body))
+    matches_body = js_scan._match_brackets(toks_body)
+    assert js_scan._if_guard_throws(toks_body, 1, matches_body) is False
+
+    unmatched_helper = "if (!process.env.K) { console.log(" + "a, " * 500 + " }"
+    toks_helper = CountingTokens(js_scan._tokenize_js(unmatched_helper))
+    matches_helper = js_scan._match_brackets(toks_helper)
+    toks_helper.reads = 0
+    assert js_scan._if_guard_throws(toks_helper, 1, matches_helper) is False
+    assert toks_helper.reads <= 32
+
+    long_flat = "if (!process.env.K" + " || a" * 400 + ") { throw new Error('x'); }"
+    toks_flat = CountingTokens(js_scan._tokenize_js(long_flat))
+    matches_flat = js_scan._match_brackets(toks_flat)
+    toks_flat.reads = 0
+    assert js_scan._if_guard_throws(toks_flat, 1, matches_flat) is False
+    assert toks_flat.reads <= 300
+
+    nested_call = (
+        "if (!process.env.K || fn("
+        + ", ".join(["x"] * 500)
+        + ")) { throw new Error('x'); }"
+    )
+    toks_nested = CountingTokens(js_scan._tokenize_js(nested_call))
+    matches_nested = js_scan._match_brackets(toks_nested)
+    toks_nested.reads = 0
+    assert js_scan._if_guard_throws(toks_nested, 1, matches_nested) is True
+    assert toks_nested.reads <= 40
+
+    clauses = " || ".join(["a"] * 50)
+    with_guards = (
+        "const k = process.env.K;\n"
+        + f"if (!k || {clauses}) {{ throw new Error('x'); }}\n" * 20
+    ).encode("utf-8")
+    without_guards = (
+        "const k = process.env.K;\n"
+        + f"if ( k || {clauses}) {{ throw new Error('x'); }}\n" * 20
+    ).encode("utf-8")
+    w_guard = framework_detection._Work(50_000_000)
+    w_no_guard = framework_detection._Work(50_000_000)
+    js_scan.scan_js_file(with_guards, "src/guard_charge.ts", work=w_guard)
+    js_scan.scan_js_file(without_guards, "src/guard_charge.ts", work=w_no_guard)
+    assert w_guard.spent - w_no_guard.spent >= 1_500
+
+
+def test_advance_block_stack_stays_bounded_on_mismatched_closing_braces() -> None:
+    class CountingStack(list):
+        def __init__(self, items: list[tuple[int, int]]) -> None:
+            super().__init__(items)
+            self.reads = 0
+
+        def __getitem__(self, index: int):  # type: ignore[override]
+            self.reads += 1
+            return super().__getitem__(index)
+
+    stack = CountingStack([(-1, 0), *((idx, idx + 1) for idx in range(1_000))])
+    mismatched = {2_000 + j: -99 for j in range(200)}
+    for j in range(200):
+        js_scan._advance_block_stack(stack, 1_000, 2_000 + j, "OP", "}", mismatched)
+    assert stack.reads <= 200 * 300
+
+
+def test_google_sdk_implied_keys_match_each_package_default_env_var() -> None:
+    lc_google = (
+        "import { ChatGoogleGenerativeAI } from '@langchain/google-genai';\n"
+        "export const m = new ChatGoogleGenerativeAI({ model: 'gemini-2.0-flash' });\n"
+    )
+    ai_sdk_google = (
+        "import { google } from '@ai-sdk/google';\n"
+        "export const m = google('gemini-2.0-flash');\n"
+    )
+    ai_sdk_factory = (
+        "import { createGoogleGenerativeAI } from '@ai-sdk/google';\n"
+        "export const p = createGoogleGenerativeAI({});\n"
+    )
+    ai_sdk_keyed = (
+        "import { createGoogleGenerativeAI } from '@ai-sdk/google';\n"
+        "const google = createGoogleGenerativeAI({ apiKey: process.env.CUSTOM_G });\n"
+        "export const m = google('gemini-2.0-flash');\n"
+    )
+    genai_sdk = (
+        "import { GoogleGenAI } from '@google/genai';\n"
+        "export const g = new GoogleGenAI({});\n"
+    )
+    generative_ai_sdk = (
+        "import { GoogleGenerativeAI } from '@google/generative-ai';\n"
+        "export const g = new GoogleGenerativeAI();\n"
+    )
+
+    assert js_scan.scan_js_file(lc_google.encode()).keys == ("GOOGLE_API_KEY",)
+    assert js_scan.scan_js_file(ai_sdk_google.encode()).keys == (
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+    )
+    assert js_scan.scan_js_file(ai_sdk_factory.encode()).keys == (
+        "GOOGLE_GENERATIVE_AI_API_KEY",
+    )
+    assert js_scan.scan_js_file(ai_sdk_keyed.encode()).keys == ()
+    assert js_scan.scan_js_file(genai_sdk.encode()).keys == (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    )
+    assert js_scan.scan_js_file(generative_ai_sdk.encode()).keys == (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    )
