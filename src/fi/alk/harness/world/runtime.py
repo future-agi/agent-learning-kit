@@ -135,6 +135,8 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
         # The process that runs the handlers failed, not the handler: whatever the signature names, no refusal.
         return False
     classes = [base.__name__ for base in type(raised).__mro__]
+    if "AuthoredExit" in classes:
+        return False
     if "ToolError" in classes:
         return True
     # Submitted tools commonly use their own semantic exception type (for example
@@ -252,6 +254,7 @@ class Call:
     # A tool-trace file line's own mark: the framework hook or observer that wrote it, empty when the kit's tracer or
     # the agent wrote it.
     trace_mark: str = field(default="", compare=False)
+    call_execution_id: str = field(default="", compare=False)
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -358,9 +361,19 @@ def worker_events(
     return [event, {**event, "type": "returned", "at": call.ended_at, "status": status}]
 
 
-def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str, Any]:
+def trace_row(
+    call: Call,
+    workers: Mapping[str, str] | None = None,
+    *,
+    call_execution_id: str | None = None,
+) -> dict[str, Any]:
     """One call as the sealed tool trace keeps it, with who in the agent made it when the runtime said; `workers` as
     `worker_events` takes it."""
+    active_call_id = (
+        call_execution_id.strip()
+        if isinstance(call_execution_id, str) and call_execution_id.strip()
+        else (call.call_execution_id.strip() if isinstance(call.call_execution_id, str) else "")
+    )
     return {
         "name": call.name,
         "arguments": call.arguments,
@@ -369,6 +382,7 @@ def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str,
         "error": call.error,
         "refused": call.refused,
         "at": call.at,
+        **({"call_execution_id": active_call_id} if active_call_id else {}),
         **{
             key: getattr(call, key)
             for key in (
@@ -706,33 +720,49 @@ class GeneratedWorld(EnvironmentAdapter):
         refused = record_refusal(self, name, args)
         if refused is not None:
             return self._record(refused)
-        try:
-            value = self._handle(name, args, Db(self.store, self.state_object, self.session))
-        except self.harness_faults:
-            raise
-        except Exception as raised:
-            self._kept = bool(getattr(raised, "keep_writes", False))
-            if _is_refusal(raised, self.refusal_signature):
+        from .handler_child import (
+            AUTHORED_EXCEPTIONS,
+            AuthoredExit,
+            should_propagate_authored_exception,
+            track_interrupt,
+        )
+
+        with track_interrupt() as interrupted:
+            try:
+                value = self._handle(name, args, Db(self.store, self.state_object, self.session))
+            except self.harness_faults:
+                raise
+            except AUTHORED_EXCEPTIONS as raised:
+                if should_propagate_authored_exception(
+                    raised, interrupted=interrupted()
+                ):
+                    raise
+                self._kept = bool(getattr(raised, "keep_writes", False))
+                if (
+                    isinstance(raised, Exception)
+                    and not isinstance(raised, AuthoredExit)
+                    and _is_refusal(raised, self.refusal_signature)
+                ):
+                    return self._record(
+                        Call(
+                            name=name,
+                            arguments=args,
+                            ok=False,
+                            refused=True,
+                            refusal_code="world_rule",
+                            error=str(raised),
+                        )
+                    )
+                # Our bug, not the agent's. Labelled differently so a run is never scored
+                # against a world that fell over.
                 return self._record(
                     Call(
                         name=name,
                         arguments=args,
                         ok=False,
-                        refused=True,
-                        refusal_code="world_rule",
-                        error=str(raised),
+                        error=f"{type(raised).__name__}: {raised}",
                     )
                 )
-            # Our bug, not the agent's. Labelled differently so a run is never scored
-            # against a world that fell over.
-            return self._record(
-                Call(
-                    name=name,
-                    arguments=args,
-                    ok=False,
-                    error=f"{type(raised).__name__}: {raised}",
-                )
-            )
         # A tool of the agent's own may refuse by returning rather than by raising, which is
         # ordinary in code that was never written to be tested. Recording that as a success
         # would hide exactly the behaviour worth measuring, so the agent's own convention

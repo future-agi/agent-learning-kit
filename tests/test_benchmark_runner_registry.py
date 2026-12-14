@@ -970,11 +970,17 @@ def test_hosted_scheduler_forwards_expected_suite_digest_and_catches_cross_trial
     )
 
     # Trial 1 runs cleanly with matching startup suite digest
+    abort_holder: list[Any] = [None]
     r1 = asyncio.run(
         scheduler._run_benchmark_world_scenario(
-            _make_scenario(task_ids[0]), attempt=1, context=_ScenarioContext()
+            _make_scenario(task_ids[0]),
+            attempt=1,
+            abort_holder=abort_holder,
+            context=_ScenarioContext(),
         )
     )
+    assert abort_holder == [None]
+    assert r1 is not None
     assert r1.failure is None or r1.failure.code != "suite_integrity_mismatch"
     assert len(agent_runs) == 1
 
@@ -984,10 +990,14 @@ def test_hosted_scheduler_forwards_expected_suite_digest_and_catches_cross_trial
     # Trial 2 MUST fail closed BEFORE executing the agent because expected_suite_digest mismatched
     r2 = asyncio.run(
         scheduler._run_benchmark_world_scenario(
-            _make_scenario(task_ids[1]), attempt=1, context=_ScenarioContext()
+            _make_scenario(task_ids[1]),
+            attempt=1,
+            abort_holder=[None],
+            context=_ScenarioContext(),
         )
     )
     assert len(agent_runs) == 1  # Trial 2 agent NEVER ran!
+    assert r2 is not None
     assert r2.status == "errored"
     assert r2.failure is not None
     assert r2.failure.code == "suite_integrity_mismatch"

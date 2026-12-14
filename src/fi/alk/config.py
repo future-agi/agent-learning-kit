@@ -72,8 +72,15 @@ def configure(
     api_url: Optional[str] = None,
     project_id: Optional[str] = None,
     workspace_id: Optional[str] = None,
+    execution: Optional[str] = None,
+    telemetry: Optional[str] = None,
 ) -> AgentLearningConfig:
     """Configure the shared SDK context for all agent-learning modules."""
+
+    from . import _mode
+
+    if execution is not None or telemetry is not None:
+        _mode.export(_mode.resolve(execution=execution, telemetry=telemetry))
 
     global _CONFIG
     updates = {}

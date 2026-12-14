@@ -44,6 +44,7 @@ READY_ENVIRONMENTS = (
     "automotive_services",
     "banking",
     "clinic_scheduling",
+    "education_administration",
     "finance_operations",
     "hospitality",
     "hr",
@@ -59,6 +60,7 @@ READY_ENVIRONMENTS = (
     "service_scheduling",
     "taskly_site",
     "telecommunications",
+    "travel_aviation",
     "utilities",
 )
 # The platform refuses the whole list when one archive is past these, so a release fails here

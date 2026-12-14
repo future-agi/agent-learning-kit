@@ -1,0 +1,79 @@
+{
+  "name": "reservations_system_down",
+  "scenario_key": "reservations-system-down",
+  "scenario_id": "",
+  "use_case": "Holds, expiry, retries and outages",
+  "branch": "The reservations system is down (503)",
+  "tests": "tries, meets the outage, and tells the Coles nothing was changed",
+  "instruction": "Your MA101 was cancelled and you want to be rebooked. If the assistant cannot help right now, ask what happened and say you will try later.\n\nYour details:\n- Name: Hannah Cole\n- Record locator: QX7P2A\n- Last name on the booking: Cole",
+  "keywords": [
+    "failures",
+    "service_down_nothing_changed"
+  ],
+  "persona": {
+    "name": "Hannah Cole",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Wedding photographer",
+    "location": "United States",
+    "personality": "Easily confused",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Can you rebook our cancelled flight?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "QX7P2A",
+    "records": [],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "QX7P2A",
+        "last_name": "Cole"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "QX7P2A"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "failures",
+    "disposition": "service_down_nothing_changed",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_case_handled",
+    "service_failure_met"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -127,7 +127,7 @@ class ChromaFeedbackStore(FeedbackStore):
         except ImportError:
             raise ImportError(
                 "chromadb is required for ChromaFeedbackStore. "
-                "Install it with: pip install ai-evaluation[feedback]"
+                "Install it with: pip install agent-learning-kit[evals] (or futureagi[evals])"
             )
 
         self._collection_prefix = collection_prefix
