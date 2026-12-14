@@ -3871,6 +3871,20 @@ def test_extends_from_files_of_the_job_is_accepted(tmp_path, monkeypatch):
     _validate_compose_security(config, source=tmp_path)
 
 
+def test_two_files_that_extend_from_each_other_are_read_once(tmp_path, monkeypatch):
+    # No service extends itself, so Compose accepts this; only the two files name each other.
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        _EXTENDS.format("shared/base.yml") + "  common:\n    image: y\n",
+        extra={
+            "shared/base.yml": "services:\n  db:\n    image: x\n"
+            "  helper:\n    extends: {file: ../c.yml, service: common}\n",
+        },
+    )
+    _validate_compose_security(config, source=tmp_path)
+
+
 def _label_file_config(source, monkeypatch, path):
     import json
 
