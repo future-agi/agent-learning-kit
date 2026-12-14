@@ -42,6 +42,48 @@ def test_writes_every_key_and_survives_one_crash(monkeypatch, tmp_path):
     assert proofs["two"]["why"] == "ValueError: the world exploded"
 
 
+def test_saved_binding_imports_agent_source_only_in_child(monkeypatch, tmp_path, scenario_launcher):
+    import os
+    import sys
+
+    from fi.alk.harness.grounding import SOURCE_ROOT_ENV
+    from fi.alk.harness.world.runtime import GeneratedWorld
+    from fi.alk.harness.world.snapshot import save
+    from fi.alk.harness.world.tools import _binding
+    from proof_world import LOOKUP_O10, check
+
+    source = tmp_path / "source"
+    folder = source / "shop"
+    folder.mkdir(parents=True)
+    (folder / "shoptools.py").write_text(
+        "import os\ndef lookup_order(order_id):\n    return [order_id, os.getpid()]\n"
+    )
+    monkeypatch.setenv(SOURCE_ROOT_ENV, str(source))
+    world = GeneratedWorld(kind="sqlite")
+    try:
+        world.source_root = str(source)
+        world.source_subfolder = "shop"
+        world.handlers["lookup_order"] = _binding(
+            module="shoptools", called="lookup_order", style="function", first_arg="", factory=""
+        )
+        save(world, tmp_path)
+    finally:
+        world.close()
+
+    case = scenario([LOOKUP_O10], name="lookup", sub_goals=["looked_up"])
+    _suite(monkeypatch, [case])
+    goal = check(
+        "if not calls or not calls[0].ok: return 'missing lookup'\n"
+        "order, pid = calls[0].result\n"
+        f"if order != 'O-10' or pid == {os.getpid()}: return 'wrong order or process'"
+    )
+    monkeypatch.setattr(suite_module, "load_catalogue", lambda path: catalogue(looked_up=goal))
+    proof = prove_suite(tmp_path, tmp_path / "proofs.json")["lookup"]
+    assert proof["solvable"] and not proof["assumed"], proof
+    assert proof["kept_as_written"], proof
+    assert str(folder) not in sys.path and "shoptools" not in sys.modules
+
+
 def test_missing_record_reads_not_ready(monkeypatch, tmp_path):
     install(monkeypatch, ready=False, ready_said="order O-999 is not in the world")
     _suite(monkeypatch, [refund_case(name="o999", scenario_key="o999")])

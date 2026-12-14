@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import sqlite3
 import time
@@ -794,7 +795,24 @@ class GeneratedWorld(EnvironmentAdapter):
 
         mode = execution_mode(self)
         if mode is not None:
-            return run_handler(self.handlers[name], name, args, db, mode=mode)
+            source = None
+            paths = []
+            if self.requires_namespace and self.source_root:
+                from ..grounding import agent_source_root
+
+                # Only the entrypoint can authorize a mount, never a saved manifest.
+                source = agent_source_root()
+                if source:
+                    folder = (source / self.source_subfolder).resolve()
+                    if not folder.is_relative_to(source):
+                        raise ValueError("source subfolder is outside the agent source")
+                    paths = [
+                        os.path.relpath(path, source)
+                        for path in import_paths(str(source), self.source_subfolder)
+                    ]
+            return run_handler(
+                self.handlers[name], name, args, db, mode=mode, source_root=source, paths=paths
+            )
         return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:

@@ -1430,6 +1430,9 @@ def main() -> None:
                 _send({"outcome": result})
                 continue
             call = request["call"]
+            if "import_paths" in call:
+                sys.path[:0] = [os.path.abspath(path) for path in call["import_paths"]]
+                sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
             db = _Db(decode(call["session"]) if "session" in call else None)
             with track_interrupt() as interrupted:
                 try:
