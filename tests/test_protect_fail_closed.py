@@ -376,13 +376,14 @@ def test_non_dict_entry_is_no_verdict(server, body, status):
         (401, {"detail": "nope"}, "rejected", 1),
         (403, {"code": "forbidden"}, "forbidden", 1),
         (422, {"detail": "nope"}, "rejected", 1),
-        # Control: a failed request (5xx) is still retried.
-        (503, {"detail": "down"}, "transport", 3),
+        # A POST answered with a 5xx is not re-sent either: the server may
+        # already have run the check.
+        (503, {"detail": "down"}, "transport", 1),
     ],
-    ids=["http_429", "http_402", "http_401", "http_403", "http_422", "http_503_retried"],
+    ids=["http_429", "http_402", "http_401", "http_403", "http_422", "http_503_sent_once"],
 )
 def test_server_refusal_not_retried(server, use_flash, status, body, code, attempts):
-    """A server refusal is final: one request, no retry sleeps."""
+    """A server refusal is final, and an answered POST is never re-sent: one request."""
     if use_flash:
         result = _flash(server, body, status=status)
     else:
