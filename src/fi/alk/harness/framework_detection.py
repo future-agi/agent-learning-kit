@@ -585,6 +585,7 @@ class _FileScan:
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
         self.has_row_import = False
+        self.ignored_builders: frozenset[str] = frozenset()
         self.imports_outside = False
         self.agents_names: set[str] = set()
         self.llama_roots: set[str] = set()
@@ -745,9 +746,15 @@ class _FileScan:
             self.found.setdefault((row.framework, "import"), line)
             if kind == "mention":
                 continue
-            if row.builders and any(part in row.builders for part in full[taken:]):
+            if row.builders and any(
+                part in row.builders and part not in self.ignored_builders
+                for part in full[taken:]
+            ):
                 self.found.setdefault((row.framework, "builds"), line)
-            elif row.invokers and any(part in row.invokers for part in full[taken:]):
+            elif row.invokers and any(
+                part in row.invokers and part not in self.ignored_builders
+                for part in full[taken:]
+            ):
                 self.found.setdefault((row.framework, "invokes"), line)
             elif row.label is not None and not row.builders and kind == "call":
                 # Fallback for an `other` row with no explicit builder list.
