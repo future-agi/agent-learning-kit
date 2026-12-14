@@ -84,6 +84,9 @@ class ScannerConfig:
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "ScannerConfig":
         """Create from dictionary."""
+        for key in ("categories", "thresholds"):
+            if key in data:
+                raise ValueError(f"Scanner {key} must be configured under params.{key}")
         return cls(
             name=data["name"],
             enabled=data.get("enabled", True),

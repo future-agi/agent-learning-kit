@@ -1,0 +1,55 @@
+{
+  "gmail_inbox_triage": {
+    "server": "Google Gmail MCP server (Developer Preview)",
+    "recorded": "2026-11-04",
+    "tools": [
+      "search_threads",
+      "get_thread",
+      "get_message",
+      "list_labels",
+      "label_thread",
+      "unlabel_thread",
+      "list_drafts",
+      "create_draft"
+    ],
+    "tables": [
+      "gmail_drafts",
+      "gmail_labels",
+      "gmail_messages",
+      "gmail_thread_labels",
+      "gmail_threads"
+    ]
+  },
+  "zendesk_ticket_triage": {
+    "server": "Zendesk Ticket Management MCP server (Workato, prebuilt)",
+    "recorded": "2026-12-09",
+    "tools": [
+      "search_tickets",
+      "get_ticket",
+      "list_ticket_comments",
+      "get_user",
+      "list_tickets",
+      "list_my_tickets",
+      "list_unassigned_tickets",
+      "list_overdue_tickets",
+      "get_ticket_status_transition_timestamp",
+      "create_ticket",
+      "update_ticket",
+      "add_ticket_comment"
+    ],
+    "tables": [
+      "current_actor",
+      "zendesk_organizations",
+      "zendesk_users",
+      "zendesk_groups",
+      "zendesk_group_memberships",
+      "zendesk_tickets",
+      "zendesk_comments",
+      "zendesk_audits",
+      "zendesk_ticket_slas",
+      "zendesk_triage_rules",
+      "zendesk_snippets",
+      "zendesk_response_previews"
+    ]
+  }
+}

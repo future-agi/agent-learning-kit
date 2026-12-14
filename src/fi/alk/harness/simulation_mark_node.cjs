@@ -182,7 +182,7 @@ class CallWindows {
     let call = null;
     if (stat !== null) {
       try {
-        call = fs.readFileSync(fd, "utf8").trim() || null;
+        call = (fs.readFileSync(fd, "utf8").split(/\r?\n/, 1)[0] || "").trim() || null;
       } catch (_) {
         return; // Read again on the next look.
       }

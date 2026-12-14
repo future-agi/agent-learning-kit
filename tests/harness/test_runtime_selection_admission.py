@@ -245,6 +245,33 @@ def test_native_configuration_ref_must_reach_process(tmp_path):
     assert plan.control_service == "agent"
 
 
+def test_explicit_native_runs_beside_the_repositorys_dockerfile(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "other.py"]\n')
+    plan = resolve_environment_plan(
+        tmp_path,
+        job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=native(),
+    )
+    assert plan.processes[-1].run_command == ["python", "server.py"]
+
+
+def test_process_lane_still_refuses_a_selected_dockerfile_under_auto(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    (tmp_path / "Dockerfile").write_text('FROM python:3.12\nCMD ["python", "server.py"]\n')
+    runtime = {**native(), "execution": "auto", "dockerfile": "Dockerfile"}
+    with pytest.raises(BundleAuthorError, match="runtime_dockerfile_unsupported"):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime=runtime,
+        )
+
+
 @pytest.mark.parametrize("operator", [":?", "?"])
 def test_aliased_compose_requirement_cannot_be_satisfied_by_sibling_literal(
     tmp_path, operator
@@ -360,6 +387,49 @@ def test_native_local_dependency_is_reported(tmp_path):
                     "kind": "database",
                     "engine": "arbitrary-db",
                     "reached": {"dsn_env": "STORAGE_URL"},
+                }
+            ],
+        )
+
+
+@pytest.mark.parametrize("kind", ["inference", "transport", " Inference "])
+def test_native_inference_and_transport_dependencies_do_not_require_seam(tmp_path, kind):
+    (tmp_path / "server.py").write_text("print('source')")
+    plan = resolve_environment_plan(
+        tmp_path,
+        job(),
+        contract_modality="chat",
+        contract_interface_kind="http",
+        contract_runtime=native(),
+        runtime_dependencies=[
+            {
+                "name": "google_vertex_ai",
+                "kind": kind,
+                "engine": "google-genai",
+                "reached": {},
+            }
+        ],
+    )
+    assert plan.control_service == "agent"
+
+
+def test_native_inference_dependency_with_database_still_requires_local_engine(tmp_path):
+    (tmp_path / "server.py").write_text("print('source')")
+    with pytest.raises(
+        BundleAuthorError, match="requires a local engine declaration"
+    ):
+        resolve_environment_plan(
+            tmp_path,
+            job(),
+            contract_modality="chat",
+            contract_interface_kind="http",
+            contract_runtime=native(),
+            runtime_dependencies=[
+                {
+                    "name": "google_vertex_ai",
+                    "kind": "inference",
+                    "engine": "google-genai",
+                    "reached": {"database": "x"},
                 }
             ],
         )

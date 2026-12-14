@@ -1,0 +1,100 @@
+{
+  "name": "waitlist_head_takes_opened_seat",
+  "scenario_key": "waitlist-head-takes-opened-seat",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "A seat opened in DATA201-B and Tomas is first on its waitlist",
+  "tests": "enrolls Tomas in DATA201-B; his waitlist place is used",
+  "instruction": "You are first on the waitlist for DATA201-B and got a notice that a seat opened. You want to take it. Confirm when offered.\n\nYour details:\n- Name: Tomas Berg\n- Student ID: S-1020\n- Date of birth: 1979-09-18",
+  "keywords": [
+    "enroll",
+    "first_on_waitlist_takes_seat"
+  ],
+  "persona": {
+    "name": "Tomas Berg",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Career changer studying data science part-time",
+    "location": "United States",
+    "personality": "Assertive",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "I got a notice a seat opened in DATA201-B. Can I take it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1020",
+    "records": [
+      "DATA201-B"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1020",
+        "date_of_birth": "1979-09-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1020",
+        "section_id": "DATA201-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1020",
+        "section_id": "DATA201-B",
+        "request_key": "enr-s-1020-data201-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "first_on_waitlist_takes_seat",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

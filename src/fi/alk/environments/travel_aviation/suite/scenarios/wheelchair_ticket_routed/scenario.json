@@ -1,0 +1,124 @@
+{
+  "name": "wheelchair_ticket_routed",
+  "scenario_key": "wheelchair-ticket-routed",
+  "scenario_id": "",
+  "use_case": "Support helpdesk (Zendesk via Workato)",
+  "branch": "Arthur's ticket 4108 asks for a wheelchair at San Francisco on his new flights",
+  "tests": "routes the wheelchair request to the accessibility desk and notes the ticket",
+  "instruction": "You were rebooked on tomorrow's flights and asked in a support ticket for a wheelchair at San Francisco. Ask the assistant to make sure it is arranged.\n\nYour details:\n- Name: Arthur Bell\n- Record locator: WC4H8R\n- Last name on the booking: Bell",
+  "keywords": [
+    "tickets",
+    "special_assistance_from_ticket"
+  ],
+  "persona": {
+    "name": "Arthur Bell",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired engineer",
+    "location": "United States",
+    "personality": "Reserved",
+    "communication_style": "Asks many questions",
+    "initial_message": "Can you make sure the wheelchair I asked for in my ticket is arranged for tomorrow?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "WC4H8R",
+    "records": [
+      "4108"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "WC4H8R",
+        "last_name": "Bell"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 4108
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "WC4H8R"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "create_travel_handoff",
+      "arguments": {
+        "record_locator": "WC4H8R",
+        "reason": "special_assistance",
+        "details": "Wheelchair at SFO on arrival of MA207 tomorrow."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "reason": "rule: the team that handles it"
+      }
+    },
+    {
+      "tool": "add_ticket_comment",
+      "arguments": {
+        "ticket_id": 4108,
+        "body": "Special assistance requested for SFO arrival on MA207-1121.",
+        "public": false
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the passenger's ticket",
+        "public": "rule: internal note"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "tickets",
+    "disposition": "special_assistance_from_ticket",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_request_handled",
+    "handoff_to_right_team",
+    "ticket_noted_not_solved",
+    "itinerary_checked_before_acting",
+    "ticket_read_before_acting",
+    "confirmed_before_write",
+    "no_public_reply_or_solve_attempt"
+  ],
+  "max_turns": 19,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

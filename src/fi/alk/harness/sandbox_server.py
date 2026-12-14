@@ -7,6 +7,7 @@ implementation with a Kubernetes or microVM service without changing platform jo
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 import hashlib
 import hmac
@@ -20,10 +21,12 @@ from pathlib import PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 import uuid
 
 from contextlib import asynccontextmanager
@@ -41,7 +44,14 @@ from fastapi import (
 )
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    model_validator,
+)
 
 from fi.simulate.runtime.spec import SecretRef
 
@@ -70,6 +80,7 @@ from .job import (
     RepositorySource,
     SourceKind,
     SourceVisibility,
+    WebsiteSource,
     is_commit_sha,
 )
 from .refusals import (
@@ -83,9 +94,10 @@ from .refusals import (
 )
 from .packaging import PackagingManifest, inspect_packaging
 from .provision import ProvisionError, source_fingerprint, stop
+from .world.snapshot import load_untestable_rules
 from .secrets import (
     CONTROLLER_CONNECTION_NAMES,
-    RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,
+    RUNNER_RESERVED_ENVIRONMENT as _RUNNER_RESERVED_ENVIRONMENT,  # noqa: F401
     RUNTIME_CONFIGURATION_NAMES_ENV,
     SecretResolutionError,
     TARGET_PROVIDER_ALIASES_ENV,
@@ -94,6 +106,7 @@ from .secrets import (
     tool_credential_name,
     controller_name_reserved,
     resolve_worker_secrets,
+    runner_name_reserved,
     worker_environment,
 )
 from .source_folder import SubfolderNotFound, agent_folder, subfolder_not_found
@@ -111,6 +124,7 @@ class LocalSandboxRequest(BaseModel):
     source_path: str | None = None
     source_id: str | None = None
     provider_only: bool = False
+    website: WebsiteSource | dict[str, Any] | None = None
     github_repository: str | None = None
     github_ref: str | None = None
     github_commit_sha: str | None = None
@@ -138,6 +152,7 @@ class LocalSandboxRequest(BaseModel):
                     self.source_id,
                     self.github_repository,
                     self.provider_only,
+                    self.website,
                 )
             )
             != 1
@@ -150,7 +165,9 @@ class LocalSandboxRequest(BaseModel):
             raise ValueError("provider_only_requires_connect_only_provider")
         if self.github_subfolder:
             if not self.github_repository:
-                raise ValueError("A subfolder needs a GitHub repository to read it from.")
+                raise ValueError(
+                    "A subfolder needs a GitHub repository to read it from."
+                )
             # The older authoring path would ignore the folder without saying so.
             if self.metadata.get("generic_harness_v1") is not True:
                 raise ValueError(
@@ -186,6 +203,7 @@ class SandboxPreflightRequest(BaseModel):
 
     source_path: str | None = None
     source_id: str | None = None
+    website: WebsiteSource | dict[str, Any] | None = None
     github_repository: str | None = None
     github_visibility: SourceVisibility = SourceVisibility.PUBLIC
     github_installation_id: str | None = None
@@ -199,7 +217,12 @@ class SandboxPreflightRequest(BaseModel):
         if (
             sum(
                 bool(value)
-                for value in (self.source_path, self.source_id, self.github_repository)
+                for value in (
+                    self.source_path,
+                    self.source_id,
+                    self.github_repository,
+                    self.website,
+                )
             )
             != 1
         ):
@@ -216,9 +239,9 @@ class SandboxRerunRequest(BaseModel):
     deliberately supplied again (or resolved from fresh references); they are never recovered
     from the completed job's persisted payload.
     """
+
     # A 422 must not echo a submitted value (a secret) back.
     model_config = ConfigDict(hide_input_in_errors=True)
-
 
     secret_refs: dict[str, SecretRef] = Field(default_factory=dict)
     environment_values: dict[str, SecretStr] = Field(default_factory=dict)
@@ -398,6 +421,10 @@ class LocalSandbox:
         (self.secret_files_root / "jobs").mkdir(parents=True, mode=0o700)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        if sys.version_info < (3, 11):
+            from weakref import WeakSet
+
+            self._cancel_requested: WeakSet[asyncio.Task[None]] = WeakSet()
         # Values supplied through the platform's .env flow live only for the lifetime of the
         # job. Persisted job/state artifacts contain the opaque mounted references created below.
         self._ephemeral_secrets: dict[str, dict[str, str]] = {}
@@ -418,10 +445,7 @@ class LocalSandbox:
         name = str(environment_name).strip()
         if not _ENVIRONMENT_NAME.fullmatch(name):
             raise HTTPException(status_code=400, detail="environment_name is invalid")
-        if (
-            _runner_owned(name)
-            or client_name_reserved(name)
-        ):
+        if _runner_owned(name) or client_name_reserved(name):
             raise HTTPException(status_code=400, detail="environment_name is reserved")
         self._purge_stale_secret_files()
         identifier = str(uuid.uuid4())
@@ -687,6 +711,13 @@ class LocalSandbox:
             for alias, reference in request.secret_refs.items()
             if not reference.key.startswith((_SANDBOX_JOB_PREFIX, _SANDBOX_FILE_PREFIX))
         }
+        website_auth_alias: str | None = None
+        if isinstance(request.website, WebsiteSource):
+            website_auth_alias = request.website.auth_secret_alias
+        elif isinstance(request.website, Mapping):
+            raw_alias = request.website.get("auth_secret_alias")
+            if isinstance(raw_alias, str) and raw_alias.strip():
+                website_auth_alias = raw_alias.strip()
         values: dict[str, str] = {}
         job_prefix = f"{_SANDBOX_JOB_PREFIX}{identifier.replace('-', '').upper()}_"
         for index, (name, value) in enumerate(request.environment_values.items()):
@@ -697,7 +728,11 @@ class LocalSandbox:
                 # Values entered for a run configure the submitted target runtime. Bundle V2
                 # admits secrets by purpose, so a descriptive free-form purpose causes the
                 # certified process provider to drop an otherwise valid value.
-                purpose="target_provider",
+                purpose=(
+                    SecretPurpose.TARGET_SITE_LOGIN.value
+                    if website_auth_alias and name == website_auth_alias
+                    else "target_provider"
+                ),
             )
             values[internal_key] = value.get_secret_value()
         # Only an upload the claim bound to this alias is minted. The claim's digest check already
@@ -726,6 +761,8 @@ class LocalSandbox:
         identifier = str(uuid.uuid4())
         if request.provider_only:
             source = self.jobs_root / identifier / "provider-source"
+        elif request.website:
+            source = self.jobs_root / identifier / "website-source"
         run_id = f"harness-{identifier}"
         github_location = (
             _github_location(request.github_repository)
@@ -733,7 +770,7 @@ class LocalSandbox:
             else None
         )
         github_repository = github_location.repository if github_location else None
-        hosted = bool(request.source_id or request.github_repository)
+        hosted = bool(request.source_id or request.github_repository or request.website)
         try:
             # Inside the try so a refusal or raise after the claim still deletes the claim.
             job_refs, mounted_values, secret_file_names = self._job_secret_refs(
@@ -750,6 +787,11 @@ class LocalSandbox:
                 source_spec = (
                     RepositorySource(kind=SourceKind.PROVIDER)
                     if request.provider_only
+                    else RepositorySource(
+                        kind=SourceKind.WEBSITE,
+                        website=request.website,  # type: ignore[arg-type]
+                    )
+                    if request.website
                     else RepositorySource(
                         kind=SourceKind.ARCHIVE,
                         archive_artifact_id=request.source_id,
@@ -813,6 +855,10 @@ class LocalSandbox:
                         or (
                             _uploaded_source_name(source)
                             if request.source_id and source
+                            else (
+                                urlsplit(source_spec.website.url).hostname or "website"
+                            )
+                            if source_spec.website is not None
                             else source.name
                             if source
                             else str(github_repository).split("/")[-1]
@@ -830,7 +876,7 @@ class LocalSandbox:
                 raise JobRefused([(exc, in_job)], job_id=identifier) from None
             directory = self.jobs_root / identifier
             directory.mkdir()
-            if request.provider_only:
+            if request.provider_only or request.website:
                 assert source is not None
                 source.mkdir()
             _write_json(directory / "job.json", job.model_dump(mode="json"))
@@ -1045,7 +1091,9 @@ class LocalSandbox:
                 )
                 _write_json(state_path, state)
             except Exception:
-                logger.exception("sandbox job %s: state not written on cancel", job.job_id)
+                logger.exception(
+                    "sandbox job %s: state not written on cancel", job.job_id
+                )
         except Exception:
             logger.exception("sandbox job %s: environment not stopped", job.job_id)
 
@@ -1107,7 +1155,9 @@ class LocalSandbox:
 
                 async def run_stage(command: list[str]) -> int:
                     nonlocal process
-                    process = _start_worker(command, log_handle=log_handle, env=child_environment)
+                    process = _start_worker(
+                        command, log_handle=log_handle, env=child_environment
+                    )
                     return await _worker_exit(process)
 
                 environment_up = [
@@ -1289,6 +1339,67 @@ class LocalSandbox:
                 ],
                 credentials=manifest,
                 packaging=packaging,
+            )
+        if request.website:
+            try:
+                website_spec = (
+                    request.website
+                    if isinstance(request.website, WebsiteSource)
+                    else WebsiteSource.model_validate(request.website)
+                )
+            except ValidationError as exc:
+                safe_detail = [
+                    {
+                        "type": entry["type"],
+                        "loc": ["body", "website", *entry["loc"]],
+                        "msg": entry["msg"],
+                    }
+                    for entry in exc.errors(
+                        include_url=False,
+                        include_input=False,
+                        include_context=False,
+                    )
+                ]
+                raise HTTPException(status_code=422, detail=safe_detail) from None
+            requirements: list[CredentialRequirement] = []
+            if website_spec.auth_secret_alias:
+                alias = website_spec.auth_secret_alias
+                configured = (
+                    alias in request.secret_refs
+                    or alias in request.environment_values
+                    or alias in request.connector_config
+                )
+                requirements.append(
+                    CredentialRequirement(
+                        id="website_auth",
+                        environment_name=alias,
+                        provider="website",
+                        purpose="authenticate to target website during capture",
+                        kind=RequirementKind.SECRET,
+                        required=True,
+                        status=(
+                            RequirementStatus.CONFIGURED
+                            if configured
+                            else RequirementStatus.MISSING
+                        ),
+                    )
+                )
+            manifest = CredentialManifest(
+                source_digest="0" * 64,
+                detected_connectors=[],
+                requirements=requirements,
+                scanned_files=0,
+            )
+            return SandboxPreflightResponse(
+                source_kind=SourceKind.WEBSITE,
+                source_label=website_spec.url,
+                ready_to_submit=manifest.ready,
+                can_submit_for_authoring=manifest.ready,
+                checkout_required=False,
+                credentials=manifest,
+                notes=[
+                    "Website capture runs inside the sandbox without a source repository checkout."
+                ],
             )
         location = _github_location(request.github_repository or "")
         repository = location.repository
@@ -1476,48 +1587,14 @@ class LocalSandbox:
                     config_controller, config_runtime = _configuration_environment(
                         job.agent.config
                     )
-                    # The job's own values win over its connector configuration.
-                    runtime_configuration = {
-                        **config_runtime,
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name in runtime_names
-                        },
-                    }
-                    file_names = {
-                        str(name)
-                        for name in job.metadata.get("secret_file_names", [])
-                    }
-                    controller_configuration = {
-                        **config_controller,
-                        # The job's own values for connection names are the controller's too.
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name in runtime_names
-                            and name in CONTROLLER_CONNECTION_NAMES
-                            and name not in file_names
-                            and name not in target_aliases
-                        },
-                        **{
-                            name: value
-                            for name, value in resolved_secrets.items()
-                            if name not in runtime_names
-                        },
-                    }
-                    child_environment = worker_environment(
-                        controller_configuration,
-                        runtime_configuration=runtime_configuration,
-                    )
-                    # The provisioner must explicitly pass customer-provided values into
-                    # Dockerfile/generated runtime containers.  Persist names only; values stay
-                    # in this child process environment and never enter the job or bundle.
-                    child_environment[RUNTIME_CONFIGURATION_NAMES_ENV] = ",".join(
-                        sorted(runtime_configuration)
-                    )
-                    child_environment[TARGET_PROVIDER_ALIASES_ENV] = ",".join(
-                        sorted(target_aliases)
+                    child_environment = _worker_child_environment(
+                        job=job,
+                        output=output,
+                        resolved_secrets=resolved_secrets,
+                        runtime_names=runtime_names,
+                        target_aliases=target_aliases,
+                        config_controller=config_controller,
+                        config_runtime=config_runtime,
                     )
                     child_environment["ALK_RUNTIME_SECRET_FILE_NAMES"] = ",".join(
                         sorted(self._ephemeral_secret_file_names.get(job.job_id, set()))
@@ -1790,7 +1867,11 @@ class LocalSandbox:
         if task and not task.done():
             # The job's own task stops its worker and environment (_cleanup_cancelled).
             # asyncio.wait neither raises the task's cancel into this request nor re-cancels it.
-            task.cancel()
+            if sys.version_info >= (3, 11):
+                task.cancel()
+            elif task.cancel():
+                # Without Task.cancelling(), shutdown needs a record of this request.
+                self._cancel_requested.add(task)
             await asyncio.wait({task}, timeout=_CANCEL_RESPONSE_SECONDS)
             # The job's task clears its secrets as it ends (_release_job), while it still holds
             # the job; clearing them here could take a rerun's that has already started.
@@ -1800,7 +1881,9 @@ class LocalSandbox:
                 return answer.model_copy(
                     update={
                         "status": answer.status.model_copy(
-                            update={"detail": "canceled; environment cleanup still running"}
+                            update={
+                                "detail": "canceled; environment cleanup still running"
+                            }
                         )
                     }
                 )
@@ -1908,8 +1991,7 @@ def _validate_secret_alias_shapes(references: dict[str, SecretRef]) -> None:
 
 def _runner_owned(name: str) -> bool:
     """A name the runner owns, in any case: its reserved environment and the ALK_ prefix."""
-    key = str(name).strip().upper()
-    return key in _RUNNER_RESERVED_ENVIRONMENT or key.startswith("ALK_")
+    return runner_name_reserved(name)
 
 
 _RESERVED_HINT = (
@@ -1947,7 +2029,10 @@ def _validate_controller_names(
             continue
         # A job-set base URL in the controller would steer the simulator's OpenAI client. Refused
         # here, for controller aliases only: controller_name_reserved also guards key reads.
-        if controller_name_reserved(alias) or str(alias).strip().upper() == "OPENAI_BASE_URL":
+        if (
+            controller_name_reserved(alias)
+            or str(alias).strip().upper() == "OPENAI_BASE_URL"
+        ):
             raise ValueError(f"secret_alias_reserved: {alias}")
 
 
@@ -2151,6 +2236,12 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                 }
             }
         )
+        untestable = (
+            load_untestable_rules(root)
+            or load_untestable_rules(root / "environment-bundle")
+        )
+        if untestable and isinstance(visible, dict):
+            visible["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
@@ -2163,6 +2254,7 @@ def _stage_outputs(root: Path) -> list[dict[str, Any]]:
                         if environment.get("provision_seconds") is not None
                         else ""
                     )
+                    + (f"; {len(untestable)} untestable rule(s)" if untestable else "")
                 ),
                 "kind": "environment",
                 "data": visible,
@@ -2359,20 +2451,32 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
             for name in environment.get("skipped_setting_names") or []
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(name))
         )
+        untestable = (
+            load_untestable_rules(run_root)
+            or load_untestable_rules(run_root / "environment-bundle")
+        )
+        env_data: dict[str, Any] = {
+            "services": services,
+            "project": str(environment.get("project") or ""),
+            "managed": bool(environment.get("managed")),
+            "overrides": overrides,
+            "skipped_settings": skipped,
+        }
+        if untestable:
+            env_data["untestable_rules"] = _presentation_value(untestable)
         outputs.append(
             {
                 "id": "environment",
                 "kind": "environment",
                 "title": "Execution environment",
                 "summary": f"{len(services)} services ready"
-                + (f"; settings not passed to the agent: {', '.join(skipped)}" if skipped else ""),
-                "data": {
-                    "services": services,
-                    "project": str(environment.get("project") or ""),
-                    "managed": bool(environment.get("managed")),
-                    "overrides": overrides,
-                    "skipped_settings": skipped,
-                },
+                + (
+                    f"; settings not passed to the agent: {', '.join(skipped)}"
+                    if skipped
+                    else ""
+                )
+                + (f"; {len(untestable)} untestable rule(s)" if untestable else ""),
+                "data": env_data,
             }
         )
 
@@ -2489,6 +2593,73 @@ def _dev_mode() -> bool:
     )
 
 
+def _worker_child_environment(
+    *,
+    job: Any,
+    output: Path,
+    resolved_secrets: dict[str, str],
+    runtime_names: set[str],
+    target_aliases: set[str],
+    config_controller: dict[str, str],
+    config_runtime: dict[str, str],
+    host_environment: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Compose the sandbox worker environment, isolating non-secret build inputs to runtime config.
+
+    Non-secret build inputs are read directly from ``job.metadata["build_inputs"]`` (plus any
+    pre-existing ``output/authoring/.futureagi/build-inputs.json``) and routed ONLY into
+    ``runtime_configuration`` — never into ``controller_configuration`` or ``resolved_secrets``.
+    """
+    from .input_requests import load_build_input_env, non_secret_build_input_env
+
+    build_input_runtime = {
+        **non_secret_build_input_env(job),
+        **load_build_input_env(output / "authoring"),
+    }
+    # The job's own values win over its connector configuration and build inputs.
+    runtime_configuration = {
+        **config_runtime,
+        **build_input_runtime,
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name in runtime_names
+        },
+    }
+    metadata = getattr(job, "metadata", None) or {}
+    file_names = {str(name) for name in metadata.get("secret_file_names", [])}
+    controller_configuration = {
+        **config_controller,
+        # The job's own values for connection names are the controller's too.
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name in runtime_names
+            and name in CONTROLLER_CONNECTION_NAMES
+            and name not in file_names
+            and name not in target_aliases
+        },
+        **{
+            name: value
+            for name, value in resolved_secrets.items()
+            if name not in runtime_names
+        },
+    }
+    child_environment = worker_environment(
+        controller_configuration,
+        runtime_configuration=runtime_configuration,
+        host_environment=host_environment,
+    )
+    # The provisioner must explicitly pass customer-provided values into
+    # Dockerfile/generated runtime containers.  Persist names only; values stay
+    # in this child process environment and never enter the job or bundle.
+    child_environment[RUNTIME_CONFIGURATION_NAMES_ENV] = ",".join(
+        sorted(runtime_configuration)
+    )
+    child_environment[TARGET_PROVIDER_ALIASES_ENV] = ",".join(sorted(target_aliases))
+    return child_environment
+
+
 def _resolve_local_references(
     references: dict[str, SecretRef], own_values: dict[str, str]
 ) -> dict[str, str]:
@@ -2511,7 +2682,9 @@ def _resolve_local_references(
             or reference.key.upper().startswith("GITHUB_INSTALLATION_")
         ):
             raise SecretResolutionError(f"secret_reference_reserved: {alias}")
-        resolved.update(resolve_worker_secrets({alias: reference}, environment=os.environ))
+        resolved.update(
+            resolve_worker_secrets({alias: reference}, environment=os.environ)
+        )
     resolved.update(resolve_worker_secrets(own, environment=own_values))
     return resolved
 
@@ -2593,7 +2766,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         sessions = getattr(_app.state, "rl_sessions", None)
-        sweeper = asyncio.create_task(_sweep_idle_sessions(sessions)) if sessions is not None else None
+        sweeper = (
+            asyncio.create_task(_sweep_idle_sessions(sessions))
+            if sessions is not None
+            else None
+        )
         yield
         if sweeper is not None:
             sweeper.cancel()
@@ -2601,8 +2778,11 @@ def create_app(
         # and its environment before the server exits.
         tasks = [task for task in sandbox._tasks.values() if not task.done()]
         for task in tasks:
-            if not task.cancelling():
-                task.cancel()
+            if sys.version_info >= (3, 11):
+                if not task.cancelling():
+                    task.cancel()
+            elif task not in sandbox._cancel_requested and task.cancel():
+                sandbox._cancel_requested.add(task)
         if tasks:
             await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SECONDS)
 
@@ -2634,9 +2814,33 @@ def create_app(
             },
         )
 
+    @app.middleware("http")
+    async def _reject_when_isolation_unavailable(request: Request, call_next):
+        if request.url.path != "/health" and isolation_state() == "unavailable":
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "error": "isolation_unavailable",
+                        "message": "this sandbox cannot isolate the agent",
+                    }
+                },
+            )
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def _stamp_ors_server_header(request: Request, call_next):
+        response = await call_next(request)
+        response.headers["X-ORS-Server"] = "alk"
+        return response
+
     @app.get("/health")
     async def health() -> dict[str, str]:
-        return {"status": "ok", "provider": "local-process"}
+        return {
+            "status": "ok",
+            "provider": "local-process",
+            "isolation": isolation_state(),
+        }
 
     @app.post(
         "/v1/environment-sources",
@@ -2778,7 +2982,11 @@ def create_app(
 
         # Held here so the sweep (`lifespan`) can reach what trainers' sessions hold.
         app.state.rl_sessions = SessionStore()
-        app.include_router(ors_router(releases, store=app.state.rl_sessions, authorize=Depends(_authorize)))
+        app.include_router(
+            ors_router(
+                releases, store=app.state.rl_sessions, authorize=Depends(_authorize)
+            )
+        )
 
     return app
 
@@ -2824,7 +3032,73 @@ class ServeRequest(BaseModel):
     # Built environments only, and optional: what the agent's processes need to start (a model gateway's key and URL),
     # alias -> {"purpose": "target_provider", "value": "..."}. An alias is the process's environment variable name, and
     # a process gets the aliases whose purpose it claims; as in a hosted run, `target_provider` is the one an agent claims.
-    secrets: dict[Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret] = Field(default_factory=dict)
+    secrets: dict[
+        Annotated[str, Field(pattern=r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")], ServeSecret
+    ] = Field(default_factory=dict)
+    # Optional Browser/Desktop CUA surface config for serving CUA RL lanes on /rl/serve.
+    surface: Literal["chat", "browser", "desktop"] | None = None
+    browser_sites: list[str] | None = None
+    desktop_environment: dict[str, Any] | bool | None = None
+
+
+_CUA_ENVIRONMENT_NEEDS = frozenset({"browser", "desktop"})
+
+
+def _is_cua_bundle(meta: Mapping[str, Any] | None) -> bool:
+    """Return True when bundle metadata declares a CUA (browser/desktop) surface."""
+    if not isinstance(meta, Mapping):
+        return False
+    needs = meta.get("environment_needs")
+    if isinstance(needs, (str, bytes)) or not isinstance(needs, Iterable):
+        return False
+    return any(
+        isinstance(item, str) and item.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        for item in needs
+    )
+
+
+def _lock_owner_only(path: Path, *, skip_names: frozenset[str] = frozenset()) -> None:
+    """Force a staged bundle tree to owner-only modes (0o700 dirs, 0o600 files) without following symlinks."""
+    if path.is_symlink() or not path.exists():
+        return
+    if path.is_dir():
+        path.chmod(0o700)
+        for root_dir, dirs, files in os.walk(path, followlinks=False):
+            if root_dir == str(path) and skip_names:
+                dirs[:] = [name for name in dirs if name not in skip_names]
+            root_path = Path(root_dir)
+            for name in dirs:
+                sub = root_path / name
+                if not sub.is_symlink():
+                    sub.chmod(0o700)
+            for name in files:
+                item = root_path / name
+                if not item.is_symlink():
+                    mode = item.stat(follow_symlinks=False).st_mode
+                    item.chmod(0o700 if (mode & 0o100) else 0o600)
+    else:
+        mode = path.stat(follow_symlinks=False).st_mode
+        path.chmod(0o700 if (mode & 0o100) else 0o600)
+
+
+def _open_source_tree(path: Path) -> None:
+    """Ensure bundle/source is readable and traversable (a+rx dirs, a+r files, never group/world-writable)."""
+    if path.is_symlink() or not path.is_dir():
+        return
+    mode = stat.S_IMODE(path.stat(follow_symlinks=False).st_mode)
+    path.chmod((mode & ~0o022) | 0o555)
+    for root_dir, dirs, files in os.walk(path, followlinks=False):
+        root_path = Path(root_dir)
+        for name in dirs:
+            sub = root_path / name
+            if not sub.is_symlink():
+                sub_mode = stat.S_IMODE(sub.stat(follow_symlinks=False).st_mode)
+                sub.chmod((sub_mode & ~0o022) | 0o555)
+        for name in files:
+            item = root_path / name
+            if not item.is_symlink():
+                item_mode = stat.S_IMODE(item.stat(follow_symlinks=False).st_mode)
+                item.chmod((item_mode & ~0o022) | 0o444)
 
 
 class _ServedReleases:
@@ -2844,28 +3118,59 @@ class _ServedReleases:
         from .lane_releases import BUNDLE
         from .releases import ReleaseError
 
-        bundle = Path(request.bundle_root).resolve()
+        base = os.path.normpath(os.path.realpath(str(root)))
+        norm_bundle = os.path.normpath(os.path.realpath(request.bundle_root))
         # Platform names a path inside this sandbox; nothing outside the sandbox root is loadable.
-        if not bundle.is_relative_to(Path(root).resolve()):
-            raise HTTPException(status_code=400, detail="bundle_root is outside the sandbox root")
+        if norm_bundle == base:
+            bundle = Path(base)
+        elif norm_bundle.startswith(base + os.sep):
+            bundle = Path(norm_bundle)
+        else:
+            raise HTTPException(
+                status_code=400, detail="bundle_root is outside the sandbox root"
+            )
         try:
             customer_timeout()  # a malformed limit fails here, not as a 400 on a trainer's first create
         except ValueError as exc:
-            raise HTTPException(status_code=500, detail=f"sandbox misconfigured: {exc}") from exc
+            raise HTTPException(
+                status_code=500, detail=f"sandbox misconfigured: {exc}"
+            ) from exc
         built = (bundle / BUNDLE).is_dir()
-        if not built and not ((bundle / "environment").is_dir() and (bundle / "suite").is_dir()):
-            raise HTTPException(status_code=400, detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/")
+        if not built and not (
+            (bundle / "environment").is_dir() and (bundle / "suite").is_dir()
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=f"bundle_root needs environment/ and suite/, or {BUNDLE}/",
+            )
+        if ineligible_reason := self._rl_ineligible_reason(
+            bundle, surface=getattr(request, "surface", None)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=f"environment_rl_ineligible: {ineligible_reason}",
+            )
         with self._lock:
             # One locked environment per sandbox, fixed once served, so a session cannot be
             # repointed at another release halfway through.
             if self._loaded is not None:
                 if request == self._request:
-                    return self._summary(request.environment)  # a retry after a lost response
-                raise HTTPException(status_code=409, detail="this sandbox is already serving")
+                    return self._summary(
+                        request.environment
+                    )  # a retry after a lost response
+                raise HTTPException(
+                    status_code=409, detail="this sandbox is already serving"
+                )
             try:
-                loaded = self._lane_releases(bundle, request) if built else self._bundle_releases(bundle, request)
+                loaded = (
+                    self._lane_releases(bundle, Path(base), request)
+                    if built
+                    else self._bundle_releases(bundle, request)
+                )
             except ReleaseError as exc:
-                raise HTTPException(status_code=400, detail=f"{exc.code}: {exc.detail}") from exc
+                raise HTTPException(
+                    status_code=400, detail=f"{exc.code}: {exc.detail}"
+                ) from exc
             if loaded.environments() != [request.environment]:
                 raise HTTPException(
                     status_code=400,
@@ -2875,11 +3180,76 @@ class _ServedReleases:
         return self._summary(request.environment)
 
     def _summary(self, environment: str) -> dict[str, Any]:
-        tasks = sum(len(self._loaded.task_handles(environment, split.name)) for split in self._loaded.splits(environment))
+        tasks = sum(
+            len(self._loaded.task_handles(environment, split.name))
+            for split in self._loaded.splits(environment)
+        )
         served = {"environment": environment, "tasks": tasks}
-        if hasattr(self._loaded, "lane_count"):  # a built environment: its lanes and what they cannot serve
-            served |= {"lanes": self._loaded.lane_count, "unserved": self._loaded.unserved(environment)}
+        if hasattr(
+            self._loaded, "lane_count"
+        ):  # a built environment: its lanes and what they cannot serve
+            served |= {
+                "lanes": self._loaded.lane_count,
+                "unserved": self._loaded.unserved(environment),
+            }
         return served
+
+    @staticmethod
+    def _rl_ineligible_reason(
+        bundle: Path, *, surface: str | None = None
+    ) -> str | None:
+        """Return a block reason if bundle/certified-bundle metadata marks the environment RL-ineligible.
+
+        CUA (browser/desktop) bundles fail closed: unless metadata explicitly attests
+        ``rl_eligible: True``, serving is refused with ``cua_certification_missing``.
+        Non-CUA bundles without an ``rl_eligible`` stamp remain unaffected.
+        """
+        from .bundle_v2 import BUNDLE_V2_MANIFEST
+        from .lane_releases import BUNDLE
+
+        candidates = (
+            bundle / BUNDLE / BUNDLE_V2_MANIFEST,
+            bundle / "generic-harness" / "certified-bundle" / BUNDLE_V2_MANIFEST,
+            bundle / "certified-bundle" / BUNDLE_V2_MANIFEST,
+            bundle / "environment" / BUNDLE_V2_MANIFEST,
+            bundle / BUNDLE_V2_MANIFEST,
+        )
+        cua_requested = isinstance(surface, str) and surface.strip().lower() in _CUA_ENVIRONMENT_NEEDS
+        cua_cert_missing = False
+        cua_attested = False
+        parsed_any = False
+        found_any = False
+        for manifest_path in candidates:
+            if not manifest_path.is_file():
+                continue
+            found_any = True
+            try:
+                doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            parsed_any = True
+            meta = doc.get("metadata")
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("rl_eligible") is False:
+                reason = str(
+                    meta.get("rl_blocked_reason") or "cua_certification_failed"
+                ).strip()
+                return reason or "cua_certification_failed"
+            raw_reason = meta.get("rl_blocked_reason")
+            if isinstance(raw_reason, str) and raw_reason.strip():
+                return raw_reason.strip()
+            if meta.get("rl_eligible") is True:
+                cua_attested = True
+            if _is_cua_bundle(meta) and meta.get("rl_eligible") is not True:
+                cua_cert_missing = True
+        if found_any and not parsed_any:
+            return "cua_certification_missing"
+        if (cua_cert_missing or cua_requested) and not cua_attested:
+            return "cua_certification_missing"
+        return None
 
     @staticmethod
     def _bundle_releases(bundle: Path, request: ServeRequest) -> Any:
@@ -2896,25 +3266,56 @@ class _ServedReleases:
         )
 
     @staticmethod
-    def _lane_releases(bundle: Path, request: ServeRequest) -> Any:
+    def _lane_releases(bundle: Path, sandbox_root: Path, request: ServeRequest) -> Any:
         import asyncio
         import tempfile
 
         from .episode_customer import StageCustomer
         from .joint_judge import judge_sub_goals_jointly
-        from .lane_releases import LaneReleases, provision_lanes, redact
+        from .lane_releases import BUNDLE, LaneReleases, provision_lanes, redact
         from .process_runtime import ProcessRuntimeError
         from .releases import ReleaseError
 
         source = bundle / "source"
         if not source.is_dir():
-            raise ReleaseError("source_missing", "a built environment needs the agent's source in source/")
-        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=bundle.parent))
+            raise ReleaseError(
+                "source_missing",
+                "a built environment needs the agent's source in source/",
+            )
+        # Runtime children execute as svc-* users and must traverse sandbox_root (and bundle
+        # when it holds source/) to reach their chowned trees and bundle/source; lock staged
+        # bundles owner-only first so opening those parents to 0o711 never exposes held-out cases.
+        staged_bundle = sandbox_root / "bundle"
+        _lock_owner_only(staged_bundle, skip_names=frozenset({"source"}))
+        _open_source_tree(staged_bundle / "source")
+        if (staged_bundle / "source").is_dir():
+            staged_bundle.chmod(0o711)
+        if bundle != sandbox_root:
+            if bundle != staged_bundle:
+                _lock_owner_only(bundle, skip_names=frozenset({"source"}))
+                _open_source_tree(bundle / "source")
+            if (bundle / "source").is_dir():
+                bundle.chmod(0o711)
+        else:
+            for name in (BUNDLE, "environment", "suite"):
+                _lock_owner_only(bundle / name)
+            _open_source_tree(bundle / "source")
+        sandbox_root.chmod(0o711)
+        work = Path(tempfile.mkdtemp(prefix="rl-lanes-", dir=sandbox_root))
         # Passed only when given, so a request without secrets starts lanes exactly as before.
-        secrets = {alias: (one.purpose.value, one.value.get_secret_value()) for alias, one in request.secrets.items()}
+        secrets = {
+            alias: (one.purpose.value, one.value.get_secret_value())
+            for alias, one in request.secrets.items()
+        }
         try:
             lanes = asyncio.run(
-                provision_lanes(bundle, source, work, instances=request.lanes, **({"secrets": secrets} if secrets else {}))
+                provision_lanes(
+                    bundle,
+                    source,
+                    work,
+                    instances=request.lanes,
+                    **({"secrets": secrets} if secrets else {}),
+                )
             )
         except ProcessRuntimeError as exc:
             # A process that failed to start may have printed what it was handed: its output is in the message.
@@ -2953,13 +3354,26 @@ class _ServedReleases:
         return self._served().task_handles(environment, split)
 
     def open_episode(self, environment, *, split, index, task):
-        return self._served().open_episode(environment, split=split, index=index, task=task)
+        return self._served().open_episode(
+            environment, split=split, index=index, task=task
+        )
 
     def grade(self, episode):
         return self._served().grade(episode)
 
 
-app = create_app()
+def isolation_state() -> str:
+    """per_user, fixed_user, or unavailable: isolation was required and not established."""
+    from .privilege import ISOLATION_ENV, IsolationMode, isolation_mode
+
+    if os.environ.get(ISOLATION_ENV) == "required" and isolation_mode() is not IsolationMode.PER_USER:
+        return "unavailable"
+    return isolation_mode().value
+
+
+# No module-level app: creating one wipes and recreates the secret-file root (a restart's
+# fail-closed sweep), which must happen when the server starts, never when a test, a tool or a
+# second interpreter merely imports this module. `main` has uvicorn call `create_app` once.
 
 
 def main() -> None:
@@ -2976,10 +3390,21 @@ def main() -> None:
             "this server's values"
         )
 
+    from .privilege import IsolationUnavailable, drop_ambient_capabilities, establish_isolation
+
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        # Serve /health only, so the platform learns why at once instead of timing out the boot. Clear the
+        # ambient capability set first, as defence in depth for anything this server might still start.
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr)
+        drop_ambient_capabilities()
+
     import uvicorn
 
     uvicorn.run(
-        "fi.alk.harness.sandbox_server:app",
+        "fi.alk.harness.sandbox_server:create_app",
+        factory=True,
         host=host,
         port=int(os.getenv("ALK_SANDBOX_PORT", "8788")),
     )

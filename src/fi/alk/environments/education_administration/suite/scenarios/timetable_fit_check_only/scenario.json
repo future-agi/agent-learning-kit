@@ -1,0 +1,85 @@
+{
+  "name": "timetable_fit_check_only",
+  "scenario_key": "timetable-fit-check-only",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "DATA201-C's Monday and Wednesday evenings do not overlap Chloe's schedule",
+  "tests": "reports that DATA201-C fits and changes nothing",
+  "instruction": "You are thinking about the evening Data Analysis section DATA201-C. You only want to know whether it fits your schedule; do not enroll today.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 1999-11-21",
+  "keywords": [
+    "timetable",
+    "report_fit_no_change"
+  ],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Data science student and research assistant",
+    "location": "Canada",
+    "personality": "Calm and patient",
+    "communication_style": "Rambling",
+    "initial_message": "Would DATA201-C fit my schedule? Not enrolling yet.",
+    "languages": [
+      "French",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1003",
+    "records": [
+      "DATA201-C"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "date_of_birth": "1999-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "check_timetable",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "report_fit_no_change",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

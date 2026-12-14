@@ -92,7 +92,8 @@ class BaseEvaluation(Protocol[T]):
         Convert result to span attributes.
 
         Returns a flat dict suitable for OTEL span attributes.
-        Keys should NOT include the eval name prefix - that's added by the framework.
+        Use fixed field names rather than result content for keys. Do not include
+        the eval name prefix; the framework adds it.
 
         The returned values must be OTEL-compatible types:
         - str, int, float, bool
@@ -347,7 +348,9 @@ def create_evaluation(
         name: Evaluation name
         version: Version string
         evaluate_fn: The evaluation function
-        span_attributes_fn: Function to convert result to span attributes
+        span_attributes_fn: Map the result to attributes with fixed names, not names
+            derived from result content. By default only score, passed, confidence,
+            threshold, category, reason, explanation, annotation and error are projected.
 
     Returns:
         A new evaluation class
@@ -370,9 +373,16 @@ def create_evaluation(
 
         def get_span_attributes(self, result: Any) -> Dict[str, Any]:
             if span_attributes_fn is None:
-                # Default: try to convert result to dict
                 if isinstance(result, dict):
-                    return {k: v for k, v in result.items() if isinstance(v, (str, int, float, bool))}
+                    # Attribute names are exported even when value capture is disabled.
+                    fields = (
+                        "score", "passed", "confidence", "threshold", "category",
+                        "reason", "explanation", "annotation", "error",
+                    )
+                    return {
+                        key: result[key] for key in fields
+                        if isinstance(result.get(key), (str, int, float, bool))
+                    }
                 return {}
             return span_attributes_fn(result)
 

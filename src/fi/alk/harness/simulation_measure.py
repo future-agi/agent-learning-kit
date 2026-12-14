@@ -88,6 +88,19 @@ _MODEL_HOST_SUFFIXES = (".openai.azure.com", "aiplatform.googleapis.com")
 _BATCH_DELAY_MS = 200
 # How long a flush may hold the process at SIGTERM or exit; the sandbox kills it after 5 s.
 _FLUSH_MS = 2000
+
+
+def _ingest_credentials() -> tuple[str, str] | None:
+    api_key = os.environ.get(_INGEST_API_KEY)
+    secret_key = os.environ.get(_INGEST_SECRET_KEY)
+    if api_key and secret_key:
+        return api_key, secret_key
+    try:
+        import simulation_mark_bootstrap
+
+        return simulation_mark_bootstrap.get_ingest_credentials()
+    except Exception:
+        return None
 # How often a process that reads partial looks for a new call to mark. A call nothing here sees
 # (an SDK over gRPC, say, or one imported before the first call) would otherwise send no span.
 _WATCH_S = 0.25
@@ -126,12 +139,8 @@ def register(patches: dict, write, mark) -> bool:
     global _write
     if os.environ.get(INSTRUMENT) != "traceai":
         return False
-    if not (
-        mark
-        and os.environ.get(_ENDPOINT)
-        and os.environ.get(_INGEST_API_KEY)
-        and os.environ.get(_INGEST_SECRET_KEY)
-    ):
+    creds = _ingest_credentials()
+    if not (mark and os.environ.get(_ENDPOINT) and creds is not None):
         # Without the mark its spans would read as production traces, so nothing is measured.
         write("failed")
         return False
@@ -241,11 +250,12 @@ def _provider():
             def force_flush(self, timeout_millis=30000):
                 return self._exporter.force_flush(timeout_millis)
 
+        api_key, secret_key = _ingest_credentials() or ("", "")
         exporter = OTLPSpanExporter(
             endpoint=os.environ[_ENDPOINT],
             headers={
-                "x-api-key": os.environ[_INGEST_API_KEY],
-                "x-secret-key": os.environ[_INGEST_SECRET_KEY],
+                "x-api-key": api_key,
+                "x-secret-key": secret_key,
             },
         )
         # This exporter's session follows no redirects. Keep it that way; see the
@@ -419,7 +429,7 @@ def _current_call():
         return None
     try:
         with open(path, encoding="utf-8") as handle:
-            return handle.read().strip() or None
+            return handle.read().split("\n", 1)[0].strip() or None
     except OSError:
         return None
 

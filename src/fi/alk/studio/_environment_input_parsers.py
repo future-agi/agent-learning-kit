@@ -20,7 +20,7 @@ MAX_EXTRACTED_TEXT_CHARS = 10 * 1024 * 1024
 MAX_RECORD_FIELDS = 500
 MAX_RECORD_ROWS = 100_000
 PARSER_REVISION = "environment-inputs-v1"
-POLICY_PARSER_REVISION = "environment-inputs-policy-v2"
+POLICY_PARSER_REVISION = "environment-inputs-policy-v3"
 
 
 class SourceParseError(ValueError):
@@ -451,8 +451,12 @@ def _statement_spans(text: str, role: str) -> Iterator[tuple[int, int]]:
 
 
 def _normalize_text(value: str) -> str:
+    # Unmapped PDF glyphs (e.g. Skia /ActualText Indic conjuncts) extract as NUL, which Postgres jsonb rejects.
+    cleaned = "".join(
+        ch for ch in value if ch in "\n\t\r" or unicodedata.category(ch) != "Cc"
+    )
     normalized = (
-        unicodedata.normalize("NFC", value).replace("\r\n", "\n").replace("\r", "\n")
+        unicodedata.normalize("NFC", cleaned).replace("\r\n", "\n").replace("\r", "\n")
     )
     return "\n".join(line.rstrip() for line in normalized.split("\n")).strip()
 

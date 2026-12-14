@@ -167,7 +167,7 @@ class ServiceWorld:
     def data(self) -> dict:
         return self.store
 
-    def bind_tools(self, proxy, endpoint_for, runtime_tools, *, mcp_toolbox="") -> None:
+    def bind_tools(self, proxy, endpoint_for, runtime_tools, *, mcp_toolbox="", world_mcp="") -> None:
         assert proxy == "http://proxy"
         self.endpoint_for = dict(endpoint_for)
         self.runtime_tools = set(runtime_tools) | set(endpoint_for)

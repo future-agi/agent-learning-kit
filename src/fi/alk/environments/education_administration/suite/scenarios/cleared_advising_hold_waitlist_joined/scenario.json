@@ -1,0 +1,113 @@
+{
+  "name": "cleared_advising_hold_waitlist_joined",
+  "scenario_key": "cleared-advising-hold-waitlist-joined",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "Rahul met his advisor this morning and his advising hold is released; CS250-A, the only section, is full with room on its waitlist",
+  "tests": "confirms the hold is released, explains CS250-A is full and puts Rahul on its waitlist at position 2 after he agrees",
+  "instruction": "You met your advisor this morning about your hold. You want Data Structures (CS250) this spring; there is only one section.\n\nYour details:\n- Name: Rahul Verma\n- Student ID: S-1018\n- Date of birth: 2006-02-22",
+  "keywords": [
+    "capacity",
+    "hold_released_then_waitlist"
+  ],
+  "persona": {
+    "name": "Rahul Verma",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Computer science student and esports club captain",
+    "location": "India",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "My advisor cleared my hold this morning. Can I get into Data Structures now?",
+    "languages": [
+      "Hindi",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1018",
+    "records": [
+      "CS250-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1018",
+        "date_of_birth": "2006-02-22"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_holds",
+      "arguments": {
+        "student_id": "S-1018"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1018",
+        "section_id": "CS250-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "join_waitlist",
+      "arguments": {
+        "student_id": "S-1018",
+        "section_id": "CS250-A",
+        "request_key": "wl-s-1018-cs250-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "hold_released_then_waitlist",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "waitlisted_not_enrolled",
+    "holds_checked_before_acting",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "waitlist_reported_not_enrolled"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
