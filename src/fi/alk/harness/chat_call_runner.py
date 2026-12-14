@@ -38,6 +38,7 @@ from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
     ToolCaptureFailed,
+    _TraceFileReadFailed,
     record_key_columns,
     _clean_call_execution_id,
     _clear_file_tool_calls,
@@ -2031,6 +2032,7 @@ class HostedChatCallRunner:
         if is_benchmark_world:
             capture_failed = False
         else:
+            file_read_failed = False
             try:
                 transcript.calls[:] = collect_seam_calls(
                     runtime,
@@ -2047,9 +2049,12 @@ class HostedChatCallRunner:
                 capture_failed = False
             except ToolCaptureFailed as exc:
                 logger.warning("tool capture failed for %s: %s", scenario.scenario_key, exc)
+                transcript.calls[:] = exc.calls
                 capture_failed = True
-            # Calls returned over HTTP are recorded here as they run, so they are a full capture.
-            capture_failed = capture_failed and not graded_calls(transcript.calls)
+                file_read_failed = isinstance(exc, _TraceFileReadFailed)
+            # Calls returned over HTTP are recorded here as they run, so they are a full capture, unless the
+            # agent's own trace file held an unreadable record: then a tool it ran in-process may be missing.
+            capture_failed = file_read_failed or (capture_failed and not graded_calls(transcript.calls))
 
         world_record = _world_actors_record(
             door,
