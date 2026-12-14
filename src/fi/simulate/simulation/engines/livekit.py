@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 from pathlib import Path
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from typing import Any, AsyncIterable, AsyncIterator
+from typing import Any, AsyncIterable, AsyncIterator, Literal
 from uuid import uuid4
 
 try:
@@ -6752,7 +6752,8 @@ def _unexpected_participants(
 
 
 # LiveKit: the other party's number on a SIP participant (the caller, for an
-# inbound call). sip.trunkPhoneNumber is OUR number — never use it.
+# inbound call). sip.trunkPhoneNumber is OUR number — never use it to match the
+# caller (provider evidence reads it only as the number that was dialed).
 _SIP_REMOTE_NUMBER_ATTRIBUTE = "sip.phoneNumber"
 
 
@@ -6763,6 +6764,11 @@ def _number_digits(value) -> str:
         text = text.split("@", 1)[0]
         text = text.split(";", 1)[0]
     return re.sub(r"\D", "", text)
+
+
+def _sip_e164(value) -> str | None:
+    digits = _number_digits(value)
+    return f"+{digits}" if digits else None
 
 
 def _caller_matches(attributes, expected: str | None) -> bool | None:
@@ -6812,9 +6818,22 @@ async def _collect_provider_evidence(
     call_id_hint = provider_call_id_hint
     caller_phone = transport.sip_number if transport.kind == "sip_outbound" else None
     callee_phone = transport.sip_call_to if transport.kind == "sip_outbound" else None
+    direction: Literal["inbound", "outbound"] | None = None
+    if transport.kind == "sip_outbound":
+        direction = "outbound"
+    elif transport.kind == "sip_inbound":
+        direction = "inbound"
     if target is not None:
         if call_id_hint is None and config.participant_attribute:
             call_id_hint = target.attributes.get(config.participant_attribute)
+        if direction == "inbound":
+            # On an inbound SIP participant LiveKit puts the caller in
+            # sip.phoneNumber and the number that was dialed (ours) in
+            # sip.trunkPhoneNumber.
+            caller_phone = _sip_e164(
+                target.attributes.get(_SIP_REMOTE_NUMBER_ATTRIBUTE)
+            )
+            callee_phone = _sip_e164(target.attributes.get("sip.trunkPhoneNumber"))
         caller_phone = caller_phone or (
             target.attributes.get("sip.from")
             or target.attributes.get("sip.fromUser")
@@ -6834,6 +6853,7 @@ async def _collect_provider_evidence(
         caller_phone=caller_phone,
         callee_phone=callee_phone,
         termination_source=termination_source,
+        direction=direction,
     )
     try:
         if config.provider == "vapi":
