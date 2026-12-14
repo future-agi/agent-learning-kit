@@ -268,7 +268,7 @@ def test_a_500_with_completed_results_keeps_them_and_is_sent_once():
     assert "Failed to run standalone eval" in refused.reason
 
 
-def test_a_500_with_an_empty_list_is_still_retried():
+def test_a_500_with_an_empty_list_is_not_resent():
     reply = (
         500,
         {
@@ -282,7 +282,7 @@ def test_a_500_with_an_empty_list_is_still_retried():
     with _FakeBackend([reply]) as backend:
         result = _evaluate(backend, ["a", "b"])
 
-    assert len(backend.posts) == 3
+    assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
     assert result.eval_results[0].output is None
 
