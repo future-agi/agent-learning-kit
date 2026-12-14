@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -6515,13 +6515,35 @@ def _sql_state_after(line: str, state: str | None) -> str | None:
             state = f"/*{depth}" if depth else None
 
 
+# pg_dump's one-line `COPY ... FROM stdin;`: its rows follow, up to a `\.` line, and are data, never SQL.
+_COPY_FROM_STDIN = re.compile(r"^\s*COPY\b[^;]*\bFROM\s+STDIN\b[^;]*;", re.IGNORECASE)
+
+
+def _lines_outside_sql(lines: list[str]) -> Iterator[tuple[str, bool]]:
+    """Each line, and whether it starts outside any string, comment, dollar-quoted body or COPY ... FROM stdin data.
+    The data runs to its `\\.` line and leaves the lexer where the COPY left it, as `bundle_sql.bundle_statements`
+    reads it, so a lone apostrophe in a row (O'Brien) hides nothing after it."""
+    state: str | None = None
+    copying = False
+    for line in lines:
+        if copying:
+            yield line, False
+            copying = line not in ("\\.\n", "\\.")
+            continue
+        yield line, state is None
+        if state is None and _COPY_FROM_STDIN.match(line):
+            copying = True
+        else:
+            state = _sql_state_after(line, state)
+
+
 def _rewrite_sql_lines(
     file: Path,
     *,
     prefix: str,
-    transform: Callable[[str, str | None], str | None],
+    transform: Callable[[str, bool], str | None],
 ) -> tuple[Path, int]:
-    """Rewrite matching top-level SQL lines outside strings, comments, and dollar-quoted blocks."""
+    """Rewrite matching top-level SQL lines outside strings, comments, dollar-quoted blocks and COPY data."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
@@ -6529,16 +6551,14 @@ def _rewrite_sql_lines(
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
-    state: str | None = None
     changed = 0
-    for line in lines:
-        replacement = transform(line, state)
+    for line, outside in _lines_outside_sql(lines):
+        replacement = transform(line, outside)
         if replacement is not None:
             changed += 1
             kept.append(replacement)
             continue
         kept.append(line)
-        state = _sql_state_after(line, state)
     if not changed:
         return file, 0
     descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
@@ -6551,14 +6571,14 @@ def _rewrite_sql_lines(
 
 def _without_ownership(file: Path) -> tuple[Path, int]:
     """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+    file itself when it has none. Only a line that starts outside any string, comment, dollar-quoted body or COPY
+    data is considered."""
     return _rewrite_sql_lines(
         file,
         prefix="migration-",
-        transform=lambda line, state: (
+        transform=lambda line, outside: (
             "-- left out by the harness (ownership): " + line.strip() + "\n"
-            if state is None and _OWNERSHIP_ONLY.match(line)
+            if outside and _OWNERSHIP_ONLY.match(line)
             else None
         ),
     )
@@ -6576,8 +6596,8 @@ def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     """A file whose dump DISABLE / ENABLE TRIGGER ALL lines each become a replica-mode switch in place (replica mode
     suspends the same triggers and foreign-key checks), and how many it changed. The file itself when it has none."""
 
-    def _transform(line: str, state: str | None) -> str | None:
-        toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
+    def _transform(line: str, outside: bool) -> str | None:
+        toggle = _TRIGGER_TOGGLE.match(line) if outside else None
         if not toggle:
             return None
         mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
