@@ -5,6 +5,10 @@ simulation, evaluation and optimization engines. This is the source map for
 using those libraries **without separate engine clones**. Start with the
 [README](README.md) and [docs index](docs/index.md).
 
+`ai-evaluation` remains the active evaluation engine; its Python runtime lives
+under `fi.evals`, and its TypeScript SDK source lives under the consolidated
+TypeScript package.
+
 “Public facade” below means the documented entry point, not a promise that every
 helper in its directory is stable. Underscore-prefixed modules and harness
 implementation internals should be treated as internal/version-sensitive.
@@ -93,7 +97,7 @@ external framework is ready for a live lane.
 ## TypeScript boundaries
 
 [`typescript/agent-learning-kit/package.json`](typescript/agent-learning-kit/package.json)
-declares `@future-agi/agent-learning-kit`, source version `0.2.0`, with exports:
+declares `@future-agi/agent-learning-kit` (see its `version` field for the source version), with exports:
 
 - Root and `/evals`: evaluation SDK entry point.
 - `/evals/local` and `/local`: local evaluation entry point.
@@ -112,6 +116,8 @@ Use public `fi.alk` imports in new workflow examples where a facade exists;
 import engine protocols directly when the documented seam requires them.
 Keep new runtime implementation, tests and library docs together in this repo.
 No separate `ai-evaluation`, `simulate-sdk`, or `agent-opt` checkout is needed
-to consume the consolidated package. The public inventories are this file,
+to consume the consolidated package. `ai-evaluation` is not a
+legacy dependency for this release; it is the active evaluation engine embedded
+in this package. The public inventories are this file,
 [`pyproject.toml`](pyproject.toml), source trees and [`tests`](tests), not an
 out-of-repository inventory.

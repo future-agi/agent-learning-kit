@@ -35,6 +35,11 @@ Three included engines support the loop:
 - `optimize`: candidate search and evidence-driven improvement. Red teaming uses
   the simulation and evaluation engines rather than requiring a fourth engine.
 
+OpenEnv/Gymnasium shapes are compatibility inputs, not the product center.
+Agent Learning Kit is the primary runtime and release contract, and the bar is
+the executable `environment_10x_robustness` release gate.
+OpenEnv/Gymnasium-shaped traces remain compatibility evidence inside that bar.
+
 ## Install
 
 Python **3.10 or newer**:
@@ -42,6 +47,10 @@ Python **3.10 or newer**:
 ```bash
 pip install agent-learning-kit
 ```
+
+The kit works with openai 2 and 3. openai 3 checks TLS certificates against the operating
+system's store, not a bundled one, so a minimal image needs its system CA certificates (or
+`SSL_CERT_FILE` pointing at a bundle), as does a network behind a TLS-inspecting proxy.
 
 The installed CLI names are `agent-learn` and `alk` (aliases). `python -m
 fi.alk.cli` also works. The wheel includes `fi.alk`, `fi.simulate`, `fi.evals`,
@@ -141,6 +150,10 @@ publication or Python harness/runtime parity. See [TypeScript boundaries](LIBRAR
 
 ## Repository map
 
+The active `ai-evaluation` code is included here under `src/fi/evals`, with its
+TypeScript SDK source under `typescript/agent-learning-kit/src`. See
+[LIBRARIES.md](LIBRARIES.md) for the complete source map.
+
 - [`src/fi/alk`](src/fi/alk): public facades and CLI, reference harness, studio,
   benchmarks, loss/practice, episodes and telemetry.
 - [`src/fi/evals`](src/fi/evals): included evaluation engine.
@@ -166,7 +179,10 @@ The package contains both credential-free fixtures and opt-in integrations.
 A source checkout or a successful import is not evidence that every integration
 has been exercised. Release checks and release proof are separate contributor
 workflows; see [Release checks](docs/prove/release-check-in-your-ci.md).
-Neither is needed for the first success above. Use results from the revision
+Neither is needed for the first success above.
+For the heavier release cut, run `agent-learn release-proof --project-root .`.
+It emits `agent-learning.release-proof.v1` with command evidence for the full
+local proof stack. Use results from the revision
 and execution lane you actually tested rather than assuming all gates are green.
 
 ## Community

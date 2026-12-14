@@ -94,8 +94,10 @@ from its prompt when an ingress or tool implementation is missing.
 | Bundle manifest | Versioned runtime/provenance/capabilities and hashes; V1 and V2 are different contracts. |
 | `runs.json` or lane-specific results/events/receipts | Transcript, actions/state, checkpoints, judgments, crashes and other problems. Preserve the failure domain. |
 
-The default auto/chat session root is `artifacts/sessions/<id>/`; explicit
-`--out` overrides it. Keep attempts separate instead of deleting all sessions to
+The default auto/chat session root is `artifacts/sessions/<id>/` under the
+installed `fi` package directory (`src/fi/artifacts/sessions/<id>/` in a
+checkout, `site-packages/fi/artifacts/sessions/<id>/` after `pip install`), not
+the current working directory; pass explicit `--out` to choose another location. Keep attempts separate instead of deleting all sessions to
 start over. Generated content may include private source or runtime data, so
 review it before sharing.
 

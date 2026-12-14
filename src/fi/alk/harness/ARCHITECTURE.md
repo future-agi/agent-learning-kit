@@ -74,7 +74,10 @@ The V1 bundle path seals an `EnvironmentBundle` with:
 
 This records content and provenance for the consuming runtime; it does not
 establish interchange with arbitrary execution systems. [`runtime.py`](runtime.py)
-defines a `RuntimeProvider` protocol and `LocalComposeRuntimeProvider`, but CLI
+defines the `RuntimeProvider` protocol; the implementations are
+`CertifiedComposeRuntimeProvider` in
+[`certified_compose_runtime.py`](certified_compose_runtime.py) and
+`ProcessRuntimeProvider` in [`process_runtime.py`](process_runtime.py), but CLI
 build currently calls the provisioner directly. An arbitrary provider cannot be
 selected through the executor simply by implementing that protocol.
 
