@@ -146,7 +146,19 @@ _JS_BUILTIN_GLOBALS = frozenset(
     }
 )
 
-_API_KEY_PROPS = frozenset({"apiKey", "openAIApiKey", "anthropicApiKey", "api_key"})
+_API_KEY_PROPS = frozenset(
+    {"apiKey", "openAIApiKey", "anthropicApiKey", "api_key", "vertexai"}
+)
+_VERCEL_SIGNAL_PROPS = frozenset({"tools", "maxSteps", "stopWhen"})
+_MAX_SDK_CALLS = 16
+_MAX_ZOD_SCHEMAS = 16
+_ZOD_CHAIN_MODIFIERS = 4
+_GUARD_TOKEN_REACH = 256
+_ZOD_FIELD_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,}$")
+_ZOD_OPTIONAL_METHODS = frozenset({"optional", "default", "nullish"})
+_CREATE_ENV_SKIP_KEYS = frozenset(
+    {"runtimeEnv", "runtimeEnvStrict", "experimental__runtimeEnv"}
+)
 
 _TOOL_PACKAGES = frozenset(
     {"@langchain/core/tools", "langchain/tools", "@langchain/core", "langchain"}
@@ -155,17 +167,65 @@ _TOOL_NODE_PACKAGES = frozenset(
     {"@langchain/langgraph/prebuilt", "@langchain/langgraph"}
 )
 
-_JS_CLIENT_KEYS: dict[tuple[str, str], str] = {
-    ("@langchain/openai", "ChatOpenAI"): "OPENAI_API_KEY",
-    ("@langchain/openai", "OpenAI"): "OPENAI_API_KEY",
-    ("openai", "OpenAI"): "OPENAI_API_KEY",
-    ("@langchain/anthropic", "ChatAnthropic"): "ANTHROPIC_API_KEY",
-    ("@anthropic-ai/sdk", "Anthropic"): "ANTHROPIC_API_KEY",
-    ("@langchain/google-genai", "ChatGoogleGenerativeAI"): "GOOGLE_API_KEY",
-    ("@langchain/mistralai", "ChatMistralAI"): "MISTRAL_API_KEY",
-    ("@langchain/groq", "ChatGroq"): "GROQ_API_KEY",
-    ("@langchain/cohere", "ChatCohere"): "CO_API_KEY",
+_JS_CLIENT_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("@langchain/openai", "ChatOpenAI"): ("OPENAI_API_KEY",),
+    ("@langchain/openai", "OpenAI"): ("OPENAI_API_KEY",),
+    ("openai", "OpenAI"): ("OPENAI_API_KEY",),
+    ("@ai-sdk/openai", "createOpenAI"): ("OPENAI_API_KEY",),
+    ("@openai/agents", "OpenAI"): ("OPENAI_API_KEY",),
+    ("@langchain/anthropic", "ChatAnthropic"): ("ANTHROPIC_API_KEY",),
+    ("@anthropic-ai/sdk", "Anthropic"): ("ANTHROPIC_API_KEY",),
+    ("@ai-sdk/anthropic", "createAnthropic"): ("ANTHROPIC_API_KEY",),
+    ("@google/genai", "GoogleGenAI"): ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ("@google/generative-ai", "GoogleGenerativeAI"): (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ),
+    ("@ai-sdk/google", "createGoogleGenerativeAI"): (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ),
+    ("@langchain/google-genai", "ChatGoogleGenerativeAI"): (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ),
+    ("@langchain/mistralai", "ChatMistralAI"): ("MISTRAL_API_KEY",),
+    ("@mistralai/mistralai", "Mistral"): ("MISTRAL_API_KEY",),
+    ("@ai-sdk/mistral", "createMistral"): ("MISTRAL_API_KEY",),
+    ("@langchain/groq", "ChatGroq"): ("GROQ_API_KEY",),
+    ("groq-sdk", "Groq"): ("GROQ_API_KEY",),
+    ("@ai-sdk/groq", "createGroq"): ("GROQ_API_KEY",),
+    ("@langchain/cohere", "ChatCohere"): ("CO_API_KEY",),
 }
+_JS_DEFAULT_CLIENT_KEYS: dict[str, tuple[str, ...]] = {
+    "openai": ("OPENAI_API_KEY",),
+    "@anthropic-ai/sdk": ("ANTHROPIC_API_KEY",),
+    "groq-sdk": ("GROQ_API_KEY",),
+    "@mistralai/mistralai": ("MISTRAL_API_KEY",),
+}
+_JS_PROVIDER_FACTORY_SYMS = frozenset(
+    {
+        "createOpenAI",
+        "createAnthropic",
+        "createGoogleGenerativeAI",
+        "createGroq",
+        "createMistral",
+    }
+)
+_JS_AI_SDK_PROVIDER_KEYS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("@ai-sdk/openai", "openai"): ("OPENAI_API_KEY",),
+    ("@ai-sdk/anthropic", "anthropic"): ("ANTHROPIC_API_KEY",),
+    ("@ai-sdk/google", "google"): ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    ("@ai-sdk/groq", "groq"): ("GROQ_API_KEY",),
+    ("@ai-sdk/mistral", "mistral"): ("MISTRAL_API_KEY",),
+}
+
+
+def _npm_package_root(spec: str) -> str:
+    if spec.startswith("@"):
+        parts = spec.split("/")
+        return f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else spec
+    return spec.split("/", 1)[0]
 
 
 @dataclass(frozen=True)
@@ -211,7 +271,7 @@ _JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
     ),
     _JsFrameworkRow(
         framework="langchain",
-        exact_packages=frozenset({"langchain"}),
+        exact_packages=frozenset({"langchain", "@langchain/core"}),
         prefix_packages=("langchain/", "@langchain/"),
         builders=frozenset(
             {
@@ -228,9 +288,9 @@ _JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
     ),
     _JsFrameworkRow(
         framework="openai_agents",
-        exact_packages=frozenset({"@openai/agents"}),
-        prefix_packages=("@openai/agents/",),
-        builders=frozenset({"Agent", "RealtimeAgent"}),
+        exact_packages=frozenset({"@openai/agents", "@openai/agents-core"}),
+        prefix_packages=("@openai/agents/", "@openai/agents-core/"),
+        builders=frozenset({"Agent", "Agent.create", "RealtimeAgent"}),
         invokers=frozenset({"run"}),
     ),
     _JsFrameworkRow(
@@ -242,13 +302,23 @@ _JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
             "@anthropic-ai/claude-agent-sdk/",
             "@anthropic-ai/claude-code/",
         ),
-        builders=frozenset({"query"}),
+        builders=frozenset({"query", "ClaudeSDKClient"}),
     ),
     _JsFrameworkRow(
         framework="livekit",
         exact_packages=frozenset({"@livekit/agents"}),
         prefix_packages=("@livekit/agents/",),
-        builders=frozenset({"Agent", "AgentSession", "defineAgent", "cli"}),
+        builders=frozenset(
+            {
+                "Agent",
+                "AgentSession",
+                "VoicePipelineAgent",
+                "defineAgent",
+                "cli",
+                "cli.runApp",
+                "llm.Agent",
+            }
+        ),
     ),
     _JsFrameworkRow(
         framework="google_adk",
@@ -266,6 +336,31 @@ _JS_FRAMEWORK_ROWS: tuple[_JsFrameworkRow, ...] = (
             }
         ),
         invokers=frozenset({"Runner", "InMemoryRunner"}),
+    ),
+    _JsFrameworkRow(
+        framework="mastra",
+        exact_packages=frozenset({"@mastra/core"}),
+        prefix_packages=("@mastra/core/",),
+        builders=frozenset({"Mastra", "Agent"}),
+    ),
+    _JsFrameworkRow(
+        framework="voltagent",
+        exact_packages=frozenset({"@voltagent/core"}),
+        prefix_packages=("@voltagent/core/",),
+        builders=frozenset({"VoltAgent", "Agent"}),
+    ),
+    _JsFrameworkRow(
+        framework="vercel_ai",
+        exact_packages=frozenset({"ai"}),
+        prefix_packages=("ai/",),
+        builders=frozenset(
+            {
+                "ToolLoopAgent",
+                "experimental_createMCPClient",
+                "Experimental_Agent",
+                "Agent",
+            }
+        ),
     ),
 )
 
@@ -813,6 +908,8 @@ def _object_literal_has_any_prop(
     names: frozenset[str],
     matches: dict[int, int] | None = None,
     work: Any | None = None,
+    *,
+    treat_spread_as_match: bool = True,
 ) -> bool:
     if start >= end or tokens[start][:2] != ("OP", "{"):
         return False
@@ -837,7 +934,7 @@ def _object_literal_has_any_prop(
                 depth += 1
             elif val in (")", "]", "}"):
                 depth -= 1
-            elif depth == 1 and val == "...":
+            elif depth == 1 and val == "..." and treat_spread_as_match:
                 found = True
                 break
         elif depth == 1 and kind in ("ID", "STR") and val in names:
@@ -932,55 +1029,160 @@ def _keep_read(
         reads[name] = (kind, line)
 
 
+def _find_enclosing_if(tokens: list[tuple[str, str, int]], start: int) -> int:
+    """Return the `(` index of an enclosing `if (...)` within 64 tokens before `start`, or -1."""
+    j = start - 1
+    depth = 0
+    for _ in range(64):
+        if j < 0:
+            break
+        k, v, _ = tokens[j]
+        if k == "OP":
+            if v in (")", "]", "}"):
+                depth += 1
+            elif v in ("(", "[", "{", "${"):
+                if depth == 0 and v == "(":
+                    if j > 0 and tokens[j - 1][:2] == ("ID", "if"):
+                        return j
+                    break
+                depth = max(depth - 1, 0)
+            elif v == ";" and depth == 0:
+                break
+        j -= 1
+    return -1
+
+
+def _is_missing_test(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    """Whether ``tokens[idx:]`` starts ``=== undefined | == undefined | === null | == null | === ""``."""
+    n = len(tokens)
+    if idx + 1 >= n:
+        return False
+    if tokens[idx][:2] not in (("OP", "==="), ("OP", "==")):
+        return False
+    rhs = tokens[idx + 1]
+    return rhs[:2] in (("ID", "undefined"), ("ID", "null"), ("STR", ""))
+
+
+def _is_throw_or_exit(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    n = len(tokens)
+    if idx >= n:
+        return False
+    if tokens[idx][:2] == ("ID", "throw"):
+        return True
+    return (
+        idx + 3 < n
+        and tokens[idx][:2] == ("ID", "process")
+        and tokens[idx + 1][:2] == ("OP", ".")
+        and tokens[idx + 2][:2] == ("ID", "exit")
+        and tokens[idx + 3][:2] == ("OP", "(")
+    )
+
+
+def _if_guard_throws(
+    tokens: list[tuple[str, str, int]],
+    if_open: int,
+    matches: dict[int, int] | None = None,
+) -> bool:
+    """Whether ``if (...)`` at ``if_open`` has no depth-0 ``&&`` and exits via throw/process.exit.
+
+    Allows zero or one bounded logging/helper call statement (with or without trailing ``;`` for
+    ASI newlines) inside the ``if`` block before ``throw`` / ``process.exit(``.
+    """
+    n = len(tokens)
+    after_cond = _skip_balanced(tokens, if_open, "(", ")", matches)
+    close_cond = after_cond - 1
+    if close_cond <= if_open:
+        return False
+    # Scan full condition slice for depth-0 `&&`, skipping nested parens/brackets in O(1).
+    j = if_open + 1
+    depth = 0
+    while j < close_cond:
+        tk, tv, _ = tokens[j]
+        if tk == "OP":
+            if tv in ("(", "[", "{", "${"):
+                if matches is not None and depth == 0:
+                    c_idx = matches.get(j)
+                    if c_idx is not None and c_idx < close_cond:
+                        j = c_idx + 1
+                        continue
+                    return False
+                depth += 1
+            elif tv in (")", "]", "}"):
+                depth = max(depth - 1, 0)
+            elif tv == "&&" and depth == 0:
+                return False
+        j += 1
+    body_idx = after_cond
+    in_block = body_idx < n and tokens[body_idx][:2] == ("OP", "{")
+    if in_block:
+        body_end = _skip_balanced(tokens, body_idx, "{", "}", matches) - 1
+        body_idx += 1
+    else:
+        body_end = min(n, body_idx + 16)
+    if body_idx >= body_end:
+        return False
+    if _is_throw_or_exit(tokens, body_idx):
+        return True
+    if not in_block:
+        return False
+    # Allow one optional helper/log call statement (e.g. `console.error(...)` with optional `;`).
+    k = body_idx
+    if k < body_end and tokens[k][0] == "ID":
+        k += 1
+        hops = 0
+        while (
+            k + 1 < body_end
+            and hops < 6
+            and tokens[k][:2] in (("OP", "."), ("OP", "?."))
+            and tokens[k + 1][0] == "ID"
+        ):
+            k += 2
+            hops += 1
+        if k < body_end and tokens[k][:2] == ("OP", "("):
+            after_call = _skip_balanced(tokens, k, "(", ")", matches)
+            if after_call <= body_end:
+                if after_call < body_end and tokens[after_call][:2] == ("OP", ";"):
+                    after_call += 1
+                if after_call < body_end and _is_throw_or_exit(tokens, after_call):
+                    return True
+    return False
+
+
+def _is_ternary_branch_for(
+    tokens: list[tuple[str, str, int]], start: int, env_name: str
+) -> bool:
+    """Whether ``tokens[start]`` immediately follows ``<env_name> ?`` in a ternary expression."""
+    if not env_name or start < 2 or tokens[start - 1][:2] != ("OP", "?"):
+        return False
+    prev = tokens[start - 2]
+    if prev[0] == "ID" and prev[1] == env_name:
+        return True
+    if (
+        prev[:2] == ("OP", "]")
+        and start >= 4
+        and tokens[start - 3][:2] == ("STR", env_name)
+    ):
+        return True
+    return False
+
+
 def _env_read_kind(
     tokens: list[tuple[str, str, int]],
     start: int,
     end: int,
     matches: dict[int, int] | None = None,
+    env_name: str = "",
 ) -> EnvKind:
     """Classify an env read spanning ``tokens[start:end]`` as required, optional, or unclear."""
     n = len(tokens)
     negated = start > 0 and tokens[start - 1][:2] == ("OP", "!")
     if negated:
-        # Check enclosing `if (...) { throw / process.exit(`
-        j = start - 2
-        depth = 0
-        if_open = -1
-        for _ in range(64):
-            if j < 0:
-                break
-            k, v, _ = tokens[j]
-            if k == "OP":
-                if v in (")", "]", "}"):
-                    depth += 1
-                elif v in ("(", "[", "{"):
-                    if depth == 0 and v == "(":
-                        if j > 0 and tokens[j - 1][:2] == ("ID", "if"):
-                            if_open = j
-                        break
-                    depth = max(depth - 1, 0)
-                elif v == ";" and depth == 0:
-                    break
-            j -= 1
-        if if_open >= 0:
-            after_cond = _skip_balanced(tokens, if_open, "(", ")", matches)
-            body_idx = after_cond
-            if body_idx < n and tokens[body_idx][:2] == ("OP", "{"):
-                body_idx += 1
-            if body_idx < n:
-                if tokens[body_idx][:2] == ("ID", "throw"):
-                    return "required"
-                if (
-                    body_idx + 3 < n
-                    and tokens[body_idx][:2] == ("ID", "process")
-                    and tokens[body_idx + 1][:2] == ("OP", ".")
-                    and tokens[body_idx + 2][:2] == ("ID", "exit")
-                    and tokens[body_idx + 3][:2] == ("OP", "(")
-                ):
-                    return "required"
+        if_open = _find_enclosing_if(tokens, start - 1)
+        if if_open >= 0 and _if_guard_throws(tokens, if_open, matches):
+            return "required"
         return "unclear"
     check = end
-    # Look past zero-arg chained cleanups such as `?.trim()` before checking `??` / `||`.
+    # Look past zero-arg chained cleanups such as `?.trim()` before checking `??` / `||` / `?`.
     while (
         check + 3 < n
         and tokens[check][:2] in (("OP", "."), ("OP", "?."))
@@ -989,38 +1191,171 @@ def _env_read_kind(
         and tokens[check + 3][:2] == ("OP", ")")
     ):
         check += 4
-    if check < n and tokens[check][0] == "OP" and tokens[check][1] in ("??", "||"):
+    if (
+        check < n
+        and tokens[check][0] == "OP"
+        and tokens[check][1] in ("??", "||", "?")
+    ) or _is_ternary_branch_for(tokens, start, env_name):
         return "optional"
     if end < n and tokens[end][:2] == ("OP", "!"):
         return "required"
+    if start > 0 and tokens[start - 1][:2] == ("OP", "("):
+        if_open = _find_enclosing_if(tokens, start)
+        if if_open == start - 1:
+            if _is_missing_test(tokens, check):
+                if _if_guard_throws(tokens, if_open, matches):
+                    return "required"
+                return "unclear"
+            if check < n and tokens[check][:2] in (
+                ("OP", ")"),
+                ("OP", "&&"),
+                ("OP", "!=="),
+                ("OP", "!="),
+            ):
+                return "optional"
     return "unclear"
 
 
-def _is_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
-    if idx + 2 >= len(tokens):
-        return False
-    if (
-        tokens[idx][:2] != ("ID", "process")
-        or tokens[idx + 1][:2] != ("OP", ".")
-        or tokens[idx + 2][:2] != ("ID", "env")
-    ):
-        return False
+def _match_env_object(tokens: list[tuple[str, str, int]], idx: int) -> int:
+    """If ``tokens[idx:]`` starts an env object, return its ``env`` token index; else ``-1``.
+
+    Matches ``process.env``, ``globalThis.process.env``, ``global.process.env``,
+    ``import.meta.env``, and ``Bun.env`` when not preceded by ``.`` or ``?.``.
+    """
+    n = len(tokens)
+    if idx >= n:
+        return -1
     if idx > 0 and tokens[idx - 1][:2] in (("OP", "."), ("OP", "?.")):
-        return False
-    return True
+        return -1
+    k, v, _ = tokens[idx]
+    if k != "ID":
+        return -1
+    if v in ("process", "Bun"):
+        if (
+            idx + 2 < n
+            and tokens[idx + 1][:2] == ("OP", ".")
+            and tokens[idx + 2][:2] == ("ID", "env")
+        ):
+            return idx + 2
+        return -1
+    if v in ("globalThis", "global"):
+        if (
+            idx + 4 < n
+            and tokens[idx + 1][:2] == ("OP", ".")
+            and tokens[idx + 2][:2] == ("ID", "process")
+            and tokens[idx + 3][:2] == ("OP", ".")
+            and tokens[idx + 4][:2] == ("ID", "env")
+        ):
+            return idx + 4
+        return -1
+    if v == "import":
+        if (
+            idx + 4 < n
+            and tokens[idx + 1][:2] == ("OP", ".")
+            and tokens[idx + 2][:2] == ("ID", "meta")
+            and tokens[idx + 3][:2] == ("OP", ".")
+            and tokens[idx + 4][:2] == ("ID", "env")
+        ):
+            return idx + 4
+    return -1
 
 
-def _is_bare_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
-    if not _is_process_env(tokens, idx):
-        return False
-    after = idx + 3
+def _is_bare_env_object(tokens: list[tuple[str, str, int]], idx: int) -> int:
+    """If ``tokens[idx:]`` is a bare env object (not member/subscripted), return end index; else -1."""
+    env_idx = _match_env_object(tokens, idx)
+    if env_idx < 0:
+        return -1
+    after = env_idx + 1
     if after < len(tokens) and tokens[after][:2] in (
         ("OP", "."),
         ("OP", "?."),
         ("OP", "["),
     ):
-        return False
-    return True
+        return -1
+    return after
+
+
+def _is_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    return _match_env_object(tokens, idx) >= 0
+
+
+def _is_bare_process_env(tokens: list[tuple[str, str, int]], idx: int) -> bool:
+    return _is_bare_env_object(tokens, idx) >= 0
+
+
+def _match_deno_env_get(
+    tokens: list[tuple[str, str, int]], idx: int
+) -> tuple[str, int, int] | None:
+    """Match ``Deno.env.get("KEY")`` at ``idx`` -> ``(name, end_idx, line)``."""
+    n = len(tokens)
+    if idx + 7 >= n:
+        return None
+    if idx > 0 and tokens[idx - 1][:2] in (("OP", "."), ("OP", "?.")):
+        return None
+    if (
+        tokens[idx][:2] == ("ID", "Deno")
+        and tokens[idx + 1][:2] == ("OP", ".")
+        and tokens[idx + 2][:2] == ("ID", "env")
+        and tokens[idx + 3][:2] == ("OP", ".")
+        and tokens[idx + 4][:2] == ("ID", "get")
+        and tokens[idx + 5][:2] == ("OP", "(")
+        and tokens[idx + 6][0] == "STR"
+        and tokens[idx + 7][:2] == ("OP", ")")
+    ):
+        return tokens[idx + 6][1], idx + 8, tokens[idx + 6][2]
+    return None
+
+
+def _advance_block_stack(
+    block_stack: list[tuple[int, int]],
+    next_block_id: int,
+    idx: int,
+    kind: str,
+    val: str,
+    matches: dict[int, int],
+) -> int:
+    if kind != "OP":
+        return next_block_id
+    if val in ("{", "${"):
+        next_block_id += 1
+        block_stack.append((idx, next_block_id))
+    elif val == "}" and len(block_stack) > 1:
+        open_idx = matches.get(idx)
+        if open_idx is None or open_idx == block_stack[-1][0]:
+            block_stack.pop()
+        else:
+            for pos in range(len(block_stack) - 1, 0, -1):
+                if block_stack[pos][0] == open_idx:
+                    del block_stack[pos:]
+                    break
+    return next_block_id
+
+
+def _bound_var_decl_before(
+    tokens: list[tuple[str, str, int]], rhs_start: int
+) -> str | None:
+    """Return ``var`` if ``rhs_start`` sits directly after ``const|let|var var [: Type] =``."""
+    name_idx = _assigned_var_index(tokens, rhs_start, allow_new_await=False)
+    if name_idx > 0 and tokens[name_idx - 1][:2] in (
+        ("ID", "const"),
+        ("ID", "let"),
+        ("ID", "var"),
+    ):
+        return tokens[name_idx][1]
+    return None
+
+
+def _bound_guard_var(tokens: list[tuple[str, str, int]], if_open: int) -> str | None:
+    """If ``if (...)`` starts ``!var`` (followed by ``)`` or ``||``) or ``var === undefined|null|""``."""
+    n = len(tokens)
+    p = if_open + 1
+    if p + 2 < n and tokens[p][:2] == ("OP", "!") and tokens[p + 1][0] == "ID":
+        if tokens[p + 2][:2] in (("OP", ")"), ("OP", "||")):
+            return tokens[p + 1][1]
+        return None
+    if p + 2 < n and tokens[p][0] == "ID" and _is_missing_test(tokens, p + 1):
+        return tokens[p][1]
+    return None
 
 
 def _parse_destructure_keys(
@@ -1143,24 +1478,28 @@ def _read_prop_or_subscript(
     return None
 
 
-def _assigned_var_before(
-    tokens: list[tuple[str, str, int]], call_idx: int
-) -> str | None:
-    """If ``call_idx`` sits on the RHS of ``[export] [const|let|var] NAME [: Type] = [new] <call>``."""
+def _assigned_var_index(
+    tokens: list[tuple[str, str, int]],
+    call_idx: int,
+    *,
+    allow_new_await: bool = True,
+) -> int:
+    """Token index of ``NAME`` in ``[const|let|var] NAME [: Type] = [new|await] <expr>``, or -1."""
     j = call_idx - 1
-    if j >= 0 and tokens[j][:2] == ("ID", "new"):
-        j -= 1
-    if j >= 0 and tokens[j][:2] == ("ID", "await"):
-        j -= 1
+    if allow_new_await:
+        if j >= 0 and tokens[j][:2] == ("ID", "new"):
+            j -= 1
+        if j >= 0 and tokens[j][:2] == ("ID", "await"):
+            j -= 1
     if j < 1 or tokens[j][:2] != ("OP", "="):
-        return None
+        return -1
     j -= 1
-    # Walk back past optional TS type annotation `: Type<...>`
+    # Walk back past optional TS type annotation `: Type<...> | Other` before falling back to bare `NAME =`.
     depth = 0
     cand = j
     for _ in range(64):
         if cand < 0:
-            return None
+            break
         k, v, _ = tokens[cand]
         if k == "OP":
             if v in (")", "]", "}", ">"):
@@ -1168,16 +1507,25 @@ def _assigned_var_before(
             elif v in ("(", "[", "{", "<"):
                 depth = max(depth - 1, 0)
             elif v == ":" and depth == 0:
-                cand -= 1
-                if cand >= 0 and tokens[cand][0] == "ID":
-                    return tokens[cand][1]
-                return None
-            elif v in (";", ",", "{", "}") and depth == 0:
+                if cand > 0 and tokens[cand - 1][0] == "ID":
+                    return cand - 1
+                return -1
+            elif v in (";", ",", "{", "}", "=") and depth == 0:
                 break
-        elif depth == 0 and k == "ID" and cand == j:
-            return v
+        elif depth == 0 and k == "ID" and v in ("const", "let", "var", "return", "export"):
+            break
         cand -= 1
-    return None
+    if tokens[j][0] == "ID":
+        return j
+    return -1
+
+
+def _assigned_var_before(
+    tokens: list[tuple[str, str, int]], call_idx: int
+) -> str | None:
+    """If ``call_idx`` sits on the RHS of ``[export] [const|let|var] NAME [: Type] = [new] <call>``."""
+    idx = _assigned_var_index(tokens, call_idx, allow_new_await=True)
+    return tokens[idx][1] if idx >= 0 else None
 
 
 def _is_env_type_after_colon(
@@ -1600,12 +1948,35 @@ def _scan_function_scopes(
             return
         limit = min(body_end, body_start + remaining_body_budget)
         steps = 0
+        block_stack: list[tuple[int, int]] = [(-1, 0)]
+        next_block_id = 0
+        bound_param_vars: dict[tuple[int, str], tuple[int | str, str, int, int]] = {}
         k = body_start
         while k < limit:
             steps += 1
             if work is not None and steps % _WORK_CHUNK == 0:
                 work.charge(_WORK_CHUNK)
             tk, tv, _ = tokens[k]
+            next_block_id = _advance_block_stack(
+                block_stack, next_block_id, k, tk, tv, matches
+            )
+            # Block-scoped bound-var guard inside function body (`if (!apiKey) throw ...`).
+            if (
+                bound_param_vars
+                and tk == "ID"
+                and tv == "if"
+                and k + 1 < limit
+                and tokens[k + 1][:2] == ("OP", "(")
+            ):
+                gvar = _bound_guard_var(tokens, k + 1)
+                if gvar is not None:
+                    bound = bound_param_vars.get((block_stack[-1][1], gvar))
+                    if (
+                        bound is not None
+                        and k - bound[3] <= _GUARD_TOKEN_REACH
+                        and _if_guard_throws(tokens, k + 1, matches)
+                    ):
+                        record_param_read(fn_name, bound[0], bound[1], "required", bound[2])
             # Property/subscript read on param: `env.AGENTCC_MODEL` or `env["AGENTCC_MODEL"]`
             if (
                 tk == "ID"
@@ -1620,13 +1991,22 @@ def _scan_function_scopes(
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, k, end_i, matches)
+                            ek = _env_read_kind(tokens, k, end_i, matches, env_name=name)
                             slot: int | str = (
                                 pos_params[tv]
                                 if tv in pos_params
                                 else obj_prop_params[tv]
                             )
                             record_param_read(fn_name, slot, name, ek, ln)
+                            if ek == "unclear" and len(bound_param_vars) < _NAMES_PER_FILE:
+                                bvar = _bound_var_decl_before(tokens, k)
+                                if bvar is not None:
+                                    bound_param_vars[(block_stack[-1][1], bvar)] = (
+                                        slot,
+                                        name,
+                                        ln,
+                                        k,
+                                    )
                         k = end_i
                         continue
             # Destructuring `const { AGENTCC_MODEL = "x" } = env` inside function body
@@ -1892,6 +2272,206 @@ def _scan_function_scopes(
         i += 1
 
 
+def _matches_parse_env_chain(
+    tokens: list[tuple[str, str, int]],
+    idx: int,
+    matches: dict[int, int],
+) -> bool:
+    """Whether ``tokens[idx:]`` is ``[.<mod>(...)]{0..4}.(parse|safeParse)(<bare_env_object>)``."""
+    n = len(tokens)
+    k = idx
+    for _ in range(_ZOD_CHAIN_MODIFIERS + 1):
+        if (
+            k + 2 >= n
+            or tokens[k][:2] not in (("OP", "."), ("OP", "?."))
+            or tokens[k + 1][0] != "ID"
+        ):
+            return False
+        method = tokens[k + 1][1]
+        p = _skip_generic(tokens, k + 2)
+        if p >= n or tokens[p][:2] != ("OP", "("):
+            return False
+        after_p = _skip_balanced(tokens, p, "(", ")", matches)
+        if method in ("parse", "safeParse"):
+            env_end = _is_bare_env_object(tokens, p + 1)
+            return env_end >= 0 and env_end == after_p - 1
+        k = after_p
+    return False
+
+
+def _scan_zod_object_fields(
+    tokens: list[tuple[str, str, int]],
+    open_brace: int,
+    close_brace: int,
+    matches: dict[int, int],
+    env_reads: dict[str, tuple[EnvKind, int]],
+    work: Any | None = None,
+) -> None:
+    """Extract top-level ``KEY: z.<chain>`` fields from a Zod object literal."""
+    limit = _clamp_unmatched(open_brace, close_brace, matches)
+    j = open_brace + 1
+    steps = 0
+    while j < limit:
+        steps += 1
+        if work is not None and steps % _WORK_CHUNK == 0:
+            work.charge(_WORK_CHUNK)
+        tk, tv, ln = tokens[j]
+        if tk == "OP":
+            if tv in ("(", "[", "{", "${"):
+                c_idx = matches.get(j)
+                if c_idx is not None and c_idx < limit:
+                    j = c_idx + 1
+                    continue
+                break
+            j += 1
+            continue
+        if (
+            tk in ("ID", "STR")
+            and _ZOD_FIELD_RE.fullmatch(tv)
+            and j + 3 < limit
+            and tokens[j + 1][:2] == ("OP", ":")
+            and tokens[j + 2][:2] == ("ID", "z")
+            and tokens[j + 3][:2] == ("OP", ".")
+        ):
+            field_name = tv
+            is_optional = False
+            k = j + 3
+            while k < limit:
+                steps += 1
+                if work is not None and steps % _WORK_CHUNK == 0:
+                    work.charge(_WORK_CHUNK)
+                ck, cv, _ = tokens[k]
+                if ck == "OP":
+                    if cv in ("(", "[", "{", "${"):
+                        c_idx = matches.get(k)
+                        if c_idx is not None and c_idx < limit:
+                            k = c_idx + 1
+                            continue
+                        k = limit
+                        break
+                    if cv == ",":
+                        k += 1
+                        break
+                    if cv == "." and k + 2 < limit and tokens[k + 1][0] == "ID":
+                        if (
+                            tokens[k + 1][1] in _ZOD_OPTIONAL_METHODS
+                            and tokens[k + 2][:2] == ("OP", "(")
+                        ):
+                            is_optional = True
+                k += 1
+            z_kind: EnvKind = "optional" if is_optional else "required"
+            held = env_reads.get(field_name)
+            if held is not None and held[0] == "unclear":
+                env_reads[field_name] = (z_kind, ln)
+            else:
+                _keep_read(env_reads, field_name, z_kind, ln)
+            j = k
+            continue
+        j += 1
+    if work is not None and steps % _WORK_CHUNK:
+        work.charge(steps % _WORK_CHUNK)
+
+
+def _scan_zod_env_schemas(
+    tokens: list[tuple[str, str, int]],
+    matches: dict[int, int],
+    env_reads: dict[str, tuple[EnvKind, int]],
+    work: Any | None = None,
+) -> None:
+    """Bounded O(n) token scan for ``z.object(...).[safe]parse(process.env)`` and ``createEnv``."""
+    n = len(tokens)
+    if work is not None:
+        work.charge(n)
+    parsed_schemas: set[str] = set()
+    for i in range(n):
+        if tokens[i][0] == "ID" and i + 2 < n and tokens[i + 1][:2] == ("OP", "."):
+            if _matches_parse_env_chain(tokens, i + 1, matches):
+                parsed_schemas.add(tokens[i][1])
+
+    schemas_scanned = 0
+    i = 0
+    while i < n and schemas_scanned < _MAX_ZOD_SCHEMAS:
+        kind, val, _ = tokens[i]
+        # 1. `z.object({ ... })` (assigned to a parsed schema OR inline `.parse(process.env)`).
+        if (
+            kind == "ID"
+            and val == "z"
+            and (i == 0 or tokens[i - 1][:2] not in (("OP", "."), ("OP", "?.")))
+            and i + 3 < n
+            and tokens[i + 1][:2] == ("OP", ".")
+            and tokens[i + 2][:2] == ("ID", "object")
+            and tokens[i + 3][:2] == ("OP", "(")
+        ):
+            open_p = i + 3
+            after_p = _skip_balanced(tokens, open_p, "(", ")", matches)
+            if open_p + 1 < after_p - 1 and tokens[open_p + 1][:2] == ("OP", "{"):
+                assigned = _assigned_var_before(tokens, i)
+                is_env_schema = (
+                    assigned is not None and assigned in parsed_schemas
+                ) or _matches_parse_env_chain(tokens, after_p, matches)
+                if is_env_schema:
+                    schemas_scanned += 1
+                    open_b = open_p + 1
+                    close_b = _skip_balanced(tokens, open_b, "{", "}", matches) - 1
+                    _scan_zod_object_fields(
+                        tokens, open_b, close_b, matches, env_reads, work=work
+                    )
+                    i = after_p
+                    continue
+        # 2. `createEnv({ server: { ... }, client: { ... }, shared: { ... } })`
+        if (
+            kind == "ID"
+            and val == "createEnv"
+            and (i == 0 or tokens[i - 1][:2] not in (("OP", "."), ("OP", "?.")))
+            and i + 1 < n
+            and tokens[i + 1][:2] == ("OP", "(")
+        ):
+            open_p = i + 1
+            after_p = _skip_balanced(tokens, open_p, "(", ")", matches)
+            if open_p + 1 < after_p - 1 and tokens[open_p + 1][:2] == ("OP", "{"):
+                schemas_scanned += 1
+                open_b = open_p + 1
+                close_b = _clamp_unmatched(
+                    open_b,
+                    _skip_balanced(tokens, open_b, "{", "}", matches) - 1,
+                    matches,
+                )
+                j = open_b + 1
+                while j < close_b:
+                    tk, tv, _ = tokens[j]
+                    if tk == "OP" and tv in ("(", "[", "{", "${"):
+                        c_idx = matches.get(j)
+                        if c_idx is not None and c_idx < close_b:
+                            j = c_idx + 1
+                            continue
+                        break
+                    if (
+                        tk in ("ID", "STR")
+                        and j + 2 < close_b
+                        and tokens[j + 1][:2] == ("OP", ":")
+                        and tokens[j + 2][:2] == ("OP", "{")
+                    ):
+                        sub_open = j + 2
+                        sub_close = (
+                            _skip_balanced(tokens, sub_open, "{", "}", matches) - 1
+                        )
+                        if tv not in _CREATE_ENV_SKIP_KEYS:
+                            _scan_zod_object_fields(
+                                tokens,
+                                sub_open,
+                                min(sub_close, close_b),
+                                matches,
+                                env_reads,
+                                work=work,
+                            )
+                        j = sub_close + 1
+                        continue
+                    j += 1
+                i = after_p
+                continue
+        i += 1
+
+
 def scan_js_file(
     data: bytes,
     path: str = "",
@@ -1915,7 +2495,11 @@ def scan_js_file(
     ) = _collect_imports(tokens, matches, work=work)
     aliases = _collect_env_aliases(tokens, matches, work=work)
     has_env_pass_target = bool(aliases) or any(
-        tk == "ID" and tv == "process" for tk, tv, _ in tokens
+        tk == "ID" and tv in ("process", "Bun", "import") for tk, tv, _ in tokens
+    )
+    vercel_agent_imported = any(
+        _npm_package_root(spec) == "ai" and orig in ("Experimental_Agent", "Agent")
+        for spec, orig in named_aliases.values()
     )
 
     builds: dict[str, int] = {}
@@ -1967,8 +2551,11 @@ def scan_js_file(
     seen_fallback: set[str] = set()
     keys: set[str] = set()
     key_line = 0
+    keyed_factories: set[str] = set()
+    sdk_call_counts: dict[tuple[str, str], int] = {}
     has_langchain_chat_model_line = 0
     has_bind_tools = False
+    has_zod_or_create_env = False
 
     env_reads: dict[str, tuple[EnvKind, int]] = {}
     candidate_props: dict[str, tuple[EnvKind, int]] = {}
@@ -1992,35 +2579,58 @@ def scan_js_file(
             seen_call_sites.add(pair)
             env_call_sites.append(pair)
 
-    def resolve_callee(idx: int) -> tuple[str, str, int, int] | None:
-        """Resolve an imported symbol or ``ns.sym`` at ``idx`` if followed by ``[generics](``."""
+    def resolve_callee(
+        idx: int,
+    ) -> tuple[str, str, int, int, Literal["named", "namespace", "default"]] | None:
+        """Resolve an imported symbol, static member, or namespace call at ``idx``."""
         tok_k, tok_v, tok_l = tokens[idx]
         if tok_k != "ID":
             return None
         if idx > 0 and tokens[idx - 1][:2] in (("OP", "."), ("OP", "?.")):
             return None
-        # Namespace member `ns.Symbol`
+        tok_n = len(tokens)
+        # Namespace member `ns.Symbol(...)` or 2-level `ns.Obj.Member(...)`
         if (
             tok_v in namespace_aliases
-            and idx + 2 < len(tokens)
+            and idx + 2 < tok_n
             and tokens[idx + 1][:2] == ("OP", ".")
             and tokens[idx + 2][0] == "ID"
         ):
             spec = namespace_aliases[tok_v]
             sym = tokens[idx + 2][1]
+            if (
+                idx + 4 < tok_n
+                and tokens[idx + 3][:2] == ("OP", ".")
+                and tokens[idx + 4][0] == "ID"
+            ):
+                p2 = _skip_generic(tokens, idx + 5)
+                if p2 < tok_n and tokens[p2][:2] == ("OP", "("):
+                    return spec, f"{sym}.{tokens[idx + 4][1]}", p2, tok_l, "namespace"
             p = _skip_generic(tokens, idx + 3)
-            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
-                return spec, sym, p, tok_l
+            if p < tok_n and tokens[p][:2] == ("OP", "("):
+                return spec, sym, p, tok_l, "namespace"
+        # Named import `Sym.Member(...)` or `Sym(...)`
         if tok_v in named_aliases:
             spec, sym = named_aliases[tok_v]
+            if (
+                idx + 2 < tok_n
+                and tokens[idx + 1][:2] == ("OP", ".")
+                and tokens[idx + 2][0] == "ID"
+            ):
+                p2 = _skip_generic(tokens, idx + 3)
+                if p2 < tok_n and tokens[p2][:2] == ("OP", "("):
+                    return spec, f"{sym}.{tokens[idx + 2][1]}", p2, tok_l, "named"
             p = _skip_generic(tokens, idx + 1)
-            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
-                return spec, sym, p, tok_l
+            if p < tok_n and tokens[p][:2] == ("OP", "("):
+                return spec, sym, p, tok_l, "named"
+        # Direct default import `DefaultSym(...)` (never `.member` lookups!)
         if tok_v in default_aliases:
+            if idx + 1 < tok_n and tokens[idx + 1][:2] in (("OP", "."), ("OP", "?.")):
+                return None
             spec = default_aliases[tok_v]
             p = _skip_generic(tokens, idx + 1)
-            if p < len(tokens) and tokens[p][:2] == ("OP", "("):
-                return spec, tok_v, p, tok_l
+            if p < tok_n and tokens[p][:2] == ("OP", "("):
+                return spec, tok_v, p, tok_l, "default"
         return None
 
     if include_env_scopes:
@@ -2031,9 +2641,35 @@ def scan_js_file(
     n = len(tokens)
     if work is not None:
         work.charge(n)
+    block_stack: list[tuple[int, int]] = [(-1, 0)]
+    next_block_id = 0
+    bound_env_vars: dict[tuple[int, str], tuple[str, int, int]] = {}
     i = 0
     while i < n:
         kind, val, line = tokens[i]
+        next_block_id = _advance_block_stack(
+            block_stack, next_block_id, i, kind, val, matches
+        )
+        if kind == "ID" and val in ("z", "createEnv"):
+            has_zod_or_create_env = True
+
+        # 0. Block-scoped bound-variable guard upgrade (`if (!key) throw ...` / `if (key === undefined) ...`).
+        if (
+            bound_env_vars
+            and kind == "ID"
+            and val == "if"
+            and i + 1 < n
+            and tokens[i + 1][:2] == ("OP", "(")
+        ):
+            gvar = _bound_guard_var(tokens, i + 1)
+            if gvar is not None:
+                bound = bound_env_vars.get((block_stack[-1][1], gvar))
+                if (
+                    bound is not None
+                    and i - bound[2] <= _GUARD_TOKEN_REACH
+                    and _if_guard_throws(tokens, i + 1, matches)
+                ):
+                    _keep_read(env_reads, bound[0], "required", bound[1])
 
         # 1. `class Foo extends StructuredTool|Tool { name = "..." }`
         if kind == "ID" and val == "class" and i + 3 < n and tokens[i + 1][0] == "ID":
@@ -2114,29 +2750,49 @@ def scan_js_file(
                             work.charge(cls_steps % _WORK_CHUNK)
                     add_explicit_tool(tool_name)
 
-        # 2. Direct `process.env` reads
-        if kind == "ID" and val == "process" and _is_process_env(tokens, i):
-            prop = _read_prop_or_subscript(tokens, i + 2, require_upper=False)
-            if prop is not None:
-                name, end_i, ln = prop
-                ek = _env_read_kind(tokens, i, end_i, matches)
+        # 2a. `Deno.env.get("KEY")`
+        if kind == "ID" and val == "Deno":
+            deno_read = _match_deno_env_get(tokens, i)
+            if deno_read is not None:
+                name, end_i, ln = deno_read
+                ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
                 _keep_read(env_reads, name, ek, ln)
+                if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
+                    bvar = _bound_var_decl_before(tokens, i)
+                    if bvar is not None:
+                        bound_env_vars[(block_stack[-1][1], bvar)] = (name, ln, i)
                 i = end_i
                 continue
 
-        # 3. Destructuring `const { A, B = 'x' } = process.env` or `= alias` or `= obj`
+        # 2b. Direct env-object reads (`process.env`, `globalThis.process.env`, `import.meta.env`, `Bun.env`)
+        if kind == "ID" and val in ("process", "globalThis", "global", "import", "Bun"):
+            env_idx = _match_env_object(tokens, i)
+            if env_idx >= 0:
+                prop = _read_prop_or_subscript(tokens, env_idx, require_upper=False)
+                if prop is not None:
+                    name, end_i, ln = prop
+                    ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
+                    _keep_read(env_reads, name, ek, ln)
+                    if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
+                        bvar = _bound_var_decl_before(tokens, i)
+                        if bvar is not None:
+                            bound_env_vars[(block_stack[-1][1], bvar)] = (name, ln, i)
+                    i = end_i
+                    continue
+
+        # 3. Destructuring `const { A, B = 'x' } = <env_object>` or `= alias` or `= obj`
         if kind == "OP" and val == "=" and i > 0 and tokens[i - 1][:2] == ("OP", "}"):
-            rhs_is_process_env = _is_bare_process_env(tokens, i + 1)
+            rhs_is_env_obj = _is_bare_env_object(tokens, i + 1) >= 0
             rhs_alias: str | None = None
             rhs_candidate: str | None = None
-            if not rhs_is_process_env and i + 1 < n and tokens[i + 1][0] == "ID":
+            if not rhs_is_env_obj and i + 1 < n and tokens[i + 1][0] == "ID":
                 if i + 2 >= n or tokens[i + 2][:2] not in (("OP", "."), ("OP", "?.")):
                     cand_id = tokens[i + 1][1]
                     if cand_id in aliases:
                         rhs_alias = cand_id
                     elif cand_id not in _JS_BUILTIN_GLOBALS:
                         rhs_candidate = cand_id
-            if rhs_is_process_env or rhs_alias or rhs_candidate:
+            if rhs_is_env_obj or rhs_alias or rhs_candidate:
                 b_close = i - 1
                 b_open = matches.get(b_close, -1)
                 if b_open >= 0 and tokens[b_open][:2] == ("OP", "{"):
@@ -2150,30 +2806,36 @@ def scan_js_file(
                             tokens, b_open, b_close, matches, work=work
                         ):
                             ek: EnvKind = "optional" if has_def else "unclear"
-                            if rhs_is_process_env:
-                                _keep_read(env_reads, prop_n, ek, ln)
-                            elif rhs_alias and _UPPER_ENV_RE.fullmatch(prop_n):
+                            if rhs_is_env_obj or rhs_alias:
                                 _keep_read(env_reads, prop_n, ek, ln)
                             elif rhs_candidate and _CANDIDATE_UPPER_RE.fullmatch(
                                 prop_n
                             ):
                                 _keep_read(candidate_props, prop_n, ek, ln)
 
-        # 4. Alias & non-builtin property reads (`env.AGENTCC_MODEL`, `cfg["AGENTCC_MODEL"]`)
+        # 4. Alias & non-builtin property reads (`env.api_key`, `cfg["AGENTCC_MODEL"]`)
         if kind == "ID" and val != "process":
             if i == 0 or tokens[i - 1][:2] not in (("OP", "."), ("OP", "?.")):
                 if val in aliases:
-                    prop = _read_prop_or_subscript(tokens, i, require_upper=True)
+                    prop = _read_prop_or_subscript(tokens, i, require_upper=False)
                     if prop is not None:
                         name, end_i, ln = prop
-                        ek = _env_read_kind(tokens, i, end_i, matches)
+                        ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
                         _keep_read(env_reads, name, ek, ln)
+                        if ek == "unclear" and len(bound_env_vars) < _NAMES_PER_FILE:
+                            bvar = _bound_var_decl_before(tokens, i)
+                            if bvar is not None:
+                                bound_env_vars[(block_stack[-1][1], bvar)] = (
+                                    name,
+                                    ln,
+                                    i,
+                                )
                 elif val not in _JS_BUILTIN_GLOBALS:
                     prop = _read_prop_or_subscript(tokens, i, require_upper=True)
                     if prop is not None:
                         name, end_i, ln = prop
                         if _CANDIDATE_UPPER_RE.fullmatch(name):
-                            ek = _env_read_kind(tokens, i, end_i, matches)
+                            ek = _env_read_kind(tokens, i, end_i, matches, env_name=name)
                             _keep_read(candidate_props, name, ek, ln)
 
         # 5. `.bindTools(...)`
@@ -2199,7 +2861,8 @@ def scan_js_file(
         # 6. Imported framework / tool / client calls
         resolved = resolve_callee(i) if kind == "ID" else None
         if resolved is not None:
-            spec, sym, open_p, call_line = resolved
+            spec, sym, open_p, call_line, call_kind = resolved
+            pkg_root = _npm_package_root(spec)
             close_p = _skip_balanced(tokens, open_p, "(", ")", matches) - 1
             call_args = _split_top_level_args(
                 tokens, open_p, close_p, matches, work=work
@@ -2211,27 +2874,73 @@ def scan_js_file(
                     builds.setdefault(row.framework, call_line)
                 elif sym in row.invokers:
                     invokes.setdefault(row.framework, call_line)
+                elif pkg_root == "ai" and sym in ("streamText", "generateText"):
+                    has_signal = vercel_agent_imported
+                    if not has_signal and call_args:
+                        a0_s, a0_e = call_args[0]
+                        if tokens[a0_s][:2] == ("OP", "{"):
+                            has_signal = _object_literal_has_any_prop(
+                                tokens,
+                                a0_s,
+                                a0_e,
+                                _VERCEL_SIGNAL_PROPS,
+                                matches,
+                                work=work,
+                                treat_spread_as_match=False,
+                            )
+                    if has_signal:
+                        builds.setdefault("vercel_ai", call_line)
                 if _is_js_chat_model(spec, sym) and not has_langchain_chat_model_line:
                     has_langchain_chat_model_line = call_line
 
-            # Implied client API key — suppress whenever apiKey/openAIApiKey/anthropicApiKey
-            # is passed OR options come from an opaque variable (`new ChatOpenAI(cfg)`).
-            implied_key = _JS_CLIENT_KEYS.get((spec, sym))
-            if implied_key is not None:
-                suppress = False
-                if call_args:
-                    a0_s, a0_e = call_args[0]
-                    if tokens[a0_s][:2] == ("OP", "{"):
-                        if _object_literal_has_any_prop(
-                            tokens, a0_s, a0_e, _API_KEY_PROPS, matches, work=work
-                        ):
-                            suppress = True
-                    else:
-                        suppress = True
-                if not suppress:
-                    keys.add(implied_key)
+            # Separate handling for Vercel AI SDK default provider calls (`openai("gpt-4o")`),
+            # which always take a model-id string as `call_args[0]`.
+            ai_sdk_keys = (
+                _JS_AI_SDK_PROVIDER_KEYS.get((pkg_root, sym))
+                if call_kind != "default"
+                else None
+            )
+            if ai_sdk_keys is not None:
+                if val not in keyed_factories:
+                    keys.update(ai_sdk_keys)
                     if not key_line or call_line < key_line:
                         key_line = call_line
+            else:
+                # Implied client API key — suppress whenever apiKey/openAIApiKey/anthropicApiKey/
+                # api_key/vertexai/spread is passed OR options come from an opaque/positional arg.
+                implied_keys = (
+                    _JS_DEFAULT_CLIENT_KEYS.get(pkg_root)
+                    if call_kind == "default"
+                    else _JS_CLIENT_KEYS.get((pkg_root, sym))
+                )
+                if implied_keys is not None:
+                    call_key = (pkg_root, sym)
+                    seen_calls = sdk_call_counts.get(call_key, 0)
+                    if seen_calls < _MAX_SDK_CALLS:
+                        sdk_call_counts[call_key] = seen_calls + 1
+                        suppress = False
+                        if call_args:
+                            a0_s, a0_e = call_args[0]
+                            if tokens[a0_s][:2] == ("OP", "{"):
+                                if _object_literal_has_any_prop(
+                                    tokens,
+                                    a0_s,
+                                    a0_e,
+                                    _API_KEY_PROPS,
+                                    matches,
+                                    work=work,
+                                ):
+                                    suppress = True
+                            else:
+                                suppress = True
+                        if suppress and sym in _JS_PROVIDER_FACTORY_SYMS:
+                            lhs = _assigned_var_before(tokens, i)
+                            if lhs is not None:
+                                keyed_factories.add(lhs)
+                        if not suppress:
+                            keys.update(implied_keys)
+                            if not key_line or call_line < key_line:
+                                key_line = call_line
 
             # Explicit tool definitions: `tool(fn, { name })`
             if spec in _TOOL_PACKAGES and sym == "tool":
@@ -2322,7 +3031,7 @@ def scan_js_file(
                     if work is not None and ra_steps % _WORK_CHUNK:
                         work.charge(ra_steps % _WORK_CHUNK)
 
-        # 7. Env call sites: `callee(process.env)` / `obj.callee(process.env)` / `callee({ env })`
+        # 7. Env call sites: `callee(<env_obj>)` / `obj.callee(<env_obj>)` / `callee({ env })`
         if (
             has_env_pass_target
             and kind == "ID"
@@ -2353,11 +3062,12 @@ def scan_js_file(
                             tokens, p, close_p, matches, work=work
                         )
                         for arg_idx, (a_s, a_e) in enumerate(call_args):
-                            if _is_bare_process_env(tokens, a_s) and (
-                                a_s + 3 == a_e
+                            env_end = _is_bare_env_object(tokens, a_s)
+                            if env_end >= 0 and (
+                                env_end == a_e
                                 or (
-                                    a_s + 3 < a_e
-                                    and tokens[a_s + 3][:2] == ("ID", "as")
+                                    env_end < a_e
+                                    and tokens[env_end][:2] == ("ID", "as")
                                 )
                             ):
                                 add_call_site(callee_name, arg_idx)
@@ -2374,7 +3084,7 @@ def scan_js_file(
                             ):
                                 add_call_site(callee_name, arg_idx)
                             elif tokens[a_s][:2] == ("OP", "{"):
-                                # Object arg: `{ env: process.env }`, `{ env: alias }`, or shorthand `{ env }`
+                                # Object arg: `{ env: <env_obj> }`, `{ env: alias }`, or shorthand `{ env }`
                                 obj_limit = _clamp_unmatched(a_s, a_e, matches)
                                 k = a_s + 1
                                 depth = 1
@@ -2412,8 +3122,20 @@ def scan_js_file(
                                             )
                                             if nxt[:2] == ("OP", ":"):
                                                 v_idx = k + 2
-                                                if _is_bare_process_env(
+                                                v_env_end = _is_bare_env_object(
                                                     tokens, v_idx
+                                                )
+                                                if (
+                                                    v_env_end >= 0
+                                                    and (
+                                                        v_env_end >= obj_limit
+                                                        or tokens[v_env_end][:2]
+                                                        in (
+                                                            ("OP", ","),
+                                                            ("OP", "}"),
+                                                            ("ID", "as"),
+                                                        )
+                                                    )
                                                 ) or (
                                                     v_idx < obj_limit
                                                     and tokens[v_idx][0] == "ID"
@@ -2439,6 +3161,9 @@ def scan_js_file(
                                     work.charge(arg_steps % _WORK_CHUNK)
 
         i += 1
+
+    if has_zod_or_create_env:
+        _scan_zod_env_schemas(tokens, matches, env_reads, work=work)
 
     # Deterministic pure-LangChain.js rule: chat model + `.bindTools(` or explicit LangChain tool def.
     if (
@@ -2518,31 +3243,8 @@ _START_SCRIPT_TARGET_RE = re.compile(
 )
 
 
-def parse_package_json_entries(path: str, folder: str) -> tuple[str, ...]:
-    """Bounded 64 KiB read of ``package.json`` entrypoint paths relative to the repo root.
-
-    Returns an empty tuple on symlinks, oversized files, invalid JSON, or missing fields.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except OSError:
-        return ()
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return ()
-        chunks: list[bytes] = []
-        remaining = _PACKAGE_JSON_MAX_BYTES + 1
-        while remaining > 0:
-            chunk = os.read(fd, min(remaining, 65_536))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        raw = b"".join(chunks)
-    except OSError:
-        return ()
-    finally:
-        os.close(fd)
+def parse_package_json_entries_bytes(raw: bytes, folder: str) -> tuple[str, ...]:
+    """Parse ``package.json`` entrypoint hints from bounded bytes relative to the repo root."""
     if len(raw) > _PACKAGE_JSON_MAX_BYTES:
         return ()
     try:
@@ -2613,3 +3315,31 @@ def parse_package_json_entries(path: str, folder: str) -> tuple[str, ...]:
                 for match in _START_SCRIPT_TARGET_RE.finditer(cmd):
                     add_target(match.group(1))
     return tuple(candidates)
+
+
+def parse_package_json_entries(path: str, folder: str) -> tuple[str, ...]:
+    """Bounded 64 KiB read of ``package.json`` entrypoint paths relative to the repo root.
+
+    Returns an empty tuple on symlinks, oversized files, invalid JSON, or missing fields.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return ()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ()
+        chunks: list[bytes] = []
+        remaining = _PACKAGE_JSON_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        return ()
+    finally:
+        os.close(fd)
+    return parse_package_json_entries_bytes(raw, folder)
