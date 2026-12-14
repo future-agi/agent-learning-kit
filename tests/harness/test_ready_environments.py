@@ -212,7 +212,8 @@ def test_a_release_with_every_world_held_back_fails(tmp_path, monkeypatch):
 
 
 @pytest.mark.skipif(not DSN, reason="set ALK_RELEASE_POSTGRES_DSN")
-def test_a_published_world_is_what_the_list_names(tmp_path):
+def test_a_published_world_is_what_the_list_names(tmp_path, scenario_launcher):
+    # ready._source resolves retail from the kit's allowlist, so a child process suffices here.
     out = tmp_path / "out"
 
     manifest = ready.publish(
