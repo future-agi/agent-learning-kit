@@ -53,7 +53,7 @@ from .scenario import Scenario, Step
 from .scenario_tools import load_scenarios
 from .world.handle import MCP_ROUTE, WORLD_MCP_ROUTE, mcp_request
 from .world.runtime import HANDLER_ROUTE, Call, as_gone_through
-from .world.snapshot import world_state_digest
+from .world.snapshot import source_state, world_state_digest
 
 if TYPE_CHECKING:
     from .hosted_entrypoint import ProcessWorldFactory
@@ -301,6 +301,11 @@ def _play(
 
 def _digest(world: Any) -> str | None:
     try:
+        state = source_state(world.read_only().state())
+        workspace_snapshot = getattr(world, "_workspace_snapshot", None)
+        workspaces = workspace_snapshot() if workspace_snapshot is not None else None
+        if not state and not workspaces:
+            return None
         return world_state_digest(world, source_only=True)
     except Exception as exc:  # noqa: BLE001 - an unreadable state compares as different
         logger.info("live proof: world state not read: %s", type(exc).__name__)

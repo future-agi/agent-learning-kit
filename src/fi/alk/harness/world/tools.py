@@ -3985,6 +3985,7 @@ def world_tools(
                 previous=previous,
                 worker_ids={one.id for one in contract.workers},
                 actor_ids=set(load_actors(destination).by_id()),
+                tool_names={one.name for one in contract.tools},
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")

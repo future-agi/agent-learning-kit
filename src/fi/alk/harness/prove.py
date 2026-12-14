@@ -1687,7 +1687,8 @@ def _with_value(step: Any, name: str, value: Any) -> Any:
 def _end_state(world: GeneratedWorld) -> dict[str, Any] | None:
     """The world's own state, without the harness's tables a read also writes to."""
     try:
-        return source_state(world.state())
+        state = source_state(world.state())
+        return state if state else None
     except Exception:  # noqa: BLE001 - an unreadable state compares as different, never as equal
         return None
 

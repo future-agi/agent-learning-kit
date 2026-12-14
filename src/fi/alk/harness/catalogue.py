@@ -473,6 +473,7 @@ def authored_sub_goal(
     previous: SubGoal | None,
     worker_ids: set[str],
     actor_ids: set[str],
+    tool_names: set[str] | frozenset[str] | None = None,
 ) -> tuple[SubGoal, list[str]]:
     """The sub-goal an `add_sub_goal` call writes, and what makes it unusable. Every stage that writes one goes
     through here. A repair (`previous`) keeps whose result it checks and the actor it depends on when the call leaves
@@ -520,7 +521,50 @@ def authored_sub_goal(
         problems.append(
             f"actor: {sub_goal.actor!r} is not an actor of this environment; add it with add_actor first"
         )
+    if sub_goal.deterministic() and tool_names:
+        unknown = _unknown_reference_tools(sub_goal.check, tool_names)
+        if unknown:
+            listed = ", ".join(repr(one) for one in unknown)
+            real = ", ".join(sorted(tool_names))
+            problems.append(
+                f"check filters reference on unknown tool(s) {listed} "
+                f"(contract tools: {real}). Filter on real contract tools so the check is not vacuous."
+            )
     return sub_goal, problems
+
+
+def _is_tool_lookup(node: ast.AST) -> bool:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+        return bool(node.args) and isinstance(node.args[0], ast.Constant) and node.args[0].value == "tool"
+    if isinstance(node, ast.Subscript):
+        sl = node.slice
+        return isinstance(sl, ast.Constant) and sl.value == "tool"
+    return False
+
+
+def _unknown_reference_tools(source: str, tool_names: set[str] | frozenset[str]) -> list[str]:
+    try:
+        tree = ast.parse(textwrap.dedent(source))
+    except SyntaxError:
+        return []
+    unknown: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1 or len(node.comparators) != 1:
+            continue
+        op = node.ops[0]
+        left, right = node.left, node.comparators[0]
+        if isinstance(op, ast.Eq):
+            if _is_tool_lookup(left) and isinstance(right, ast.Constant) and isinstance(right.value, str):
+                if right.value not in tool_names:
+                    unknown.add(right.value)
+            elif _is_tool_lookup(right) and isinstance(left, ast.Constant) and isinstance(left.value, str):
+                if left.value not in tool_names:
+                    unknown.add(left.value)
+        elif isinstance(op, ast.In) and _is_tool_lookup(left) and isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+            for elt in right.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value not in tool_names:
+                    unknown.add(elt.value)
+    return sorted(unknown)
 
 
 def _reads_outcome(source: str) -> bool:

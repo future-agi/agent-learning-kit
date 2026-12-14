@@ -368,6 +368,7 @@ def provision_tools(
                 previous=previous,
                 worker_ids={worker.id for worker in contract.workers},
                 actor_ids=set(load_actors(destination).by_id()),
+                tool_names={tool.name for tool in contract.tools},
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")
