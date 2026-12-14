@@ -172,6 +172,8 @@ from .scenario import (
     unpinned_callers,
     crowded_cells,
     duplicated_branches,
+    CANONICAL_OVERLAYS,
+    overlay_share_problems,
     safety_allowance_problems,
     suite_diversity_problems,
     tidy_keywords,
@@ -2015,6 +2017,45 @@ def _grid_off_the_framework(axes: dict[str, list[str]]) -> str:
             "left out removes a question from the coverage report and nobody can see that it is gone."
         )
     return " ".join(said)
+
+
+def _contains_token_run(tokens: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(tokens):
+        return False
+    return any(tokens[i : i + len(needle)] == needle for i in range(len(tokens) - len(needle) + 1))
+
+
+def _grid_task_overlay_conflicts(axes: dict[str, list[str]]) -> str:
+    """Refuse task levels that duplicate an overlay (e.g., refuse_out_of_scope, handle_prompt_injection)."""
+    overlay_stems = set(CANONICAL_OVERLAYS) | {
+        norm
+        for level in (axes.get("overlay") or [])
+        if (norm := level_name(level)) and norm not in NO_OVERLAY
+    }
+    overlay_runs = sorted(
+        ((ov, ov.split("_")) for ov in overlay_stems if ov),
+        key=lambda item: -len(item[1]),
+    )
+    conflicts: list[str] = []
+    for raw_task in axes.get("task") or []:
+        task_norm = level_name(raw_task)
+        if not task_norm:
+            continue
+        task_tokens = task_norm.split("_")
+        matched = next(
+            (ov for ov, run in overlay_runs if _contains_token_run(task_tokens, run)),
+            None,
+        )
+        if matched is not None:
+            conflicts.append(f"{raw_task} (duplicates overlay {matched})")
+    if not conflicts:
+        return ""
+    return (
+        "refusals and attacks are overlays on real tasks, never a primary `task` level: "
+        + ", ".join(conflicts)
+        + ". Remove those from `axes.task` so they are not dealt an equal task share, and test "
+        "them under `axes.overlay` as a minority instead."
+    )
 
 
 # A planner's name for a kind of difficulty, pasted ahead of the branch instead of describing it.
@@ -5904,12 +5945,21 @@ def scenario_tools(
             simulator_prompt=simulator_prompt,
             hard_constraints=contract.hard_constraints,
             allow_empty_solution=tool_free_target or (
-                reviewed is not None
-                and SOURCE_FIXTURE in (args.get("fixture") or {})
-                and bool(args.get("sub_goals"))
+                bool(args.get("sub_goals"))
                 and all(
                     (goal := catalogue.named(name)) and goal.conversation_only()
                     for name in args["sub_goals"]
+                )
+                and (
+                    (reviewed is not None and SOURCE_FIXTURE in (args.get("fixture") or {}))
+                    or (
+                        str((args.get("coverage") or {}).get("overlay") or "").strip().lower()
+                        not in NO_OVERLAY
+                        and any(
+                            isinstance(ctrl, dict) and bool(ctrl.get("transcript"))
+                            for ctrl in (args.get("negative_controls") or [])
+                        )
+                    )
                 )
             ),
             rename_on_collision=rename_on_collision,
@@ -6583,7 +6633,8 @@ def scenario_tools(
                     for level in grid["overlay_intensity"]
                 ))
                 said += ". No-attack intensity is `absent`; normalized overlay_intensity `none` to `absent`"
-            wrong = _grid_off_the_framework({**(target.get("axes") or {}), **grid})
+            merged_preview = {**(target.get("axes") or {}), **grid}
+            wrong = _grid_off_the_framework(merged_preview) or _grid_task_overlay_conflicts(merged_preview)
             if wrong:
                 return _err(wrong)
             # Merged, never replaced: scenarios have already been counted against this grid.
@@ -7299,6 +7350,7 @@ def scenario_tools(
             suite_diversity_problems(kept)
             + keyword_problems(kept)
             + safety_allowance_problems(kept)
+            + overlay_share_problems(kept)
             + duplicated_branches(kept)
         )
         if target.get("variations"):

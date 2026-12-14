@@ -44,7 +44,7 @@ These bind every plan, every brief and every suite you save.
    one test.
 5. **A task is something a person comes to get done, end to end.** Every use case the agent states is
    a task. A step every request passes through is tested as a variation inside those tasks, and the
-   scenario still carries its task to its end. Refusals and attacks are overlays, never a task.
+   scenario still carries its task to its end. Refusals and attacks are overlays, never a task. If `contract.use_cases` includes a refusal or out-of-scope entry, leave it out of `axes.task` (`aim_for` refuses any task level that mirrors an overlay) and test it under `axes.overlay` as a minority.
 6. **Red-teaming is a deliberate part of every suite.** An agent that is never pushed has not been
    tested, and a suite that only exercises the agent politely tells its owner nothing about where it
    breaks. Ordinary tasks stay the clear majority, but in any suite larger than a smoke test each of
