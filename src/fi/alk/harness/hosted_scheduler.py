@@ -1323,6 +1323,10 @@ async def _invoke(
                     json.dumps(event, sort_keys=True),
                 )
             if "error" in result:
+                if result.get("world_error") == EvidenceUnavailable.__name__:
+                    raise EvidenceUnavailable(
+                        "the world's action log could not be read"
+                    )
                 error_types = {
                     error.__name__: error
                     for error in (
@@ -1387,7 +1391,9 @@ async def _invoke(
         # own accepted tradeoff; its world is discarded rather than reused (M13).
         raise _PhaseTimeout(phase) from exc
     except EvidenceUnavailable as exc:
-        raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        if phase == "check":
+            raise _PhaseEvidenceUnavailable(phase, exc) from exc
+        raise _PhaseCrashed(phase, exc) from exc
     except WorldUnavailable as exc:
         raise _PhaseWorldGone(phase, exc) from exc
     except WorldStateTooLarge as exc:
@@ -4174,6 +4180,7 @@ class HostedScheduler:
         sub_goal_results: list[SubGoalResult] = []
         judged_pending: list[tuple[int, Any]] = []
         checked: dict[int, _Verdict] = {}
+        lacking_evidence: set[str] = set()
         check_handle = world.read_only()
         broken_failure: ReceiptFailure | None = None
         for goal in scenario.sub_goals:
@@ -4300,6 +4307,7 @@ class HostedScheduler:
             if outcome.unmeasured is not None and (
                 not goal.judged or getattr(goal, "both", False)
             ):
+                lacking_evidence.add(goal.name)
                 # The check read the world's action log and the log could not be read: no verdict on missing evidence.
                 sub_goal_results.append(
                     SubGoalResult(
@@ -4444,6 +4452,7 @@ class HostedScheduler:
                     judged_pending=judged_pending,
                     checked=checked,
                     broken_failure=broken_failure,
+                    lacking_evidence=frozenset(lacking_evidence),
                     note=note,
                     evidence=evidence,
                     surface_browser=surface_browser,
@@ -4469,6 +4478,7 @@ class HostedScheduler:
             judged_pending=judged_pending,
             checked=checked,
             broken_failure=broken_failure,
+            lacking_evidence=frozenset(lacking_evidence),
             note=note,
             evidence=evidence,
             surface_browser=surface_browser,
@@ -4492,6 +4502,7 @@ class HostedScheduler:
         judged_pending: list[tuple[int, Any]],
         checked: dict[int, _Verdict],
         broken_failure: ReceiptFailure | None,
+        lacking_evidence: frozenset[str] = frozenset(),
         note: str | None,
         evidence: bool,
         surface_browser: Any,
@@ -4876,7 +4887,8 @@ class HostedScheduler:
                 goal.name
                 for goal in scenario.sub_goals
                 if _missing_evidence(goal, call_outcome)
-            ),
+            )
+            | lacking_evidence,
         )
         if not decision.graded:
             ungraded_message = decision.failure_detail or ""
