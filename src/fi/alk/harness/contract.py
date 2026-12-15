@@ -2888,10 +2888,11 @@ _KEPT_AS_WRITTEN_ADVICE = (
 
 
 def _credentials_held(contract: AgentContract) -> list[tuple[str, Any, str]]:
-    """Credentials in the two tool fields that are stored and sent on exactly as written.
+    """Credentials in the fields that are stored and sent on exactly as written: a tool's values
+    and endpoints, the runtime, dependency and data store fields.
 
-    They are refused here rather than cleaned: the world answers with `arg_values` and the tool
-    proxy calls `endpoint` as written, so a masked copy would break both. This runs in
+    They are refused here rather than cleaned: the world answers with `arg_values`, the tool
+    proxy calls `endpoint` and the runtime starts as written, so a masked copy would break them. This runs in
     `validate_contract` so a failed amend leaves the held contract as it was. A value is never
     echoed back, since it is the secret."""
     held: list[tuple[str, Any, str]] = []
@@ -2914,8 +2915,15 @@ def _credentials_held(contract: AgentContract) -> list[tuple[str, Any, str]]:
             held.append((where, entry.endpoint, problem))
     kept: dict[str, Any] = {}
     if contract.runtime is not None:
-        for field in ("install", "workspaces", "compose_overrides"):
-            kept[f"runtime.{field}"] = getattr(contract.runtime, field)
+        # One entry per part, so a value an older contract holds in one part does not stop a
+        # change to another.
+        for field, value in contract.runtime.model_dump().items():
+            if field in ("interface", "tool_service") and value is not None:
+                kept.update(
+                    {f"runtime.{field}.{part}": one for part, one in value.items()}
+                )
+            else:
+                kept[f"runtime.{field}"] = value
     for group in ("dependencies", "runtime_dependencies"):
         for dependency in getattr(contract, group):
             kept[f"{group}[{dependency.name}].reached"] = (
@@ -2927,6 +2935,8 @@ def _credentials_held(contract: AgentContract) -> list[tuple[str, Any, str]]:
         (where, value, f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}")
         for where, value in kept.items()
         if credential_in(value)
+        # A password is often the word after its flag, which only the whole command line shows.
+        or (where.endswith(".command") and credential_in(" ".join(value)))
     )
     return held
 
