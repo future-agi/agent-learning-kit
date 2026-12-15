@@ -270,6 +270,60 @@ def test_in_process_tool_stays_assumed(monkeypatch, tmp_path):
     assert proof.proved is False and proof.kept_as_written is True
 
 
+def _judged_control(verdict: str) -> dict:
+    # What `play_judged_controls` gives a control whose transcript the judge graded on its one judged sub-goal.
+    return {
+        "name": "quotes_without_search",
+        "why": "quotes a price it never looked up",
+        "ran": True,
+        "failed": verdict == "fail",
+        "held": ["quoted_from_catalogue"] if verdict == "pass" else [],
+        "assumed": [],
+        "judged": True,
+        "verdicts": {"quoted_from_catalogue": {"verdict": verdict, "explanation": "read the transcript"}},
+    }
+
+
+# The live lane on a case whose sub-goals are all judged: no check, so the control it plays by code never runs.
+_LIVE_JUDGED_ONLY = {
+    "with_solution": [],
+    "with_nothing": [],
+    "assumed": [],
+    "outcome": "change",
+    "controls": [
+        {"name": "quotes_without_search", "why": "quotes a price it never looked up", "ran": False, "failed": None,
+         "held": [], "failing": [], "broken": [], "assumed": [], "unmatched": [], "attempted": []}
+    ],
+}
+
+
+def test_a_judged_only_case_keeps_its_judged_controls_on_the_live_runtime_and_is_proved_when_the_judge_fails_one():
+    """An in-process judged-only case: the offline pass judged its transcript control (the judge failed it), and the
+    live pass then ran. The live lane's code controls must not replace the judge's verdict: the case is proved."""
+    offline = Proof(judged_only=True, ready=True, controls=[_judged_control("fail")])
+    proof = live_proof.apply_live(offline, copy.deepcopy(_LIVE_JUDGED_ONLY))
+    assert proof.controls == [_judged_control("fail")]
+    assert proof.blocked_reason() is None and proof.proved is True
+
+
+def test_a_judged_only_case_whose_judge_passes_its_control_is_not_proved_on_the_live_runtime():
+    offline = Proof(judged_only=True, ready=True, controls=[_judged_control("pass")])
+    proof = live_proof.apply_live(offline, copy.deepcopy(_LIVE_JUDGED_ONLY))
+    assert proof.proved is False
+    assert proof.blocked_reason() == module.BlockedReason.NEGATIVE_CONTROL_PASSED
+
+
+def test_a_case_with_code_checks_takes_its_controls_from_the_live_runtime():
+    """A case with checks is not judged-only: its controls are the live lane's, whatever the offline pass held."""
+    live = copy.deepcopy(_LIVE_JUDGED_ONLY)
+    live["with_solution"] = [{"name": "searched", "held": True}]
+    live["with_nothing"] = [{"name": "searched", "held": False}]
+    live["controls"][0] |= {"ran": True, "failed": True, "failing": ["searched"]}
+    proof = live_proof.apply_live(Proof(ready=True, controls=[_judged_control("pass")]), live)
+    assert proof.controls == live["controls"]
+    assert proof.blocked_reason() is None and proof.proved is True
+
+
 _IN_AGENT_MODULE = "agent_tools_th_live_in_process"
 # The agent's own tool keeps what it did in its process, as an agent with a module-level dict of orders does.
 _IN_AGENT_SOURCE = (
