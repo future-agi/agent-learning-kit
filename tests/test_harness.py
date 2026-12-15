@@ -9436,7 +9436,7 @@ def test_interleaved_contracts_judge_with_their_own_instructions(monkeypatch):
         def create_template(self, *, name, instructions, **kwargs):
             templates[name] = SimpleNamespace(id=name, name=name, instructions=instructions)
 
-        def update_template(self, template_id, *, instructions, model):
+        def update_template(self, template_id, *, instructions, model=None):
             templates[template_id].instructions = instructions
 
     class Evaluator:
@@ -9657,6 +9657,9 @@ def test_platform_evals_bare_cli_atomic_precedence_and_explicit_base_url(monkeyp
             return SimpleNamespace(
                 items=[SimpleNamespace(name="agent-goal", id="t1", instructions="x")]
             )
+
+        def get_template(self, _template_id):
+            return SimpleNamespace(name="agent-goal", id="t1", instructions="x")
 
         def update_template(self, *_args, **_kwargs):
             return None

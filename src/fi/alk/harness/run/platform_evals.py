@@ -41,6 +41,7 @@ MODEL = "turing_large"
 # Names the platform accepts, and which are stable for the same sub-goal on the same agent, so
 # that running a suite twice reuses one eval rather than making a second.
 _ALLOWED = re.compile(r"[^a-z0-9_-]+")
+_MAX_NAME_LENGTH = 64
 
 
 def _credentials() -> tuple[str, str, str]:
@@ -89,17 +90,41 @@ def configured() -> bool:
     return bool(api_key and secret_key)
 
 
-def eval_name(agent: str, sub_goal: str, claim: str, rules: list[str] | None = None) -> str:
+def _platform_name(raw: str) -> str:
+    slug = _ALLOWED.sub("-", raw.lower()).strip("-")
+    stem = slug.strip("-_")
+    if "-_" in stem or "_-" in stem:
+        stem = re.sub(r"[-_]+", "-", stem)
+    if stem == slug and 0 < len(stem) <= _MAX_NAME_LENGTH:
+        return stem
+
+    # Keep repaired or shortened names distinct even when their prefixes match.
+    suffix = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    prefix = stem[: _MAX_NAME_LENGTH - len(suffix) - 1].rstrip("-_") or "eval"
+    return f"{prefix}-{suffix}"
+
+
+def eval_name(
+    agent: str,
+    sub_goal: str,
+    claim: str | None = None,
+    rules: list[str] | None = None,
+) -> str:
     """Name one version of a sub-goal, within the platform's 64-character limit."""
-    identity = json.dumps([sub_goal, instructions_for(claim, agent, rules)])
+    if claim is None and rules is None:
+        return _platform_name(f"{agent}-{sub_goal}")
+    identity = json.dumps([sub_goal, instructions_for(claim or "", agent, rules)])
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
-    prefix = _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-")[:47]
+    slug = _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-_")
+    if "-_" in slug or "_-" in slug:
+        slug = re.sub(r"[-_]+", "-", slug)
+    prefix = slug[: _MAX_NAME_LENGTH - len(digest) - 1].rstrip("-_")
     return f"{prefix}-{digest}" if prefix else digest
 
 
 def suite_eval_name(agent: str, eval_name: str) -> str:
     """A stable, non-colliding platform name for a suite-wide evaluation."""
-    return _ALLOWED.sub("-", f"{agent}-suite-{eval_name}".lower()).strip("-")[:64]
+    return _platform_name(f"{agent}-suite-{eval_name}")
 
 
 def judge_builtin(
@@ -172,9 +197,11 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
         (one for one in getattr(found, "items", []) or [] if one.name == name), None
     )
     if existing is not None:
-        # Restore the instructions identified by this name if the platform copy was edited.
-        if (getattr(existing, "instructions", "") or "") != wanted:
-            manager.update_template(existing.id, instructions=wanted, model=MODEL)
+        # Refresh the harness instructions while preserving the owner's model and settings.
+        get_template = getattr(manager, "get_template", None)
+        detail = get_template(existing.id) if callable(get_template) else existing
+        if getattr(detail, "instructions", None) != wanted:
+            manager.update_template(existing.id, instructions=wanted)
         return True
     try:
         manager.create_template(

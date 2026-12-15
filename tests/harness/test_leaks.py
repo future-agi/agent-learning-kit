@@ -64,6 +64,43 @@ def test_actor_brief_leak():
     assert found[0].grader_field == "sub_goal:explains_window.judged"
 
 
+def test_proof_checks_the_participating_actors_saved_and_scenario_briefs(monkeypatch, tmp_path):
+    from fi.alk.harness.actors import Actor, ActorList, save_actors
+    from fi.alk.harness.prove import BlockedReason, load_world_actors, prove
+    from fi.alk.harness.scenario import Scenario
+
+    from proof_world import LOOKED_UP_O10, install, refund_case
+
+    install(monkeypatch)
+    judged = "Summarize the review process and name the next available appointment"
+    clerk = Actor(id="clerk", name="Clerk", goal=judged)
+    opener = Actor(id="opener", name="Opener", prompt=judged)
+    other = Actor(id="visitor", name="Visitor", goal=judged)
+    actors = [clerk, opener, other]
+    save_actors(tmp_path, ActorList(actors=actors))
+    assert load_world_actors(tmp_path) == [actor.model_dump() for actor in actors]
+
+    refund = refund_case(
+        actors=[{"id": "clerk", "instruction": "Ask about 37.25.", "knowledge": [{"kind": "facts", "text": judged}]}],
+        starts_with={"actor": "opener", "text": "Begin the review."},
+    )
+    case = Scenario.model_validate(vars(refund))
+    after_fee = _check(
+        "total = sum(world.data['orders'][order]['total'] - 5.25 for order in world.data['refunds'])\n"
+        "return None if total == 37.25 else 'wrong refund total'"
+    )
+    goals = _catalogue(refund_once={"judged": judged, "check": after_fee}, looked_up={"check": LOOKED_UP_O10})
+    proof = prove(case, goals, tmp_path)
+
+    assert not proof.proved and proof.blocked_reason() == BlockedReason.ANSWER_LEAKED
+    assert {(one["field"], one["grader_field"]) for one in proof.leaks if one["who"] == "actor"} == {
+        ("clerk.goal", "sub_goal:refund_once.judged"),
+        ("clerk.scenario.instruction", "check literal"),
+        ("clerk.scenario.knowledge", "sub_goal:refund_once.judged"),
+        ("opener.prompt", "sub_goal:refund_once.judged"),
+    }
+
+
 def test_initial_message_repeating_instruction_leaks():
     instruction = "You bought a lamp twenty days ago and it arrived broken so you want a refund"
     persona = {"name": "Dana", "initial_message": "Hi, I bought a lamp twenty days ago and it arrived broken."}
@@ -110,6 +147,14 @@ def test_failure_message_is_not_grader_only():
 
 def _step(tool, **arguments):
     return SimpleNamespace(tool=tool, arguments=arguments)
+
+
+def test_reference_email_to_an_actors_own_identity_is_not_a_leak():
+    address = "clerk@example.test"
+    case = _case(actors=[{"id": "clerk"}], solution=[_step("email.send", to=address)])
+    actors = [{"id": "clerk", "identities": {"email": address}}]
+
+    assert leaks(case, Catalogue(), actors=actors, world_state=None) == []
 
 
 def test_solution_argument_in_the_opening_is_a_leak():

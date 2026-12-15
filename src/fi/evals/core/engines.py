@@ -11,6 +11,7 @@ import inspect
 import json as _json
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from typing import Any, Dict, Optional
 
 from .result import EvalResult
@@ -81,6 +82,8 @@ def _extract_result(
         for k in ("eval_id", "output_type", "status_code", "refusal_code")
         if getattr(r, k, None) is not None
     }
+    raw_usage = getattr(r, "usage", None)
+    usage = dict(raw_usage) if isinstance(raw_usage, Mapping) else None
     err = getattr(r, "error", None)
     st = getattr(r, "status", None)
     status_code = getattr(r, "status_code", None)
@@ -102,6 +105,7 @@ def _extract_result(
             reason=r.reason or base_err,
             latency_ms=latency_ms,
             metadata=meta,
+            usage=usage,
         )
 
     score = _normalise_score(r.output)
@@ -124,6 +128,7 @@ def _extract_result(
             status="failed",
             error=error_msg,
             metadata=meta,
+            usage=usage,
         )
 
     return EvalResult(
@@ -133,6 +138,7 @@ def _extract_result(
         latency_ms=latency_ms,
         status="completed",
         metadata=meta,
+        usage=usage,
     )
 
 

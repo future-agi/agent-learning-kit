@@ -652,9 +652,11 @@ def _run_eval_case(
     test_index: int,
     base_dir: Path,
 ) -> Dict[str, Any]:
+    from fi.evals.llm.usage import aggregate_usage
+
     variables = _as_dict(test.get("vars"))
     rendered_prompt = _render_template(str(prompt.get("template") or ""), variables)
-    output = _provider_output(
+    output, provider_usage = _provider_result(
         provider=provider,
         prompt=rendered_prompt,
         variables=variables,
@@ -688,7 +690,26 @@ def _run_eval_case(
         }
         for failure in failures
     ]
-    return {
+    usages = [
+        u
+        for u in [
+            provider_usage,
+            *(
+                a.get("usage")
+                for a in assertion_results
+                if isinstance(a, Mapping)
+            ),
+        ]
+        if isinstance(u, Mapping) and u
+    ]
+    if len(usages) == 1:
+        case_usage: Optional[Dict[str, Any]] = dict(usages[0])
+    elif len(usages) > 1:
+        case_usage = aggregate_usage(usages)
+    else:
+        case_usage = None
+
+    case_row: Dict[str, Any] = {
         "index": test_index,
         "id": case_id,
         "name": case_id,
@@ -710,6 +731,45 @@ def _run_eval_case(
             }
         ],
     }
+    if case_usage is not None:
+        case_row["usage"] = case_usage
+        if case_usage.get("model"):
+            case_row["model"] = case_usage["model"]
+    elif provider.get("model"):
+        case_row["model"] = provider.get("model")
+    return case_row
+
+
+def _provider_result(
+    *,
+    provider: Mapping[str, Any],
+    prompt: str,
+    variables: Mapping[str, Any],
+    test: Mapping[str, Any],
+    base_dir: Path,
+) -> tuple[str, Optional[Dict[str, Any]]]:
+    provider_type = str(provider.get("type") or "echo").lower().replace("-", "_")
+    if (
+        provider_type in {"litellm", "llm", "vertex", "vertex_ai", "gemini"}
+        and _provider_output is _ORIG_PROVIDER_OUTPUT
+        and _litellm_provider_output is _ORIG_LITELLM_PROVIDER_OUTPUT
+    ):
+        return _litellm_provider_result(
+            provider=provider,
+            prompt=prompt,
+            variables=variables,
+            provider_type=provider_type,
+        )
+    return (
+        _provider_output(
+            provider=provider,
+            prompt=prompt,
+            variables=variables,
+            test=test,
+            base_dir=base_dir,
+        ),
+        None,
+    )
 
 
 def _provider_output(
@@ -767,23 +827,14 @@ def _provider_output(
     raise ManifestError(f"unsupported eval suite provider type: {provider_type}")
 
 
-def _litellm_provider_output(
+def _litellm_provider_result(
     *,
     provider: Mapping[str, Any],
     prompt: str,
     variables: Mapping[str, Any],
     provider_type: str,
-) -> str:
-    """Call a live LLM through litellm.
-
-    Routes any litellm-supported model. Use ``type: vertex`` (or ``gemini``)
-    with a bare ``model`` name to reach Vertex AI — authentication comes from
-    ``GOOGLE_APPLICATION_CREDENTIALS`` and routing from the ``vertex_project`` /
-    ``vertex_location`` provider fields (or the matching ``VERTEXAI_*`` env
-    vars). Use ``type: litellm`` with a fully-qualified model string
-    (``vertex_ai/gemini-2.5-flash``, ``gpt-4o-mini``, ``claude-3-5-sonnet``)
-    for any other provider.
-    """
+) -> tuple[str, Optional[Dict[str, Any]]]:
+    """Call a live LLM through litellm and return ``(content, usage)``."""
     try:
         import litellm
     except Exception as exc:  # pragma: no cover - import guard
@@ -791,6 +842,8 @@ def _litellm_provider_output(
             f"provider type `{provider_type}` requires litellm; reinstall "
             "agent-learning-kit"
         ) from exc
+
+    from fi.evals.llm.usage import extract_response_usage
 
     model = str(provider.get("model") or "").strip()
     if not model:
@@ -828,7 +881,38 @@ def _litellm_provider_output(
     litellm.drop_params = True
     response = litellm.completion(model=model, messages=messages, **kwargs)
     content = response.choices[0].message.content
-    return str(content or "")
+    usage = extract_response_usage(response, model=model)
+    return str(content or ""), usage
+
+
+def _litellm_provider_output(
+    *,
+    provider: Mapping[str, Any],
+    prompt: str,
+    variables: Mapping[str, Any],
+    provider_type: str,
+) -> str:
+    """Call a live LLM through litellm.
+
+    Routes any litellm-supported model. Use ``type: vertex`` (or ``gemini``)
+    with a bare ``model`` name to reach Vertex AI — authentication comes from
+    ``GOOGLE_APPLICATION_CREDENTIALS`` and routing from the ``vertex_project`` /
+    ``vertex_location`` provider fields (or the matching ``VERTEXAI_*`` env
+    vars). Use ``type: litellm`` with a fully-qualified model string
+    (``vertex_ai/gemini-2.5-flash``, ``gpt-4o-mini``, ``claude-3-5-sonnet``)
+    for any other provider.
+    """
+    content, _ = _litellm_provider_result(
+        provider=provider,
+        prompt=prompt,
+        variables=variables,
+        provider_type=provider_type,
+    )
+    return content
+
+
+_ORIG_PROVIDER_OUTPUT = _provider_output
+_ORIG_LITELLM_PROVIDER_OUTPUT = _litellm_provider_output
 
 
 def _artifact_provider_output(
@@ -1085,7 +1169,7 @@ def _evaluate_fi_eval_assertion(
             "error_kind": "judge_setup_error",
             "reason": reason or err_msg,
         }
-    return {
+    out: Dict[str, Any] = {
         "type": "fi_eval",
         "eval": eval_name,
         "engine": engine,
@@ -1096,6 +1180,10 @@ def _evaluate_fi_eval_assertion(
         "actual": round(score_value, 4),
         "passed": bool(score_value >= threshold),
     }
+    raw_usage = getattr(result, "usage", None)
+    if isinstance(raw_usage, Mapping) and raw_usage:
+        out["usage"] = dict(raw_usage)
+    return out
 
 
 def evaluate_assertions(
@@ -1236,33 +1324,62 @@ def _suite_result(
     passed = (score >= threshold) and (passed_count == case_count)
     if dry_run:
         passed = True
+    from fi.evals.llm.usage import aggregate_usage
+
+    suite_usage = aggregate_usage(case.get("usage") for case in cases)
+    summary_payload: Dict[str, Any] = {
+        "score": round(score, 4),
+        "threshold": threshold,
+        "provider_count": len(_as_list(suite.get("providers"))),
+        "prompt_count": len(_as_list(suite.get("prompts"))),
+        "test_count": len(_as_list(suite.get("tests"))),
+        "case_count": case_count,
+        "passed_case_count": passed_count,
+        "failed_case_count": case_count - passed_count,
+        "assertion_count": assertion_count,
+        "passed_assertion_count": assertion_count - failed_assertion_count,
+        "failed_assertion_count": failed_assertion_count,
+        "dry_run": dry_run,
+    }
+    if suite_usage is not None:
+        summary_payload["usage"] = suite_usage
+
+    provider_entries: List[Dict[str, Any]] = []
+    for provider in _as_list(suite.get("providers")):
+        if isinstance(provider, Mapping):
+            entry: Dict[str, Any] = {
+                "id": provider.get("id"),
+                "type": provider.get("type"),
+            }
+            if provider.get("model"):
+                entry["model"] = provider.get("model")
+            provider_entries.append(entry)
+
+    evaluation_payload: Dict[str, Any] = {
+        "passed": passed,
+        "score": round(score, 4),
+        "threshold": threshold,
+        "cases": list(cases),
+        "findings": [
+            finding
+            for case in cases
+            for finding in _as_list(case.get("findings"))
+            if isinstance(finding, Mapping)
+        ],
+    }
+    if suite_usage is not None:
+        evaluation_payload["usage"] = suite_usage
+
     return {
         "schema_version": CLI_SCHEMA_VERSION,
         "kind": EVAL_SUITE_SCHEMA_VERSION,
         "name": name,
         "status": "passed" if passed else "failed",
         "exit_code": 0 if passed else 1,
-        "summary": {
-            "score": round(score, 4),
-            "threshold": threshold,
-            "provider_count": len(_as_list(suite.get("providers"))),
-            "prompt_count": len(_as_list(suite.get("prompts"))),
-            "test_count": len(_as_list(suite.get("tests"))),
-            "case_count": case_count,
-            "passed_case_count": passed_count,
-            "failed_case_count": case_count - passed_count,
-            "assertion_count": assertion_count,
-            "passed_assertion_count": assertion_count - failed_assertion_count,
-            "failed_assertion_count": failed_assertion_count,
-            "dry_run": dry_run,
-        },
+        "summary": summary_payload,
         "eval_suite": {
             "version": suite.get("version") or EVAL_SUITE_SCHEMA_VERSION,
-            "providers": [
-                {"id": provider.get("id"), "type": provider.get("type")}
-                for provider in _as_list(suite.get("providers"))
-                if isinstance(provider, Mapping)
-            ],
+            "providers": provider_entries,
             "prompts": [
                 {"id": prompt.get("id")}
                 for prompt in _as_list(suite.get("prompts"))
@@ -1275,18 +1392,7 @@ def _suite_result(
             ],
             "cases": list(cases),
         },
-        "evaluation": {
-            "passed": passed,
-            "score": round(score, 4),
-            "threshold": threshold,
-            "cases": list(cases),
-            "findings": [
-                finding
-                for case in cases
-                for finding in _as_list(case.get("findings"))
-                if isinstance(finding, Mapping)
-            ],
-        },
+        "evaluation": evaluation_payload,
         "duration_seconds": duration_seconds,
     }
 

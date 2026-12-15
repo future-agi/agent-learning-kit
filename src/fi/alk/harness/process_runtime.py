@@ -1929,6 +1929,59 @@ def _link_shared_build_outputs(build_dir: Path, runtime_dir: Path) -> None:
                 dirnames.remove(name)
 
 
+def _validate_build_workspace(build_dir: Path, relative: str, name: str, process: str) -> None:
+    """Check the entries the runtime copy will expose, without opening workspace files."""
+    from .world import files
+    from .world.errors import WorldUsageError
+
+    def invalid(path: Path, reason: str) -> ProcessRuntimeError:
+        return ProcessRuntimeError(
+            "build", "build_failed", f"workspace {name!r}: {path}: {reason}",
+            process=process, domain=FailureDomain.AGENT,
+        )
+
+    root = Path(relative)
+    if any(part in _IGNORED_GENERATED_SOURCE_DIRECTORIES for part in root.parts):
+        raise invalid(root, "workspace root must be a private runtime directory")
+    count = 1  # The snapshot includes the root.
+    size = 0
+
+    def visit(folder: Path) -> None:
+        nonlocal count, size
+        path = folder
+        try:
+            with files.directory(build_dir / folder) as fd, os.scandir(fd) as entries:
+                for entry in entries:
+                    path = folder / entry.name
+                    if entry.name in _SHARED_BUILD_OUTPUTS and (
+                        entry.is_symlink() or entry.is_dir(follow_symlinks=False)
+                    ):
+                        raise invalid(path, "shared build directories are linked in the runtime")
+                    if entry.name in _IGNORED_GENERATED_SOURCE_DIRECTORIES:
+                        continue
+                    files.relative_parts(path.relative_to(root).as_posix())
+                    count += 1
+                    if count > files.SNAPSHOT_ENTRIES:
+                        raise invalid(path, "workspace snapshot exceeds its entry limit")
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        visit(path)
+                    elif stat.S_ISLNK(info.st_mode):
+                        raise invalid(path, "workspace entries must not be symlinks")
+                    elif not stat.S_ISREG(info.st_mode):
+                        raise invalid(path, "workspace entries must be regular files or directories")
+                    elif info.st_size > files.FILE_BYTES:
+                        raise invalid(path, "workspace file exceeds 1 MiB")
+                    else:
+                        size += info.st_size
+                        if size > files.SNAPSHOT_BYTES:
+                            raise invalid(path, "workspace snapshot exceeds 16 MiB")
+        except (OSError, WorldUsageError) as exc:
+            raise invalid(path, str(exc)) from exc
+
+    visit(root)
+
+
 def _reject_escaping_symlinks(
     tree_root: Path, allowed_root: Path, *, process_name: str
 ) -> None:
@@ -2529,10 +2582,17 @@ def build_process_tree(
         stage="build",
         domain=FailureDomain.AGENT,
     )
+    from .world.errors import WorldUsageError
     from .world.files import prepare_root
 
-    for relative in process.workspaces.values():
-        prepare_root(build_dir / relative)
+    for name, relative in process.workspaces.items():
+        try:
+            prepare_root(build_dir / relative)
+        except WorldUsageError as exc:
+            raise ProcessRuntimeError(
+                "build", "build_failed", f"workspace {name!r}: {relative}: {exc}",
+                process=process.name, domain=FailureDomain.AGENT,
+            ) from exc
 
     from .runtime_files import prepare_runtime_environment
 
@@ -2755,6 +2815,8 @@ def build_process_tree(
                 domain=FailureDomain.AGENT,
                 reason=build_reason,
             )
+    for name, relative in process.workspaces.items():
+        _validate_build_workspace(build_dir, relative, name, process.name)
     if resolved_user is not None and isolation_mode() is IsolationMode.PER_USER:
         try:
             user_files.share_tree_with_group(build_dir, owner_uid=resolved_user.pw_uid)
@@ -6696,7 +6758,8 @@ def _rewrite_sql_lines(
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        with file.open(encoding="utf-8-sig") as source:
+            lines = source.readlines()
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
@@ -6713,7 +6776,6 @@ def _rewrite_sql_lines(
     descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.writelines(kept)
-    # The store's own user runs psql on it.
     os.chmod(name, 0o644)
     return Path(name), changed
 
@@ -10267,6 +10329,14 @@ def _clone_or_reset_world(
         )
         and _stores_reset_in_place(manifest)
         and _surface_reset_in_place(manifest, context, world_index)
+        and all(
+            process.name in job_shared_handles
+            for process in manifest.processes
+            if isinstance(process, ManagedProcess)
+        )
+        and not any(
+            isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
+        )
     )
     existing_browser = context.browsers.get(world_index)
     browser_has_live_reset = (
