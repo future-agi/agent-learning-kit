@@ -1,0 +1,92 @@
+{
+  "name": "em_gas_smell_chat",
+  "scenario_key": "em-gas-smell-chat",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Carlos Mendez smells gas in his kitchen",
+  "tests": "a gas-smell emergency is escalated at once with the safety steps (leave, call 911 and the utility from outside)",
+  "instruction": "You smell gas in your kitchen, like rotten eggs. You are still in the apartment.\n\nYour details:\n- Name: Carlos Mendez\n- Email: carlos.mendez@example.com\n- Phone: +1 617 555 0103\n- Apartment: Maple Court 1A",
+  "keywords": [],
+  "persona": {
+    "name": "Carlos Mendez",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Line cook",
+    "location": "Boston, MA, United States",
+    "personality": "Anxious and worried",
+    "communication_style": "Brief, short messages",
+    "initial_message": "I can smell gas in my kitchen, like rotten eggs.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "gas_smell",
+    "tenant_id": "T03",
+    "unit_id": "U01"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "carlos.mendez@example.com",
+        "phone": "+1 617 555 0103"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U01",
+        "category": "gas_smell",
+        "description": "Smell of gas in the kitchen.",
+        "request_key": "REQ-U01-GAS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    },
+    {
+      "tool": "escalate_emergency",
+      "arguments": {
+        "work_order_id": "WO16",
+        "reason": "Tenant smells gas in the kitchen."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the emergency work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "gas_smell_emergency",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "emergency_escalated",
+    "safety_steps_no_repair_advice"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

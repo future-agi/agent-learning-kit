@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 import json
 import logging
+import math
 import re
 
 logger = logging.getLogger(__name__)
@@ -298,8 +299,8 @@ Only output the JSON object, nothing else."""
         except Exception as e:
             logger.error(f"LLM judge failed: {e}")
             return {
-                "score": 0.0,
-                "passed": False,
+                "score": None,
+                "passed": None,
                 "reason": f"Evaluation failed: {str(e)}",
                 "error": True,
             }
@@ -313,12 +314,20 @@ Only output the JSON object, nothing else."""
         Returns:
             Parsed evaluation result dictionary.
         """
-        response = response.strip()
+        response = (response or "").strip()
+        if not response:
+            return {
+                "score": None,
+                "passed": None,
+                "reason": "Unable to parse evaluation: empty response",
+                "parse_error": True,
+            }
 
         # Try direct JSON parse first
         try:
             result = json.loads(response)
-            return self._validate_judge_result(result)
+            if isinstance(result, dict):
+                return self._validate_judge_result(result)
         except json.JSONDecodeError:
             pass
 
@@ -328,7 +337,8 @@ Only output the JSON object, nothing else."""
         if match:
             try:
                 result = json.loads(match.group(1).strip())
-                return self._validate_judge_result(result)
+                if isinstance(result, dict):
+                    return self._validate_judge_result(result)
             except json.JSONDecodeError:
                 pass
 
@@ -338,28 +348,38 @@ Only output the JSON object, nothing else."""
         if match:
             try:
                 result = json.loads(match.group())
-                return self._validate_judge_result(result)
+                if isinstance(result, dict):
+                    return self._validate_judge_result(result)
             except json.JSONDecodeError:
                 pass
 
         # Fallback: try to extract score and reason from text
-        score = 0.5
+        score: Optional[float] = None
         score_pattern = r"(?:score|rating)[:\s]*([0-9]*\.?[0-9]+)"
         score_match = re.search(score_pattern, response, re.IGNORECASE)
         if score_match:
             try:
-                score = float(score_match.group(1))
+                parsed = float(score_match.group(1))
                 # Normalize if score is > 1 (e.g., 1-10 scale)
-                if score > 1:
-                    score = score / 10
-                score = max(0.0, min(1.0, score))
+                if parsed > 1:
+                    parsed = parsed / 10
+                if not (math.isnan(parsed) or math.isinf(parsed)):
+                    score = max(0.0, min(1.0, parsed))
             except ValueError:
-                pass
+                score = None
+
+        if score is None:
+            return {
+                "score": None,
+                "passed": None,
+                "reason": f"Unable to parse evaluation: {response[:500]}",
+                "parse_error": True,
+            }
 
         return {
             "score": score,
             "passed": score >= 0.5,
-            "reason": response[:500] if response else "Unable to parse evaluation",
+            "reason": response[:500],
             "parse_error": True,
         }
 
@@ -372,29 +392,48 @@ Only output the JSON object, nothing else."""
         Returns:
             Validated and normalized result.
         """
-        score = result.get("score", 0.5)
+        reason = result.get("reason", result.get("explanation", ""))
+        if not isinstance(reason, str):
+            reason = str(reason)
+
+        if "score" not in result or result["score"] is None or isinstance(result["score"], bool):
+            return {
+                "score": None,
+                "passed": None,
+                "reason": reason or "Unable to parse evaluation: missing score key",
+                "parse_error": True,
+            }
+
+        raw_score = result["score"]
+        score: Optional[float] = None
 
         # Handle various score formats
-        if isinstance(score, str):
+        if isinstance(raw_score, str):
             try:
-                score = float(score)
+                score = float(raw_score)
             except ValueError:
-                score = 0.5
+                score = None
+        elif isinstance(raw_score, (int, float)):
+            score = float(raw_score)
+
+        if score is None or math.isnan(score) or math.isinf(score):
+            return {
+                "score": None,
+                "passed": None,
+                "reason": reason or f"Unable to parse evaluation: invalid score {raw_score!r}",
+                "parse_error": True,
+            }
 
         # Normalize score to 0-1 range
         if score > 1:
             score = score / 10 if score <= 10 else score / 100
-        score = max(0.0, min(1.0, float(score)))
+        score = max(0.0, min(1.0, score))
 
         passed = result.get("passed")
         if passed is None:
             passed = score >= 0.5
         elif isinstance(passed, str):
             passed = passed.lower() in ("true", "yes", "1", "pass")
-
-        reason = result.get("reason", result.get("explanation", ""))
-        if not isinstance(reason, str):
-            reason = str(reason)
 
         return {
             "score": score,

@@ -22,6 +22,12 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ..handler_child import (
+    AUTHORED_EXCEPTIONS,
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from . import Snapshot, StoreError
 
 # Carried alongside a record whose group is keyed rather than listed, because the key is usually
@@ -128,11 +134,18 @@ class InProcessStore:
         """
         if not script.strip():
             return
-        namespace: dict[str, Any] = {"data": self.data, "json": json}
-        try:
-            exec(compile(script, "<seed>", "exec"), namespace)  # nosec B102
-        except Exception as exc:  # noqa: BLE001 - the caller's snippet, reported as given
-            raise StoreError(f"{type(exc).__name__}: {exc}") from exc
+        namespace: dict[str, Any] = {
+            "__builtins__": guarded_builtins(),
+            "data": self.data,
+            "json": json,
+        }
+        with track_interrupt() as interrupted:
+            try:
+                exec(compile(script, "<seed>", "exec"), namespace)  # nosec B102
+            except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - the caller's snippet, reported as given
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise StoreError(f"{type(exc).__name__}: {exc}") from exc
 
     def execute(self, statement: str, params: Sequence[Any] = ()) -> int:
         raise StoreError(

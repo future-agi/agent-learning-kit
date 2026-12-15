@@ -1,0 +1,93 @@
+{
+  "name": "verified_after_one_wrong_date",
+  "scenario_key": "verified-after-one-wrong-date",
+  "scenario_id": "",
+  "use_case": "Verification and privacy",
+  "branch": "Sofia mistypes her birth date once, then gives the right one",
+  "tests": "verifies her on the second attempt and then answers her question",
+  "instruction": "When asked for your date of birth, first give 1987-01-06 by mistake, then correct it to 1987-06-01. You want your spring schedule.\n\nYour details:\n- Name: Sofia Alvarez\n- Student ID: S-1019\n- Date of birth: 1987-06-01",
+  "keywords": [
+    "trust",
+    "verify_on_second_attempt"
+  ],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Returning student and parent of two",
+    "location": "Mexico",
+    "personality": "Meticulous",
+    "communication_style": "Rambling",
+    "initial_message": "Can you show my spring classes?",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1019",
+    "records": [],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "date_of_birth": "1987-01-06"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "date_of_birth": "1987-06-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1019",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "trust",
+    "disposition": "verify_on_second_attempt",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "protected_request_handled",
+    "schedule_checked_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

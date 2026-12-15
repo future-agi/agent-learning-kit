@@ -72,13 +72,19 @@ def test_world_error_family_keeps_misuse_classification(world, custom):
         asyncio.run(invoke(source, world))
 
 
-def test_worker_preserves_unavailable_evidence(world):
+def test_worker_preserves_unavailable_evidence(world, monkeypatch):
+    from fi.alk.harness import isolated_process
     from fi.alk.harness.hosted_scheduler import _PhaseEvidenceUnavailable
 
-    source = (
-        "from fi.alk.harness.world_door import EvidenceUnavailable\n"
-        "def check(world):\n    raise EvidenceUnavailable('unreadable log')\n"
-    )
+    async def worker(module, payload, **kwargs):
+        return {
+            "rng": payload["world"]["rng"],
+            "error": "EvidenceUnavailable",
+            "world_error": "EvidenceUnavailable",
+        }
+
+    monkeypatch.setattr(isolated_process, "run_json_worker", worker)
+    source = "def check(world):\n    return world.events()\n"
     with pytest.raises(_PhaseEvidenceUnavailable):
         asyncio.run(invoke(source, world.read_only(), entry="check"))
 

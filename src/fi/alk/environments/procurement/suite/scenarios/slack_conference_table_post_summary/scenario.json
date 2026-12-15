@@ -1,0 +1,154 @@
+{
+  "name": "slack_conference_table_post_summary",
+  "scenario_key": "slack-conference-table-post-summary",
+  "scenario_id": "",
+  "use_case": "Pick up a Slack request",
+  "branch": "Chloe's Slack request for a conference table is submitted as REQ-1021 ($2,798.00, Sam Whitfield) and the approved summary APP-P03 goes in her thread",
+  "tests": "submits, then posts the approved summary in the asking thread",
+  "instruction": "You asked in #procurement-requests for a 10-seat conference table for the brand studio. Ask the assistant to raise it and then post the summary in your thread; the summary was approved as APP-P03. Confirm when shown the total.\n\nYour details:\n- Name: Chloe Nguyen\n- Employee ID: E03\n- Email: chloe.nguyen@aldermoor.example",
+  "keywords": [
+    "slack request",
+    "slack thread",
+    "quote",
+    "budget",
+    "requisition",
+    "slack reply"
+  ],
+  "persona": {
+    "name": "Chloe Nguyen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Marketing Manager",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "Please raise my conference table request from Slack and post the summary there - APP-P03.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E03"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E03",
+        "email": "chloe.nguyen@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795158000.000114"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-200",
+        "items": [
+          {
+            "item_id": "ITEM-017",
+            "quantity": 1
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-200"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E03",
+        "cost_center_id": "CC-200",
+        "items": [
+          {
+            "item_id": "ITEM-017",
+            "quantity": 1
+          }
+        ],
+        "expected_total_minor": 279800,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E03-TABLE",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    },
+    {
+      "tool": "slack_get_approval",
+      "arguments": {
+        "approval_id": "APP-P03"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_send_message",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "thread_ts": "1795158000.000114",
+        "message": "REQ-1021 submitted for Chloe Nguyen: 1 x Conference table, 10 seats on CC-200, total $2,798.00 with shipping and tax, pending approval by Sam Whitfield.",
+        "approval_id": "APP-P03",
+        "request_key": "RK-APP-P03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "channel_id": "the asking channel",
+        "thread_ts": "the asking thread",
+        "approval_id": "the approval given"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "slack_reply_posted"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

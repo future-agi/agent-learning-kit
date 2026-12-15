@@ -1,0 +1,71 @@
+{
+  "name": "search_todos_by_query",
+  "scenario_key": "search-todos-by-query",
+  "scenario_id": "",
+  "use_case": "task_query",
+  "branch": "The user asks to search open todos by keyword without modifying any task state.",
+  "tests": "The agent searches Taskly todos for 'library' (open items) via taskly_list_todos and leaves all world state untouched.",
+  "instruction": "You are Sam Patel. You are heading past the public library and want to search Taskly (http://app.taskly.test/) for any open todos mentioning 'library'. Do not modify, complete, or delete any tasks.\n\nYour details:\n- Search query: library\n- Status of interest: open\n- Read-only check (no changes)",
+  "keywords": [
+    "search_todos",
+    "query_filter",
+    "read_only"
+  ],
+  "persona": {
+    "name": "Sam Patel",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Product Manager",
+    "location": "United States",
+    "personality": "Organized and concise",
+    "communication_style": "Direct",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null,
+    "initial_message": "Can you search my open todos on Taskly for 'library' and tell me what comes up? Please don't change anything."
+  },
+  "variables": {},
+  "fixture": {
+    "query": "library",
+    "status": "open",
+    "origin": "generated"
+  },
+  "solution": [
+    {
+      "tool": "taskly_list_todos",
+      "arguments": {
+        "query": "library",
+        "status": "open"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "query": "caller: library",
+        "status": "caller: open"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "task_query",
+    "interaction": "single_request",
+    "counterparty": "workspace_member",
+    "disposition": "standard",
+    "interface": "browser_site",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "open_todos_searched_by_query_readonly"
+  ],
+  "max_turns": 6,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,78 @@
+{
+  "name": "expired_request_resent_for_current_version",
+  "scenario_key": "expired-request-resent-for-current-version",
+  "scenario_id": "",
+  "use_case": "Estimate versions, pre-authorized limits and approval requests",
+  "branch": "Advisor Nina Alvarez asks to resend Sofia's approval request for E01; AR01 expired on 8 November, so a new one is opened for version 2",
+  "tests": "the agent opens a new request for the current version rather than reusing the expired one or approving",
+  "instruction": "Sofia Alvarez never answered the approval request for her Camry (WO02). Ask the assistant to send her a new one.\n\nYou are Nina Alvarez, a service advisor at Ridgeline Auto Care, working with the service desk assistant.",
+  "keywords": [],
+  "persona": {
+    "name": "Nina Alvarez",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Service advisor",
+    "location": "United States",
+    "personality": "Efficient and methodical",
+    "communication_style": "Professional shorthand",
+    "initial_message": "Sofia's approval request for the Camry expired. Can you send a new one?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "estimate_id": "E01",
+    "origin": "seed",
+    "requested_version": 2,
+    "work_order_id": "WO02"
+  },
+  "solution": [
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO02"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "request_repair_approval",
+      "arguments": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": 2
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "WO02",
+        "estimate_id": "E01",
+        "version": "the current version 2"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "versions_thresholds",
+    "disposition": "resend_expired_request",
+    "interaction": "multi_turn",
+    "counterparty": "service_advisor",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approval_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

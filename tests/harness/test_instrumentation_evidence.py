@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import ast
 import json
+import os
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from fi.alk.harness import instrumentation_evidence, python_source, tools, workspace_glob
+from fi.alk.harness.contract import Runtime
 from fi.alk.harness.instrumentation_evidence import detect_instrumentation
 from fi.alk.harness.python_source import LARGEST_PARSED_MODULE
 from fi.alk.harness.tools import accept_contract
@@ -769,6 +772,165 @@ def test_a_root_dockerfile_cmd_decides_before_the_workdirs(tmp_path: Path) -> No
     assert _saved_instrumentation(tmp_path, files, _INFERRED) == "none"
 
 
+_PYTHON_DOCKERFILE = 'FROM python:3.12\nCMD ["python", "helper.py"]\n'
+_NODE_DOCKERFILE = 'FROM node:22\nCMD ["node", "server.js"]\n'
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["docker/python.Dockerfile", "../elsewhere.Dockerfile"],
+    ids=["in_the_tree", "out_of_the_tree"],
+)
+def test_a_root_dockerfile_that_is_a_link_is_not_read(
+    tmp_path: Path, target: str
+) -> None:
+    """A link to a file is not read wherever it points. Bundling may start its CMD, so no command
+    is known, and the workdir's CMD does not decide."""
+    (tmp_path / "elsewhere.Dockerfile").write_text(_PYTHON_DOCKERFILE, encoding="utf-8")
+    source = _repository(
+        tmp_path / "source",
+        {
+            "docker/python.Dockerfile": _PYTHON_DOCKERFILE,
+            "agent/Dockerfile": _NODE_DOCKERFILE,
+        },
+    )
+    (source / "Dockerfile").symlink_to(target)
+
+    command = tools._launch_command(source, Runtime(**_INFERRED), None)
+    assert command == []
+
+
+@pytest.mark.parametrize("layout", ["dangling", "to_a_folder", "loop", "a_folder"])
+def test_a_root_dockerfile_that_is_no_regular_file_passes_to_the_workdir(
+    tmp_path: Path, layout: str
+) -> None:
+    """A folder, or a link that leads to no regular file, is no Dockerfile bundling reads. The
+    walk passes on to the workdir's CMD, as bundling does."""
+    source = _repository(
+        tmp_path / "source",
+        {
+            "docker/python.Dockerfile": _PYTHON_DOCKERFILE,
+            "agent/Dockerfile": _NODE_DOCKERFILE,
+        },
+    )
+    dockerfile = source / "Dockerfile"
+    if layout == "dangling":
+        dockerfile.symlink_to("missing.Dockerfile")
+    elif layout == "to_a_folder":
+        dockerfile.symlink_to("docker")
+    elif layout == "loop":
+        dockerfile.symlink_to("Dockerfile")
+    else:
+        dockerfile.mkdir()
+
+    command = tools._launch_command(source, Runtime(**_INFERRED), None)
+    assert command == ["node", "server.js"]
+
+
+def test_a_root_dockerfile_past_the_save_budget_is_not_read(tmp_path: Path) -> None:
+    """Read whole or not at all: the last CMD decides, and a cut could miss it. One not read
+    leaves no command known, and the workdir's CMD does not decide."""
+    budget = tools._SAVE_DOCKERFILE_BYTES
+    at_the_budget = _PYTHON_DOCKERFILE + "\n" * (budget - len(_PYTHON_DOCKERFILE))
+    runtime = Runtime(**_INFERRED)
+
+    at = _repository(
+        tmp_path / "at",
+        {"Dockerfile": at_the_budget, "agent/Dockerfile": _NODE_DOCKERFILE},
+    )
+    assert tools._launch_command(at, runtime, None)[-2:] == ["python", "helper.py"]
+
+    past = _repository(
+        tmp_path / "past",
+        {"Dockerfile": at_the_budget + "\n", "agent/Dockerfile": _NODE_DOCKERFILE},
+    )
+    assert tools._launch_command(past, runtime, None) == []
+
+
+def test_a_link_put_at_the_dockerfile_after_its_checks_is_not_followed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The checks see a regular file, and a link to a file takes its place before the open. The
+    open does not follow it: the Dockerfile is unread, as a link there before the checks is, and
+    the file it points to is not read."""
+    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, _dockerfile_run
+
+    source = _repository(
+        tmp_path / "source",
+        {"Dockerfile": _NODE_DOCKERFILE, "docker/python.Dockerfile": _PYTHON_DOCKERFILE},
+    )
+    dockerfile = source / "Dockerfile"
+    target = source / "docker" / "python.Dockerfile"
+    swapped: list[bool] = []
+    is_symlink = Path.is_symlink
+
+    # The last check before the open: it answers for the regular file, then the link goes in.
+    def checked_then_swapped(path: Path) -> bool:
+        answer = is_symlink(path)
+        if path == dockerfile and not swapped:
+            swapped.append(True)
+            dockerfile.unlink()
+            dockerfile.symlink_to("docker/python.Dockerfile")
+        return answer
+
+    read: list[tuple[int, int]] = []
+    os_read = os.read
+
+    def recorded_read(descriptor: int, size: int) -> bytes:
+        opened = os.fstat(descriptor)
+        read.append((opened.st_dev, opened.st_ino))
+        return os_read(descriptor, size)
+
+    monkeypatch.setattr(Path, "is_symlink", checked_then_swapped)
+    monkeypatch.setattr(os, "read", recorded_read)
+
+    with pytest.raises(DockerfileUnread):
+        _dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES)
+
+    assert swapped == [True]
+    pointed_to = target.stat()
+    assert (pointed_to.st_dev, pointed_to.st_ino) not in read
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes on this system")
+def test_a_pipe_at_the_dockerfile_that_passes_its_check_is_not_waited_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pipe put at the path after the checks; here the check is made to pass it. It is opened
+    without waiting on a writer, and unread as no regular file."""
+    from fi.alk.harness.bundle_author_v2 import DockerfileUnread, _dockerfile_run
+
+    source = tmp_path / "source"
+    source.mkdir()
+    dockerfile = source / "Dockerfile"
+    os.mkfifo(dockerfile)
+    is_file = Path.is_file
+    monkeypatch.setattr(
+        Path,
+        "is_file",
+        lambda path, *args, **kwargs: path == dockerfile or is_file(path, *args, **kwargs),
+    )
+
+    answers: list[object] = []
+
+    def read() -> None:
+        try:
+            answers.append(_dockerfile_run(source, largest=tools._SAVE_DOCKERFILE_BYTES))
+        except DockerfileUnread:
+            answers.append(DockerfileUnread)
+
+    reading = threading.Thread(target=read, daemon=True)
+    reading.start()
+    reading.join(10)
+    if reading.is_alive():
+        # Still waiting on a writer: one opens and closes, so the read ends past the test.
+        try:
+            os.close(os.open(dockerfile, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    assert answers == [DockerfileUnread]
+
+
 def test_a_python_callback_beside_a_node_dockerfile_keeps_its_python_reading(tmp_path: Path) -> None:
     """The root Dockerfile is a frontend's: the planner builds the Python agent and never runs that CMD."""
     files = {
@@ -966,7 +1128,7 @@ def test_workspace_membership_follows_npm_s_mapper(
 ) -> None:
     """npm's @npmcli/map-workspaces: minimatch globs, and a positive pattern that a preceding
     negation matches takes that negation back."""
-    assert instrumentation_evidence._names_member({"workspaces": workspaces}, member) is expected
+    assert instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, member) is expected
 
 
 _ADVERSARIAL_WORKSPACES = {
@@ -999,7 +1161,7 @@ def test_an_adversarial_workspace_field_is_answered_within_its_budget(
 ) -> None:
     """A manifest's patterns cannot stall a save: one question takes at most the budget's steps."""
     started = time.monotonic()
-    answer = instrumentation_evidence._names_member({"workspaces": workspaces}, member)
+    answer = instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, member)
     assert time.monotonic() - started < 0.5
     assert answer is expected
 
@@ -1019,7 +1181,7 @@ def test_a_workspace_question_stops_at_its_step_budget() -> None:
     ids=["past_the_pattern_count", "past_the_pattern_length"],
 )
 def test_a_pattern_past_the_bounds_is_not_read(workspaces: list[str]) -> None:
-    assert instrumentation_evidence._names_member({"workspaces": workspaces}, "packages/agent") is False
+    assert instrumentation_evidence.names_workspace_member({"workspaces": workspaces}, "packages/agent") is False
 
 
 def test_an_unread_manifest_ends_the_walk(tmp_path: Path) -> None:
@@ -1113,3 +1275,183 @@ def test_the_sessions_python_answer_is_kept_for_a_python_runtime(tmp_path: Path)
     runtime = {"language": "python", "command": ["python", "agent.py"]}
 
     assert _session_saved(tmp_path, files, runtime, cached="traceai") == "traceai"
+
+
+def test_langgraph_checkpoint_schemas_detects_safe_search_path_literals(tmp_path: Path) -> None:
+    from fi.alk.harness.instrumentation_evidence import langgraph_checkpoint_schemas
+
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "app/main.py": (
+                '"""SET search_path TO docschema"""\n'
+                "from typing import TYPE_CHECKING\n"
+                "if TYPE_CHECKING:\n"
+                '    _TC = "SET search_path TO tc_only"\n'
+                "async def init(conn, env):\n"
+                '    await conn.execute("SET search_path TO planner_internal")\n'
+                '    await conn.execute("SET SESSION search_path = custom_ckpt, public")\n'
+                '    await conn.execute("SET LOCAL search_path TO local_ckpt")\n'
+                '    await conn.execute("SET SEARCH_PATH TO upper_ckpt")\n'
+                '    opts = "-c search_path=opt_ckpt"\n'
+                '    opts2 = "-c statement_timeout=5000 -c search_path=opt_multi,public"\n'
+                '    bad_opts = "-c search_path=app%s"\n'
+                '    bad_opts_default = "-c search_path=default"\n'
+                '    bad_opts_public = "-c search_path=public,ignored_second"\n'
+                '    await conn.execute("SET search_path TO DEFAULT")\n'
+                '    await conn.execute("SET search_path = user")\n'
+                '    await conn.execute("SET search_path TO select")\n'
+                '    await conn.execute("SET search_path TO current_user")\n'
+                '    await conn.execute("SET search_path TO %s")\n'
+                '    await conn.execute(f"SET search_path TO app{env}")\n'
+                '    await conn.execute("SET search_path TO public")\n'
+                '    await conn.execute(\'SET search_path TO "$user", public\')\n'
+                '    await conn.execute("SET search_path TO pg_catalog")\n'
+                '    await conn.execute("SET search_path TO alk_w0")\n'
+                '    await conn.execute("SET search_path TO k\\u212aelvin")\n'
+            )
+        },
+    )
+    assert langgraph_checkpoint_schemas(repo) == (
+        "custom_ckpt",
+        "local_ckpt",
+        "opt_ckpt",
+        "opt_multi",
+        "planner_internal",
+        "upper_ckpt",
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "subfolder", "expected"),
+    [
+        (
+            {
+                "package.json": _package({"@traceai/langchain": "^1.0.0"}),
+                "src/main.ts": "export const ok = true;\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "package.json": json.dumps(
+                    {
+                        "workspaces": ["apps/*"],
+                        "dependencies": {"@traceai/fi-core": "^1.0.0"},
+                    }
+                ),
+                "apps/screener/package.json": _package({"@langchain/langgraph": "^1.0.0"}),
+                "apps/screener/src/main.ts": "export const ok = true;\n",
+            },
+            "apps/screener",
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "export async function setup() {\n"
+                    "  const { register } = await import('@traceai/fi-core');\n"
+                    "  const { LangChainInstrumentation } = await import('@traceai/langchain');\n"
+                    "  return [register, LangChainInstrumentation];\n"
+                    "}\n"
+                ),
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "scripts/helper.py": "import json\n",
+                "src/tracing.ts": "const mod = await import('@traceai/langchain');\n",
+            },
+            None,
+            "traceai",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n"
+                ),
+            },
+            None,
+            "opentelemetry",
+        ),
+        (
+            {
+                "src/tracing.ts": (
+                    "import { NodeSDK } from '@opentelemetry/sdk-node';\n"
+                    "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-grpc';\n"
+                ),
+            },
+            None,
+            "none",
+        ),
+        (
+            {
+                "src/main.ts": "// await import('@traceai/langchain');\nexport const ok = 1;\n",
+                "src/main.test.ts": "import '@traceai/langchain';\n",
+                "tests/trace.ts": "import '@traceai/fi-core';\n",
+            },
+            None,
+            "none",
+        ),
+        (
+            {"package.json": _package({"@langchain/langgraph": "^1.0.0"}), "src/main.ts": "export {};\n"},
+            None,
+            "none",
+        ),
+    ],
+    ids=[
+        "package_json_traceai",
+        "workspace_hoisted_traceai",
+        "dynamic_import_without_package_json",
+        "dynamic_import_with_stray_python_helper",
+        "otel_sdk_with_http_exporter_in_ts",
+        "otel_sdk_with_grpc_exporter_only_in_ts",
+        "commented_and_test_imports_ignored",
+        "uninstrumented_ts_agent",
+    ],
+)
+def test_detect_script_instrumentation(
+    tmp_path: Path, files: dict[str, str], subfolder: str | None, expected: str
+) -> None:
+    repo = _repository(tmp_path / "repo", files)
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo, subfolder=subfolder)
+        == expected
+    )
+
+
+def test_detect_script_instrumentation_keeps_otel_found_before_file_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_FILES", 2)
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_sdk.ts": "import { NodeSDK } from '@opentelemetry/sdk-node';\n",
+            "b_exp.ts": "import { OTLPTraceExporter } from '@opentelemetry/exporter-trace-otlp-http';\n",
+            "c_extra.ts": "export const x = 1;\n",
+        },
+    )
+    assert (
+        instrumentation_evidence.detect_script_instrumentation(repo) == "opentelemetry"
+    )
+
+
+def test_detect_script_instrumentation_enforces_work_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(
+        tmp_path / "repo",
+        {
+            "a_heavy.ts": "// @traceai/\n" + "/[" * 2_000 + "\n",
+            "b_trace.ts": "import '@traceai/langchain';\n",
+        },
+    )
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "traceai"
+
+    monkeypatch.setattr(instrumentation_evidence, "_SCRIPT_INST_MAX_WORK", 2_000)
+    assert instrumentation_evidence.detect_script_instrumentation(repo) == "none"
