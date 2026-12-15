@@ -5,6 +5,7 @@ all held out, and a dataset with no row left to score is a clear error."""
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -124,3 +125,12 @@ def test_no_row_left_to_score_is_a_clear_error(dataset, fixed) -> None:
     with pytest.raises(ValueError, match="at least one dataset row"):
         _run(dataset, fixed_example_indices=fixed, n_trials=2)
     assert _RecordingGenerator.calls == []
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "sdk-smoke.yml"
+    lines = {
+        line.strip().rstrip("\\").strip()
+        for line in workflows.read_text(encoding="utf-8").splitlines()
+    }
+    assert "tests/test_bayesian_search_held_out.py" in lines
