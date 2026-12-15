@@ -409,6 +409,12 @@ gets one fixed value wrong at a time.
   it, or take it out of `fixed` if only what is said settles it.
 - *Could not find an argument in the reference* means a check expected a value you did not mark. Mark
   it if this caller really fixes it; otherwise the check is wrong.
+- *Fixed-value probe*: compare the fixed argument in the code check, or unfix it if the agent may
+  choose it freely.
+- *Vacuous-check gate*: add a negative control that breaks the behaviour so the code check proves it
+  can fail.
+- Never drop a deterministic code check to judged-only via `add_sub_goal` to get past a code-check
+  refusal; fix the check or its negative control instead.
 
 Some agents insert trusted values between what the model chooses and what the underlying service
 receives: resolved identifiers, prices, routes. Those must never appear as arguments the model

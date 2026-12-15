@@ -313,3 +313,127 @@ def test_manner_and_style_criteria_are_accepted_without_advisory(tmp_path, monke
     handlers, _ = _server(tmp_path, monkeypatch)
     kept = asyncio.run(handlers["add_sub_goal"](concise_args))
     assert not kept.get("is_error"), kept
+
+
+def test_add_sub_goal_downgrade_to_judged_only_emits_advisory_without_refusing(tmp_path, monkeypatch):
+    import json
+
+    from test_scenario_quality_gates import _server
+
+    from fi.alk.harness.catalogue import SubGoal, check_downgrade_advisory
+
+    handlers, _ = _server(tmp_path, monkeypatch)
+
+    code_check = (
+        "def check(world, calls):\n"
+        "    if not any(c.name == 'update_record' and c.ok and (c.arguments or {}).get('id') for c in calls):\n"
+        "        return 'record not updated'\n"
+        "    return None\n"
+    )
+    code_check_v2 = (
+        "def check(world, calls):\n"
+        "    if not any(c.name == 'update_record' and c.ok and (c.arguments or {}).get('id') for c in calls):\n"
+        "        return 'missing update'\n"
+        "    return None\n"
+    )
+    # Seed three code-checked sub-goals.
+    for sg_name in ("record_updated", "record_read", "unused_goal"):
+        res = asyncio.run(
+            handlers["add_sub_goal"](
+                {
+                    "name": sg_name,
+                    "what": f"Checks {sg_name}.",
+                    "verifier": "code",
+                    "check": code_check,
+                }
+            )
+        )
+        assert not res.get("is_error"), res
+
+    # Write a kept scenario folder on disk that names record_updated and record_read (but not unused_goal).
+    case_dir = tmp_path / "scenarios" / "case_alpha"
+    (case_dir / "checks").mkdir(parents=True, exist_ok=True)
+    (case_dir / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "case_alpha",
+                "sub_goals": ["record_updated", "record_read"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (case_dir / "checks" / "record_updated.py").write_text(code_check, encoding="utf-8")
+    (case_dir / "checks" / "record_read.py").write_text(code_check, encoding="utf-8")
+
+    valid_judged = _criteria(
+        "the caller requests a record update.",
+        "the agent confirms the record was updated with its new status.",
+        "the agent skips the update or gives a wrong status.",
+    )
+
+    # 1. Downgrading a code-checked sub-goal named by a kept scenario -> NOT refused, emits advisory naming case_alpha.
+    downgraded = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "record_updated",
+                "what": "Checks record_updated.",
+                "verifier": "llm",
+                "check": "",
+                "judged": valid_judged,
+            }
+        )
+    )
+    assert not downgraded.get("is_error"), downgraded
+    text = downgraded["content"][0]["text"]
+    assert "Worth rewording:" in text, text
+    assert "case_alpha" in text, text
+    assert "record_updated" in text, text
+
+    # 2. Updating a code-checked sub-goal to another code-checked sub-goal -> NO downgrade advisory.
+    updated_code = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "record_read",
+                "what": "Checks record_read.",
+                "verifier": "code",
+                "check": code_check_v2,
+            }
+        )
+    )
+    assert not updated_code.get("is_error"), updated_code
+    assert "Worth rewording:" not in updated_code["content"][0]["text"]
+
+    # 3. Adding a brand-new judged-only sub-goal -> NO downgrade advisory.
+    brand_new = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "policy_explained",
+                "what": "States the policy window.",
+                "verifier": "llm",
+                "judged": valid_judged,
+            }
+        )
+    )
+    assert not brand_new.get("is_error"), brand_new
+    assert "Worth rewording:" not in brand_new["content"][0]["text"]
+
+    # 4. Downgrading a code-checked sub-goal named by NO kept scenario -> NO downgrade advisory.
+    unused_downgrade = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "unused_goal",
+                "what": "Checks unused_goal.",
+                "verifier": "llm",
+                "check": "",
+                "judged": valid_judged,
+            }
+        )
+    )
+    assert not unused_downgrade.get("is_error"), unused_downgrade
+    assert "Worth rewording:" not in unused_downgrade["content"][0]["text"]
+
+    # 5. Pure helper bounds long scenario lists cleanly.
+    prev = SubGoal(name="g1", what="w", verifier="code", check=code_check)
+    nxt = SubGoal(name="g1", what="w", verifier="llm", judged=valid_judged)
+    note = check_downgrade_advisory(prev, nxt, [f"case_{i}" for i in range(7)])
+    assert "case_0" in note and "case_4" in note and "case_5" not in note and "+2" in note

@@ -66,6 +66,7 @@ from ..catalogue import (
     load_catalogue,
     save_catalogue,
     compares_to_a_value,
+    check_downgrade_advisory,
     judged_wording_advisory,
     normalize_covers_rules,
     sub_goal_covers_rule,
@@ -4041,9 +4042,17 @@ def world_tools(
             clear_covered_untestable_rules(destination, sub_goal.covers_rules)
         # Said on acceptance rather than as a refusal: a truthiness check is weak, not unusable,
         # and a gate the authoring loop cannot satisfy fails the run instead of improving it.
+        downgrade_note = ""
+        if previous is not None and previous.deterministic() and not sub_goal.deterministic() and sub_goal.judged.strip():
+            from ..folder import scenarios_naming
+
+            downgrade_note = check_downgrade_advisory(
+                previous, sub_goal, scenarios_naming(destination, sub_goal.name)
+            )
         advisory = "; ".join(
             one
             for one in (
+                downgrade_note,
                 weak_check_advisory(sub_goal),
                 judged_wording_advisory(sub_goal),
                 already_claimed(sub_goal, catalogue),

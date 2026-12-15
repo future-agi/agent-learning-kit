@@ -758,6 +758,11 @@ fixed value wrong at a time. A check that fails a correct agent is refused as to
 value that no check notices when wrong is refused as unchecked. The five steps above are how you pass
 these the first time.
 
+When fixing a code-check refusal:
+- When the fixed-value probe fires, compare the fixed argument in the code check or unfix it.
+- When the vacuous-check gate fires, add a negative control so the check proves it can fail.
+- Never drop a deterministic code check to judged-only to get past a code-check refusal.
+
 ## Actors
 
 Only when `add_actor` is offered. An actor is someone on the person's side who is not the

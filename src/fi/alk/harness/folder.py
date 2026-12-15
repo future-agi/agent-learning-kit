@@ -240,6 +240,25 @@ def refresh_check(destination: Path, sub_goal: SubGoal) -> list[str]:
     return touched
 
 
+def scenarios_naming(destination: Path, sub_goal_name: str) -> list[str]:
+    """Names of kept scenario folders on disk that reference `sub_goal_name`."""
+    root = Path(destination) / SCENARIOS
+    if not root.is_dir():
+        return []
+    found: list[str] = []
+    for folder in sorted(one for one in root.iterdir() if one.is_dir()):
+        body = folder / "scenario.json"
+        if not body.is_file():
+            continue
+        try:
+            named = json.loads(body.read_text(encoding="utf-8")).get("sub_goals") or []
+        except (OSError, ValueError):
+            continue
+        if sub_goal_name in named:
+            found.append(folder.name)
+    return found
+
+
 def read_folder(destination: Path, name: str) -> Scenario | None:
     """One scenario, reassembled from its folder."""
     root = folder_for(destination, name)

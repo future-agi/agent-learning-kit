@@ -78,6 +78,7 @@ from .catalogue import (
     Catalogue,
     load_catalogue,
     save_catalogue,
+    check_downgrade_advisory,
     judged_wording_advisory,
     normalize_covers_rules,
     sub_goal_covers_rule,
@@ -101,6 +102,7 @@ from .folder import (
     unasserted_behaviour,
     read_all,
     refresh_check,
+    scenarios_naming,
     unchecked_sub_goals,
     write_folder,
     write_index,
@@ -5445,9 +5447,11 @@ def scenario_tools(
             progress_factory=progress_factory,
             keepalive_message="re-proving affected scenarios",
         )
+        affected_cases = sorted({*restated, *scenarios_naming(destination, sub_goal.name)})
         reword = "; ".join(
             one
             for one in (
+                check_downgrade_advisory(previous, sub_goal, affected_cases),
                 judged_wording_advisory(sub_goal),
                 already_claimed(sub_goal, catalogue),
             )

@@ -16,8 +16,8 @@ import json
 import re
 import textwrap
 from collections.abc import Sequence
-from typing import Any
 from pathlib import Path
+from typing import Any
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
@@ -997,6 +997,31 @@ def judged_wording_advisory(sub_goal: SubGoal) -> str:
             "vague or half-finished question the agent has to clarify"
         )
     return f"{sub_goal.name}: " + "; and ".join(said) + ". Add it again reworded" if said else ""
+
+
+def check_downgrade_advisory(
+    previous: SubGoal | None,
+    updated: SubGoal,
+    case_names: Sequence[str],
+) -> str:
+    """Advisory note when a code-checked sub-goal named by kept scenarios is replaced with judged-only."""
+    if previous is None or not previous.deterministic():
+        return ""
+    if updated.deterministic() or not updated.judged.strip():
+        return ""
+    affected = [name for name in case_names if name]
+    if not affected:
+        return ""
+    shown = ", ".join(affected[:5])
+    if len(affected) > 5:
+        shown += f" (+{len(affected) - 5} more, {len(affected)} total)"
+    noun = "scenario" if len(affected) == 1 else "scenarios"
+    return (
+        f"{updated.name}: replaced its deterministic code check with judged-only criteria while "
+        f"{len(affected)} kept {noun} already name it ({shown}). That makes the check weaker; "
+        "keep the deterministic code check and fix its argument comparison or negative control "
+        "instead of dropping to judged-only"
+    )
 
 
 def criteria_text(judged: str) -> str:
