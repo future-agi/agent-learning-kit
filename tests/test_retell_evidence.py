@@ -119,7 +119,7 @@ def test_retell_originator_response_uses_exact_call_id(tmp_path) -> None:
     assert requested_paths == ["/v2/get-call/call_retell_123"]
 
 
-def test_retell_polling_window_polls_the_newest_call_by_start_time(tmp_path) -> None:
+def test_retell_polling_window_polls_unique_eligible_call_in_window(tmp_path) -> None:
     requests: list[httpx.Request] = []
     started = datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc)
     started_ms = int(started.timestamp() * 1000)
@@ -132,18 +132,15 @@ def test_retell_polling_window_polls_the_newest_call_by_start_time(tmp_path) -> 
                 json={
                     "calls": [
                         {
-                            "call_id": "earlier_dial",
-                            "call_status": "not_connected",
-                            "start_timestamp": started_ms + 1_000,
-                        },
-                        {
                             "call_id": "call_retell_456",
                             "call_status": "ongoing",
+                            "from_number": "+14155550100",
                             "start_timestamp": started_ms + 3_000,
                         },
                         {
                             "call_id": "previous",
                             "call_status": "ended",
+                            "from_number": "+14155550100",
                             "start_timestamp": started_ms - 40_000,
                             "end_timestamp": started_ms + 5_000,
                         },

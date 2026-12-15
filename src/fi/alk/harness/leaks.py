@@ -332,7 +332,7 @@ def leaks(
             found.append(Leak(who, field_name, grader_field, excerpt))
 
     grader_tokenized = [(grader_field, _tokens(grader_text)) for grader_field, grader_text in grader]
-    instruction_tokens = _tokens(instruction) if conversational else []
+    instruction_tokens = _tokens(instruction) if (conversational or start is not None) else []
     literal_needles = [_tokens(literal) for literal in sorted(literals)] if rule_b else []
     answer_needles = [_tokens(answer) for answer in sorted(answers)]
     name_needles = [(name, needle) for name in names if len(needle := _tokens(name)) >= 2]
