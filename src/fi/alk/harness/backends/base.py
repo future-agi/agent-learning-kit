@@ -330,6 +330,8 @@ class Call:
     # Which agent made the call; empty when the backend does not distinguish one.
     by: str = ""
     invocation_id: str = ""
+    # Which delegated worker call owns this tool use; empty for the top-level loop.
+    caller_id: str = ""
 
 
 @dataclass
