@@ -3973,10 +3973,22 @@ def test_a_part_file_that_may_not_be_read_is_refused_not_passed_over(
         (source / "inner.yml").chmod(0o644)
 
 
-def test_a_part_file_named_under_a_file_is_left_to_compose(tmp_path, monkeypatch):
+def test_a_part_file_under_a_name_that_is_not_a_folder_is_left_to_compose(
+    tmp_path, monkeypatch
+):
+    # The path check already turns most of these away; this is the read itself failing as Compose's
+    # would, which is not a file that was there.
     source = _job_folder(tmp_path)
-    (source / "notes.txt").write_text("x")
-    config = _env_config(source, monkeypatch, "include:\n  - notes.txt/inner.yml\n")
+    (source / "inner.yml").write_text("services: {}\n")
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.name == "inner.yml":
+            raise NotADirectoryError(20, "Not a directory", str(self))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    config = _env_config(source, monkeypatch, "include:\n  - inner.yml\n")
     _validate_compose_security(config, source=source)
 
 
