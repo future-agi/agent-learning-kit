@@ -85,6 +85,7 @@ from .hosted_scheduler import (
     WorldProvisioner,
     _domain_for,
 )
+from .agent_skills import job_skills
 from .job import (
     CUA_ENDPOINT,
     ArtifactLevel,
@@ -1825,6 +1826,9 @@ class OutboundAdapter:
             target_metrics = getattr(receipt.call, "target_metrics", None)
             if target_metrics:
                 call["target_metrics"] = target_metrics
+            skill_usage = getattr(receipt.call, "skill_usage", None)
+            if skill_usage:
+                call["skill_usage"] = dict(skill_usage)
             duplicate_commits = getattr(receipt.call, "duplicate_commits", 0)
             if duplicate_commits:
                 call["duplicate_commits"] = duplicate_commits
@@ -3532,6 +3536,8 @@ async def run_job(
                 _judge_sub_goals_jointly,
                 agent_instructions=_agent_instructions(job, bundle_dir),
             ),
+            skills=job_skills(work_directory),
+            instrumentation=_bundle_contract_value(bundle_dir, "instrumentation"),
             worker_processes=_worker_processes(bundle_dir),
             worker_names=contract_worker_names(bundle_dir),
             benchmark_release_path=benchmark_release_path,

@@ -2715,6 +2715,14 @@ class TargetMetrics(BaseModel):
     provider_end_reason: str | None = Field(default=None, min_length=1, max_length=255)
 
 
+class SkillUsage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    instrumented: bool
+    observed: list[str] | None = None
+    source: Literal["otel_spans"] = "otel_spans"
+
+
 class CallSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -2728,6 +2736,7 @@ class CallSummary(BaseModel):
     # The agent under test's own provider-reported figures (`provider`, `usage`, `cost_cents`,
     # `latency`), never the simulator's.
     target_metrics: dict[str, Any] | None = None
+    skill_usage: SkillUsage | None = None
     # Writes the world applied twice after the agent's answer was lost; sent only when there were some.
     duplicate_commits: int = Field(default=0, ge=0)
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
@@ -2788,6 +2797,7 @@ _LATER_CALL_FIELDS = frozenset(
     {
         "stop_reason",
         "target_metrics",
+        "skill_usage",
         "duplicate_commits",
         "policy_calls",
         "policy_attempted_calls",

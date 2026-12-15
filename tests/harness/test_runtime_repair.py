@@ -6248,3 +6248,19 @@ def test_tool_observation_repair_allows_source_evidenced_request_variables(tmp_p
             ),
             allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
         )
+
+
+def test_google_generative_ai_api_key_allowed_in_runtime_repair() -> None:
+    from fi.alk.harness.runtime_repair import (
+        _alias_providers,
+        _is_allowed_required_env_addition,
+    )
+
+    assert _alias_providers(frozenset({"GOOGLE_GENERATIVE_AI_API_KEY"})) == frozenset(
+        {"google", "gemini"}
+    )
+    assert _is_allowed_required_env_addition(
+        {"agent": []},
+        {"agent": ["GOOGLE_GENERATIVE_AI_API_KEY"]},
+        frozenset(),
+    )
