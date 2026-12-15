@@ -728,3 +728,30 @@ def test_handler_host_passes_world_door_over_stdin_past_128kib(monkeypatch):
         assert out == {"v": 42}
     finally:
         handler_host._close_all()
+
+
+def test_world_door_stdin_write_uses_call_deadline_and_closes_hanging_child(monkeypatch):
+    import inspect
+    import sys
+    import time
+
+    from fi.alk.harness.world import handler_host
+
+    sig = inspect.signature(handler_host._Child.__init__)
+    assert "startup_timeout" in sig.parameters
+    assert sig.parameters["startup_timeout"].default >= handler_host.DEFAULT_TIMEOUT_SECONDS
+
+    # A child that never reads stdin must fail promptly under a short call timeout with no leaked process.
+    handler_host._close_all()
+    monkeypatch.setattr(
+        handler_host,
+        "_command",
+        lambda mode: [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+    )
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", "x" * (2 * 1024 * 1024))
+    started = time.monotonic()
+    with pytest.raises(handler_host.HandlerHostError):
+        handler_host._Child("process", startup_timeout=0.3)
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    handler_host._close_all()

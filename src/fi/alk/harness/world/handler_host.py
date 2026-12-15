@@ -207,7 +207,7 @@ def _command(mode: str) -> list[str]:
 
 
 class _Child:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, startup_timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         self.mode = mode
         try:
             self.process = subprocess.Popen(
@@ -231,7 +231,7 @@ class _Child:
         self.stderr = b""
         self.drain = threading.Thread(target=self._drain_stderr, daemon=True)
         self.drain.start()
-        self._send_with_timeout({"world_door": _WORLD_DOOR}, timeout=2.0)
+        self._send_with_timeout({"world_door": _WORLD_DOOR}, timeout=startup_timeout)
 
     def _drain_stderr(self) -> None:
         stream = self.process.stderr

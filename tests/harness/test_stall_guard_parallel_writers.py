@@ -150,3 +150,41 @@ def test_stuck_writer_after_finished_writers_stalls_at_limit() -> None:
         else:
             assert "repeated failures" in blocker
             assert _ERROR in blocker
+
+
+@pytest.mark.parametrize("n_writers", [8, 10])
+def test_many_parallel_writers_round_robin_stop_only_when_each_reaches_limit(n_writers: int) -> None:
+    """Eight or ten active parallel writers failing round-robin must not stop before LIMIT each."""
+    revision = 0
+    watch = ValidationStall(lambda: revision)
+    writers = [f"w{i}" for i in range(1, n_writers + 1)]
+    idx = 0
+    for _round in range(ValidationStall.LIMIT - 1):
+        for writer in writers:
+            idx += 1
+            blocker = _emit_failure(watch, f"rr-{n_writers}-{idx}", writer_id=writer)
+            assert blocker == "", f"stopped early at {idx} before any writer hit LIMIT for {n_writers} writers"
+    stopped_at = 0
+    for writer in writers:
+        idx += 1
+        blocker = _emit_failure(watch, f"rr-{n_writers}-{idx}", writer_id=writer)
+        if blocker:
+            assert "repeated failures" in blocker
+            assert _ERROR in blocker
+            stopped_at = idx
+            break
+    assert stopped_at > (ValidationStall.LIMIT - 1) * n_writers
+
+
+def test_stuck_writer_after_nine_dead_writers_stalls_at_limit() -> None:
+    """Nine dead writers failing once must not inflate one stuck writer past LIMIT."""
+    revision = 0
+    watch = ValidationStall(lambda: revision)
+    for i in range(1, 10):
+        assert _emit_failure(watch, f"dead-{i}", writer_id=f"dead-{i}") == ""
+    for attempt in range(1, ValidationStall.LIMIT + 1):
+        blocker = _emit_failure(watch, f"stuck-{attempt}", writer_id="stuck")
+        if attempt < ValidationStall.LIMIT:
+            assert blocker == ""
+        else:
+            assert "repeated failures" in blocker

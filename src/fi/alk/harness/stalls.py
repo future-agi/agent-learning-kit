@@ -73,9 +73,10 @@ class ValidationStall:
             live_writers = set(recent)
             counts = self.failures.setdefault((tool, event.text), Counter())
             counts[writer] += 1
-            live = max(1, len(live_writers))
+            if max(counts.values()) < self.LIMIT:
+                return ""
             total = sum(counts.values())
-            if all(counts[w] >= self.LIMIT for w in live_writers) or total >= self.LIMIT * live:
+            if all(counts[w] >= self.LIMIT for w in live_writers):
                 return (
                     f"Stopped after {total} repeated failures from {tool} without "
                     f"progress. Last blocker: {event.text}"
