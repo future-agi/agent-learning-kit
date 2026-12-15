@@ -439,6 +439,29 @@ def test_every_template_profile_certifies_the_process_isolation_marker(script, c
     assert "install -m 0444 /dev/null /opt/alk/process-isolation" in (ROOT / "Dockerfile.hosted").read_text()
 
 
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_desktop_runtime_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["desktop-runtime-marker"]
+    assert "test -f /opt/alk/desktop-runtime" in command
+    assert "test ! -L /opt/alk/desktop-runtime" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/desktop-runtime" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+def test_desktop_packages_and_marker_precede_hardening_and_readonly_locks():
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    desktop_apt_pos = text.index("xvfb openbox x11vnc")
+    root_lock_pos = text.index("RUN passwd -l root")
+    utempter_strip_pos = text.index("utempter/utempter")
+    marker_pos = text.index("install -m 0444 /dev/null /opt/alk/desktop-runtime")
+    readonly_match = re.search(r"chmod -R a-w /opt/alk(?:\s|$)", text)
+    assert readonly_match is not None
+
+    assert desktop_apt_pos < root_lock_pos < utempter_strip_pos
+    assert marker_pos < readonly_match.start()
 def test_build_id_falls_back_to_image_file_when_env_is_unset_or_empty(monkeypatch, tmp_path):
     build_id_file = tmp_path / "build-id"
     build_id_file.write_text(f"{CLEAN.upper()}\n", encoding="utf-8")
