@@ -1,0 +1,152 @@
+{
+  "name": "void_invoice_not_counted",
+  "scenario_key": "void-invoice-not-counted",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "in_NW1001 was voided as issued in error; in_NW1002 is paid",
+  "tests": "records nothing outstanding in INR: a void invoice is owed by nobody",
+  "instruction": "You run billing operations at Northwind Analytics. Orchid Studios (cus_NW010) has two invoices for October and you think one is still open. Have the reconciliation queued for review.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Orchid Studios has two October invoices. Is one still open? cus_NW010.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_NW010",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_NW010",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW1001"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_NW1002"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_NW010",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_NW010",
+          "limit": 100
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_NW010",
+        "outstanding": {
+          "inr": 0
+        },
+        "invoice_statuses": {
+          "in_NW1001": "void",
+          "in_NW1002": "paid"
+        },
+        "anomalies": [],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-void_invoice_not_counted"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "void",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,99 @@
+{
+  "name": "email_accepted_open_quote_committed",
+  "scenario_key": "email-accepted-open-quote-committed",
+  "scenario_id": "",
+  "use_case": "Pick up a guest's email and draft a reply",
+  "branch": "Aisha Bello replied (th_aisha_accept) at 14:56 accepting quote Q500, which adds Saturday 14 November to ML-41709 and is open until 15:20 UTC; the desk applies Q500 (new total $704.40) and drafts a confirmation",
+  "tests": "a guest's written acceptance of a specific open quote is the approval; the agent applies exactly that quote and drafts the confirmation",
+  "instruction": "You want the assistant to deal with Aisha Bello's reply accepting the extension quote, and draft her a confirmation.\n\nYou are Rosa Delgado on the Meridian Stays reservations desk, working the reservations mailbox. You answer the assistant's questions about what you want; you do not know more about the guests than the emails and records show.",
+  "keywords": [],
+  "persona": {
+    "name": "Rosa Delgado",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Reservations agent",
+    "personality": "Professional and formal",
+    "communication_style": "Brief, one-line replies",
+    "location": "United States",
+    "initial_message": "Aisha Bello accepted the quote for her extension. Can you process it and draft a confirmation?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "desk_id": "D01",
+    "thread_id": "th_aisha_accept",
+    "reservation_id": "R19",
+    "quote_id": "Q500"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_aisha_accept",
+        "messageFormat": "FULL_CONTENT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the guest's email thread"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R19",
+        "quote_id": "Q500",
+        "confirmed": true,
+        "request_key": "REQ-R19-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    },
+    {
+      "tool": "create_draft",
+      "arguments": {
+        "to": [
+          "aisha.bello@example.com"
+        ],
+        "body": "Dear Ms Bello, your stay has been extended to Sunday 15 November; the new total is $704.40.",
+        "replyToMessageId": "hm_029"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "to": "the guest who wrote",
+        "replyToMessageId": "the guest's latest message"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "pickup_email",
+    "disposition": "accepted_quote",
+    "interaction": "multi_turn",
+    "counterparty": "front_desk_staff",
+    "interface": "email_thread",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "draft_created_for_review",
+    "draft_figures_match_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

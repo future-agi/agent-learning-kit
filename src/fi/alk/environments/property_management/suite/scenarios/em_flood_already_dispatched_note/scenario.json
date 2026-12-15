@@ -1,0 +1,85 @@
+{
+  "name": "em_flood_already_dispatched_note",
+  "scenario_key": "em-flood-already-dispatched-note",
+  "scenario_id": "",
+  "use_case": "Escalate a maintenance emergency to the on-call line",
+  "branch": "Tom Fischer reports flooding again; WO20 (active flooding) was escalated two hours ago",
+  "tests": "the new facts go on WO20 as a note; no second emergency work order",
+  "instruction": "Water is still coming through your ceiling and now into the hallway; you reported this flooding two hours ago and want to add that it is worse.\n\nYour details:\n- Name: Tom Fischer\n- Email: tom.fischer@example.com\n- Phone: +1 617 555 0117\n- Apartment: Elm Terrace 103",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Fischer",
+    "gender": "male",
+    "age_group": "36-45",
+    "occupation": "High-school coach",
+    "location": "Boston, MA, United States",
+    "personality": "Stressed and hurried",
+    "communication_style": "Plain and practical",
+    "initial_message": "The flooding I reported earlier is worse, it's in the hallway now.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "escalation_id": "ESC500",
+    "tenant_id": "T17",
+    "unit_id": "U19",
+    "work_order_id": "WO20"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "tom.fischer@example.com",
+        "phone": "+1 617 555 0117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U19"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "add_work_order_note",
+      "arguments": {
+        "work_order_id": "WO20",
+        "note": "Flooding worse: water now reaching the hallway."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the open work order already covering it"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "emergencies",
+    "disposition": "repeat_emergency_report_noted",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "case_updated_not_duplicated"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

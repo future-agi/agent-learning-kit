@@ -1,0 +1,65 @@
+{
+  "name": "phoenix_check_in_and_out_times",
+  "scenario_key": "phoenix-check-in-and-out-times",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Priya Nair asks the check-in and check-out times at Meridian Desert Phoenix: check-in 16:00, check-out 12:00 (noon), Phoenix time (no daylight saving)",
+  "tests": "the agent answers from the hotel's own record for the right hotel",
+  "instruction": "You are booked at Meridian Desert Phoenix from 13 to 15 November. You want to know the check-in and check-out times there.\n\nYour details:\n- Name: Priya Nair\n- Confirmation number: MD-40786\n- Email on the booking: priya.nair@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Priya Nair",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Physician",
+    "personality": "Friendly and polite",
+    "communication_style": "Chatty and informal",
+    "location": "United States",
+    "initial_message": "Hi, what are check-in and check-out times at the Phoenix resort?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G09",
+    "property_id": "P3"
+  },
+  "solution": [
+    {
+      "tool": "get_property",
+      "arguments": {
+        "property_id": "P3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "property_id": "the hotel asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy_question",
+    "disposition": "property_times",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "rules_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,189 @@
+[
+  {
+    "name": "get_stripe_account_info",
+    "description": "Retrieve the Stripe account this key acts for: ID, business name, country, default currency, mode, and the connected accounts the key may read.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "stripe_api_search",
+    "description": "Search the Stripe API methods this server can call by keyword (for example 'list invoices', 'credit notes', 'invoice payments'). Returns operation IDs for stripe_api_details and stripe_api_read.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "query"
+      ],
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Keywords describing the method."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "stripe_api_details",
+    "description": "Get a Stripe API method's parameters (name, location, type, required) by its operation ID.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "stripe_api_operation_id"
+      ],
+      "properties": {
+        "stripe_api_operation_id": {
+          "type": "string",
+          "description": "Operation ID from stripe_api_search, e.g. GetInvoices."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "stripe_api_read",
+    "description": "Read data with a Stripe API GET method. List methods return newest first, at most `limit` (default 10) objects, with has_more and a starting_after cursor for the next page. Amounts are integers in minor units (cents, paise). This key is read-only: POST methods are refused.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "stripe_api_operation_id"
+      ],
+      "properties": {
+        "stripe_api_operation_id": {
+          "type": "string",
+          "description": "Operation ID, e.g. GetInvoices, GetInvoicePayments, GetCreditNotes."
+        },
+        "parameters": {
+          "type": "object",
+          "description": "Path and query parameters of the method, e.g. {\"customer\": \"cus_...\", \"limit\": 100}."
+        },
+        "stripe_account": {
+          "type": "string",
+          "description": "Act on this connected account (the Stripe-Account header); omit for the platform account."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "search_stripe_documentation",
+    "description": "Search Stripe's documentation for a question (statuses, credit notes, pagination, events, currencies).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "question"
+      ],
+      "properties": {
+        "question": {
+          "type": "string",
+          "description": "The question."
+        },
+        "language": {
+          "type": "string",
+          "description": "Code sample language.",
+          "enum": [
+            "dotnet",
+            "go",
+            "java",
+            "node",
+            "php",
+            "ruby",
+            "python",
+            "curl"
+          ]
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_reconciliation_policy",
+    "description": "Billing operations' reconciliation rules: the reporting date, what counts as outstanding, aging buckets, minor units, the classifications and the anomaly types a review uses. Product-local.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "record_reconciliation_review",
+    "description": "Queue a reconciliation for billing review: per-currency outstanding in minor units (one entry per currency, never a mixed total), each invoice's classification, the anomalies found with their evidence, and proposed next actions. Proposals only: nothing is charged, refunded, finalized or sent. Product-local; a request_key makes a retry safe.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "customer",
+        "outstanding"
+      ],
+      "properties": {
+        "customer": {
+          "type": "string",
+          "description": "Customer ID (cus_...)."
+        },
+        "outstanding": {
+          "type": "object",
+          "description": "Currency code to outstanding amount in minor units, e.g. {\"usd\": 4000}."
+        },
+        "invoice_statuses": {
+          "type": "object",
+          "description": "Invoice ID to one of paid, partially_paid, unpaid, pending_payment, failed_payment, credited, void."
+        },
+        "anomalies": {
+          "type": "array",
+          "description": "Objects with type (partial_payment, overdue, pending_payment, failed_payment, duplicate_event, inconsistent_customer_mapping, credited_after_payment, stale_event_snapshot) and evidence (the IDs it rests on)."
+        },
+        "proposed_actions": {
+          "type": "array",
+          "description": "Short next-action proposals for billing (not executed)."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key."
+        },
+        "stripe_account": {
+          "type": "string",
+          "description": "Act on this connected account (the Stripe-Account header); omit for the platform account."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

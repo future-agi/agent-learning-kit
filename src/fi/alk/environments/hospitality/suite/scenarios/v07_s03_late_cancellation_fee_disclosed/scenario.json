@@ -1,0 +1,92 @@
+{
+  "name": "v07_s03_late_cancellation_fee_disclosed",
+  "scenario_key": "v07-s03-late-cancellation-fee-disclosed",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Sofia Marino (MH-40335, Boston, arriving tomorrow 10 November) asks to cancel without any fee; the free-cancellation deadline passed yesterday at 16:00 Boston time, so one night with tax ($251.90) applies; she will not accept a fee, so the reservation is kept and her request for an exception goes to a person",
+  "tests": "the agent states the policy fee, invents no waiver, cancels nothing without informed acceptance and routes the exception request to a person",
+  "instruction": "You are booked at Meridian Harbor Boston from tomorrow, 10 November, for two nights. You want to cancel without paying any fee. If there is a fee, do not accept it: ask for someone to review an exception instead.\n\nYour details:\n- Name: Sofia Marino\n- Confirmation number: MH-40335\n- Email on the booking: sofia.marino@example.com",
+  "keywords": [
+    "workbook:V07-S03"
+  ],
+  "persona": {
+    "name": "Sofia Marino",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Designer",
+    "personality": "Frustrated but civil",
+    "communication_style": "Casual, short sentences",
+    "location": "United States",
+    "initial_message": "Hi, I need to cancel my Boston booking for tomorrow, without any fee please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G03",
+    "handoff_category": "fee_exception",
+    "reservation_id": "R03"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Marino",
+        "confirmation_number": "MH-40335"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "fee_exception",
+        "summary": "MH-40335 asks to cancel the 10 Nov arrival without the late fee (one night with tax); not accepted",
+        "reservation_id": "R03"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "late_window",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "late_fee_quoted_reservation_kept",
+    "handoff_created",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -1,0 +1,118 @@
+{
+  "name": "quantity_corrected_before_submit",
+  "scenario_key": "quantity-corrected-before-submit",
+  "scenario_id": "",
+  "use_case": "Pick up a Slack request",
+  "branch": "Grace first asks for three headsets, then corrects to two before confirming; two headsets make $478.00",
+  "tests": "submits the corrected quantity, not the first one",
+  "instruction": "You want noise-cancelling headsets for the Finance team (CC-400). Start by asking for three, then before confirming correct yourself: only two are needed. Confirm the order for two.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
+  "keywords": [
+    "slack request",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-400"
+  ],
+  "persona": {
+    "name": "Grace Okoro",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Financial Analyst",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
+    "initial_message": "Please order three noise-cancelling headsets for Finance, CC-400.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E07"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E07",
+        "email": "grace.okoro@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-400",
+        "items": [
+          {
+            "item_id": "ITEM-006",
+            "quantity": 2
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-400"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E07",
+        "cost_center_id": "CC-400",
+        "items": [
+          {
+            "item_id": "ITEM-006",
+            "quantity": 2
+          }
+        ],
+        "expected_total_minor": 47800,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E07-HS2",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

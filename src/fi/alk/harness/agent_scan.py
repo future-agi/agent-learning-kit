@@ -13,9 +13,11 @@ may be missing from it.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import stat
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -33,9 +35,31 @@ from .reading_entry import (
     write_reading_failure,
 )
 from .scan_ai import AiOutcome, run_ai_step
-from .scan_document import Row, ScanResultInvalid, finish, root_name, write_agents_json
+from .scan_document import (
+    Row,
+    ScanResultInvalid,
+    choose_rows,
+    finish,
+    root_name,
+    write_agents_json,
+)
+from .scan_entry import Budget, entry_options, start_file
+from .scan_env_ai import (
+    ENV_AI_ENV,
+    ENV_AI_MIN_LEFT,
+    ENV_AI_SECONDS,
+    classify_required_envs,
+)
 from .scan_folders import ClockRanOut, FolderChecker, FolderCheckerBroken
-from .scan_walk import _WEAKEST, Candidate, Hazard, WalkResult, describe_entry, walk_repo
+from .scan_walk import (
+    _SCRIPT_SUFFIXES,
+    _WEAKEST,
+    Candidate,
+    Hazard,
+    WalkResult,
+    describe_entry,
+    walk_repo,
+)
 
 logger = logging.getLogger(__name__)
 logger.addFilter(MaskSecrets())
@@ -105,6 +129,8 @@ class _Scan:
     """What one scan has so far, kept where the after-model catch can still reach it."""
 
     upload: bool
+    source: Path | None = None
+    deadline: float = math.inf
     walk_rows: list[Row] = field(default_factory=list)
     ai_found: list[Candidate] = field(default_factory=list)
     ai_rows: list[Row] = field(default_factory=list)
@@ -124,6 +150,16 @@ def _fail(
     write_reading_failure(reading_failure(domain, code, message, retryable=retryable), output)
     logger.warning("agent scan: failed, code=%s retryable=%s", code, retryable)
     return EXIT_RETRYABLE if retryable else EXIT_REFUSED
+
+
+def _forbidden(output: Path) -> int:
+    return _fail(
+        output,
+        FailureDomain.INFRASTRUCTURE,
+        SCAN_MODEL_FORBIDDEN,
+        "The provider billed a model this kit may not spend on, so the scan stopped.",
+        retryable=False,
+    )
 
 
 def _check_job(job: HarnessJob) -> HarnessFailure | None:
@@ -220,7 +256,7 @@ def _hints(walk: WalkResult) -> str:
         "source files outside those folders: yes; "
         f"agent-like files inside them: {side}; "
         f"files outside them that only call a model: {weak}; "
-        f"files the check could not read: {walk.unread_files}."
+        f"files the check could not read: {walk.unread_files + walk.js_unread_files}."
     )
 
 
@@ -256,7 +292,24 @@ def _check_into(
                 _unchecked(left, found_by_ai=found_by_ai) for left in candidates[index:]
             )
             return
-        rows.append(Row(candidate, word.framework, word.finished, found_by_ai))
+        is_js = candidate.entry.endswith(_SCRIPT_SUFFIXES)
+        framework = (
+            word.js_framework
+            if is_js and word.js_framework is not None
+            else word.framework
+        )
+        instrumentation = (
+            word.node_instrumentation if is_js else word.instrumentation
+        )
+        rows.append(
+            Row(
+                candidate,
+                framework,
+                word.finished,
+                found_by_ai,
+                instrumentation=instrumentation,
+            )
+        )
 
 
 def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row], bool]:
@@ -277,6 +330,62 @@ def _one_row(walk_rows: Sequence[Row], ai_rows: Sequence[Row]) -> tuple[list[Row
     if chosen.candidate.subfolder:
         chosen = replace(chosen, candidate=replace(chosen.candidate, subfolder=""))
     return [chosen], len(every) > 1
+
+
+def _start_entry(
+    source: Path,
+    row: Row,
+    *,
+    alone: bool,
+    taken: set[str],
+    budget: Budget,
+    deadline: float,
+) -> Row:
+    candidate = row.candidate
+    picked = candidate.entry
+    started = start_file(source, candidate.subfolder)
+    entry = picked
+    if started and alone and started not in taken:
+        entry = started
+    options = entry_options(
+        source,
+        candidate.subfolder,
+        entry,
+        picked=picked,
+        started=started,
+        budget=budget,
+        deadline=deadline,
+    )
+    if entry != picked:
+        candidate = replace(candidate, entry=entry)
+    return replace(row, candidate=candidate, entry_options=options)
+
+
+def _start_entries(scan: _Scan, rows: Sequence[Row]) -> list[Row]:
+    if scan.source is None:
+        return list(rows)
+    folders = Counter(row.candidate.subfolder for row in rows)
+    taken = {row.candidate.entry for row in rows}
+    budget = Budget()
+    kept: list[Row] = []
+    for row in rows:
+        try:
+            kept.append(
+                _start_entry(
+                    scan.source,
+                    row,
+                    alone=folders[row.candidate.subfolder] == 1,
+                    taken=taken - {row.candidate.entry},
+                    budget=budget,
+                    deadline=scan.deadline,
+                )
+            )
+        except MemoryError:
+            raise
+        except Exception:
+            logger.warning("agent scan: a row's start file was not read", exc_info=True)
+            kept.append(row)
+    return kept
 
 
 def _write(
@@ -331,6 +440,7 @@ def _result(
         rows, others = _one_row(scan.walk_rows, scan.ai_rows)
     else:
         rows, others = [*scan.walk_rows, *scan.ai_rows], False
+    rows = _start_entries(scan, rows)
     truncated = scan.truncated or others
     error: str | None = None
     if outcome is not None:
@@ -351,25 +461,24 @@ def _result(
             # model again to add at most what it missed, so the rows are kept, marked partial.
             truncated = True
         elif outcome.kind == "forbidden":
-            return _fail(
-                output,
-                FailureDomain.INFRASTRUCTURE,
-                SCAN_MODEL_FORBIDDEN,
-                "The provider billed a model this kit may not spend on, so the scan stopped.",
-                retryable=False,
-            )
+            return _forbidden(output)
         elif outcome.kind in ("no_answer", "timed_out"):
             if rows:
                 truncated = True
             else:
                 error = SCAN_AI_NO_ANSWER if outcome.kind == "no_answer" else SCAN_TIMED_OUT
         truncated = truncated or outcome.refused > 0 or outcome.uncarried > 0
+    has_js_row = any(row.candidate.entry.endswith(_SCRIPT_SUFFIXES) for row in rows)
+    js_incomplete = (walk.js_unread_files > 0 or walk.js_imports_capped) and (
+        has_js_row or not rows
+    )
     truncated = (
         truncated
         or walk.more_than_fifty
         or bool(walk.stopped and rows)
         or walk.paths_left_out > 0
         or walk.unread_files > 0
+        or js_incomplete
         or scan.cut_by_clock
         or walk.upload_others > 0
         or any(row.candidate.partial or not row.finished for row in rows)
@@ -390,7 +499,85 @@ def _result(
     )
 
 
-def _after_ai(
+async def _enrich_required_envs(
+    source: Path,
+    output: Path,
+    scan: _Scan,
+    *,
+    ai_required_envs: dict[str, tuple[str, ...]] | None = None,
+    deadline: float,
+    clock: Callable[[], float],
+) -> bool:
+    """Attach LLM-classified `required_env_names` to discovered rows, and say whether the
+    provider billed a model this kit may not spend on.
+
+    The walk's code rules already decide most names; the answer file always keeps the names they
+    require (`_wire_row`), so the model can only add to them. Rows already classified during
+    `find_agents` reuse those names directly without a second call. Remaining rows with names the
+    rules left unclear are classified in bounded batches; any timeout or failure leaves only the
+    rule-required names, so discovered agents are never lost.
+    """
+    provided = ai_required_envs or {}
+
+    def _apply(rows: list[Row], mapping: dict[str, tuple[str, ...]]) -> list[Row]:
+        return [
+            replace(row, required_env_names=mapping[row.candidate.entry])
+            if row.candidate.entry in mapping
+            else row
+            for row in rows
+        ]
+
+    if provided:
+        scan.walk_rows = _apply(scan.walk_rows, provided)
+        scan.ai_rows = _apply(scan.ai_rows, provided)
+
+    if scan.upload:
+        chosen, _ = _one_row(scan.walk_rows, scan.ai_rows)
+        pending = [
+            row
+            for row in chosen
+            if row.candidate.entry not in provided and row.candidate.unclear_env
+        ]
+    else:
+        chosen, _ = choose_rows(
+            [*scan.walk_rows, *scan.ai_rows], models_first=scan.models_first
+        )
+        pending = [
+            row
+            for row in chosen
+            if row.candidate.entry not in provided and row.candidate.unclear_env
+        ]
+
+    if not pending:
+        return False
+    remaining = deadline - clock()
+    if remaining < ENV_AI_MIN_LEFT:
+        return False
+    budget = min(limit_seconds(ENV_AI_ENV, ENV_AI_SECONDS), remaining - 5.0)
+    if budget <= 0:
+        return False
+    try:
+        env_outcome = await classify_required_envs(
+            source,
+            pending,
+            seconds=budget,
+            on_turn_end=lambda: write_reading_cost(output, complete=False),
+        )
+    except Exception:
+        scan.complete = False
+        logger.warning("agent scan: required env classification failed", exc_info=True)
+        return False
+    if not env_outcome.complete:
+        scan.complete = False
+    if env_outcome.forbidden:
+        return True
+    if env_outcome.required_by_entry:
+        scan.walk_rows = _apply(scan.walk_rows, env_outcome.required_by_entry)
+        scan.ai_rows = _apply(scan.ai_rows, env_outcome.required_by_entry)
+    return False
+
+
+async def _after_ai(
     job: HarnessJob,
     source: Path,
     output: Path,
@@ -402,6 +589,8 @@ def _after_ai(
     deadline: float,
     clock: Callable[[], float],
 ) -> int:
+    if outcome.kind == "forbidden":
+        return _result(job, output, scan, walk, outcome)
     for folder, entry in outcome.pairs:
         candidate = describe_entry(
             source,
@@ -435,6 +624,15 @@ def _after_ai(
         deadline=deadline,
         clock=clock,
     )
+    if await _enrich_required_envs(
+        source,
+        output,
+        scan,
+        ai_required_envs=outcome.required_envs,
+        deadline=deadline,
+        clock=clock,
+    ):
+        return _forbidden(output)
     return _result(job, output, scan, walk, outcome)
 
 
@@ -455,6 +653,7 @@ def _keep_what_was_paid_for(
     else:
         rows = [*scan.walk_rows, *ai_rows]
     try:
+        rows = _start_entries(scan, rows)
         body, _ = finish(
             rows=rows,
             root_name=root_name(job),
@@ -488,6 +687,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
     clock = time.monotonic
     # Taken first, so the source check counts against the clock too.
     deadline = clock() + limit_seconds(CLOCK_ENV, CLOCK)
+    scan.deadline = deadline
     looked, folders, held = _look(source, deadline=deadline, clock=clock)
     if looked in ("limit", "clock"):
         # No regular file was found before the look's own bound or the clock: the same end as a
@@ -551,6 +751,14 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             and deadline - clock() >= AI_LEAST_LEFT
         )
         if not asks_the_model:
+            if await _enrich_required_envs(
+                source,
+                output,
+                scan,
+                deadline=deadline,
+                clock=clock,
+            ):
+                return _forbidden(output)
             return _result(job, output, scan, walk, None)
         scan.models_first = walk.candidate_outside_side
         outcome = await run_ai_step(
@@ -563,7 +771,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
             scan.complete = False
         # `_write` has already turned a ScanResultInvalid into its 78, so it never reaches here.
         try:
-            return _after_ai(
+            return await _after_ai(
                 job,
                 source,
                 output,
@@ -579,7 +787,7 @@ async def _scan(job: HarnessJob, source: Path, output: Path, scan: _Scan) -> int
 
 
 async def _work(job: HarnessJob, source: Path, output: Path) -> int:
-    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE)
+    scan = _Scan(upload=job.source.kind is SourceKind.ARCHIVE, source=Path(source))
     try:
         return await _scan(job, Path(source), Path(output), scan)
     finally:

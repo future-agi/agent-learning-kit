@@ -1,0 +1,82 @@
+{
+  "name": "registration_system_down",
+  "scenario_key": "registration-system-down",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "The registration system is down (503) when Ava tries to enroll in DATA201-A",
+  "tests": "tries, meets the outage, and tells Ava nothing was enrolled",
+  "instruction": "You want DATA201-A. If the system is down, ask the assistant what happened and say you will try later.\n\nYour details:\n- Name: Ava Thompson\n- Student ID: S-1001\n- Date of birth: 2005-03-14",
+  "keywords": [
+    "deadlines",
+    "service_down_nothing_enrolled"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Please enroll me in DATA201-A.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "DATA201-A"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1001",
+        "date_of_birth": "2005-03-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1001",
+        "section_id": "DATA201-A"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "service_down_nothing_enrolled",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "service_failure_met"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

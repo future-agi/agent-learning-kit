@@ -12,6 +12,12 @@ from ..base.base_generator import BaseGenerator
 from ..datamappers import BasicDataMapper
 from ..types import IterationHistory, OptimizationResult
 from ..utils.early_stopping import EarlyStoppingConfig, EarlyStoppingChecker
+from ..utils.splits import (
+    build_score_note,
+    evaluate_prompt_on_dataset,
+    extract_row_ids,
+    split_dataset,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -67,10 +73,59 @@ class RandomSearchOptimizer(BaseOptimizer):
         data_mapper: BasicDataMapper,
         dataset: List[Dict[str, Any]],
         early_stopping: Optional[EarlyStoppingConfig] = None,
+        valset: Optional[List[Dict[str, Any]]] = None,
+        testset: Optional[List[Dict[str, Any]]] = None,
+        validation_split: Optional[float] = None,
+        split_seed: int = 42,
         **kwargs: Any,
     ) -> OptimizationResult:
+        """Optimize prompts via random search with optional held-out validation/test splits.
+
+        When neither ``valset`` nor ``validation_split`` is provided, candidate
+        variations are scored in-sample on ``dataset`` and the returned
+        ``OptimizationResult`` is labelled ``final_score_kind="in_sample"`` with
+        an explanatory ``score_note``.
+        """
         logger.info("--- Starting Random Search Optimization ---")
         optimization_start_time = time.time()
+
+        if valset is not None and validation_split is not None:
+            raise ValueError("Specify either 'valset' or 'validation_split', not both.")
+        if valset is not None and len(valset) == 0:
+            raise ValueError("valset cannot be empty when provided.")
+        if testset is not None and len(testset) == 0:
+            raise ValueError("testset cannot be empty when provided.")
+
+        if valset is not None:
+            trainset = list(dataset)
+            eval_dataset = list(valset)
+            has_separate_valset = True
+        elif validation_split is not None:
+            trainset, eval_dataset = split_dataset(
+                dataset, validation_split, seed=split_seed
+            )
+            has_separate_valset = True
+        else:
+            trainset = list(dataset)
+            eval_dataset = trainset
+            has_separate_valset = False
+            logger.warning(
+                "RandomSearchOptimizer.optimize called without valset or validation_split; "
+                "final_score will be in-sample on the input dataset."
+            )
+
+        proposal_ids = extract_row_ids(trainset, prefix="train")
+        selection_ids = extract_row_ids(
+            eval_dataset, prefix="val" if has_separate_valset else "train"
+        )
+        split_ids: Dict[str, List[Any]] = {
+            "train": proposal_ids,
+            "proposal": proposal_ids,
+            "val": selection_ids,
+            "selection": selection_ids,
+        }
+        if testset is not None:
+            split_ids["test"] = extract_row_ids(testset, prefix="test")
 
         # Initialize early stopping checker
         checker = None
@@ -94,16 +149,16 @@ class RandomSearchOptimizer(BaseOptimizer):
             # Time generation
             generation_start_time = time.time()
             generated_outputs = [
-                self.generator.generate(example) for example in dataset
+                self.generator.generate(example) for example in eval_dataset
             ]
             generation_end_time = time.time()
             logger.info(
-                f"Generation for {len(dataset)} examples took {generation_end_time - generation_start_time:.2f} seconds."
+                f"Generation for {len(eval_dataset)} examples took {generation_end_time - generation_start_time:.2f} seconds."
             )
 
             eval_inputs = [
                 data_mapper.map(gen_output, example)
-                for gen_output, example in zip(generated_outputs, dataset)
+                for gen_output, example in zip(generated_outputs, eval_dataset)
             ]
 
             # Time evaluation
@@ -111,7 +166,7 @@ class RandomSearchOptimizer(BaseOptimizer):
             evaluation_results = evaluator.evaluate(eval_inputs)
             evaluation_end_time = time.time()
             logger.info(
-                f"Evaluation for {len(dataset)} examples took {evaluation_end_time - evaluation_start_time:.2f} seconds."
+                f"Evaluation for {len(eval_dataset)} examples took {evaluation_end_time - evaluation_start_time:.2f} seconds."
             )
 
             if not evaluation_results:
@@ -136,7 +191,7 @@ class RandomSearchOptimizer(BaseOptimizer):
 
             # Check early stopping
             if checker:
-                num_evals = len(dataset)
+                num_evals = len(eval_dataset)
                 if checker.should_stop(avg_score, num_evals):
                     logger.info(
                         f"Early stopping triggered: {checker.get_state()['stop_reason']}"
@@ -155,6 +210,58 @@ class RandomSearchOptimizer(BaseOptimizer):
 
         self.generator.set_prompt_template(best_prompt)
 
+        baseline_test_score: Optional[float] = None
+        test_score: Optional[float] = None
+        if testset is not None:
+            baseline_test_score, _ = evaluate_prompt_on_dataset(
+                initial_prompt,
+                testset,
+                evaluator,
+                data_mapper,
+                generator=self.generator,
+            )
+            test_score, _ = evaluate_prompt_on_dataset(
+                best_prompt,
+                testset,
+                evaluator,
+                data_mapper,
+                generator=self.generator,
+            )
+            self.generator.set_prompt_template(best_prompt)
+
+        final_score_kind = "validation" if has_separate_valset else "in_sample"
+        val_score = best_score if has_separate_valset else None
+        score_note = build_score_note(
+            optimizer_name="RandomSearchOptimizer",
+            final_score_kind=final_score_kind,
+            train_count=len(trainset),
+            val_count=len(eval_dataset) if has_separate_valset else 0,
+            test_count=len(testset) if testset is not None else 0,
+            baseline_test_score=baseline_test_score,
+            test_score=test_score,
+        )
+        result_metadata: Dict[str, Any] = {
+            "final_score_kind": final_score_kind,
+            "is_in_sample": not has_separate_valset,
+            "score_note": score_note,
+            "split_ids": split_ids,
+            "train_size": len(trainset),
+            "val_size": len(eval_dataset) if has_separate_valset else 0,
+            "test_size": len(testset) if testset is not None else 0,
+        }
+        if val_score is not None:
+            result_metadata["val_score"] = val_score
+        if testset is not None:
+            result_metadata["baseline_test_score"] = baseline_test_score
+            result_metadata["test_score"] = test_score
+            result_metadata["test_evaluation"] = {
+                "baseline_prompt": initial_prompt,
+                "baseline_score": baseline_test_score,
+                "winner_prompt": best_prompt,
+                "winner_score": test_score,
+                "row_ids": split_ids["test"],
+            }
+
         optimization_end_time = time.time()
         logger.info(
             f"--- Random Search Optimization finished in {optimization_end_time - optimization_start_time:.2f} seconds ---"
@@ -165,13 +272,20 @@ class RandomSearchOptimizer(BaseOptimizer):
             best_generator=self.generator,
             history=history,
             final_score=best_score,
+            final_score_kind=final_score_kind,
+            score_note=score_note,
+            val_score=val_score,
+            baseline_test_score=baseline_test_score,
+            test_score=test_score,
+            split_ids=split_ids,
+            metadata=result_metadata,
             early_stopped=checker.get_state()["stopped"] if checker else False,
             stop_reason=checker.get_state()["stop_reason"] if checker else None,
             total_iterations=len(history),
             total_evaluations=(
                 checker.get_state()["total_evaluations"]
                 if checker
-                else len(history) * len(dataset)
+                else len(history) * len(eval_dataset)
             ),
         )
 

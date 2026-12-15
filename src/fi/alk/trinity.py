@@ -6712,6 +6712,23 @@ def trinity_status() -> dict[str, Any]:
         missing_public_modules=missing_public_modules,
         missing_engine_modules=missing_engine_modules,
     )
+    try:
+        import importlib.metadata as _ilmd
+        try:
+            _legacy_ver = _ilmd.version("ai-evaluation")
+            findings.append(
+                f"legacy package ai-evaluation=={_legacy_ver} is installed alongside agent-learning-kit and may overwrite fi/ modules; uninstall ai-evaluation and run pip install --force-reinstall --no-deps agent-learning-kit"
+            )
+        except _ilmd.PackageNotFoundError:
+            pass
+    except Exception:
+        pass
+    try:
+        importlib.import_module("fi.evals.evaluator")
+    except Exception as _eval_exc:
+        findings.append(
+            f"fi.evals.evaluator failed to import ({_eval_exc}); reinstall agent-learning-kit in a clean virtual environment"
+        )
     return {
         "kind": "agent-learning.doctor.v1",
         "status": "passed" if not findings else "failed",
@@ -48901,8 +48918,11 @@ def _read_full_pyproject(root: Path) -> dict[str, Any]:
         return {}
     try:
         import tomllib
-    except ModuleNotFoundError:  # pragma: no cover - Python <3.11 fallback
-        return {}
+    except ModuleNotFoundError:  # Python 3.10 fallback
+        try:
+            import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+        except ModuleNotFoundError:
+            return {}
     try:
         loaded = tomllib.loads(pyproject.read_text(encoding="utf-8"))
     except Exception:
