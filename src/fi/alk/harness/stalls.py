@@ -20,13 +20,13 @@ class ValidationStall:
     def __init__(self, progress: Callable[[], object] | None = None) -> None:
         self.calls: dict[str, tuple[str, str]] = {}
         self.failures: dict[tuple[str, str], Counter[str]] = {}
-        self.tool_writers: dict[str, set[str]] = {}
+        self.recent_writers: dict[str, list[str]] = {}
         self.progress = progress
         self.last_progress: object = None
 
     def _reset(self) -> None:
         self.failures.clear()
-        self.tool_writers.clear()
+        self.recent_writers.clear()
 
     def _sync_progress(self) -> None:
         if self.progress is None:
@@ -51,7 +51,6 @@ class ValidationStall:
         if event.kind == "tool":
             writer = self._writer(event)
             self.calls[call_id] = (event.tool, writer)
-            self.tool_writers.setdefault(event.tool, set()).add(writer)
         elif event.kind == "result":
             entry = self.calls.pop(call_id, None)
             if entry is None:
@@ -67,13 +66,16 @@ class ValidationStall:
                 return ""
             if self.progress is not None:
                 self._sync_progress()
-            writers = self.tool_writers.setdefault(tool, set())
-            writers.add(writer)
+            recent = self.recent_writers.setdefault(tool, [])
+            recent.append(writer)
+            if len(recent) > self.LIMIT:
+                del recent[:-self.LIMIT]
+            live_writers = set(recent)
             counts = self.failures.setdefault((tool, event.text), Counter())
             counts[writer] += 1
-            live = max(1, len(writers))
+            live = max(1, len(live_writers))
             total = sum(counts.values())
-            if all(counts[w] >= self.LIMIT for w in writers) or total >= self.LIMIT * live:
+            if all(counts[w] >= self.LIMIT for w in live_writers) or total >= self.LIMIT * live:
                 return (
                     f"Stopped after {total} repeated failures from {tool} without "
                     f"progress. Last blocker: {event.text}"

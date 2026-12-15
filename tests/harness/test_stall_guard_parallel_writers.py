@@ -58,10 +58,8 @@ def test_single_writer_six_failures_still_stalls() -> None:
 @pytest.mark.parametrize(
     "sequence",
     [
-        # All three parallel writers reach LIMIT each (18 total).
+        # All three active parallel writers reach LIMIT each (18 total).
         [w for _ in range(ValidationStall.LIMIT) for w in ("w1", "w2", "w3")],
-        # One runaway writer plus two others reaching LIMIT * 3 total (18 total).
-        ["w1", "w2", "w3", *(["w1"] * (ValidationStall.LIMIT * 3 - 3))],
     ],
 )
 def test_parallel_writers_hitting_total_cap_stalls(sequence: list[str]) -> None:
@@ -136,3 +134,19 @@ def test_claude_and_stage_propagate_delegate_writer_id() -> None:
     assert len(events) == 1
     assert events[0].detail["writer_id"] == "delegate-1"
     assert stage.tool_calls[f"loop:{_TOOL}"] == 1
+
+
+def test_stuck_writer_after_finished_writers_stalls_at_limit() -> None:
+    """Four earlier writers that failed once and stopped must not inflate a stuck writer's cap to 30."""
+    revision = 0
+    watch = ValidationStall(lambda: revision)
+    for idx, finished in enumerate(("w1", "w2", "w3", "w4"), start=1):
+        assert _emit_failure(watch, f"early-{idx}", writer_id=finished) == ""
+
+    for attempt in range(1, ValidationStall.LIMIT + 1):
+        blocker = _emit_failure(watch, f"stuck-{attempt}", writer_id="stuck")
+        if attempt < ValidationStall.LIMIT:
+            assert blocker == ""
+        else:
+            assert "repeated failures" in blocker
+            assert _ERROR in blocker

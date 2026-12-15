@@ -396,7 +396,7 @@ class Proof:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
             return BlockedReason.SOLUTION_ASSUMED
-        if self.controls and not self.ran_controls and not self.judged_controls and not self.judged_only:
+        if self.controls and not self._effective_controls and not self.judged_only:
             # Controls only a judge grades read as a judged case: kept as written, never held, no judge in the proof.
             if all(one.get("judged") for one in self.controls):
                 return BlockedReason.JUDGED_ONLY
@@ -631,7 +631,7 @@ class Proof:
             return "kept as written: these tools have no endpoint here, so their solution steps never ran: " + ", ".join(
                 self.assumed
             )
-        if self.controls and not self.ran_controls and not self.judged_controls and not self.judged_only:
+        if self.controls and not self._effective_controls and not self.judged_only:
             if all(one.get("judged") for one in self.controls):
                 return JUDGED_CONTROL_TEXT.format(controls=", ".join(one["name"] for one in self.controls))
             return "no negative control could run here: " + ", ".join(

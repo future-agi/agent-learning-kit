@@ -231,13 +231,33 @@ class _Child:
         self.stderr = b""
         self.drain = threading.Thread(target=self._drain_stderr, daemon=True)
         self.drain.start()
-        self.send({"world_door": _WORLD_DOOR})
+        self._send_with_timeout({"world_door": _WORLD_DOOR}, timeout=2.0)
 
     def _drain_stderr(self) -> None:
         stream = self.process.stderr
         while chunk := os.read(stream.fileno(), 65536):
             self.stderr = (self.stderr + chunk)[-_STDERR_TAIL_BYTES:]
         stream.close()
+
+    def _send_with_timeout(self, message: dict[str, Any], timeout: float) -> None:
+        err: list[BaseException] = []
+
+        def _write() -> None:
+            try:
+                self.send(message)
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+
+        writer = threading.Thread(target=_write, daemon=True)
+        writer.start()
+        writer.join(timeout=timeout)
+        if writer.is_alive():
+            self.close()
+            raise HandlerHostError(
+                f"timed out sending world_door to isolated handler process ({self.mode})"
+            )
+        if err:
+            raise err[0]
 
     def send(self, message: dict[str, Any]) -> None:
         try:

@@ -822,3 +822,37 @@ def test_as_written_mixed_case_not_dropped_when_judged_control_passes():
     assert proof.controls_failed is True
     assert proof.proved is True
     assert proof.blocked_reason() is None
+
+
+def test_as_written_mixed_case_with_only_judged_controls_stays_judged_only():
+    from fi.alk.harness.prove import BlockedReason, Proof
+
+    for failed_flag, verdict_str in ((True, "fail"), (False, "pass")):
+        proof = Proof(
+            ready=True,
+            solvable=True,
+            vacuous=False,
+            as_written=True,
+            outcome="change",
+            with_solution=[
+                {"name": "record_updated", "held": True, "said": None, "broken": False},
+                {"name": "explains", "held": True, "said": None, "broken": False, "judged": True},
+            ],
+            with_nothing=[
+                {"name": "record_updated", "held": False, "said": "missing", "broken": False},
+            ],
+            controls=[
+                {
+                    "name": "wrong_reply",
+                    "why": "misstates the policy",
+                    "ran": True,
+                    "failed": failed_flag,
+                    "judged": True,
+                    "verdicts": {"explains": {"verdict": verdict_str, "reason": "checked"}},
+                }
+            ],
+        )
+        assert proof.proved is False
+        assert proof.blocked_reason() == BlockedReason.JUDGED_ONLY
+        assert proof.kept_as_written is True
+        assert proof.why != "holds"
