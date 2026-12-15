@@ -3381,7 +3381,10 @@ def _render_drops_env_file(monkeypatch, services=None):
 
 
 def _env_config(tmp_path, monkeypatch, text, extra=None, override=None):
-    (tmp_path / "c.yml").write_text(text)
+    if isinstance(text, bytes):
+        (tmp_path / "c.yml").write_bytes(text)
+    else:
+        (tmp_path / "c.yml").write_text(text)
     for name, content in (extra or {}).items():
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -3891,6 +3894,123 @@ def test_a_part_file_that_is_not_there_is_still_left_to_compose(tmp_path, monkey
     source = _job_folder(tmp_path)
     config = _env_config(source, monkeypatch, "include:\n  - gone.yml\n")
     _validate_compose_security(config, source=source)
+
+
+# Compose strips two leading byte-order marks, the check's YAML reader strips one, so the first key
+# of such a file reads as another name there and the lines the file holds go unchecked.
+_TWO_MARKS = codecs.BOM_UTF8 * 2
+
+
+@pytest.mark.parametrize("where", ["top", "part"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "include:\n  - ../other-job/base.yml\n",
+        "include:\n  - path: part.yml\n    env_file: ../other-job/.env\n",
+        "services:\n  agent:\n    extends: {file: ../other-job/base.yml, service: db}\n",
+        # The second line is read from one column later by Compose, so ``xinclude`` is ``include``.
+        "x-a: 1\nxinclude:\n  - ../other-job/base.yml\n",
+    ],
+    ids=["include", "include-env-file", "extends", "shifted-key"],
+)
+def test_a_file_that_starts_with_two_byte_order_marks_is_refused(
+    tmp_path, monkeypatch, where, body
+):
+    source = _job_folder(tmp_path)
+    (tmp_path / "other-job" / "base.yml").write_text(_PLAIN)
+    marked = _TWO_MARKS + body.encode()
+    if where == "top":
+        compose, extra = marked, None
+    else:
+        compose, extra = "include:\n  - inner.yml\n", {"inner.yml": marked}
+    config = _env_config(source, monkeypatch, compose, extra=extra)
+    with pytest.raises(ProvisionError, match="Compose file is not readable text"):
+        _validate_compose_security(config, source=source)
+
+
+@pytest.mark.parametrize("where", ["top", "part"])
+def test_a_file_that_starts_with_one_byte_order_mark_is_read_as_before(
+    tmp_path, monkeypatch, where
+):
+    source = _job_folder(tmp_path)
+    (tmp_path / "other-job" / "base.yml").write_text(_PLAIN)
+    outside = codecs.BOM_UTF8 + b"include:\n  - ../other-job/base.yml\n"
+    if where == "top":
+        compose, extra = outside, None
+    else:
+        compose, extra = "include:\n  - inner.yml\n", {"inner.yml": outside}
+    config = _env_config(source, monkeypatch, compose, extra=extra)
+    with pytest.raises(ProvisionError, match="include outside the project"):
+        _validate_compose_security(config, source=source)
+    honest = codecs.BOM_UTF8 + _PLAIN.encode()
+    config = _env_config(source, monkeypatch, honest)
+    _validate_compose_security(config, source=source)
+
+
+def test_a_part_file_that_cannot_be_opened_is_refused_not_passed_over(
+    tmp_path, monkeypatch
+):
+    # A folder where a file is named: Compose reports it, but what it would have read is not known.
+    source = _job_folder(tmp_path)
+    (source / "inner.yml").mkdir()
+    config = _env_config(source, monkeypatch, "include:\n  - inner.yml\n")
+    with pytest.raises(ProvisionError, match="Compose file could not be read"):
+        _validate_compose_security(config, source=source)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every file")
+def test_a_part_file_that_may_not_be_read_is_refused_not_passed_over(
+    tmp_path, monkeypatch
+):
+    source = _job_folder(tmp_path)
+    (source / "inner.yml").write_text("services: {}\n")
+    (source / "inner.yml").chmod(0)
+    try:
+        config = _env_config(source, monkeypatch, "include:\n  - inner.yml\n")
+        with pytest.raises(ProvisionError, match="Compose file could not be read"):
+            _validate_compose_security(config, source=source)
+    finally:
+        (source / "inner.yml").chmod(0o644)
+
+
+def test_a_part_file_named_under_a_file_is_left_to_compose(tmp_path, monkeypatch):
+    source = _job_folder(tmp_path)
+    (source / "notes.txt").write_text("x")
+    config = _env_config(source, monkeypatch, "include:\n  - notes.txt/inner.yml\n")
+    _validate_compose_security(config, source=source)
+
+
+def test_extends_is_followed_from_the_folder_compose_reads_it_from_for_env_file(
+    tmp_path, monkeypatch
+):
+    # The included file's own folder holds no base.yml; under ``project_directory: .`` the
+    # job's folder does, and its service has an env_file the render drops.
+    config = _env_config(
+        tmp_path,
+        monkeypatch,
+        "include:\n  - path: sub/inner.yml\n    project_directory: .\n",
+        extra={
+            "sub/inner.yml": "services:\n  agent:\n    extends: {file: base.yml, service: db}\n",
+            "base.yml": "services:\n  db:\n    env_file: /etc/hosts\n",
+        },
+    )
+    with pytest.raises(ProvisionError, match="agent: env_file could not be checked"):
+        _validate_compose_security(config, source=tmp_path)
+
+
+def test_a_file_outside_the_job_that_a_service_extends_is_not_read(
+    tmp_path, monkeypatch
+):
+    source = _job_folder(tmp_path)
+    (tmp_path / "other-job" / "base.yml").write_bytes(
+        codecs.BOM_UTF16_LE + _PLAIN.encode("utf-16-le")
+    )
+    config = _env_config(
+        source, monkeypatch, _EXTENDS.format("../other-job/base.yml")
+    )
+    with pytest.raises(ProvisionError, match="extends outside the project") as error:
+        _validate_compose_security(config, source=source)
+    assert "not readable text" not in str(error.value)
 
 
 def test_extends_in_an_override_file_is_read_from_the_project_folder(
