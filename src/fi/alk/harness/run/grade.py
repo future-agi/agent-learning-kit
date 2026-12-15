@@ -261,7 +261,7 @@ def _judge_on_platform(
     resolved: dict[int, Judgement] = {}
     missed: list[tuple[int, str, str]] = []
     for index, (claim, name) in enumerate(claims):
-        eval_name = platform_evals.eval_name(contract.agent, name)
+        eval_name = platform_evals.eval_name(contract.agent, name, claim, rules)
         try:
             platform_evals.ensure(eval_name, claim, contract.agent, rules)
             answered = platform_evals.judge(eval_name, record)

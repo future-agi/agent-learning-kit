@@ -104,14 +104,22 @@ def _platform_name(raw: str) -> str:
     return f"{prefix}-{suffix}"
 
 
-def eval_name(agent: str, sub_goal: str) -> str:
-    """A stable name for one agent's sub-goal.
-
-    Includes the agent, because two agents can reasonably have a sub-goal called the same thing
-    and mean different questions by it. Uniqueness on the platform is per organisation, so a
-    bare `refused_clearly` would collide across every agent anybody tests.
-    """
-    return _platform_name(f"{agent}-{sub_goal}")
+def eval_name(
+    agent: str,
+    sub_goal: str,
+    claim: str | None = None,
+    rules: list[str] | None = None,
+) -> str:
+    """Name one version of a sub-goal, within the platform's 64-character limit."""
+    if claim is None and rules is None:
+        return _platform_name(f"{agent}-{sub_goal}")
+    identity = json.dumps([sub_goal, instructions_for(claim or "", agent, rules)])
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    slug = _ALLOWED.sub("-", f"{agent}-{sub_goal}".lower()).strip("-_")
+    if "-_" in slug or "_-" in slug:
+        slug = re.sub(r"[-_]+", "-", slug)
+    prefix = slug[: _MAX_NAME_LENGTH - len(digest) - 1].rstrip("-_")
+    return f"{prefix}-{digest}" if prefix else digest
 
 
 def suite_eval_name(agent: str, eval_name: str) -> str:
