@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -876,9 +878,11 @@ def test_a_non_python_agent_s_python_helper_records_nothing_and_the_child_falls_
     assert value["prefix"] == str(on_path)
 
 
-def test_a_record_the_agent_s_code_wrote_without_the_start_s_signature_is_not_read(tmp_path):
-    """The agent's code can write the note's folder, but not sign: the hook takes the token out of its environment. A
-    record it wrote naming another venv is passed over, and the child takes the fallback."""
+def test_a_record_without_the_start_s_signature_is_not_read(tmp_path):
+    """A record not signed with this start's token (one an earlier start left, or one written by hand) is passed over,
+    and the child takes the fallback. The signature is no privilege boundary: the agent's code can read the token and
+    sign a record naming another interpreter, but that only changes which of the agent's own interpreters runs its own
+    handlers."""
     directory = tmp_path / "agent-cwd"
     directory.mkdir()
     forged = _venv_with_mark(tmp_path / "forged" / ".venv")
@@ -890,6 +894,40 @@ def test_a_record_the_agent_s_code_wrote_without_the_start_s_signature_is_not_re
     environment["PATH"] = f"{on_path / 'bin'}{os.pathsep}/usr/bin:/bin"
     value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("sh", "-c", "node agent.js")))
     assert value["prefix"] == str(on_path)
+
+
+@pytest.mark.parametrize("call", ["os.execv(python, argv)", "os.execvpe(python, argv, dict(os.environ))"])
+def test_a_python_launcher_that_execs_the_agent_gets_the_agent_s_signed_record(tmp_path, call):
+    """`poetry run` style: a launcher on another interpreter, itself a Python with the hook, execs the agent on venvA.
+    The exec'd agent still gets the start's token, so its signed record names venvA over the run command's Python."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    python = str(real / "bin" / "python")
+    execs = f"import os; python = {python!r}; argv = [python, '-c', {_ARMS!r}]; {call}"
+    command = (sys.executable, "-c", execs)
+    _start(list(command), environment, directory)
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, command))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_a_recorded_interpreter_that_is_no_longer_there_is_not_trusted(tmp_path):
+    """A signed record names an interpreter that is gone (its venv removed since): the child takes the fallback, here
+    the directory's `.venv`, instead of failing to start."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    venv = _venv_with_mark(directory / ".venv")
+    _, environment = _hooked(tmp_path)
+    gone = tmp_path / "gone"
+    record = {"tracer": "declared_tools", "tools": ["refund"], "start": "1"}
+    record |= {"executable": str(gone / "bin" / "python"), "prefix": str(gone)}
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    signature = hmac.new(environment["ALK_HOOK_AUTH_TOKEN"].encode(), canonical, hashlib.sha256).hexdigest()
+    note = Path(environment["HARNESS_TOOL_TRACE"] + ".armed")
+    note.write_text(json.dumps({**record, "_alk_sig": signature}) + "\n")
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("uv", "run", "python", "-m", "agent")))
+    assert value == {"mark": "from the agent venv", "prefix": str(venv)}
 
 
 def test_without_a_running_process_the_run_command_names_the_interpreter_over_a_stale_venv(tmp_path):

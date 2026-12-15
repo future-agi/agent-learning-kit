@@ -252,8 +252,6 @@ def _resolve(word: str, directory: Path | None, search_path: str | None) -> str 
     return shutil.which(word, path=search_path)
 
 
-# The tool tracer's note beside the tool trace (`livekit_tool_trace_bootstrap._note_armed`, `call_runner._ARMED`).
-_ARMED = ".armed"
 _LARGEST_NOTE = 1024 * 1024
 
 
@@ -262,14 +260,16 @@ def _recorded(environment: dict[str, str]) -> Interpreter | None:
     the agent starts notes, in the process that arms those tools, its `sys.executable` and `sys.prefix`
     (`livekit_tool_trace_bootstrap._note_armed`). The first record that armed any tool wins: the agent's process arms
     them on import, before anything it starts could; a process it starts that imports none of them (an MCP server, a
-    helper, a tool on a venv of its own) writes no record. A record that is not signed with the start's token, or a
-    note that cannot be read, is no answer."""
+    helper, a tool on a venv of its own) writes no record. A record that is not signed with the start's token (one a
+    note left from an earlier start), a recorded interpreter that is no longer a file, or a note that cannot be read,
+    is no answer."""
     trace = str(environment.get("HARNESS_TOOL_TRACE") or "").strip()
     if not trace:
         return None
-    from .call_runner import _verify_hook_record
+    # Imported here: call_runner is the heavy module that imports this one's users.
+    from .call_runner import ARMED_NOTE, verify_hook_record
 
-    note = Path(trace + _ARMED)
+    note = Path(trace + ARMED_NOTE)
     try:
         if not note.is_file():
             return None
@@ -283,11 +283,11 @@ def _recorded(environment: dict[str, str]) -> Interpreter | None:
             record = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(record, dict) or not record.get("tools") or not _verify_hook_record(record, token):
+        if not isinstance(record, dict) or not record.get("tools") or not verify_hook_record(record, token):
             continue
         executable, prefix = record.get("executable"), record.get("prefix")
         if isinstance(executable, str) and executable and isinstance(prefix, str) and prefix:
-            return Interpreter(executable, prefix, "agent's tool tracer")
+            return Interpreter(executable, prefix, "agent's tool tracer") if _is_file(Path(executable)) else None
     return None
 
 
