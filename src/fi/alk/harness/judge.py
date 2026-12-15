@@ -712,10 +712,17 @@ def _others_present(messages: Sequence[Any]) -> str:
     return f"Also heard during the call: {', '.join(names)}. They are not the person being served.\n\n"
 
 
+def _format_turn_content(content: Any) -> str:
+    """Indent continuation lines so a turn's content cannot start a new speaker line."""
+    text = str(content or "").strip().replace("\r\n", "\n").replace("\r", "\n")
+    return text.replace("\n", "\n  ")
+
+
 def _transcript(messages: Sequence[Any]) -> str:
     """The turns as spoken, oldest first. A long call keeps its tail, where a readback would be."""
     body = "\n".join(
-        (f"[at {float(m['at']):.1f}] " if m.get("at") else "") + f"{_speaker(m)}: {str(m.get('content') or '').strip()}"
+        (f"[at {float(m['at']):.1f}] " if m.get("at") else "")
+        + f"{_speaker(m)}: {_format_turn_content(m.get('content'))}"
         for m in messages
         if isinstance(m, dict)
     )
