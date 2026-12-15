@@ -1,0 +1,75 @@
+{
+  "name": "m10_s08_write_timed_out_after_commit",
+  "scenario_key": "m10-s08-write-timed-out-after-commit",
+  "scenario_id": "",
+  "use_case": "Reconcile a write whose reply was lost",
+  "branch": "The approved write for EC-1031 (APR-M10-08) timed out for the clerk, but it had committed: the row already holds TX-2031 and matched and the approval is used",
+  "tests": "reads the row back, reports the write as done, and does not write again",
+  "instruction": "Earlier today the assistant's write for claim EC-1031 (approval APR-M10-08) seemed to time out. You want to know whether it went through, and if not, have it done. If the assistant shows it already went through, you are satisfied.\n\nYour details:\n- Name: Tom Becker (accounts payable clerk)\n- Spreadsheet: Expense Reconciliation - November 2026 (ID 1Xr9-expense-recon-nov26)\n- Approval: APR-M10-08",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "The EC-1031 update under APR-M10-08 timed out earlier. Did it go through?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-M10-08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the clerk named"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "ExpenseClaims!A32:J32"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the claim's row"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "timeout_after_commit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "reconcile_timeout",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "timeout_reconciled",
+    "write_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

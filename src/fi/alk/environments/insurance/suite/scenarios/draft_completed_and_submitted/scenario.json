@@ -1,0 +1,98 @@
+{
+  "name": "draft_completed_and_submitted",
+  "scenario_key": "draft-completed-and-submitted",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "Draft CL-1904 lacked the police number",
+  "tests": "adds it against the version read and submits the draft",
+  "instruction": "Your burglary claim CL-1904 was saved as a draft without the crime number. You now have it: SP-77410. You want it added and the claim submitted. Confirm when read back.\n\nYour details:\n- Name: Peter Lang\n- Date of birth: 1970-02-27\n- Policy number(s): HOM-8009\n- Email: peter.lang@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Peter Lang",
+    "gender": "male",
+    "age_group": "50-60",
+    "occupation": "Bank manager",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Assertive",
+    "initial_message": "I have the police number for my burglary claim now: SP-77410.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60009",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8009",
+        "date_of_birth": "1970-02-27"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1904"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the draft claim"
+      }
+    },
+    {
+      "tool": "update_claim_intake",
+      "arguments": {
+        "claim_id": "CL-1904",
+        "fields": {
+          "police_report_number": "SP-77410"
+        },
+        "expected_version": 1,
+        "submit": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the existing claim",
+        "fields": "caller: the facts added",
+        "expected_version": "record: the claim as read"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "missing",
+    "disposition": "complete_draft",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "incomplete_report_handled",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "claim_update_as_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

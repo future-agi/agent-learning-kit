@@ -67,6 +67,9 @@ RELEASES = "releases"
 BINDING = "binding.json"
 BINDING_PROOF = "binding-proof.json"
 TRAJECTORIES = "trajectories.json"
+# The composition's trajectories as the platform delivered them, kept at the first
+# `write_trajectory`: a trajectory that differs from them is a change to save.
+PUBLISHED_TRAJECTORIES = ".futureagi-published-trajectories.json"
 CHANGE = "composition-change"
 CHANGE_MANIFEST = "change.json"
 CHANGE_SCHEMA = "futureagi.composition-change.v1"
@@ -143,6 +146,14 @@ class Composition:
 
     def trajectories(self) -> dict[str, list[dict[str, Any]]]:
         stored = _read_json(self.workspace / TRAJECTORIES, {})
+        return stored if isinstance(stored, dict) else {}
+
+    def published_trajectories(self) -> dict[str, list[dict[str, Any]]]:
+        """The trajectories last published; the current ones when none was written here."""
+        path = self.workspace / PUBLISHED_TRAJECTORIES
+        if not path.is_file():
+            return self.trajectories()
+        stored = _read_json(path, {})
         return stored if isinstance(stored, dict) else {}
 
     def proof(self) -> dict[str, Any]:
@@ -295,6 +306,8 @@ class Composition:
         if problems:
             return False, "\n".join(problems)
         stored = self.trajectories()
+        if not (self.workspace / PUBLISHED_TRAJECTORIES).is_file():
+            _write_json(self.workspace / PUBLISHED_TRAJECTORIES, stored)
         stored[found.scenario_key] = [
             {"tool": call["tool"], "arguments": dict(call.get("arguments") or {})}
             for call in calls
@@ -446,7 +459,9 @@ class ChangePlan:
 
 
 def plan_change(composition: Composition) -> ChangePlan | None:
-    """How the working copy differs from the composition's suite; None when it does not."""
+    """How the working copy differs from the composition's suite and trajectories; None when it
+    does not. A trajectory change alone seals a child suite of unchanged scenarios, so the binding
+    is proved again with it."""
     workspace, parent = composition.workspace, composition.suite
     kept = load_scenarios(workspace)
     if not kept:
@@ -500,7 +515,11 @@ def plan_change(composition: Composition) -> ChangePlan | None:
         _same(workspace / name, composition.suite_root / name)
         for name in (SUB_GOALS, SIMULATOR_PROMPT)
     )
-    if not (added or changed or removed) and same_files:
+    # As JSON, so an argument written as 1 where true was published is a change.
+    same_trajectories = json.dumps(composition.trajectories(), sort_keys=True) == (
+        json.dumps(composition.published_trajectories(), sort_keys=True)
+    )
+    if not (added or changed or removed) and same_files and same_trajectories:
         return None
     return ChangePlan(composition, entries, sources, added, changed, removed)
 
@@ -620,6 +639,8 @@ def accept_change(composition: Composition) -> None:
     for name in (BINDING_PROOF, TRAJECTORIES):
         if (change / name).is_file():
             shutil.move(str(change / name), str(workspace / name))
+    # The trajectories just published are the ones a later write is compared with.
+    (workspace / PUBLISHED_TRAJECTORIES).unlink(missing_ok=True)
     suite = load_suite_release(composition.suite_root)
     composition.document["suite"] = {"digest": suite.digest, "name": suite.name}
     _write_json(workspace / COMPOSITION, composition.document)

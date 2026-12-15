@@ -80,9 +80,9 @@ class FeedbackCollector:
         Raises:
             ValueError: If neither correct_score nor correct_reason is provided.
         """
-        if correct_score is None and not correct_reason:
+        if correct_score is None and correct_passed is None and not correct_reason:
             raise ValueError(
-                "Feedback must include at least one of: correct_score, correct_reason. "
+                "Feedback must include at least one of: correct_score, correct_passed, correct_reason. "
                 "If the result was correct, use confirm() instead."
             )
 
@@ -199,6 +199,7 @@ class FeedbackCollector:
         metric_name: str,
         threshold_range: tuple = (0.3, 0.9),
         steps: int = 13,
+        optimize_for: str = "accuracy",
     ):
         """Run threshold calibration for a metric.
 
@@ -210,5 +211,5 @@ class FeedbackCollector:
         Returns:
             CalibrationProfile with optimal threshold.
         """
-        calibrator = ThresholdCalibrator(self.store)
+        calibrator = ThresholdCalibrator(self.store, optimize_for=optimize_for)
         return calibrator.calibrate(metric_name, threshold_range, steps)

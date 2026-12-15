@@ -242,6 +242,7 @@ class RepositoryChatTarget:
         world_root: str | Path,
         trace_path: str | Path | None = None,
         scenario_name: str = "scenario",
+        scenario_variables: dict[str, Any] | None = None,
     ) -> None:
         runtime = contract.runtime
         interface = runtime.interface if runtime is not None else None
@@ -264,7 +265,12 @@ class RepositoryChatTarget:
         self.world = world
         self.world_root = Path(world_root)
         self.trace_path = Path(trace_path) if trace_path is not None else None
+        from ..chat_transport import filter_request_variables
+
         self.scenario_name = scenario_name
+        self._scenario_variables = filter_request_variables(
+            interface, dict(scenario_variables or {})
+        )
         self.interface = interface
         self._webhook: Any | None = None
         self._wrapper: Any | None = None
@@ -378,6 +384,7 @@ class RepositoryChatTarget:
                 messages=list(self._messages),
                 new_message=dict(self._messages[-1]),
                 tools=self._tools() if self.interface.include_tools else [],
+                variables=dict(self._scenario_variables),
             )
             response = await self._wrapper.call(request)
             trace = dict((response.metadata or {}).get("external_agent") or {})

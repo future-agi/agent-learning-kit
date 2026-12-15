@@ -12,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..source_model import LogicalType, SourceColumn, SourceModel
 from ..world_ir import ValueState, WorldIR, validate_world_ir
-from .postgres import CompileDecision
+from .postgres import CompileDecision, parent_first_rows
 
 SQLITE_COMPILER_VERSION = "futureagi.sqlite-compiler.v1"
 
@@ -57,7 +57,8 @@ def _table_order(source: SourceModel, world: WorldIR) -> tuple[str, ...]:
         if table.name not in included:
             continue
         for key in table.foreign_keys:
-            if key.referenced_table in included:
+            # A key to the table itself orders its rows, not the table.
+            if key.referenced_table in included and key.referenced_table != table.name:
                 dependencies[table.name].add(key.referenced_table)
                 dependents[key.referenced_table].add(table.name)
     ready = sorted(name for name, required in dependencies.items() if not required)
@@ -110,7 +111,14 @@ def compile_sqlite(source: SourceModel, world: WorldIR) -> SQLiteCompileResult:
     decisions: list[CompileDecision] = []
     for table_name in _table_order(source, world):
         source_table = source_tables[table_name]
-        for row in world_tables[table_name].rows:
+        rows, cycle = parent_first_rows(source_table, world_tables[table_name].rows)
+        if cycle:
+            raise SQLiteCompileError(
+                "seed_order_invalid",
+                f"rows of {table_name} reference each other in a cycle: "
+                + ", ".join(cycle),
+            )
+        for row in rows:
             columns: list[str] = []
             params: list[Any] = []
             for column in source_table.columns:

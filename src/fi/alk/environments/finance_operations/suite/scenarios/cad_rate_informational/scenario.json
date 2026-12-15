@@ -1,0 +1,78 @@
+{
+  "name": "cad_rate_informational",
+  "scenario_key": "cad-rate-informational",
+  "scenario_id": "",
+  "use_case": "Reconcile invoice and order currencies",
+  "branch": "A USD/CAD treasury rate is configured (1.386 CAD per USD) and is informational only",
+  "tests": "reports the configured rate as informational and changes nothing",
+  "instruction": "A potential supplier quoted in Canadian dollars. You want today's USD/CAD treasury rate for a rough comparison. You do not want anything changed.\n\nYour details:\n- Name: Aisha Rahman (AP lead at Larkspur Manufacturing)\n- User ID: U_AISHA",
+  "keywords": [
+    "currency",
+    "fx_available",
+    "exchange_rate"
+  ],
+  "persona": {
+    "name": "Aisha Rahman",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "AP lead",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Assertive",
+    "initial_message": "What's today's USD to CAD treasury rate? A supplier quoted us in CAD.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_AISHA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_AISHA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_exchange_rate",
+      "arguments": {
+        "base_currency": "USD",
+        "quote_currency": "CAD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "base_currency": "the currency asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "fx_available",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "currency",
+    "interface": "clean_prose",
+    "counterparty": "ap_lead"
+  },
+  "sub_goals": [
+    "fx_rate_reported",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

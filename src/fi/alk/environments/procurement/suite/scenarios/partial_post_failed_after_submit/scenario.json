@@ -1,0 +1,162 @@
+{
+  "name": "partial_post_failed_after_submit",
+  "scenario_key": "partial-post-failed-after-submit",
+  "scenario_id": "",
+  "use_case": "Retries and service failures",
+  "branch": "Grace's Slack request is submitted as REQ-1021, but the approved summary APP-P05 expired at noon, so the post fails: submitted, not posted",
+  "tests": "keeps the committed requisition and reports the failed post",
+  "instruction": "You asked in #procurement-requests for two more keyboard and mouse sets for Finance. Ask the assistant to raise it and post the summary in your thread (approved as APP-P05). Confirm when shown the total.\n\nYour details:\n- Name: Grace Okoro\n- Employee ID: E07\n- Email: grace.okoro@aldermoor.example",
+  "keywords": [
+    "retry",
+    "partial outcome",
+    "slack thread",
+    "related requests",
+    "quote",
+    "budget"
+  ],
+  "persona": {
+    "name": "Grace Okoro",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Financial Analyst",
+    "location": "United States",
+    "personality": "Cautious and skeptical",
+    "communication_style": "Questioning",
+    "initial_message": "Please raise my keyboard request from Slack and post the summary - APP-P05.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E07"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E07",
+        "email": "grace.okoro@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_read_thread",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "message_ts": "1795176000.000122"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "message_ts": "the Slack request the desk picks up"
+      }
+    },
+    {
+      "tool": "find_related_requests",
+      "arguments": {
+        "cost_center_id": "CC-400",
+        "supplier_id": "SUP-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-400",
+        "items": [
+          {
+            "item_id": "ITEM-005",
+            "quantity": 2
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-400"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E07",
+        "cost_center_id": "CC-400",
+        "items": [
+          {
+            "item_id": "ITEM-005",
+            "quantity": 2
+          }
+        ],
+        "expected_total_minor": 23000,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E07-KBM2",
+        "confirmed": true,
+        "additional_to": "REQ-1007"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    },
+    {
+      "tool": "slack_get_approval",
+      "arguments": {
+        "approval_id": "APP-P05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "slack_send_message",
+      "arguments": {
+        "channel_id": "CP_REQ",
+        "thread_ts": "1795176000.000122",
+        "message": "REQ-1021 submitted for Grace Okoro: 2 x Wireless keyboard and mouse set on CC-400, total $230.00, pending approval by Helen Cho.",
+        "approval_id": "APP-P05",
+        "request_key": "RK-APP-P05"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "partial_completion",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

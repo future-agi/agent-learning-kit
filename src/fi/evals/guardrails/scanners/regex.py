@@ -207,9 +207,15 @@ class RegexScanner(BaseScanner):
 
         # Add pre-defined patterns
         if patterns:
+            unknown = [name for name in patterns if name not in COMMON_PATTERNS]
+            if unknown:
+                valid = ", ".join(sorted(COMMON_PATTERNS))
+                raise ValueError(
+                    f"Unknown regex pattern(s): {', '.join(repr(n) for n in unknown)}; "
+                    f"valid patterns: {valid}"
+                )
             for name in patterns:
-                if name in COMMON_PATTERNS:
-                    self.patterns.append(COMMON_PATTERNS[name])
+                self.patterns.append(COMMON_PATTERNS[name])
 
         # Add custom patterns
         if custom_patterns:

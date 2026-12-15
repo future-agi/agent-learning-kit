@@ -154,7 +154,12 @@ def run_worker(main: Callable[[], Awaitable[None]], *, cancel_on_stop: bool = Fa
             _stop_requested = True
             logging.getLogger(__name__).info("isolated_worker_stop_received")
             if cancel_on_stop and not termination_requested and not task.done():
-                task.cancel()
+                if sys.version_info >= (3, 11):
+                    task.cancel()
+                else:
+                    # No Task.cancelling() on 3.10: count this stop as the one
+                    # cancellation too, so a following SIGTERM lets cleanup finish.
+                    cancel_once()
 
         loop.add_signal_handler(signal.SIGTERM, cancel_once)
         loop.add_signal_handler(STOP_SIGNAL, stop)
