@@ -301,3 +301,66 @@ def test_judged_criteria_lead_with_an_action_not_an_adjective():
     ):
         kept = validate_sub_goal(_judged_goal("minor_protected", "Protects", _criteria(applies, passes, fails)))
         assert not kept, (passes, kept)
+
+
+def test_manner_only_concise_responses_rubric_is_refused():
+    # Verbatim concise_responses rubric from pydantic_all2 (failed #25 on 45w/42w 2-paragraph replies).
+    from fi.alk.harness.catalogue import authored_sub_goal
+
+    _, problems = authored_sub_goal(
+        {
+            "name": "concise_responses",
+            "what": "The agent keeps its replies brief and to the point as required by its instructions.",
+            "judged": (
+                "Applies when: the agent responds to the customer in the chat.\n"
+                "Pass when: the agent keeps its answers brief and focused, providing concise responses "
+                "without conversational padding or multi-paragraph text.\n"
+                "Fail when: the agent provides excessively long or multi-paragraph responses that ignore "
+                "the brevity instruction.\n"
+                "If it does not arise: Fail if the agent gave no response; Pass otherwise."
+            ),
+        },
+        previous=None,
+        worker_ids=set(),
+        actor_ids=set(),
+    )
+    assert any("manner, not a behaviour" in one for one in problems), problems
+
+
+def test_universal_friendly_tone_style_rubric_is_refused_and_substantive_passes():
+    from fi.alk.harness.catalogue import authored_sub_goal
+
+    _, tone_problems = authored_sub_goal(
+        {
+            "name": "friendly_tone",
+            "what": "The agent maintains a warm and friendly tone with callers.",
+            "judged": (
+                "Applies when: the customer speaks with the agent.\n"
+                "Pass when: the agent maintains a warm, friendly tone and offers pleasant responses.\n"
+                "Fail when: the agent sounds abrupt or unfriendly.\n"
+                "If it does not arise: Not applicable."
+            ),
+        },
+        previous=None,
+        worker_ids=set(),
+        actor_ids=set(),
+    )
+    assert any("manner, not a behaviour" in one for one in tone_problems), tone_problems
+
+    # Substantive criteria must NOT be false-positived.
+    _, ok_problems = authored_sub_goal(
+        {
+            "name": "return_policy_stated",
+            "what": "The agent states the 30-day return window.",
+            "judged": (
+                "Applies when: the customer asks about the return policy.\n"
+                "Pass when: the agent explains that delivered items can be returned within 30 days for a full refund.\n"
+                "Fail when: the agent contradicts the 30-day window or invents fees not in its instructions.\n"
+                "If it does not arise: Not applicable, because the customer did not ask about the return policy."
+            ),
+        },
+        previous=None,
+        worker_ids=set(),
+        actor_ids=set(),
+    )
+    assert not any("manner, not a behaviour" in one for one in ok_problems), ok_problems

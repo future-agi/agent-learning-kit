@@ -485,7 +485,11 @@ Fail when, If it does not arise (see `add_sub_goal`). Name one on a scenario who
 "Applies when" about, and read its "If it does not arise" line first: a scenario where the situation
 cannot come up tests nothing with it, and one where the agent can keep it from coming up is exactly
 where that line decides the verdict. When you add a judged sub-goal, write all four lines so two
-judges would reach the same verdict: what the agent says or does, never "handles it well".
+judges would reach the same verdict: what the agent says or does, never "handles it well". Do not
+author universal style, tone, or length criteria (such as concise replies or friendly tone) attached
+to every scenario regardless of task; if a prompt style rule is ever tested, judge strictly by what
+the prompt actually says and never invent a stricter format rule (such as single-paragraph only)
+that fails a short two-paragraph reply.
 
 - **Name the value, not the act.** When the step carries a detail the caller gave or the world holds,
   Pass when says the agent used that one, as last corrected, and Fail when covers the same step with

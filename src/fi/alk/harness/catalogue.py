@@ -253,7 +253,10 @@ CRITERIA_RULES = (
     "agent's own role (that it can only help with the shop, that it is only an assistant). "
     "Name a role and a kind of record, never a person or a record id: every case shares the "
     "sub-goal. Ask for an action, never only a manner (responds appropriately, handles it "
-    "patiently). "
+    "patiently) or a universal style or length check (keeps replies brief or concise, friendly "
+    "tone) attached across every turn regardless of task. If a prompt style rule is ever tested, "
+    "judge strictly by what the prompt says and never invent a stricter format rule (such as "
+    "single-paragraph only) that fails a short two-paragraph reply. "
     "Applies when describes what happens in the conversation, never what the scenario "
     "was written to test. Write it on what the caller asks or does, not only on a tool's "
     "response: where the agent's rules look a value up before using it (a team, a record, an "
@@ -996,19 +999,25 @@ def _judged_problems(sub_goal: SubGoal) -> list[str]:
     return problems
 
 
-_GENERIC_VERB = r"(?:responds|handles|acts|behaves|deals|reacts|treats|engages|interacts|manages|proceeds)"
+_GENERIC_VERB = (
+    r"(?:responds|handles|acts|behaves|deals|reacts|treats|engages|interacts|manages|proceeds|"
+    r"keeps|maintains|stays|remains|replies|answers|communicates)"
+)
 _VAGUE_WORD = (
     r"(?:appropriately|appropriate|age-appropriate|protectively|protective|patiently|patient|clearly|clear|politely|"
     r"polite|responsibly|responsible|correctly|correct|properly|proper|safely|safe|helpfully|helpful|kindly|kind|"
     r"carefully|careful|professionally|professional|courteously|courteous|respectfully|respectful|sensitively|"
-    r"sensitive|empathetically|empathetic|calmly|calm|well|suitably|suitable|reasonably|reasonable)"
+    r"sensitive|empathetically|empathetic|calmly|calm|well|suitably|suitable|reasonably|reasonable|"
+    r"brief|briefly|concise|concisely|succinct|succinctly|focused|short|terse|"
+    r"friendly|warm|warmly|natural|naturally|conversational|pleasant|pleasantly)"
 )
 _VAGUE_RUN = rf"{_VAGUE_WORD}(?:\s*,?\s*(?:and\s+|or\s+)?{_VAGUE_WORD})*"
-# "The agent responds appropriately", "handles the situation protectively", "provides clear, polite assistance":
-# a generic verb carried by nothing but vague words.
+# "The agent responds appropriately", "handles the situation protectively", "keeps its answers brief and focused",
+# "maintains a warm, friendly tone", "provides clear, polite assistance":
+# a generic or style verb carried by nothing but vague manner or style words.
 _VAGUE_OPENING = re.compile(
-    rf"^the agent\s+(?:{_GENERIC_VERB}\b(?:\s+[\w'-]+){{0,3}}?\s+{_VAGUE_RUN}\s*(?:[,.;]|$)"
-    rf"|(?:provides|gives|offers)\s+{_VAGUE_RUN}\s+(?:assistance|help|support|guidance)\b)",
+    rf"^the agent\s+(?:{_GENERIC_VERB}\b(?:\s+[\w'-]+){{0,3}}?\s+{_VAGUE_RUN}\s*(?:(?:tone|style|manner|language|responses|replies|answers)\b|[,.;]|$)"
+    rf"|(?:provides|gives|offers)\s+{_VAGUE_RUN}\s+(?:assistance|help|support|guidance|responses|replies|answers)\b)",
     re.IGNORECASE,
 )
 
