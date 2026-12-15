@@ -796,6 +796,39 @@ def _discard_certify_report(path: Path) -> None:
         ) from exc
 
 
+def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
+    """Read ``provider_import`` / ``provider_lifecycle`` from an existing sealed bundle manifest."""
+    manifest_path = output / "environment-bundle" / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
+    if not isinstance(metadata, dict):
+        return {}
+    preserved: dict[str, Any] = {}
+    for key in ("provider_import", "provider_lifecycle"):
+        value = metadata.get(key)
+        if isinstance(value, dict):
+            preserved[key] = dict(value)
+    if "provider_import" in preserved:
+        contract_path = output / "contract.json"
+        if contract_path.is_file():
+            try:
+                from .bundle_author_v2 import _environment_tools
+
+                contract_body = json.loads(contract_path.read_text(encoding="utf-8"))
+                if isinstance(contract_body, dict):
+                    preserved["provider_import"]["environment_tools"] = (
+                        _environment_tools(contract_body)
+                    )
+            except (OSError, ValueError):
+                pass
+    return preserved
+
+
 def _certify_only(args: argparse.Namespace) -> int:
     """Certify an assembled environment and suite, then seal its bundle. No model calls.
 
@@ -804,6 +837,7 @@ def _certify_only(args: argparse.Namespace) -> int:
     """
     from .authoring_runtime_validation import (
         RuntimeValidationError,
+        preserve_certified_bundle_provider_metadata,
         stamp_certified_bundle_rl_eligibility,
         validate_and_repair,
         validate_once,
@@ -814,6 +848,7 @@ def _certify_only(args: argparse.Namespace) -> int:
     source = args.source.resolve()
     output = args.output.resolve()
     bundle_output = args.bundle_output.resolve()
+    prior_provider_metadata = _read_prior_provider_metadata(output)
     report_path = output / CERTIFY_REPORT
     rl_serve_path = output / RL_SERVE_FILE
     try:
@@ -964,6 +999,8 @@ def _certify_only(args: argparse.Namespace) -> int:
         stamp_certified_bundle_rl_eligibility(
             output, rl_eligible=False, rl_blocked_reason=rl_blocked_reason
         )
+    if prior_provider_metadata:
+        preserve_certified_bundle_provider_metadata(output, prior_provider_metadata)
     if getattr(args, "prove_scenarios", False):
         _prove_scenarios(
             output,
