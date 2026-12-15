@@ -6211,10 +6211,17 @@ def scenario_tools(
                 return _refuse(unsaid)
         # A build aims through aim_for (can_grow), so the floor holds whatever set the cap; variations opt out of the
         # suite gates, and an edit that keeps its cell is never refused for it.
-        if moved and not target.get("variations"):
-            short = _red_team_short(args, target.get("axes"), kept, cap())
-            if short:
-                return _refuse(short)
+        raw_axes = target.get("axes")
+        red_team_note = (
+            _red_team_short(
+                args,
+                raw_axes if isinstance(raw_axes, dict) else None,
+                kept,
+                cap(),
+            )
+            if moved and not target.get("variations")
+            else ""
+        )
         offered, kinds_offered, actor_ids = (
             offered_parties() if with_actors else ([], 0, set())
         )
@@ -6372,6 +6379,8 @@ def scenario_tools(
                     "\nAt their share of the suite now, so place the next scenarios elsewhere: "
                     + ", ".join(full)
                 )
+            if red_team_note:
+                result["content"][0]["text"] += f"\nNote: {red_team_note}"
             return result
         said = str((result.get("content") or [{}])[0].get("text") or "")
         if said.startswith("Not kept"):

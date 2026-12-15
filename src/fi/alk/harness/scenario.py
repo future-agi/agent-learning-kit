@@ -79,6 +79,21 @@ class Step(BaseModel):
     # Each argument the caller, their record or a rule fixes, and where it comes from; checks see only these.
     fixed: dict[str, str] | None = None
 
+    @field_validator("fixed", mode="before")
+    @classmethod
+    def _fixed_maps_sources(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, dict) or any(
+            not isinstance(k, str) or not isinstance(v, str)
+            for k, v in value.items()
+        ):
+            raise ValueError(
+                "fixed maps each argument to where its value comes from "
+                "(caller, world, or rule), not to the value itself"
+            )
+        return value
+
 
 _CONTROL_NAME = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -104,7 +119,9 @@ class NegativeControl(BaseModel):
             )
         if not self.steps and not self.transcript:
             raise ValueError(
-                f"negative control {self.name} has no steps and no transcript"
+                "a control with no calls is the empty run the proof already plays; "
+                "break what this case checks, or give a transcript of the wrong exchange "
+                "for a judge-only case"
             )
         for turn in self.transcript:
             if (
