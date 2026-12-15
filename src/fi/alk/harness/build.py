@@ -255,6 +255,7 @@ def open_stage(
     external_runtime: bool = False,
     catalogue: Catalogue | None = None,
     native_runtime: bool = False,
+    isolate_source: bool | None = None,
 ) -> tuple[Stage, Path]:
     """A live build-the-world stage, and where it will write."""
     native_runtime = native_runtime or uses_native_runtime(contract, source_root)
@@ -443,6 +444,7 @@ def open_stage(
         catalogue=catalogue,
         native_runtime=native_runtime,
         include_site_tools=bool(contract.environment_needs),
+        isolate_source=isolate_source,
     )
     spec = SessionSpec(
         system_prompt=(

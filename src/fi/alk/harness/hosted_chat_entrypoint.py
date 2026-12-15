@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -46,6 +47,7 @@ from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
 from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
+from .handler_child import source_isolation_scope
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -57,6 +59,7 @@ from .hosted_conversation import (
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
+from .privilege import IsolationUnavailable, disable_dumpable, establish_isolation
 from .progress import (
     AsyncProgressBridge,
     StepAbandonedError,
@@ -1470,6 +1473,7 @@ class HostedChatRuntime:
             source_root=str(self.source if self.source.is_dir() else ""),
             deferred_runtime=True,
             catalogue=catalogue,
+            isolate_source=True,
         )
         return dict(stage.spec.servers)
 
@@ -2727,6 +2731,10 @@ class HostedChatRuntime:
                 continue
 
     async def run(self) -> None:
+        with source_isolation_scope():
+            await self._run_loop()
+
+    async def _run_loop(self) -> None:
         await self._restore_provider_sessions()
         if self._control_only():
             await self._restore_coordinator_state()
@@ -4537,6 +4545,9 @@ class HostedChatRuntime:
         temporary.replace(path)
 
 
+logger = logging.getLogger(__name__)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run one hosted ALK conversation")
     parser.add_argument("--job", type=Path, required=True)
@@ -4573,6 +4584,15 @@ async def _run(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return 2
+    try:
+        disable_dumpable()
+    except OSError as exc:
+        logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
     args = _parser().parse_args(argv)
     from .grounding import publish_source_root
 
