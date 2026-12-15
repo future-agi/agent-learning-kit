@@ -152,7 +152,7 @@ from .call_actor import (
 )
 from .hosted_scheduler import WORKER_LIMITS_NOT_ENFORCED, CallAborted, CallCancelled, CallOutcome, call_sealed
 from .hosted_scheduler import Scenario as HostedScenario
-from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, job_actors_switch
+from .job import ExecutionMode, FailureDomain, HarnessJob, ProviderExecutionMode, actors_on, job_actors_switch
 from .isolated_process import run_json_worker
 from . import user_files
 from .outbound import ArtifactKind, format_rfc3339_millis, redact_outbound_text
@@ -166,6 +166,7 @@ from .usage import (
     simulator_funding,
 )
 from .scenario import DEFAULT_VOICEMAIL_STYLE, voicemail_enabled
+from .scenario_clock import dated_document, record_date_shift
 from .voicemail_audio import clip_for
 from .simulation_worker_events import CREWAI_SCOPE, crewai_withheld
 from .simulator_voice import (
@@ -1059,13 +1060,15 @@ _EDITABLE_PERSONA_FIELDS = (
 
 
 def _with_scenario_edits(
-    document: dict[str, Any], metadata: object, scenario_key: str
+    document: dict[str, Any], metadata: object, scenario_key: str, trial_key: str = ""
 ) -> dict[str, Any]:
-    """The sealed document with the platform's current edits for this scenario laid over it."""
+    """The sealed document with the platform's current edits for this scenario laid over
+    it, and its dates moved as noted for this trial (`trial_key`, its execution key)."""
+    dated_key = trial_key or scenario_key
     edits = metadata.get("scenario_edits") if isinstance(metadata, Mapping) else None
     edit = edits.get(scenario_key) if isinstance(edits, Mapping) else None
     if not isinstance(edit, Mapping):
-        return document
+        return dated_document(document, metadata, dated_key)
     merged = dict(document)
     merged.update({field: edit[field] for field in _EDITABLE_FIELDS if field in edit})
     persona = edit.get("persona")
@@ -1074,7 +1077,8 @@ def _with_scenario_edits(
             **(merged.get("persona") if isinstance(merged.get("persona"), dict) else {}),
             **{key: persona[key] for key in _EDITABLE_PERSONA_FIELDS if key in persona},
         }
-    return merged
+    # What the caller is told moves as the scheduler noted for this trial.
+    return dated_document(merged, metadata, dated_key)
 
 
 # --- deterministic room naming (asserted verbatim by tests/harness/test_call_runner.py). WHY this
@@ -6294,6 +6298,19 @@ class CallRunnerImpl:
     """Satisfies `hosted_scheduler.CallRunner`. See the module docstring for the three
     sub-systems this class implements."""
 
+    # Voice places a call rather than sending an authored opening message.
+    sends_starts_with = False
+    # Only caller facts and the selected phone are sent from the voice fixture.
+    projects_voice_fixture = True
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return (
+            getattr(self._context, "evidence_seam", EvidenceSeam.TOOL_TRACE)
+            is EvidenceSeam.TOOL_TRACE
+            and actors_on(job_actors_switch(self._context.job))
+        )
+
     def __init__(
         self,
         adapter: ArtifactUploader,
@@ -6509,6 +6526,11 @@ class CallRunnerImpl:
         gc.collect()
         await asyncio.sleep(0.25)
 
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
+
     async def run(
         self,
         scenario: HostedScenario,
@@ -6557,7 +6579,10 @@ class CallRunnerImpl:
         except _ScenarioDocumentUnavailable as exc:
             raise CallAborted(f"voice_scenario_document_unavailable: {exc}") from exc
         doc = _with_scenario_edits(
-            doc, getattr(self._context.job, "metadata", None), source_key
+            doc,
+            getattr(self._context.job, "metadata", None),
+            source_key,
+            scenario.scenario_key,
         )
         doc = as_played(doc, self._context.bundle_dir, job_actors_switch(self._context.job))
         if held := limits_not_held(doc, self._context.bundle_dir):

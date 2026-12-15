@@ -45,6 +45,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
@@ -71,6 +72,9 @@ from .world_door import (
     worker_due,
 )
 from .judge import judge_sub_goal as _judge
+from .scenario_clock import CHECKS_HELD, TOKENS_HELD, anchor_of, checks_fix_dates
+from .scenario_clock import dated_scenario, has_tokens, run_offset, sends_dates, shift_world
+from .scenario_dates import clock_date, may_have_passed, passed_dates
 from .outbound import (
     HostedAttemptSupersededError,
     HostedChannelFailedError,
@@ -917,6 +921,11 @@ class OutboundPort(Protocol):
 # (domain infrastructure).
 
 WORKER_LIMITS_NOT_ENFORCED = "worker_limits_not_enforced"
+SCENARIO_DATES_PASSED = "scenario_dates_passed"
+# How long reading the world's clock before a call may take; past it the trial runs as usual, and its world is
+# discarded afterwards because the read's thread is left running on it (M13).
+CLOCK_READ_TIMEOUT_SECONDS = 10.0
+CLOCK_READ_ABANDONED = "the world's clock read overran its budget; its thread was left running on this world"
 
 _CODE_DOMAIN: dict[str, FailureDomain] = {
     "setup_crashed": FailureDomain.SIMULATOR,
@@ -934,6 +943,8 @@ _CODE_DOMAIN: dict[str, FailureDomain] = {
     "actor_missing": FailureDomain.SIMULATOR,
     # The scenario relies on worker limits the environment's sealed world door cannot hold; rebuilding it fixes that.
     "worker_limits_not_enforced": FailureDomain.ENVIRONMENT,
+    # The scenario fixes a date the run's date has passed: no agent can pass it, so it is held, never graded.
+    "scenario_dates_passed": FailureDomain.SIMULATOR,
     "world_usage": FailureDomain.SIMULATOR,
     "world_unavailable": FailureDomain.ENVIRONMENT,
     "site_reset_failed": FailureDomain.ENVIRONMENT,
@@ -2608,6 +2619,8 @@ class HostedScheduler:
         simulated_sites: Sequence[Mapping[str, Any]] | None = None,
         rl_attempt: int | None = None,
         judge_max_concurrency: int | None = None,
+        pinned_clock: bool = True,
+        today: Callable[[], date] | None = None,
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
@@ -2618,6 +2631,16 @@ class HostedScheduler:
             if simulated_sites is not None
             else list(getattr(pool, "simulated_sites", ()))
         )
+        # The bundle was composed from sealed releases (a prebuilt environment and its suite): its world runs at the
+        # clock it was sealed with, so the dates its scenarios fix stay consistent and are never held as passed.
+        # True unless the caller says otherwise, so a caller that does not wire it never holds a prebuilt world.
+        self._pinned_clock = pinned_clock
+        # Worlds whose clock read overran and left its thread running on them: discarded once their trial ends.
+        self._abandoned_reads: set[int] = set()
+        # The run's date, injected so a test never depends on the wall clock.
+        self._today = today or (lambda: datetime.now(timezone.utc).date())
+        # The date the run's dates are moved to, read once with its first trial so every scenario agrees.
+        self._run_day: date | None = None
         # Each declared worker's name as its framework spells it in spans, {worker id: name}.
         self._worker_names = dict(worker_names or {})
         # Each declared worker the app serves as its own process, {worker id: process name}: past its deadline the
@@ -3428,6 +3451,9 @@ class HostedScheduler:
                     )
             finally:
                 _remove_call_file(call_file)
+            # Taken before any await: this world is still this trial's alone.
+            read_abandoned = world_index in self._abandoned_reads
+            self._abandoned_reads.discard(world_index)
 
             if isinstance(outcome, _DeferredJudge):
                 deferred = outcome
@@ -3442,7 +3468,12 @@ class HostedScheduler:
                     )
                     # Release the world slot BEFORE async LLM judging so the next scenario's world
                     # reset and call overlap judging instead of idling behind judge latency.
-                    await self._pool.release(world_index)
+                    if read_abandoned:
+                        await self._pool.mark_unhealthy(
+                            world_index, cause=CLOCK_READ_ABANDONED
+                        )
+                    else:
+                        await self._pool.release(world_index)
                     world_resolved = True
                     if self._pool.fenced is not None:
                         return None
@@ -3506,9 +3537,14 @@ class HostedScheduler:
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
                 if not world_resolved:
-                    if outcome.mark_unhealthy:
+                    if outcome.mark_unhealthy or read_abandoned:
                         await self._pool.mark_unhealthy(
-                            world_index, cause=outcome.failure.message
+                            world_index,
+                            cause=(
+                                outcome.failure.message
+                                if outcome.mark_unhealthy
+                                else CLOCK_READ_ABANDONED
+                            ),
                         )
                     else:
                         await self._pool.release(world_index)
@@ -3592,7 +3628,7 @@ class HostedScheduler:
             # world is fine) or a non-retryable fault from `_fault()`. For the latter, an
             # exception/overrun code means the world is half-applied and must be discarded rather
             # than handed to the next scenario; `ready_not_ready` is a clean verdict and keeps
-            # `release()`.
+            # `release()`. A world whose clock read was abandoned is discarded the same way.
             if not world_resolved:
                 if (
                     outcome.failure is not None
@@ -3600,6 +3636,10 @@ class HostedScheduler:
                 ):
                     await self._pool.mark_unhealthy(
                         world_index, cause=outcome.failure.message
+                    )
+                elif read_abandoned:
+                    await self._pool.mark_unhealthy(
+                        world_index, cause=CLOCK_READ_ABANDONED
                     )
                 else:
                     await self._pool.release(world_index)
@@ -3761,13 +3801,34 @@ class HostedScheduler:
                 sub_goals=_unjudged(scenario.sub_goals),
             )
 
+        # A stopped run never waits on the world's clock.
+        passed: list[str] = []
+        if not self._cancel_requested():
+            scenario, passed = await self._at_run_date(scenario, world, read_only, world_index)
         if self._cancel_requested():
-            # Stopped before this call started: nothing ran, nothing to seal.
+            # Stopped before this call started: nothing ran, nothing to seal. A stop wins over a date hold, so a
+            # stopped run reads as cancelled.
             return self._fault(
                 scenario,
                 world_index,
                 attempt,
                 _failure(USER_CANCELED, USER_CANCELED_MESSAGE),
+                sub_goals=_unjudged(scenario.sub_goals),
+                call=None,
+                retry=False,
+            )
+        if passed:
+            # Fixes a date the run's date has passed, so no agent can pass it: held, every check unmeasured, and no
+            # call is placed for it.
+            return self._fault(
+                scenario,
+                world_index,
+                attempt,
+                _failure(
+                    SCENARIO_DATES_PASSED,
+                    "inconclusive: scenario problem, not the agent's: "
+                    + "; ".join(passed),
+                ),
                 sub_goals=_unjudged(scenario.sub_goals),
                 call=None,
                 retry=False,
@@ -4083,14 +4144,15 @@ class HostedScheduler:
         calls = graded_calls(
             call_outcome.calls
         )  # m12: `folder.py::_RUNNABLE` expects a list, not a tuple.
+        requires_tool_evidence = getattr(scenario, "requires_tool_evidence", True)
+        if getattr(scenario, "starts_with", None) and not getattr(self._call_runner, "sends_starts_with", False):
+            # Without the event this is an ordinary call: its sub-goals still need their tool evidence.
+            requires_tool_evidence = getattr(scenario, "needs_tool_action", requires_tool_evidence)
         if not calls and (
             call_outcome.tool_capture_failed
             or (
                 not call_outcome.evidence_collected
-                and (
-                    self._require_tool_workflow
-                    or getattr(scenario, "requires_tool_evidence", True)
-                )
+                and (self._require_tool_workflow or requires_tool_evidence)
             )
         ):
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
@@ -5014,6 +5076,136 @@ class HostedScheduler:
                     ),
                 )
         return replace(outcome, call=updated_call)
+
+    async def _passed_dates(self, scenario: Scenario, world: ReadOnlyWorld, world_index: int) -> list[str]:
+        """What the scenario's reference fixes that the run's date has passed, on a world that records its own clock
+        and was not composed from sealed releases (`pinned_clock`). Best effort: anything that goes wrong reading the
+        clock reads as no clock, so this never faults a trial. A read that overran its budget left its thread running
+        on the world, so the world is marked to be discarded once the trial ends (M13), never reused."""
+        if self._pinned_clock:
+            return []
+        try:
+            solution = getattr(scenario, "solution", None) or ()
+            run_date = self._today()
+            if not may_have_passed(solution, run_date=run_date):
+                # No fixed date is behind the run's date: nothing to check, so the world is not read.
+                return []
+            state = await self._clock_state(world, world_index)
+            world_now = clock_date(state.get("clock"))
+            return passed_dates(solution, run_date=run_date, world_now=world_now)
+        except Exception as exc:  # noqa: BLE001 - a world with no readable clock is checked for nothing
+            logger.info(
+                "scenario %s: world clock not read (%s); its dates are not checked",
+                scenario.scenario_key,
+                type(exc).__name__,
+            )
+            return []
+
+    async def _clock_state(self, world: ReadOnlyWorld, world_index: int) -> Any:
+        """The world's clock table, read within `CLOCK_READ_TIMEOUT_SECONDS`; raises when it cannot be read."""
+        started, finished = threading.Event(), threading.Event()
+
+        def read_clock() -> Any:
+            started.set()
+            try:
+                return world.state("clock")
+            finally:
+                finished.set()
+
+        loop = asyncio.get_running_loop()
+        try:
+            return await asyncio.wait_for(
+                loop.run_in_executor(self._executor, read_clock),
+                timeout=CLOCK_READ_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            # Only a read still running left a thread on the world: one never started was cancelled in the
+            # queue, and a timeout the read raised itself ended with it.
+            if started.is_set() and not finished.is_set():
+                self._abandoned_reads.add(world_index)
+            raise
+
+    async def _at_run_date(
+        self, scenario: Scenario, world: World, read_only: ReadOnlyWorld, world_index: int
+    ) -> tuple[Scenario, list[str]]:
+        """The scenario to run, and what still holds it.
+
+        Under a runner that can tell its caller (`shift_dates`), an authored world whose
+        reference fixes a date the run has passed is moved by whole weeks to the run's date
+        (`scenario_clock`), noted for this trial alone (its execution key). Nothing moves
+        while no fixed date has passed. A move that cannot be made whole holds the trial as
+        before; one that failed after writing also discards the world. A `{date:...}` token
+        the run cannot render holds the trial."""
+        hook = getattr(self._call_runner, "shift_dates", None)
+        tokens = has_tokens(scenario)
+        if hook is None or (self._pinned_clock and not tokens):
+            passed = await self._passed_dates(scenario, read_only, world_index)
+            return scenario, passed or ([TOKENS_HELD] if tokens else [])
+        keys = (scenario.scenario_key,)
+        hook(keys, None, 0)
+        if self._run_day is None:
+            self._run_day = self._today()
+        solution = getattr(scenario, "solution", None) or ()
+        if not tokens and not may_have_passed(solution, run_date=self._run_day):
+            # No fixed date is behind the run's date: the world is not even read.
+            return scenario, []
+        try:
+            anchor = anchor_of(await self._clock_state(read_only, world_index))
+        except Exception as exc:  # noqa: BLE001 - an unreadable clock checks nothing
+            failed, anchor = type(exc).__name__, None
+            logger.info("%s: world clock not read (%s)", scenario.scenario_key, failed)
+        if anchor is None:
+            return scenario, [TOKENS_HELD] if tokens else []
+        rendered = dated_scenario(scenario, 0, anchor) if tokens else scenario
+        passed = passed_dates(
+            getattr(rendered, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=None if self._pinned_clock else anchor,
+        )
+        if tokens and has_tokens(scenario, sealed_only=True):
+            # Sealed code cannot be rendered: it would use the token as written.
+            return rendered, [*passed, TOKENS_HELD]
+        if not passed:
+            if tokens:
+                hook(keys, anchor, 0)
+            return rendered, []
+        if checks_fix_dates(scenario):
+            return rendered, [*passed, CHECKS_HELD]
+        if sends_dates(
+            scenario,
+            sends_fixture=getattr(self._call_runner, "sends_fixture", True),
+            projects_voice_fixture=getattr(self._call_runner, "projects_voice_fixture", False) is True,
+            sends_starts_with=getattr(self._call_runner, "sends_starts_with", True),
+            replays_pre_run=getattr(self._call_runner, "replays_pre_run", True),
+        ):
+            # It would tell the agent its old dates in a moved world: held as before.
+            return rendered, passed
+        days = run_offset(anchor, self._run_day, pinned=False)
+        dated = dated_scenario(scenario, days, anchor)
+        if dated is scenario:
+            # Not a dataclass or model: its reference cannot move with the world.
+            return rendered, passed
+        loop = asyncio.get_running_loop()
+        try:
+            moved = await asyncio.wait_for(
+                loop.run_in_executor(self._executor, shift_world, world, days),
+                timeout=SETUP_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:  # noqa: BLE001 - writes may have landed: discard
+            self._abandoned_reads.add(world_index)
+            return scenario, [
+                f"its dates could not be moved {days} days to the run date "
+                f"({type(exc).__name__}); re-author the case with dates after the "
+                "run date"
+            ]
+        if not moved:
+            return rendered, passed
+        hook(keys, anchor, days)
+        return dated, passed_dates(
+            getattr(dated, "solution", None) or (),
+            run_date=self._run_day,
+            world_now=anchor + timedelta(days=days),
+        )
 
     @staticmethod
     def _call_summary(outcome: CallOutcome | None) -> CallSummary | None:
