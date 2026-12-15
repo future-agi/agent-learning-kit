@@ -3569,12 +3569,11 @@ class SpawnedWorldProcess:
 @dataclass(frozen=True)
 class AgentProcess:
     """How a world's agent process was started: the environment it got (its venv first on `PATH`, its injected secrets),
-    the directory it runs in, the argv it was started with and, while it runs, its pid."""
+    the directory it runs in and the argv it was started with."""
 
     environment: Mapping[str, str] = field(repr=False)
     cwd: Path
     command: tuple[str, ...] = ()
-    pid: int | None = None
 
 
 def _agent_name_source_default(source_root: Path) -> str:
@@ -13182,10 +13181,7 @@ class ProcessRuntimeProvider:
         handle = (self._world_handles.get(runtime.world_index) or {}).get(control or "")
         if handle is None or handle.cwd is None:
             return None
-        pid = getattr(getattr(handle.handle, "popen", None), "pid", None)
-        return AgentProcess(
-            dict(handle.environment), handle.cwd, tuple(handle.command), pid if isinstance(pid, int) else None
-        )
+        return AgentProcess(dict(handle.environment), handle.cwd, tuple(handle.command))
 
     def _stop_process_sync(
         self, runtime: EnvironmentRuntime, process_name: str

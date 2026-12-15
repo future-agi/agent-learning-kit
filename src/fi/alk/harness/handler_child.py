@@ -252,95 +252,53 @@ def _resolve(word: str, directory: Path | None, search_path: str | None) -> str 
     return shutil.which(word, path=search_path)
 
 
-def _proc(pid: int, name: str) -> bytes | None:
+# The tool tracer's note beside the tool trace (`livekit_tool_trace_bootstrap._note_armed`, `call_runner._ARMED`).
+_ARMED = ".armed"
+_LARGEST_NOTE = 1024 * 1024
+
+
+def _recorded(environment: dict[str, str]) -> Interpreter | None:
+    """The interpreter the agent's own process says runs its declared tools: the tracer the hook places in every Python
+    the agent starts notes, in the process that arms those tools, its `sys.executable` and `sys.prefix`
+    (`livekit_tool_trace_bootstrap._note_armed`). The first record that armed any tool wins: the agent's process arms
+    them on import, before anything it starts could; a process it starts that imports none of them (an MCP server, a
+    helper, a tool on a venv of its own) writes no record. A record that is not signed with the start's token, or a
+    note that cannot be read, is no answer."""
+    trace = str(environment.get("HARNESS_TOOL_TRACE") or "").strip()
+    if not trace:
+        return None
+    from .call_runner import _verify_hook_record
+
+    note = Path(trace + _ARMED)
     try:
-        return Path(f"/proc/{pid}/{name}").read_bytes()
+        if not note.is_file():
+            return None
+        with open(note, "rb") as handle:
+            lines = handle.read(_LARGEST_NOTE).decode("utf-8", errors="replace").splitlines()
     except OSError:
         return None
-
-
-def _children(pid: int) -> list[int]:
-    found = _proc(pid, f"task/{pid}/children") or b""
-    return [int(one) for one in found.split() if one.isdigit()]
-
-
-# How far below the agent's process a Python that runs its code is looked for: a launcher (`uv run`, `hatch run`,
-# `pdm run`, a shell) and what it starts.
-_MOST_DEPTH = 4
-
-
-def _argv(pid: int) -> tuple[str, ...]:
-    found = _proc(pid, "cmdline") or b""
-    return tuple(one.decode(errors="replace") for one in found.split(b"\0")[:-1]) if found else ()
-
-
-def _still_ours(pid: int, command: tuple[str, ...]) -> bool:
-    """`pid` is still the process the agent was started as: its argv ends with the command it was started with (a
-    wrapper that stays its parent may stand before it). A pid the system gave to another process since fails, and so
-    does a start with no command to compare."""
-    argv = _argv(pid)
-    return bool(command) and len(argv) >= len(command) and argv[len(argv) - len(command) :] == command
-
-
-def _descendants(pid: int) -> list[tuple[int, int]]:
-    """`pid` and every process below it, to `_MOST_DEPTH`, each with its depth."""
-    found, level = [(pid, 0)], [pid]
-    for depth in range(1, _MOST_DEPTH + 1):
-        level = [child for one in level for child in _children(one)]
-        found += [(one, depth) for one in level]
-    return found
-
-
-def _running(pid: int, command: tuple[str, ...], search_path: str | None) -> Interpreter | None:
-    """The Python that runs the agent's code, read off the running agent process (`pid`, checked to still be it) and
-    the processes below it.
-
-    1. The deepest Python process whose environment names a venv (`VIRTUAL_ENV`, which `uv run`, `hatch run`, `pdm run`
-       and an activated venv set) that has `bin/python`: that venv.
-    2. Else the deepest Python process: its argv's first word as `execvp` found it.
-    A launcher above that process is never chosen over it, whether or not it names a venv itself: a launcher is
-    itself a Python often enough (hatch, pdm), but what it starts is what imports the agent's code, and a launcher
-    sets `VIRTUAL_ENV` for that child, not for itself. Never `/proc/<pid>/exe` while a path is known: that is a venv's
-    link resolved, the base interpreter without the venv's packages."""
-    if not _still_ours(pid, command):
-        return None
-    pythons: list[tuple[int, int, str, dict[str, str]]] = []
-    for one, depth in _descendants(pid):
+    token = environment.get("ALK_HOOK_AUTH_TOKEN") or None
+    for line in lines:
         try:
-            executable = os.readlink(f"/proc/{one}/exe")
-        except OSError:
+            record = json.loads(line)
+        except ValueError:
             continue
-        if not _PYTHON_NAME.match(Path(executable).name):
+        if not isinstance(record, dict) or not record.get("tools") or not _verify_hook_record(record, token):
             continue
-        environ = dict(
-            entry.split("=", 1) for entry in (_proc(one, "environ") or b"").decode(errors="replace").split("\0") if "=" in entry
-        )
-        pythons.append((depth, one, executable, environ))
-    deepest_first = sorted(pythons, key=lambda found: -found[0])
-    for _, _, _, environ in deepest_first:
-        venv = environ.get("VIRTUAL_ENV", "")
-        if venv and _is_file(Path(venv) / "bin" / "python"):
-            return Interpreter(str(Path(venv) / "bin" / "python"), venv, "agent process")
-    for _, one, executable, environ in deepest_first:
-        argv = _argv(one)
-        try:
-            cwd: Path | None = Path(os.readlink(f"/proc/{one}/cwd"))
-        except OSError:
-            cwd = None
-        found = _resolve(argv[0], cwd, environ.get("PATH") or search_path) if argv and argv[0] else None
-        return _at(found or executable, "agent process")
+        executable, prefix = record.get("executable"), record.get("prefix")
+        if isinstance(executable, str) and executable and isinstance(prefix, str) and prefix:
+            return Interpreter(executable, prefix, "agent's tool tracer")
     return None
 
 
 def _interpreter(agent: AgentProcess) -> Interpreter:
-    """The agent's own interpreter, in this order: (a) the running agent process's (`_running`), when its pid is still
-    that process; (b) its run command's first word, when that names a Python; (c) the `.venv` in its directory; (d) the
-    first Python on its `PATH`."""
+    """The agent's own interpreter, in this order: (a) the one its process recorded where it armed its declared tools
+    (`_recorded`); without that record, (b) its run command's first word, when that names a Python; (c) the `.venv` in
+    its directory; (d) the first Python on its `PATH`."""
     search_path = dict(agent.environment).get("PATH")
-    if agent.pid is not None:
-        running = _running(agent.pid, tuple(agent.command), search_path)
-        if running is not None:
-            return running
+    recorded = _recorded(dict(agent.environment))
+    if recorded is not None:
+        return recorded
     if agent.command and _PYTHON_NAME.match(Path(agent.command[0]).name):
         found = _resolve(agent.command[0], agent.cwd, search_path)
         if found:
@@ -369,7 +327,7 @@ def _read_started(sock: socket.socket) -> dict[str, Any]:
     message = json.loads(pending)
     started = message.get("started") if isinstance(message, dict) else None
     if not isinstance(started, dict):
-        raise ValueError("the handler child sent no start report")
+        raise TypeError("the handler child sent no start report")
     return started
 
 
@@ -486,7 +444,7 @@ def start_handler_child(
         return child
     try:
         child.started = _read_started(parent_end)
-    except (OSError, EOFError, ValueError) as exc:
+    except (OSError, EOFError, ValueError, TypeError) as exc:
         child.close()
         raise CallAborted(f"handler_child_failed: {type(exc).__name__}: {exc}", code="call_failed") from exc
     # The agent's code needs the agent's packages: a child on another interpreter fails every call it is given, which

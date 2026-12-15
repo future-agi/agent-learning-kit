@@ -1284,7 +1284,15 @@ def _note_armed(tools: Any) -> None:
         if tools is None:
             Path(destination + _ARMED).unlink(missing_ok=True)
             return
-        record = {"tracer": "declared_tools", "tools": tools, "start": os.environ.get(_ARMED_START, "")}
+        record = {
+            "tracer": "declared_tools",
+            "tools": tools,
+            "start": os.environ.get(_ARMED_START, ""),
+            # The interpreter that runs the agent's declared tools: a handler child runs them on it
+            # (`handler_child._recorded`).
+            "executable": sys.executable,
+            "prefix": sys.prefix,
+        }
         with open(destination + _ARMED, "a", encoding="utf-8") as note:
             note.write(json.dumps(_sign_hook_record(record), sort_keys=True) + "\n")
     except Exception:  # noqa: BLE001 - observation must never reach the agent's start
