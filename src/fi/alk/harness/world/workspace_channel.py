@@ -10,6 +10,7 @@ snapshot never leaves the harness: the worker gets its digest.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import socket
@@ -108,6 +109,53 @@ class WorkspaceService:
                 raise WorldUsageError("revert names no snapshot this phase took")
             self._world._workspace_restore(saved)
             return {}
+        # --- Browser & desktop surface RPCs over the same isolated channel ---
+        if operation == "browser_state":
+            return {"state": self._world.browser_state()}
+        if operation == "desktop_state":
+            return {"state": self._world.desktop_state()}
+        if operation == "browser_screenshot":
+            return {"png_b64": base64.b64encode(self._world.browser_screenshot()).decode("ascii")}
+        if operation == "desktop_screenshot":
+            return {"png_b64": base64.b64encode(self._world.desktop_screenshot()).decode("ascii")}
+        if operation == "surface_actions":
+            return {"actions": self._world.surface_actions()}
+        if operation in (
+            "browser_navigate",
+            "browser_click",
+            "browser_click_selector",
+            "browser_fill",
+            "browser_evaluate",
+            "browser_inject_perturbation",
+            "desktop_action",
+        ):
+            if self._read_only:
+                raise WorldReadOnly(f"{operation!r} reached a read-only handle")
+            if operation == "browser_navigate":
+                res = self._world.browser_navigate(
+                    _text(request, "url"),
+                    wait_seconds=float(request.get("wait_seconds", 0.4)),
+                )
+                return {"result": res}
+            if operation == "browser_click":
+                self._world.browser_click(
+                    float(request["x"]),
+                    float(request["y"]),
+                    button=str(request.get("button", "left")),
+                )
+                return {}
+            if operation == "browser_click_selector":
+                return {"ok": self._world.browser_click_selector(_text(request, "selector"))}
+            if operation == "browser_fill":
+                return {"ok": self._world.browser_fill(_text(request, "selector"), _text(request, "value"))}
+            if operation == "browser_evaluate":
+                return {"value": self._world.browser_evaluate(_text(request, "expression"))}
+            if operation == "browser_inject_perturbation":
+                kwargs = request.get("kwargs") if isinstance(request.get("kwargs"), dict) else {}
+                return {"result": self._world.browser_inject_perturbation(_text(request, "kind"), **kwargs)}
+            if operation == "desktop_action":
+                payload = request.get("payload") if isinstance(request.get("payload"), dict) else {}
+                return {"result": self._world.desktop_action(payload)}
         raise WorldUsageError("unknown workspace request")
 
 
@@ -118,7 +166,7 @@ class WorkspaceClient:
         self._socket = socket.socket(fileno=fd)
         self._lock = threading.Lock()
 
-    def request(self, operation: str, **fields: str) -> dict[str, Any]:
+    def request(self, operation: str, **fields: Any) -> dict[str, Any]:
         body = encode_message({"op": operation, **fields})
         if len(body) > MAX_CHANNEL_MESSAGE_BYTES:
             raise WorldStateTooLarge("workspace request exceeds the channel limit")

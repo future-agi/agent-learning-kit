@@ -1,7 +1,14 @@
 import pytest
 from pydantic import ValidationError
 
-from fi.alk.harness.contract import AgentContract, RuntimeInterface, validate_contract
+from fi.alk.harness.contract import (
+    AgentContract,
+    RuntimeInterface,
+    ToolEntry,
+    ToolSpec,
+    _unfillable_placeholders,
+    validate_contract,
+)
 
 
 def test_response_path_schema_describes_supported_selector_in_authoring_and_repair(tmp_path):
@@ -22,6 +29,52 @@ def test_response_path_schema_describes_supported_selector_in_authoring_and_repa
     assert _select_response_value(payload, "output.-1.content.0.text") == "answer"
     with pytest.raises(ValueError, match="response_path segment not found"):
         _select_response_value(payload, "output[-1].content[0].text")
+
+
+@pytest.mark.parametrize("placeholder", ["{{alk.user_message}}", "{{ new_message_content }}"])
+def test_adk_request_template_rejects_a_placeholder_the_renderer_cannot_fill(placeholder):
+    # An ADK `POST /run` body whose text was `{{alk.user_message}}` validated and was sent to the
+    # agent literally on every turn, so the simulated customer never spoke.
+    from fi.simulate.agent.wrappers.http import _render_template
+
+    def adk(text):
+        return {
+            "kind": "http",
+            "port": 8000,
+            "path": "/run",
+            "protocol": "json_template",
+            "request_template": {
+                "app_name": "memory_agent",
+                "user_id": "{{thread_id}}",
+                "session_id": "{{thread_id}}",
+                "new_message": {"role": "user", "parts": [{"text": text}]},
+            },
+        }
+
+    # A sealed contract is parsed again on every call, so parsing still loads it; authoring and
+    # save refuse it, naming the token.
+    contract = AgentContract.model_validate(
+        {
+            "agent": "memory",
+            "real_use_cases": ["remember a preference"],
+            "runtime": {"interface": adk(placeholder)},
+        }
+    )
+    problems = [
+        p for p in validate_contract(contract) if "runtime_http_request_unknown_placeholders" in p
+    ]
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(
+        f"runtime_http_request_unknown_placeholders: {placeholder.strip('{}')}:"
+    ), problems
+
+    interface = RuntimeInterface.model_validate(adk("{{new_message_content}}"))
+    assert _unfillable_placeholders(interface) == set()
+    body = _render_template(
+        interface.request_template, {"thread_id": "t1", "new_message_content": "Where is my order?"}
+    )
+    assert body["new_message"]["parts"][0]["text"] == "Where is my order?"
+    assert body["user_id"] == body["session_id"] == "t1"
 
 
 def test_generic_http_contract_rejects_unbound_or_forward_template_variables():
@@ -182,6 +235,252 @@ def test_http_server_keeps_source_owned_message_template_argument():
     assert runtime.command == command
 
 
+def _credential_contract(arg_values=None, endpoint=""):
+    return AgentContract(
+        agent="support",
+        real_use_cases=["log in"],
+        tools=[
+            ToolSpec(name="login", args=["password", "q"], arg_values=arg_values or {})
+        ],
+        tool_entrypoints=[
+            ToolEntry(tool="login", mode="service", service="api", endpoint=endpoint)
+        ],
+    )
+
+
+def _credential_problems(contract):
+    return [
+        problem
+        for problem in validate_contract(contract)
+        if "holds a credential" in problem
+    ]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/v1/search?key=AbCdEf123456",
+        "/c?sv=2020&sig=abcDEF123%2F",
+        "/v1/items?pwd=hunter2",
+        "/login?auth=hunter2",
+    ],
+)
+def test_an_endpoint_with_a_credential_in_its_query_is_a_problem(endpoint):
+    problems = _credential_problems(_credential_contract(endpoint=endpoint))
+    assert len(problems) == 1
+    assert "tool_entrypoints[login].endpoint holds a credential" in problems[0]
+    assert "through its settings" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "/v1/items?id=77",
+        "https://x.example.com/v1?api-version=2024-01-01",
+        "/docs#install",
+        "HTTPS://API.EXAMPLE.COM/v1",
+        "{HOST}:{PORT}/v1",
+        "ssh://git@github.com/org/repo",
+    ],
+)
+def test_an_honest_endpoint_is_not_a_credential_problem(endpoint):
+    assert _credential_problems(_credential_contract(endpoint=endpoint)) == []
+
+
+def test_a_credential_shaped_example_value_is_a_problem():
+    problems = _credential_problems(
+        _credential_contract(arg_values={"q": ["/x?sig=abcDEF123%2F"]})
+    )
+    assert len(problems) == 1
+    assert "tools[login].arg_values.q holds a credential" in problems[0]
+
+
+def test_a_credential_named_argument_may_not_list_values():
+    problems = _credential_problems(
+        _credential_contract(arg_values={"password": ["hunter2", "correcthorse"]})
+    )
+    assert len(problems) == 1
+    assert "tools[login].arg_values.password holds a credential" in problems[0]
+    assert "hunter2" not in problems[0]
+
+
+def test_a_credential_named_argument_may_list_references():
+    contract = _credential_contract(arg_values={"password": ["$PASSWORD", "{{pw}}"]})
+    assert _credential_problems(contract) == []
+
+
+def test_command_input_accepts_structured_modes():
+    from fi.alk.harness.contract import CommandInputMode, Runtime
+
+    temp_file_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "-m", "m2a.cli", "run", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file", "filename": "transcript.txt"},
+        },
+    })
+    assert temp_file_runtime.interface.command_input.mode is CommandInputMode.TEMP_FILE
+    assert temp_file_runtime.interface.command_input.resolved_filename == "transcript.txt"
+
+    default_filename_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "{{input_file}}"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "temp_file"},
+        },
+    })
+    assert default_filename_runtime.interface.command_input.resolved_filename == "input.txt"
+
+    argv_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py", "--prompt", "{{new_message_content}}", "--json"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "argv"},
+        },
+    })
+    assert argv_runtime.interface.command_input.mode is CommandInputMode.ARGV
+
+    stdin_text_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {
+            "kind": "command",
+            "protocol": "fi.alk",
+            "command_input": {"mode": "stdin_text"},
+        },
+    })
+    assert stdin_text_runtime.interface.command_input.mode is CommandInputMode.STDIN_TEXT
+
+    default_runtime = Runtime.model_validate({
+        "execution": "native",
+        "command": ["python", "cli.py"],
+        "interface": {"kind": "command", "protocol": "fi.alk"},
+    })
+    assert "command_input" not in default_runtime.model_dump(mode="json")["interface"]
+
+
+@pytest.mark.parametrize(
+    ("command", "interface", "expected_error"),
+    [
+        (
+            ["{{input_file}}", "run"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_template_launcher_forbidden",
+        ),
+        (
+            ["python", "cli.py", "--file={{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "--query={{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_input_placeholder_required",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "temp_file"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "argv"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk", "command_input": {"mode": "stdin_text"}},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {"kind": "command", "protocol": "fi.alk"},
+            "runtime_command_message_template_unsupported",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "../escape.txt"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{input_file}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "temp_file", "filename": "/etc/passwd"},
+            },
+            "runtime_command_input_filename_invalid",
+        ),
+        (
+            ["python", "cli.py", "{{new_message_content}}"],
+            {
+                "kind": "command",
+                "protocol": "fi.alk",
+                "command_input": {"mode": "argv", "filename": "transcript.txt"},
+            },
+            "runtime_command_input_filename_requires_temp_file",
+        ),
+        (
+            ["python", "server.py"],
+            {
+                "kind": "http",
+                "protocol": "fi.alk",
+                "port": 8080,
+                "path": "/invoke",
+                "command_input": {"mode": "temp_file"},
+            },
+            "runtime_command_input_requires_command_interface",
+        ),
+    ],
+)
+def test_command_input_rejects_invalid_and_hostile_declarations(command, interface, expected_error):
+    from fi.alk.harness.contract import Runtime
+
+    with pytest.raises(ValueError, match=expected_error):
+        Runtime.model_validate({"execution": "native", "command": command, "interface": interface})
+
+
+def test_command_input_schema_is_inlined_in_submit_contract_without_defs(tmp_path):
+    from fi.alk.harness.tools import contract_tools
+
+    submit = next(tool for tool in contract_tools(tmp_path).tools if tool.name == "submit_contract")
+    command_input_schema = submit.input_schema["properties"]["runtime"]["properties"]["interface"]["properties"]["command_input"]
+    assert "$defs" not in command_input_schema
+    assert command_input_schema["properties"]["mode"]["enum"] == [
+        "stdin_json",
+        "stdin_text",
+        "argv",
+        "temp_file",
+        None,
+    ]
+    assert command_input_schema["properties"]["filename"]["type"] == ["string", "null"]
+
+
 def test_declared_workers_name_contract_tools_and_reach_the_brief():
     contract = AgentContract.model_validate(
         {
@@ -268,7 +567,169 @@ def test_contract_without_workers_is_unchanged():
     assert "WORKERS" not in contract.brief()
 
 
-def test_a_sub_goal_names_the_task_or_one_worker_and_a_task_subject_is_saved_as_before(tmp_path):
+# `write_contract` keeps these fields as written, so a credential in one would be saved and sent on.
+_URL_WITH_PASSWORD = "https://deploy:s3cretPass@pypi.internal.example.com/simple"
+_GITHUB_TOKEN = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
+
+
+def _kept_field_contract(**fields):
+    from fi.alk.harness.contract import AgentContract
+
+    return AgentContract(agent="support", real_use_cases=["log in"], **fields)
+
+
+_KEPT_FIELDS = {
+    "runtime.install": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "install": f"pip install --index-url {_URL_WITH_PASSWORD} -r requirements.txt",
+            }
+        },
+        _URL_WITH_PASSWORD,
+    ),
+    "runtime.workspaces": (
+        lambda: {
+            "runtime": {"language": "python", "workspaces": {"work": _GITHUB_TOKEN}}
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.compose_overrides": (
+        lambda: {
+            "runtime": {
+                "execution": "compose",
+                "compose_file": "compose.yaml",
+                "service": "app",
+                "compose_overrides": [f"overrides/{_GITHUB_TOKEN}.yaml"],
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.command": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "command": ["python", "app.py", "--token", _GITHUB_TOKEN],
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.config_files": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "config_files": {".env": {"values": {"UPSTREAM": _URL_WITH_PASSWORD}}},
+            }
+        },
+        _URL_WITH_PASSWORD,
+    ),
+    "runtime.interface.headers_template": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "interface": {
+                    "kind": "http",
+                    "port": 8000,
+                    "path": "/chat",
+                    "headers_template": {"X-Trace": _GITHUB_TOKEN},
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.interface.setup_requests": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "interface": {
+                    "kind": "http",
+                    "port": 8000,
+                    "path": "/chat",
+                    "setup_requests": [
+                        {"path": "/session", "body_template": {"note": _GITHUB_TOKEN}}
+                    ],
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "runtime.tool_service.command": (
+        lambda: {
+            "runtime": {
+                "language": "python",
+                "tool_service": {
+                    "command": ["node", "tools.js", _GITHUB_TOKEN],
+                    "port": 8001,
+                    "url_environment": "TOOLS_URL",
+                },
+            }
+        },
+        _GITHUB_TOKEN,
+    ),
+    "dependencies[db].reached": (
+        lambda: {
+            "dependencies": [
+                {
+                    "name": "db",
+                    "reached": {
+                        "dsn_env": f"postgres://svc:{'Zq9fakePw41'}@db.internal/app"
+                    },
+                }
+            ]
+        },
+        "Zq9fakePw41",
+    ),
+    "data_store": (
+        lambda: {
+            "data_store": {"kind": "postgres", "configured_by": _URL_WITH_PASSWORD}
+        },
+        _URL_WITH_PASSWORD,
+    ),
+}
+
+
+@pytest.mark.parametrize("where", sorted(_KEPT_FIELDS))
+def test_a_credential_in_a_kept_runtime_dependency_or_data_store_field_is_a_problem(
+    where,
+):
+    build, secret = _KEPT_FIELDS[where]
+    contract = _kept_field_contract(**build())
+    problems = _credential_problems(contract)
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{where} holds a credential")
+    assert secret not in problems[0]
+    assert "placeholder" in problems[0]
+
+
+def test_honest_runtime_dependency_and_data_store_fields_are_not_credential_problems():
+    contract = _kept_field_contract(
+        runtime={
+            "language": "python",
+            "install": "pip install -r requirements.txt",
+            "workspaces": {"work": "workspace"},
+        },
+        dependencies=[
+            {
+                "name": "db",
+                "reached": {
+                    "dsn_env": "DATABASE_URL",
+                    "host": "db.internal",
+                    "port": 5432,
+                },
+            }
+        ],
+        data_store={
+            "kind": "postgres",
+            "configured_by": "DATABASE_URL",
+            "host": "db.internal",
+        },
+    )
+    assert _credential_problems(contract) == []
+
+
+def test_a_sub_goal_names_the_task_or_one_worker_and_a_task_subject_is_saved_as_before(
+    tmp_path,
+):
     import json
 
     from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
@@ -418,3 +879,132 @@ def test_a_use_case_and_rule_removed_after_the_reading_reach_every_stage_over_th
     assert "  - use case removed - Cancel a booking: removed in the design review" in changed[1]
     assert "  - rule removed - Never quote a deposit: removed in the design review" in changed[1]
     assert "CHANGED SINCE" not in AgentContract.model_validate({"agent": "solo"}).brief()
+
+
+def test_worker_parent_and_transitions_name_known_workers() -> None:
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [
+                {"id": "billing", "name": "Billing", "transitions": ["main", "Shipping"]},
+                {"id": "shipping", "name": "Shipping", "parent": "billing"},
+                {"id": "returns", "parent": "nobody", "transitions": ["ghost"]},
+            ],
+        }
+    )
+    unknown = [p for p in validate(contract) if "unknown-workers" in p]
+    assert unknown == [
+        "worker[2]:unknown-workers:ghost,nobody: parent and transitions name another "
+        "worker's id, or main for the agent that hands work out."
+    ]
+
+
+def test_worker_and_prompt_part_counts_are_capped() -> None:
+    from fi.alk.harness.contract import MOST_PROMPT_PARTS, MOST_WORKERS
+    from fi.alk.harness.contract import AgentContract as Contract
+    from fi.alk.harness.contract import validate_contract as validate
+
+    contract = Contract.model_validate(
+        {
+            "agent": "a",
+            "workers": [{"id": f"w{n}"} for n in range(MOST_WORKERS + 1)],
+            "system_prompt_from": [
+                {"path": "p.py", "start_line": 1, "end_line": 1}
+                for _ in range(MOST_PROMPT_PARTS + 1)
+            ],
+        }
+    )
+    problems = validate(contract)
+    assert any(p.startswith("too-many-workers:") for p in problems)
+    assert any(p.startswith("too-many-prompt-parts:") for p in problems)
+
+
+def _full_runtime() -> dict:
+    """A runtime that names its secrets and placeholders everywhere it may, and holds none."""
+    return {
+        "language": "python",
+        "command": ["python", "app.py", "--max-tokens", "100", "--password-stdin"],
+        "required_environment": {"agent": ["OPENAI_API_KEY", "LIVEKIT_API_SECRET"]},
+        "secret_files": {
+            "agent": [
+                {
+                    "alias": "google_credentials",
+                    "destination": "/run/app/key.json",
+                    "environment_variable": "GOOGLE_APPLICATION_CREDENTIALS",
+                }
+            ]
+        },
+        "config_files": {
+            ".env": {
+                "values": {
+                    "LOG_LEVEL": "info",
+                    "TOKEN_URL": "https://auth.example.com/oauth/token",
+                    "DATABASE_URL": "postgresql://app:${DB_PASSWORD}@db:5432/app",
+                },
+                "secret_aliases": {"OPENAI_API_KEY": "openai_api_key"},
+            }
+        },
+        "interface": {
+            "kind": "http",
+            "port": 8000,
+            "path": "/chat",
+            "headers_template": {
+                "Authorization": "Bearer {{session_token}}",
+                "Origin": "http://localhost:3000",
+            },
+            "setup_secrets": {"admin_password": "ADMIN_PASSWORD"},
+            "setup_requests": [
+                {
+                    "path": "/login",
+                    "body_template": {
+                        "username": "test",
+                        "password": "{{admin_password}}",
+                    },
+                    "capture": {"session_token": "access_token"},
+                }
+            ],
+        },
+        "tool_service": {
+            "command": ["node", "tools.js", "--port", "8001"],
+            "port": 8001,
+            "url_environment": "TOOLS_URL",
+        },
+    }
+
+
+def test_a_runtime_that_only_names_its_secrets_is_not_a_problem():
+    contract = _kept_field_contract(runtime=_full_runtime())
+    assert _credential_problems(contract) == []
+
+
+@pytest.mark.parametrize("part", ["command", "tool_service"])
+def test_a_password_given_as_the_next_word_of_a_command_is_a_problem(part):
+    argv = ["node", "tools.js", "--password", "hunter2x"]
+    runtime = _full_runtime()
+    if part == "command":
+        runtime["command"] = argv
+        where = "runtime.command"
+    else:
+        runtime["tool_service"]["command"] = argv
+        where = "runtime.tool_service.command"
+    problems = _credential_problems(_kept_field_contract(runtime=runtime))
+    assert len(problems) == 1, problems
+    assert problems[0].startswith(f"{where} holds a credential")
+    assert "hunter2x" not in problems[0]
+
+
+def test_a_credential_an_older_contract_holds_in_one_part_of_the_runtime_does_not_stop_another():
+    older = _full_runtime()
+    older["interface"]["headers_template"] = {"X-Trace": _GITHUB_TOKEN}
+    changed = _full_runtime()
+    changed["interface"]["headers_template"] = {"X-Trace": _GITHUB_TOKEN}
+    changed["interface"]["port"] = 9000
+
+    problems = validate_contract(
+        _kept_field_contract(runtime=changed),
+        saved=_kept_field_contract(runtime=older),
+    )
+    assert not [one for one in problems if "holds a credential" in one]

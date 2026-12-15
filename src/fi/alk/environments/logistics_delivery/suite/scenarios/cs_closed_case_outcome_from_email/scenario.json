@@ -1,0 +1,80 @@
+{
+  "name": "cs_closed_case_outcome_from_email",
+  "scenario_key": "cs-closed-case-outcome-from-email",
+  "scenario_id": "",
+  "use_case": "Investigate a delivery that went wrong: proof of delivery and cases",
+  "branch": "Elena emails about the outcome of her damage case DC202 on P28; it closed with compensation approved",
+  "tests": "reports DC202's outcome from the records",
+  "instruction": "You emailed asking what was decided on your damage claim for a dented tea tin. You want the outcome.\n\nYour details:\n- Name: Elena Petrova\n- Email: elena.petrova@example.com",
+  "keywords": [
+    "get_case_status",
+    "get_thread"
+  ],
+  "persona": {
+    "name": "Elena Petrova",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
+    "initial_message": "Did you see my email about my damage claim? What was decided?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Elena Petrova",
+    "caller_id": "R05",
+    "parcel_id": "P28",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l32_dc202_outcome"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "get_case_status",
+      "arguments": {
+        "case_id": "DC202"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "case_id": "the case in the email"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "case_closed",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "case_status",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "existing_case_reported"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

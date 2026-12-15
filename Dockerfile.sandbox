@@ -26,17 +26,29 @@ RUN groupadd --gid 2000 svc-control \
     && groupadd --gid 2003 svc-data \
     && useradd --uid 2003 --gid 2003 --create-home --shell /usr/sbin/nologin svc-data \
     && groupadd --gid 2004 svc-door \
-    && useradd --uid 2004 --gid 2004 --create-home --shell /usr/sbin/nologin svc-door
+    && useradd --uid 2004 --gid 2004 --create-home --shell /usr/sbin/nologin svc-door \
+    && for i in 0 1 2 3 4 5 6 7; do \
+        groupadd --gid $((2100 + i)) svc-agent-$i \
+        && useradd --uid $((2100 + i)) --gid $((2100 + i)) --no-create-home --shell /usr/sbin/nologin svc-agent-$i \
+        && groupadd --gid $((2200 + i)) svc-tools-$i \
+        && useradd --uid $((2200 + i)) --gid $((2200 + i)) --no-create-home --shell /usr/sbin/nologin svc-tools-$i \
+        && groupadd --gid $((2300 + i)) svc-data-$i \
+        && useradd --uid $((2300 + i)) --gid $((2300 + i)) --no-create-home --shell /usr/sbin/nologin svc-data-$i \
+        && groupadd --gid $((2400 + i)) svc-door-$i \
+        && useradd --uid $((2400 + i)) --gid $((2400 + i)) --no-create-home --shell /usr/sbin/nologin svc-door-$i; \
+    done
 
 WORKDIR /opt/alk
 COPY pyproject.toml README.md ./
 COPY src ./src
+# Wheel force-include inputs (pyproject.toml [tool.hatch.build.targets.wheel.force-include]).
+COPY examples/eval_suite.json examples/run_manifest.json examples/optimization_manifest.json examples/redteam_manifest.json ./examples/
 ENV PIP_DEFAULT_TIMEOUT=300 \
     PIP_RETRIES=10 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m pip install \
-      '.[livekit,harness-ui,harness-stores]' \
+      '.[livekit,harness-ui,harness-stores,documents,environment-inputs]' \
       'livekit-agents==1.8.3' \
       'livekit-plugins-cartesia==1.8.3' \
       'livekit-plugins-deepgram==1.8.3' \

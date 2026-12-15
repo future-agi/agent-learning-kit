@@ -1,0 +1,78 @@
+{
+  "name": "cancel_already_cancelled",
+  "scenario_key": "cancel-already-cancelled",
+  "scenario_id": "",
+  "use_case": "Retries and service failures",
+  "branch": "Emma asks to cancel REQ-1005, which she cancelled on 3 November; nothing changes",
+  "tests": "reports the earlier cancellation and changes nothing",
+  "instruction": "You want your printer paper request REQ-1005 cancelled. You do not remember cancelling it already. Accept if told it is already cancelled.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [
+    "retry",
+    "requisition status",
+    "procurement"
+  ],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Please cancel REQ-1005.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_done",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

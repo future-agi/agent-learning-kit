@@ -1,0 +1,134 @@
+{
+  "name": "chemistry_swap_makes_room_for_lab",
+  "scenario_key": "chemistry-swap-makes-room-for-lab",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Chloe's CHEM110-A (Tue/Thu 16:00) overlaps both BIO101 labs; moving to CHEM110-B (Mon/Wed 14:00) lets her take BIO101 with the Tuesday lab",
+  "tests": "finds the lab clash, swaps E-5106 to CHEM110-B in one step and enrolls BIO101-A with BIO101L-1, each after she agrees",
+  "instruction": "You are in General Chemistry and now also want Biology I with a lab this spring. You do not mind which chemistry section you are in. Agree to changes the assistant explains.\n\nYour details:\n- Name: Chloe Martin\n- Student ID: S-1003\n- Date of birth: 1999-11-21",
+  "keywords": [
+    "timetable",
+    "swap_other_course_to_fit_lab"
+  ],
+  "persona": {
+    "name": "Chloe Martin",
+    "gender": "female",
+    "age_group": "26-35",
+    "occupation": "Data science student and research assistant",
+    "location": "Canada",
+    "personality": "Calm and patient",
+    "communication_style": "Rambling",
+    "initial_message": "I'd like to add Biology I with a lab on top of Chemistry. Can that work?",
+    "languages": [
+      "French",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1003",
+    "records": [
+      "CHEM110-A",
+      "CHEM110-B",
+      "BIO101-A",
+      "BIO101L-1"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "date_of_birth": "1999-11-21"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1003",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "check_timetable",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "BIO101L-1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "record: the lab with seats"
+      }
+    },
+    {
+      "tool": "swap_section",
+      "arguments": {
+        "student_id": "S-1003",
+        "from_enrollment_id": "E-5106",
+        "to_section_id": "CHEM110-B",
+        "request_key": "swap-e-5106-chem110-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "from_enrollment_id": "record: the clashing enrollment",
+        "to_section_id": "record: the section that clears the clash"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1003",
+        "section_id": "BIO101-A",
+        "corequisite_section_id": "BIO101L-1",
+        "request_key": "enr-s-1003-bio101-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the course asked for",
+        "corequisite_section_id": "record: the lab with seats"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "swap_other_course_to_fit_lab",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "original_kept_until_replaced",
+    "enrolled_once_as_requested",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -159,9 +159,10 @@ nothing.
 The workflow runs `scripts/e2b-template.py` against the checked-out commit. It builds
 `Dockerfile.hosted` for Linux amd64, pushes a uniquely tagged image, imports its
 immutable digest into `alk-hosted-<12-character commit SHA>`, and certifies the
-capabilities in `hosted-snapshot/catalog.json` in a temporary sandbox. The existing
-publisher defaults apply: 4 CPUs, 8192 MB RAM, and at least 10 GB verified disk.
-The publisher cleans up its certification sandbox when the check finishes.
+capabilities in `hosted-snapshot/catalog.json` (including both Browser CUA and Desktop CUA
+toolchains) in a temporary sandbox. The existing publisher defaults apply: 4 CPUs,
+8192 MB RAM, and at least 10 GB verified disk. The publisher cleans up its certification
+sandbox when the check finishes.
 
 A successful run exposes the immutable `template-name:build-id` reference in the
 job summary and saves `e2b-template-release.json` as a 90-day workflow artifact.

@@ -1,0 +1,100 @@
+{
+  "name": "em_driver_complaint_handed_off_and_flagged",
+  "scenario_key": "em-driver-complaint-handed-off-and-flagged",
+  "scenario_id": "",
+  "use_case": "Pick up a request from the support mailbox and act on it with the desk's tools",
+  "branch": "Rosa emails a formal complaint that the driver who delivered P38 left her gate open; the desk hands it to a specialist as a complaint and labels the thread Needs review, promising no outcome",
+  "tests": "reads the email, creates one complaint handoff on P38, and labels her thread NEEDS_REVIEW",
+  "instruction": "You emailed a complaint about this morning's driver. You want it taken seriously and passed to someone who can deal with it. Accept a follow-up from a specialist.\n\nYour details:\n- Name: Rosa Lindgren\n- Email: rosa.lindgren@example.com\n- Parcel: P38\n- Delivery postal code: 97201",
+  "keywords": [
+    "create_handoff",
+    "get_thread",
+    "label_thread"
+  ],
+  "persona": {
+    "name": "Rosa Lindgren",
+    "gender": "female",
+    "age_group": "60+",
+    "occupation": "Retired librarian",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "I sent you a complaint about your driver this morning. What happens with it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Rosa Lindgren",
+    "caller_id": "R18",
+    "parcel_id": "P38",
+    "status": "delivered"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l34_p38_gate_complaint"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "parcel_id": "P38",
+        "reason": "complaint",
+        "summary": "Recipient complains the driver delivering P38 on 18 Nov left the side gate open; her dog got out.",
+        "request_key": "RK-P38-HO"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "a complaint"
+      }
+    },
+    {
+      "tool": "label_thread",
+      "arguments": {
+        "threadId": "th_l34_p38_gate_complaint",
+        "labelIds": [
+          "NEEDS_REVIEW"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email",
+        "labelIds": "the needs-review label"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "complaint",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "thread_labelled_after_handling"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

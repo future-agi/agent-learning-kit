@@ -10,10 +10,12 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import uuid
 
 from fastapi import HTTPException, UploadFile
 from fastapi.testclient import TestClient
+import httpx
 from pydantic import Field, ValidationError
 import pytest
 
@@ -322,7 +324,9 @@ def test_local_connect_only_provider_requires_no_source_upload(tmp_path) -> None
     assert response.job.source.kind.value == "provider"
     assert (sandbox.jobs_root / response.job.job_id / "provider-source").is_dir()
 
-    with pytest.raises(ValueError, match="provider_only_requires_connect_only_provider"):
+    with pytest.raises(
+        ValueError, match="provider_only_requires_connect_only_provider"
+    ):
         LocalSandboxRequest(provider_only=True, connector="auto")
 
 
@@ -671,7 +675,7 @@ def test_local_sandbox_exposes_secret_safe_live_stage_outputs(tmp_path, monkeypa
         "simulation",
     ]
     assert "book_ride" in serialized
-    assert "postgresql://***@postgres:5432/app" in serialized
+    assert "postgresql://postgres:5432/app" in serialized
     assert "password" not in serialized
     assert "must-not-be-returned" not in serialized
     assert (
@@ -1946,6 +1950,79 @@ def test_live_contract_output_loses_url_credentials_from_a_raw_contract(tmp_path
     assert "hunter2" not in json.dumps(contract) and "sk-1" not in json.dumps(contract)
 
 
+def test_live_environment_overrides_are_masked_by_name_and_by_content(tmp_path):
+    from fi.alk.harness.sandbox_server import _stage_outputs
+
+    (tmp_path / "environment.json").write_text(
+        json.dumps(
+            {
+                "services": ["postgres"],
+                "overrides": {
+                    "STRIPE_API_KEY": "plain-looking-value-123",
+                    "DB_PASSWORD": 12345678,
+                    "DATABASE_URL": "postgresql://user:hunter2@postgres:5432/app",
+                    "LOG_LEVEL": "debug",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    [environment] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "environment"
+    ]
+    overrides = environment["data"]["overrides"]
+
+    assert overrides["STRIPE_API_KEY"] == "[redacted]"
+    assert overrides["DB_PASSWORD"] == "[redacted]"
+    assert "hunter2" not in overrides["DATABASE_URL"]
+    assert overrides["DATABASE_URL"] == "postgresql://postgres:5432/app"
+    assert overrides["LOG_LEVEL"] == "debug"
+
+
+def test_live_contract_runtime_is_masked_by_key(tmp_path):
+    from fi.alk.harness.sandbox_server import _stage_outputs
+
+    (tmp_path / "contract.json").write_text(
+        json.dumps(
+            {
+                "one_liner": "Books rides",
+                "modality": "chat",
+                "runtime": {
+                    "kind": "http",
+                    "local_auth": {"password": "p4ss-w0rd-value", "name": "login"},
+                    "url": "https://bot:hunter2@hooks.example/v1",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    [contract] = [
+        item for item in _stage_outputs(tmp_path) if item["kind"] == "contract"
+    ]
+    runtime = contract["data"]["runtime"]
+
+    assert runtime["local_auth"] == {"password": "[redacted]", "name": "login"}
+    assert "hunter2" not in json.dumps(runtime)
+    assert runtime["kind"] == "http"
+
+
+def test_sandbox_server_defines_one_stage_outputs():
+    import ast
+    import inspect
+
+    from fi.alk.harness import sandbox_server
+
+    tree = ast.parse(inspect.getsource(sandbox_server))
+    defs = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_stage_outputs"
+    ]
+    assert len(defs) == 1
+
+
 @pytest.mark.parametrize("flag", [None, "0", "false", "", "true", "yes", " 1", "1 "])
 def test_tokenless_server_refuses_jobs_unless_the_flag_is_exactly_one(
     tmp_path, monkeypatch, caplog, flag
@@ -2018,6 +2095,96 @@ def test_tokenless_server_serves_jobs_under_the_flag(tmp_path):
     client = TestClient(create_app(tmp_path / "state"))
 
     assert client.get("/v1/jobs").status_code == 200
+
+
+def test_environment_source_transport_runs_inside_the_trusted_server(tmp_path):
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        json={
+            "version": "environment-sources.request.v1",
+            "operation": "prepare",
+            "sources": [],
+            "destination_schema": {"fields": [{"name": "id", "data_type": "string"}]},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    assert response.json()["result"]["draft"]["sources"] == []
+
+
+def test_environment_source_transport_rejects_oversized_content_length(
+    tmp_path, monkeypatch
+):
+    from fi.alk.studio import environment_sources
+
+    monkeypatch.setattr(environment_sources, "MAX_REQUEST_BYTES", 8)
+    monkeypatch.setattr(
+        environment_sources,
+        "execute_request",
+        lambda payload: pytest.fail("oversized body reached the processor"),
+    )
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        content=b"{}",
+        headers={"content-length": "9"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == "source_too_large"
+
+
+def test_environment_source_transport_bounds_streamed_bodies(tmp_path, monkeypatch):
+    from fi.alk.studio import environment_sources
+
+    monkeypatch.setattr(environment_sources, "MAX_REQUEST_BYTES", 8)
+    client = TestClient(create_app(tmp_path / "state"))
+
+    response = client.post(
+        "/v1/environment-sources",
+        content=(chunk for chunk in (b"1234", b"56789")),
+    )
+
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == "source_too_large"
+
+
+def test_environment_source_processing_does_not_block_health(tmp_path, monkeypatch):
+    from fi.alk.studio import environment_sources
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_processor(payload):
+        started.set()
+        assert release.wait(timeout=2)
+        return {
+            "version": "environment-sources.response.v1",
+            "ok": True,
+            "operation": "prepare",
+            "result": {},
+        }
+
+    monkeypatch.setattr(environment_sources, "execute_request", slow_processor)
+
+    async def exercise():
+        transport = httpx.ASGITransport(app=create_app(tmp_path / "state"))
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver"
+        ) as client:
+            source_request = asyncio.create_task(
+                client.post("/v1/environment-sources", content=b"{}")
+            )
+            assert await asyncio.to_thread(started.wait, 1)
+            assert (await client.get("/health")).json()["status"] == "ok"
+            release.set()
+            assert (await source_request).status_code == 200
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("flag", ["1", None])
@@ -3084,7 +3251,13 @@ def test_a_rerun_refuses_a_name_no_agent_needs():
 
 @pytest.mark.parametrize(
     "name",
-    ["alk_sandbox_token", "Alk_Anything", "pythonpath", "fi_api_key", "harness_platform_url"],
+    [
+        "alk_sandbox_token",
+        "Alk_Anything",
+        "pythonpath",
+        "harness_observability_api_key",
+        "harness_platform_url",
+    ],
 )
 def test_a_runner_name_is_refused_in_any_case(name):
     with pytest.raises(ValidationError, match="name_reserved"):
@@ -4043,7 +4216,7 @@ def test_a_target_provider_ref_under_a_neutral_alias_reaches_only_the_runtime_na
     assert worker[_ALIASES_ENV] == "MY_AGENT_KEY"
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url", "Alk_X"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url", "Alk_X"])
 def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
     with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
         LocalSandboxRequest(
@@ -4051,7 +4224,7 @@ def test_a_runner_name_is_refused_in_any_case_as_a_target_alias(name):
         )
 
 
-@pytest.mark.parametrize("name", ["fi_api_key", "harness_platform_url"])
+@pytest.mark.parametrize("name", ["harness_observability_api_key", "harness_platform_url"])
 def test_a_runner_name_is_refused_in_any_case_for_an_upload(tmp_path, name):
     from fastapi import HTTPException
 
@@ -4846,6 +5019,100 @@ def test_an_idle_server_shuts_down_cleanly(tmp_path, caplog):
     assert not [record for record in caplog.records if record.levelname == "ERROR"]
 
 
+class _Python310Sys:
+    """`sys` as a module's Python 3.10 gate sees it, so that branch runs on this interpreter."""
+
+    version_info = (3, 10, 18, "final", 0)
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
+def _count_cancels(cancels):
+    """From here on, each task the running loop starts adds itself to ``cancels`` on every cancel() it is sent."""
+
+    class Counted(asyncio.Task):
+        def cancel(self, *args, **kwargs):
+            cancels.append(self)
+            return super().cancel(*args, **kwargs)
+
+    asyncio.get_running_loop().set_task_factory(
+        lambda loop, coro, **kwargs: Counted(coro, loop=loop, **kwargs)
+    )
+
+
+def test_on_the_python310_branch_a_service_stop_leaves_a_cancelled_jobs_cleanup_running(
+    tmp_path, monkeypatch, fake_worker
+):
+    """Python 3.10 has no Task.cancelling(): cancel() records its request, and the service stop that follows finds it
+    there and sends no second cancel, which would cut the job's environment cleanup short."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    monkeypatch.setattr(sandbox_server, "_CANCEL_RESPONSE_SECONDS", 0.3)
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 0.3)
+    released = threading.Event()
+    monkeypatch.setattr(sandbox_server, "stop", lambda _output: released.wait(10))
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            job_id = sandbox.submit(LocalSandboxRequest(source_path=str(source))).job.job_id
+            task = sandbox._tasks[job_id]
+            await _until(lambda: _running(fake_worker))
+            answer = await sandbox.cancel(job_id)
+            recorded = task in sandbox._cancel_requested
+        still_cleaning = not task.done()
+        released.set()
+        await asyncio.wait({task}, timeout=10)
+        return answer, recorded, still_cleaning, [one for one in cancels if one is task]
+
+    answer, recorded, still_cleaning, sent = asyncio.run(scenario())
+
+    assert answer.status.detail == "canceled; environment cleanup still running"
+    assert recorded
+    assert still_cleaning
+    assert len(sent) == 1
+
+
+def test_on_the_python310_branch_the_server_stops_its_jobs_before_it_exits(
+    tmp_path, monkeypatch, fake_worker, stops
+):
+    """Without Task.cancelling(), the service stop cancels a job nobody cancelled, once, and records that it did."""
+    monkeypatch.setattr(sandbox_server, "sys", _Python310Sys())
+    # Bounded, so a stop that never cancels the job fails here rather than waiting out the real grace.
+    monkeypatch.setattr(sandbox_server, "_CANCEL_WAIT_SECONDS", 10)
+    source = _local_source(tmp_path, monkeypatch)
+    fake_worker.sleeping()
+    app = create_app(tmp_path / "state")
+    sandbox = app.state.sandbox
+    cancels = []
+
+    async def scenario():
+        _count_cancels(cancels)
+        async with app.router.lifespan_context(app):
+            response = sandbox.submit(LocalSandboxRequest(source_path=str(source)))
+            task = sandbox._tasks[response.job.job_id]
+            await _until(lambda: _running(fake_worker))
+        # Still inside this loop: only the lifespan can have stopped the job by now.
+        assert task.done()
+        assert fake_worker.children[0].poll() is not None
+        recorded = task in sandbox._cancel_requested
+        return response.job.job_id, recorded, [one for one in cancels if one is task]
+
+    job_id, recorded, sent = asyncio.run(scenario())
+
+    assert recorded
+    assert len(sent) == 1
+    assert len(stops) == 1
+    state = json.loads((sandbox.jobs_root / job_id / "state.json").read_text())
+    assert state["stage"] == "failed"
+    assert state["failure"]["code"] == "service_stopped"
+
+
 def test_the_guard_swaps_every_worker_start():
     seen = []
 
@@ -4913,12 +5180,137 @@ def test_the_worker_allow_list_is_the_one_written_here():
         "AGENTCC_API_KEY", "AGENTCC_BASE_URL", "ALK_AGENT_MODEL", "ALK_DOCKER_BIND_HOST",
         "ALK_DOCKER_NETWORK", "ALK_DOCKER_PUBLISHED_HOST",
         "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER", "ALK_HARNESS", "ALK_HARNESS_MODEL",
-        "ALK_HARNESS_THINKING", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
+        "ALK_HARNESS_THINKING", "ALK_HARNESS_THINKING_LEVEL", "ALK_JUDGE_MODEL", "ALK_RUNNER_CONTAINER", "ALK_USER_MODEL",
         "ALK_VERTEX_LOCATION", "ANTHROPIC_MODEL", "ANTHROPIC_VERTEX_PROJECT_ID",
         "CARTESIA_API_KEY", "CLAUDE_CODE_USE_VERTEX", "CLOUD_ML_REGION", "DOCKER_HOST",
-        "FI_API_KEY", "FI_BASE_URL", "FI_SECRET_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
-        "GOOGLE_CLOUD_PROJECT", "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY",
-        "HARNESS_PLATFORM_URL", "HARNESS_RUNTIME_WEBHOOK_URL", "HARNESS_VOICE_INFRA_RETRIES",
-        "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT", "HARNESS_WEBHOOK_URL", "HOME", "LANG",
-        "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH", "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
+        "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY", "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_OBSERVABILITY_SECRET_KEY", "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY", "HARNESS_PLATFORM_SECRET_KEY", "HARNESS_PLATFORM_URL",
+        "HARNESS_PLATFORM_WORKSPACE_ID", "HARNESS_RUNTIME_WEBHOOK_URL",
+        "HARNESS_VOICE_INFRA_RETRIES", "HARNESS_WEBHOOK_HOST", "HARNESS_WEBHOOK_PORT",
+        "HARNESS_WEBHOOK_URL", "HOME", "LANG", "LC_ALL", "NO_PROXY", "PATH", "PYTHONPATH",
+        "SSL_CERT_DIR", "SSL_CERT_FILE", "TMPDIR",
     }  # fmt: skip
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize("name", ["FI_API_KEY", "FI_SECRET_KEY", "FI_BASE_URL"])
+def test_sandbox_requests_accept_customer_fi_variables_and_target_refs(request_type, name):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    req_env = request_type(**extra, environment_values={name: "customer-fi-value"})
+    assert req_env.environment_values[name].get_secret_value() == "customer-fi-value"
+    req_ref = request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+    assert name in req_ref.secret_refs
+
+
+@pytest.mark.parametrize("request_type", [LocalSandboxRequest, SandboxPreflightRequest, SandboxRerunRequest])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "HARNESS_PLATFORM_WORKSPACE_ID",
+        "harness_observability_api_key",
+        "harness_platform_workspace_id",
+    ],
+)
+def test_sandbox_requests_reject_harness_observability_and_platform_names_case_insensitively(
+    request_type, name
+):
+    extra = {} if request_type is SandboxRerunRequest else {"source_path": "/tmp/agent"}
+    with pytest.raises(ValidationError, match=f"environment_name_reserved: {name}"):
+        request_type(**extra, environment_values={name: "attempt"})
+    with pytest.raises(ValidationError, match=f"secret_alias_reserved: {name}"):
+        request_type(**extra, secret_refs={name: _ref("environment", "MY_KEY")})
+
+
+def test_sandbox_routes_customer_fi_values_into_runtime_namespace_not_controller_env(
+    local_sandbox, launched_workers, monkeypatch
+):
+    monkeypatch.setenv("FI_API_KEY", "host-fi-canary")
+    monkeypatch.setenv("FI_SECRET_KEY", "host-fi-secret-canary")
+    monkeypatch.setenv("FI_BASE_URL", "https://host-fi.invalid")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "platform-obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "platform-obs-secret")
+
+    job = _run_local_job(
+        local_sandbox,
+        environment_values={
+            "FI_API_KEY": "customer-fi-key",
+            "FI_SECRET_KEY": "customer-fi-secret",
+            "FI_BASE_URL": "https://customer-fi.example",
+        },
+    )
+
+    assert _state(local_sandbox, job)["stage"] == "completed"
+    worker_env = _only_worker_env(launched_workers)
+    assert "FI_API_KEY" not in worker_env
+    assert "FI_SECRET_KEY" not in worker_env
+    assert "FI_BASE_URL" not in worker_env
+    assert worker_env["ALK_RUNTIME_VALUE_FI_API_KEY"] == "customer-fi-key"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_SECRET_KEY"] == "customer-fi-secret"
+    assert worker_env["ALK_RUNTIME_VALUE_FI_BASE_URL"] == "https://customer-fi.example"
+    assert worker_env["HARNESS_OBSERVABILITY_API_KEY"] == "platform-obs-key"
+    assert worker_env["HARNESS_OBSERVABILITY_SECRET_KEY"] == "platform-obs-secret"
+
+
+def test_sandbox_allows_uploading_customer_fi_secret_file_and_rejects_observability_alias(tmp_path):
+    sandbox = LocalSandbox(
+        tmp_path / "state",
+        upload_root=tmp_path / "uploads",
+        secret_file_root=tmp_path / "secret-files",
+    )
+
+    key = asyncio.run(_upload_credential(sandbox, "FI_API_KEY"))
+    assert isinstance(key, str) and key
+    LocalSandboxRequest(
+        source_path="/tmp/agent",
+        secret_refs={"FI_API_KEY": _ref("mounted", key)},
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(_upload_credential(sandbox, "harness_observability_api_key"))
+    assert refused.value.status_code == 400
+
+
+def test_importing_the_sandbox_server_touches_no_files(tmp_path: Path, worker_guard) -> None:
+    # Creating the app wipes and recreates the secret-file root. Done at import, parallel test
+    # workers collecting any module that imports this one raced on secret-files/pending
+    # (FileExistsError, FileNotFoundError), and a mere import cleared a running server's uploads.
+    # A fresh interpreter, started past the guard: this test's own process imported it long ago.
+    root = tmp_path / "sandbox"
+    child = worker_guard.real_popen(
+        [sys.executable, "-c", "import fi.alk.harness.sandbox_server"],
+        cwd=tmp_path,
+        env={**os.environ, "ALK_SANDBOX_ROOT": str(root)},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    _, stderr = child.communicate(timeout=120)
+    assert child.returncode == 0, stderr
+    assert not root.exists()
+    assert not (tmp_path / "artifacts").exists()
+    assert not hasattr(sandbox_server, "app")
+
+
+def test_the_server_is_built_once_when_it_starts(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+    from uvicorn.importer import import_from_string
+
+    served: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: served.append((args, kwargs)))
+    monkeypatch.setattr(sandbox_server, "_startup_refusal", lambda *args: None)
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+    monkeypatch.setattr("fi.alk.harness.privilege.establish_isolation", lambda: None)
+
+    sandbox_server.main()
+
+    [(args, kwargs)] = served
+    assert kwargs["factory"] is True
+    assert import_from_string(args[0]) is sandbox_server.create_app
