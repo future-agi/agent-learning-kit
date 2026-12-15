@@ -40,6 +40,7 @@ from ..releases import (
 from ..scenario import Scenario
 from .errors import AdaptationFailure
 from .profile import (
+    HTTP_CHAT_CONNECTORS,
     AgentProfile,
     argument_mismatches,
     build_profile,
@@ -222,6 +223,7 @@ class Workbench:
         self.output = Path(output)
         self.postgres_dsn = postgres_dsn
         self.profile = profile
+        self.is_http_chat = profile.connector in HTTP_CHAT_CONNECTORS
         self.finished_marker = finished_marker
         self.output.mkdir(parents=True, exist_ok=True)
         self._load_releases()
@@ -292,7 +294,7 @@ class Workbench:
                                     "reason": f"the agent has no {', '.join(missing)}",
                                 }
                             )
-            else:
+            elif not self.is_http_chat:
                 self.alignment["unscorable"] = [
                     {
                         "scenario_key": entry.key,

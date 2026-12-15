@@ -622,6 +622,7 @@ jobs:
               tests/harness/test_dispatch_ack.py \
               tests/harness/test_tool_evidence.py \
               tests/harness/test_chat_call_runner.py \
+              tests/harness/test_http_chat_call_runner.py \
               tests/harness/test_actor_runtime.py \
               tests/harness/test_handler_child.py \
               tests/harness/test_handler_host.py \

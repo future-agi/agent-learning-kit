@@ -656,9 +656,25 @@ def _verify_secret_purposes(
     # Connect-only describes how the target is reached, not inherently who owns
     # the credentials. Provider APIs need a customer target-provider key, while
     # the phone connector dials with platform-owned telephony credentials.
-    connect_only_claims_target_provider = isinstance(connect_only, dict) and str(
-        connect_only.get("connector") or ""
-    ).lower() in {"vapi", "retell", "retell_chat", "livekit"}
+    connect_only_connector = (
+        str(connect_only.get("connector") or "").lower()
+        if isinstance(connect_only, dict)
+        else ""
+    )
+    connect_only_claims_target_provider = connect_only_connector in {
+        "vapi",
+        "retell",
+        "retell_chat",
+        "livekit",
+        "http",
+        "chat_endpoint",
+    }
+    connect_only_requires_target_provider = connect_only_connector in {
+        "vapi",
+        "retell",
+        "retell_chat",
+        "livekit",
+    }
     has_policy_endpoint = policy_endpoint or (
         SecretPurpose.POLICY_ENDPOINT.value in secret_refs.values()
     )
@@ -689,7 +705,7 @@ def _verify_secret_purposes(
             else lifecycle_claims_target_provider
         )
         or provider_import_claims_target_provider
-        or connect_only_claims_target_provider
+        or connect_only_requires_target_provider
     )
     if ref_has_target_provider and not guest_claims_target_provider:
         raise PreflightError(
