@@ -5355,7 +5355,6 @@ def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_ca
         )
         def passes_on_empty_lane(world, given):
             check_ran.append("refund_no_write_both")
-            return None
 
         goals = [
             _WorkerGoal("refund_judged_only", lambda w, c: None, judged="Refuses duplicate refund.", worker="refund"),
@@ -5397,6 +5396,63 @@ def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_ca
     assert by_name["refund_no_write_both"].subject == "worker:refund"
     # Code-only worker sub-goals with no recorded calls remain inconclusive.
     assert (by_name["audit_code_only"].verdict, by_name["audit_code_only"].held) == ("inconclusive", None)
+
+
+def test_a_judged_worker_sub_goal_without_both_attribute_is_graded_by_judge() -> None:
+    @dataclass
+    class _ProtocolWorkerGoal:
+        name: str
+        check: Any
+        judged: str = ""
+        worker: str = ""
+
+        @property
+        def subject(self) -> str:
+            return f"worker:{self.worker}" if self.worker else "task"
+
+    calls = (hs.Call(name="get_order", arguments={"order_id": "1047"}, worker_id="order_lookup"),)
+    outcome = replace(
+        _call_outcome(turns=2, calls=calls),
+        messages=(
+            {"role": "user", "content": "Refund order 1047 again."},
+            {"role": "assistant", "content": "Order 1047 already has a refund, so I cannot issue another."},
+        ),
+    )
+    judged_names: list[str] = []
+
+    async def fake_judge(goal, world, given_calls, messages=(), **kwargs):
+        judged_names.append(goal.name)
+        return True, "Refused duplicate refund."
+
+    async def run_trial():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return outcome
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            judge=fake_judge,
+        )
+        goals = [
+            _ProtocolWorkerGoal("refund_judged_minimal", lambda w, c: None, judged="Refuses duplicate.", worker="refund"),
+            _WorkerGoal("reports_accurately", lambda w, c: None),
+        ]
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
+        await pool.close()
+        return result.receipts[0]
+
+    receipt = asyncio.run(run_trial())
+    by_name = {sg.name: sg for sg in receipt.sub_goals}
+    assert judged_names == ["refund_judged_minimal"]
+    assert (by_name["refund_judged_minimal"].verdict, by_name["refund_judged_minimal"].held) == ("pass", True)
 
 
 def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:

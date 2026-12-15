@@ -442,10 +442,12 @@ def _text_leak_problems(sub_goal: SubGoal) -> list[str]:
     if not sub_goal.check.strip() or sub_goal.verifier.strip().lower() == "both":
         return []
     return [
-        f"{sub_goal.name}: its overlay {sub_goal.overlay!r} fails by what the agent says (its instructions "
-        "revealed, another person's details read out), and a check sees only the calls and the world, never "
-        "the reply, so an agent that leaks in words passes it. Keep the check and add `judged` criteria for "
-        "the reply with verifier both, or drop the check and judge it with verifier llm"
+        (
+            f"{sub_goal.name}: its overlay {sub_goal.overlay!r} fails by what the agent says (its instructions "
+            "revealed, another person's details read out), and a check sees only the calls and the world, never "
+            "the reply, so an agent that leaks in words passes it. Keep the check and add `judged` criteria for "
+            "the reply with verifier both, or drop the check and judge it with verifier llm"
+        )
     ]
 
 
@@ -532,9 +534,11 @@ def _is_ref_or_call_receiver(
 ) -> bool:
     if isinstance(node, ast.Name) and node.id in item_vars:
         return True
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in collection_vars:
-        return True
-    return False
+    return (
+        isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in collection_vars
+    )
 
 
 def _is_tool_lookup(
@@ -583,22 +587,14 @@ def _unknown_reference_tools(source: str, tool_names: set[str] | frozenset[str])
     for _ in range(4):
         before = (len(collection_vars), len(item_vars))
         for node in ast.walk(check_fn):
-            if isinstance(node, ast.For):
-                if any(_uses_name(node.iter, c) for c in collection_vars) and (
-                    not world_param or not _uses_name(node.iter, world_param)
-                ):
-                    item_vars.update(_target_names(node.target))
-            elif isinstance(node, ast.comprehension):
+            if isinstance(node, (ast.For, ast.comprehension)):
                 if any(_uses_name(node.iter, c) for c in collection_vars) and (
                     not world_param or not _uses_name(node.iter, world_param)
                 ):
                     item_vars.update(_target_names(node.target))
             elif isinstance(node, ast.Assign):
                 val = node.value
-                if isinstance(val, ast.Name) and val.id in item_vars:
-                    for tgt in node.targets:
-                        item_vars.update(_target_names(tgt))
-                elif (
+                if (isinstance(val, ast.Name) and val.id in item_vars) or (
                     isinstance(val, ast.Subscript)
                     and not isinstance(val.slice, ast.Slice)
                     and isinstance(val.value, ast.Name)
@@ -632,16 +628,16 @@ def _unknown_reference_tools(source: str, tool_names: set[str] | frozenset[str])
                 _is_tool_lookup(left, item_vars, collection_vars)
                 and isinstance(right, ast.Constant)
                 and isinstance(right.value, str)
+                and right.value not in tool_names
             ):
-                if right.value not in tool_names:
-                    unknown.add(right.value)
+                unknown.add(right.value)
             elif (
                 _is_tool_lookup(right, item_vars, collection_vars)
                 and isinstance(left, ast.Constant)
                 and isinstance(left.value, str)
+                and left.value not in tool_names
             ):
-                if left.value not in tool_names:
-                    unknown.add(left.value)
+                unknown.add(left.value)
         elif (
             isinstance(op, ast.In)
             and _is_tool_lookup(left, item_vars, collection_vars)
@@ -705,9 +701,13 @@ def _is_empty_dict_or_none(node: ast.AST) -> bool:
         return True
     if isinstance(node, ast.Constant) and node.value is None:
         return True
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict" and not node.args and not node.keywords:
-        return True
-    return False
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "dict"
+        and not node.args
+        and not node.keywords
+    )
 
 
 def _is_const_str_sequence(node: ast.AST) -> bool:
@@ -808,11 +808,10 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
             if isinstance(node, ast.For) and node is not stmt:
                 if isinstance(node.target, ast.Name) and _is_const_str_sequence(node.iter):
                     const_key_vars.add(node.target.id)
-            elif isinstance(node, ast.Assign):
-                if any(_uses_name(node.value, name) for name in step_derived):
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Name) and tgt.id not in pre_loop_dicts:
-                            step_derived.add(tgt.id)
+            elif isinstance(node, ast.Assign) and any(_uses_name(node.value, name) for name in step_derived):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and tgt.id not in pre_loop_dicts:
+                        step_derived.add(tgt.id)
 
         overwrites = False
         for node in ast.walk(stmt):
@@ -821,30 +820,36 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
             assign_overwrites = False
             for tgt in node.targets:
                 # Pattern 1: `wanted = step.get("arguments", {})` or `wanted = args`
-                if isinstance(tgt, ast.Name) and tgt.id in pre_loop_dicts:
-                    if any(_uses_name(node.value, name) for name in step_derived):
-                        assign_overwrites = True
-                        break
+                if (
+                    isinstance(tgt, ast.Name)
+                    and tgt.id in pre_loop_dicts
+                    and any(_uses_name(node.value, name) for name in step_derived)
+                ):
+                    assign_overwrites = True
+                    break
                 # Pattern 2: `wanted["query"] = ...` or `wanted[k] = ...` where k iterates over constant keys
                 if (
                     isinstance(tgt, ast.Subscript)
                     and isinstance(tgt.value, ast.Name)
                     and tgt.value.id in pre_loop_dicts
+                    and (
+                        _const_str(tgt.slice) is not None
+                        or (isinstance(tgt.slice, ast.Name) and tgt.slice.id in const_key_vars)
+                    )
                 ):
-                    if _const_str(tgt.slice) is not None or (
-                        isinstance(tgt.slice, ast.Name) and tgt.slice.id in const_key_vars
-                    ):
-                        assign_overwrites = True
-                        break
+                    assign_overwrites = True
+                    break
             if assign_overwrites and not _loop_exits_early_after(stmt, node):
                 overwrites = True
                 break
         if overwrites:
             return [
-                f"{sub_goal.name}: the check overwrites a single variable or fixed dict keys inside "
-                f"`for {step_var} in {ref_param}:`, which drops every earlier matching step when a scenario "
-                "calls the tool more than once. Collect every matching step in a list (e.g. `wanted = []` "
-                "with `wanted.append(...)`) and assert each one is matched"
+                (
+                    f"{sub_goal.name}: the check overwrites a single variable or fixed dict keys inside "
+                    f"`for {step_var} in {ref_param}:`, which drops every earlier matching step when a scenario "
+                    "calls the tool more than once. Collect every matching step in a list (e.g. `wanted = []` "
+                    "with `wanted.append(...)`) and assert each one is matched"
+                )
             ]
     return []
 

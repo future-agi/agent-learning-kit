@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-
 _OVERWRITING_ORDER_CHECK = '''def check(world, calls, reference):
     wanted = {}
     for step in reference:

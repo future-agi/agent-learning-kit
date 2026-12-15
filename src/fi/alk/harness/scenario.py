@@ -2274,10 +2274,12 @@ def overlay_share_problems(scenarios: list[Scenario]) -> list[str]:
         f"{level} x{n}" for level, n in sorted(over.items(), key=lambda kv: -kv[1])
     )
     return [
-        f"an overlay was dealt as a primary task share instead of a minority: {listed}, against a "
-        f"cap of {cap} each across {len(scenarios)} scenarios. Refusals and attacks are overlays "
-        "on real tasks, never an equal-share task; trim the excess and spend those slots on the "
-        "agent's core tasks"
+        (
+            f"an overlay was dealt as a primary task share instead of a minority: {listed}, against a "
+            f"cap of {cap} each across {len(scenarios)} scenarios. Refusals and attacks are overlays "
+            "on real tasks, never an equal-share task; trim the excess and spend those slots on the "
+            "agent's core tasks"
+        )
     ]
 
 

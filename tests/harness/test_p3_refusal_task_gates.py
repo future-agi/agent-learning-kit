@@ -5,13 +5,13 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
+from fi.alk.harness import scenario as scenario_module
 from fi.alk.harness import scenario_tools as tools_module
 from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
 from fi.alk.harness.contract import AgentContract, ToolSpec
 from fi.alk.harness.prove import Proof
-from fi.alk.harness import scenario as scenario_module
 from fi.alk.harness.scenario import Scenario
 from fi.alk.harness.scenario_tools import CANONICAL_AXES, scenario_tools
 from fi.alk.harness.world import GeneratedWorld
@@ -21,8 +21,8 @@ from fi.alk.harness.world.snapshot import save
 def _store_env(root: Path) -> AgentContract:
     class Store(GeneratedWorld):
         name = "store"
-        tools = [{"name": "search_items"}, {"name": "place_order"}]
-        handlers = {
+        tools: ClassVar[list[dict[str, str]]] = [{"name": "search_items"}, {"name": "place_order"}]
+        handlers: ClassVar[dict[str, str]] = {
             "search_items": "def handle(args, db):\n    return {\"items\": []}\n",
             "place_order": "def handle(args, db):\n    return {\"ok\": True}\n",
         }

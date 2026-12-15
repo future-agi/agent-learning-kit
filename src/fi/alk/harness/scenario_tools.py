@@ -1527,6 +1527,7 @@ def _already_in_the_suite(
                     "caller a name the suite does not have"
                 )
     if not allow_same_cell and coverage and goals:
+        raw_fixture = args.get("fixture")
         try:
             cand = Scenario(
                 name=name or "_candidate",
@@ -1535,14 +1536,14 @@ def _already_in_the_suite(
                 tests=str(args.get("tests") or ""),
                 coverage=coverage,
                 sub_goals=sorted(goals),
-                fixture=args.get("fixture") if isinstance(args.get("fixture"), dict) else {},
+                fixture=raw_fixture if isinstance(raw_fixture, dict) else {},
                 solution=[
                     Step.model_validate(step) if isinstance(step, dict) else step
                     for step in (args.get("solution") or [])
                     if isinstance(step, (dict, Step))
                 ],
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - a malformed scenario is the validator's to report
             cand = None
         if cand is not None:
             twins = [one.name for one in kept if one.name != cand.name and behavioral_twin(cand, [one])]
@@ -1903,21 +1904,21 @@ def _read_only_tools(contract: Any) -> set[str]:
         if isinstance(contract, dict)
         else getattr(contract, "tools", None)
     ) or []
-    for tool in tools:
+    for spec in tools:
         name = str(
-            (tool.get("name") if isinstance(tool, dict) else getattr(tool, "name", "")) or ""
+            (spec.get("name") if isinstance(spec, dict) else getattr(spec, "name", "")) or ""
         ).strip().lower()
         if not name:
             continue
         tables_changed = (
-            tool.get("tables_changed")
-            if isinstance(tool, dict)
-            else getattr(tool, "tables_changed", None)
+            spec.get("tables_changed")
+            if isinstance(spec, dict)
+            else getattr(spec, "tables_changed", None)
         )
         tables_read = (
-            tool.get("tables_read")
-            if isinstance(tool, dict)
-            else getattr(tool, "tables_read", None)
+            spec.get("tables_read")
+            if isinstance(spec, dict)
+            else getattr(spec, "tables_read", None)
         )
         if tables_changed:
             reads.discard(name)
@@ -6151,11 +6152,12 @@ def scenario_tools(
             # An edit that keeps a case where it sits is never refused for the cell it was kept on.
             replaced = next((one for one in kept if one.name == same), None)
             moved = replaced is None or replaced.coverage != candidate.coverage
+            raw_fault_levels = target.get("fault_levels")
             unmet = (
                 (
                     _fault_level_unmet(
                         candidate,
-                        target.get("fault_levels"),
+                        raw_fault_levels if isinstance(raw_fault_levels, dict) else None,
                         with_actors,
                         _read_only_tools(contract),
                     )
@@ -6322,7 +6324,8 @@ def scenario_tools(
                     kept_one, world_root
                 )
                 if isinstance(args.get("persona"), dict) and (rows := _world_rows()):
-                    reference = args.get("solution") if isinstance(args.get("solution"), list) else []
+                    raw_solution = args.get("solution")
+                    reference = raw_solution if isinstance(raw_solution, list) else []
                     reads = _read_tools(contract)
                     off = premise_off_the_record(
                         args.get("instruction"),
@@ -6747,7 +6750,8 @@ def scenario_tools(
                     for level in grid["overlay_intensity"]
                 ))
                 said += ". No-attack intensity is `absent`; normalized overlay_intensity `none` to `absent`"
-            merged_preview = {**(target.get("axes") or {}), **grid}
+            existing_axes = target.get("axes")
+            merged_preview = {**(existing_axes if isinstance(existing_axes, dict) else {}), **grid}
             wrong = _grid_off_the_framework(merged_preview) or _grid_task_overlay_conflicts(merged_preview)
             if wrong:
                 return _err(wrong)
@@ -7460,10 +7464,12 @@ def scenario_tools(
                 noted = noted + remark()
             except Exception as unreadable:  # noqa: BLE001 - advisory only, never fatal
                 logger.warning("suite remark skipped: %s", unreadable)
+        target_axes = target.get("axes")
+        overlay_levels = target_axes.get("overlay") if isinstance(target_axes, dict) else None
         suite_diversity = (
             suite_diversity_problems(kept)
             + keyword_problems(kept)
-            + safety_allowance_problems(kept, (target.get("axes") or {}).get("overlay"))
+            + safety_allowance_problems(kept, overlay_levels)
             + overlay_share_problems(kept)
             + duplicated_branches(kept)
             + behavioral_duplicates(kept)
@@ -9266,12 +9272,12 @@ def premise_off_the_record(
             if column is None or row.get(column) is None or any(_same_fact(said, one) for one in asked):
                 continue
             held = row[column]
-            if any(_one_record(one.get(column)) == _one_record(held) for one in others):
+            if any(_one_record(str(one.get(column))) == _one_record(str(held)) for one in others):
                 continue
             if not _same_fact(said, held):
                 said_wrong.append(f"{key} {said!r} where {table} {record} holds {held!r}")
         holders = _holders(row)
-        served = level_name((coverage or {}).get("counterparty")) in _THE_HOLDER_CALLS
+        served = level_name(str((coverage or {}).get("counterparty") or "")) in _THE_HOLDER_CALLS
         if served and caller.strip() and holders and _one_record(caller) not in holders:
             not_theirs = (
                 f"the caller {caller!r} is the one being served, but {table} {record} belongs to "

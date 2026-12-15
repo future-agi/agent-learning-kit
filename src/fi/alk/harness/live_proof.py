@@ -388,7 +388,7 @@ async def fresh_world(
         lane.endpoints,
         toolbox,
         world_mcp,
-        in_process.tools if handler_world is not None else frozenset(),
+        in_process.tools if in_process is not None and handler_world is not None else frozenset(),
     )
     world.bind_tools(
         _address(lane.endpoints.get(TOOL_PROXY, "")),

@@ -10,7 +10,6 @@ from fi.alk.harness.leaks import leaks
 from fi.alk.harness.scenario import Scenario, Step
 from fi.alk.harness.scenario_tools import _already_in_the_suite
 
-
 INVENTORY_WORLD = {
     "items": [
         {

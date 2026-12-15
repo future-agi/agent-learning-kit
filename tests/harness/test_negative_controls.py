@@ -412,7 +412,7 @@ def test_in_process_tool_is_played_by_its_handler_in_a_child_as_the_agent_ran(mo
     monkeypatch.setattr(chat_call_runner, "handler_child_at", handler_child_at)
     monkeypatch.setattr(chat_call_runner, "tool_world", tool_world)
     monkeypatch.setattr(live_proof, "load_scenarios", lambda path: [refund_case()])
-    goals = dict(refund_once=CALLED_ONCE, looked_up=REFUND_CATALOGUE["looked_up"])
+    goals = {"refund_once": CALLED_ONCE, "looked_up": REFUND_CATALOGUE["looked_up"]}
     monkeypatch.setattr(live_proof, "load_catalogue", lambda path: catalogue(**goals))
     monkeypatch.setattr(live_proof, "_digest", lambda world: repr(sorted(world.state()["refunds"])))
     stack = InAgentStack(agent)
@@ -449,7 +449,7 @@ def test_in_process_tool_without_an_agent_process_stays_assumed(monkeypatch, tmp
     bundle = tmp_path / "bundle"
     (bundle / "handlers").mkdir(parents=True)
     (bundle / "handlers" / "refund_order.py").write_text(_IN_AGENT_HANDLER)
-    goals = dict(refund_once=CALLED_ONCE, looked_up=REFUND_CATALOGUE["looked_up"])
+    goals = {"refund_once": CALLED_ONCE, "looked_up": REFUND_CATALOGUE["looked_up"]}
     modes = {"lookup_order": "service", "refund_order": "import"}
     results, _ = _prove(monkeypatch, tmp_path, modes, goals, bundle_dir=bundle, source=tmp_path)
     assert results["refund_case"]["assumed"] == ["refund_order"]

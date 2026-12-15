@@ -220,8 +220,13 @@ def test_judged_criteria_accepts_proper_nouns_and_payment_phrases_and_checks_str
 
 
 def test_manner_and_style_criteria_are_accepted_without_advisory(tmp_path, monkeypatch):
-    from fi.alk.harness.catalogue import authored_sub_goal, judged_wording_advisory, validate_sub_goal
     from test_scenario_quality_gates import _server
+
+    from fi.alk.harness.catalogue import (
+        authored_sub_goal,
+        judged_wording_advisory,
+        validate_sub_goal,
+    )
 
     concise_args = {
         "name": "concise_responses",

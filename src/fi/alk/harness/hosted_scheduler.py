@@ -4255,7 +4255,7 @@ class HostedScheduler:
                     )
                 )
                 continue
-            if worker and not lane and goal.judged and not goal.both:
+            if worker and not lane and goal.judged and not getattr(goal, "both", False):
                 # A judged-only (verifier="llm") worker sub-goal whose worker made no tool calls (for example, a
                 # refusal handled before invoking the worker) is graded by the judge from the transcript and world
                 # state. A code+judge (both=True) worker sub-goal still runs its code check against the empty lane.

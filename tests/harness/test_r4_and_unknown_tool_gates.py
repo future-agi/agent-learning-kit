@@ -4,7 +4,6 @@ from fi.alk.harness.catalogue import authored_sub_goal
 from fi.alk.harness.live_proof import _digest
 from fi.alk.harness.prove import _end_state
 
-
 _PAYMENT_FAULT_CHECK = """def check(world, calls, reference):
     fault_orders = [
         s.get("arguments", {}).get("order_id")
@@ -59,7 +58,7 @@ class _FakeWorld:
     def state(self) -> dict:
         return dict(self._state)
 
-    def read_only(self) -> "_FakeWorld":
+    def read_only(self) -> _FakeWorld:
         return self
 
     def _workspace_snapshot(self):

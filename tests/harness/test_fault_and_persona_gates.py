@@ -67,15 +67,15 @@ def test_single_party_tool_agent_offers_faults_in_aim_for(tmp_path: Path, monkey
 
 
 def test_chat_persona_requires_age_group_and_occupation_without_accent(tmp_path: Path):
-    base_persona = dict(
-        name="Elena Vance",
-        location="Canada",
-        personality="Polite and curious",
-        communication_style="Casual and friendly",
-        initial_message="Hi, do you have the Trail Lantern in stock?",
-        languages=["English"],
-        accent="",
-    )
+    base_persona = {
+        "name": "Elena Vance",
+        "location": "Canada",
+        "personality": "Polite and curious",
+        "communication_style": "Casual and friendly",
+        "initial_message": "Hi, do you have the Trail Lantern in stock?",
+        "languages": ["English"],
+        "accent": "",
+    }
 
     missing_age = Scenario(
         name="missing_age",
@@ -139,17 +139,17 @@ def test_edit_existing_scenario_with_blank_age_group_and_occupation_is_allowed(t
     )
     save_catalogue(catalogue, tmp_path)
 
-    base_persona = dict(
-        name="Elena Vance",
-        location="Canada",
-        personality="Reserved",
-        communication_style="Collaborative",
-        initial_message="Hi, do you have item A in stock?",
-        languages=["English"],
-        accent="",
-        age_group="",
-        occupation="",
-    )
+    base_persona = {
+        "name": "Elena Vance",
+        "location": "Canada",
+        "personality": "Reserved",
+        "communication_style": "Collaborative",
+        "initial_message": "Hi, do you have item A in stock?",
+        "languages": ["English"],
+        "accent": "",
+        "age_group": "",
+        "occupation": "",
+    }
     existing = Scenario(
         scenario_key="existing_blank_demo",
         name="existing_blank_demo",

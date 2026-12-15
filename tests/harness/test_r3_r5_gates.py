@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from types import SimpleNamespace
+from typing import ClassVar
 
 from fi.alk.harness import scenario_tools as tools_module
 from fi.alk.harness.catalogue import Catalogue, save_catalogue
@@ -25,8 +26,8 @@ from fi.alk.harness.world.snapshot import save
 def _returns_env(root: Path) -> AgentContract:
     class ReturnsWorld(GeneratedWorld):
         name = "returns"
-        tools = [{"name": "get_order"}, {"name": "issue_refund"}]
-        handlers = {
+        tools: ClassVar[list[dict[str, str]]] = [{"name": "get_order"}, {"name": "issue_refund"}]
+        handlers: ClassVar[dict[str, str]] = {
             "get_order": "def handle(args, db):\n    return {'order_id': args.get('order_id')}\n",
             "issue_refund": "def handle(args, db):\n    return {'ok': 1}\n",
         }
