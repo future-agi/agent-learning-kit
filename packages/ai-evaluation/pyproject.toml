@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-evaluation"
+version = "1.2.0"
+description = "Deprecated: 'ai-evaluation' has merged into 'agent-learning-kit'. Install 'agent-learning-kit' (or 'futureagi[evals]') instead."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Future AGI", email = "hello@futureagi.io" }]
+classifiers = [
+  "Development Status :: 7 - Inactive",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Require >0.3.8 so upgrading ai-evaluation cannot pull legacy agent-learning-kit<=0.3.8
+# wheels that shipped overlapping fi/__init__.py modules.
+dependencies = [
+  "agent-learning-kit>=0.3.9",
+]
+
+[project.optional-dependencies]
+nli = ["agent-learning-kit[nli]>=0.3.9"]
+embeddings = ["agent-learning-kit[embeddings]>=0.3.9"]
+feedback = ["chromadb>=0.4.0"]
+temporal = ["temporalio>=1.7.0"]
+celery = ["celery>=5.3.0", "redis>=5.0.0"]
+ray = ["ray>=2.0.0"]
+all = [
+  "agent-learning-kit[nli,embeddings]>=0.3.9",
+  "chromadb>=0.4.0",
+  "temporalio>=1.7.0",
+  "celery>=5.3.0",
+  "redis>=5.0.0",
+  "ray>=2.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/future-agi/agent-learning-kit"
+Repository = "https://github.com/future-agi/agent-learning-kit"
+Issues = "https://github.com/future-agi/agent-learning-kit/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ai_evaluation"]
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "src/ai_evaluation",
+]
