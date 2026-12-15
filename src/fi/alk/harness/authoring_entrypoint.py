@@ -179,14 +179,15 @@ logger = logging.getLogger(__name__)
 
 
 def _rl_serve_inputs_ready(output: Path) -> bool:
-    """Return True when bundle manifest, contract, and tool certification exist under output."""
+    """Return True when the certified bundle's manifest and contract, and the tool certification, exist under output."""
     from .bundle_v2 import BUNDLE_V2_MANIFEST
     from .certification import GenericHarnessArtifactStore
-    from .lane_releases import BUNDLE, CERTIFICATIONS
+    from .lane_releases import CERTIFICATIONS, certified_bundle
 
+    bundle = certified_bundle(output)
     return (
-        (output / BUNDLE / BUNDLE_V2_MANIFEST).is_file()
-        and (output / BUNDLE / "contract.json").is_file()
+        (bundle / BUNDLE_V2_MANIFEST).is_file()
+        and (bundle / "contract.json").is_file()
         and (output / CERTIFICATIONS / GenericHarnessArtifactStore.TOOL_CERTIFICATION).is_file()
     )
 
@@ -198,6 +199,8 @@ def _write_rl_serve_data(output: Path, drivable: Mapping[str, str | None] | None
 
     rl_serve_path = output / RL_SERVE_FILE
     if drivable is None or not _rl_serve_inputs_ready(output):
+        if drivable is not None:
+            logger.warning("Could not write %s: no certified bundle or tool certification to read", RL_SERVE_FILE)
         rl_serve_path.unlink(missing_ok=True)
         return
 
@@ -311,7 +314,15 @@ def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object
     """
     from .authoring_runtime_validation import RuntimeValidationError
     from .catalogue import CATALOGUE, load_catalogue
-    from .folder import SCENARIOS, read_folder, refresh_check, write_index
+    from .folder import (
+        SCENARIOS,
+        ScenarioCredentialRefused,
+        clean_scenario_document,
+        read_folder,
+        refresh_check,
+        refuse_rewriting_replayed_text,
+        write_index,
+    )
 
     if not (output / CATALOGUE).is_file():
         raise RuntimeValidationError(
@@ -396,13 +407,21 @@ def _prune_suite_to_catalogue(output: Path) -> tuple[list[str], dict[str, object
             "Certify-only: no scenario grades a sub_goal in the environment catalogue",
         )
 
+    # What the run replays is never masked: stop here, before anything is deleted or written.
+    for folder, body in kept:
+        try:
+            refuse_rewriting_replayed_text(body, folder.name)
+        except ScenarioCredentialRefused as refused:
+            raise RuntimeValidationError("scenarios", str(refused)) from None
+
     keeping = {folder for folder, _ in kept} | set(untouched)
     for folder, _, _ in documents:
         if folder not in keeping:
             shutil.rmtree(folder)
     for folder, body in kept:
         (folder / "scenario.json").write_text(
-            json.dumps(body, indent=2, ensure_ascii=False), encoding="utf-8"
+            json.dumps(clean_scenario_document(body), indent=2, ensure_ascii=False),
+            encoding="utf-8",
         )
         (folder / "checks").mkdir(exist_ok=True)
         for stale in (folder / "checks").glob("*.py"):

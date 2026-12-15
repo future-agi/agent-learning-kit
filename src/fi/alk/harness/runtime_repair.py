@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -312,7 +313,9 @@ def _select_repair_runtime(root: Path, runtime: Runtime):
     )
 
 
-_ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+")
+# Any upper-case name, PORT and TOKEN too. Lower-case keys are left alone: a native plan can move
+# onto the root Compose file, whose services the repair's process set here does not list.
+_ENVIRONMENT_NAME = re.compile(r"[A-Z][A-Z0-9_]*")
 
 
 def _required_environment_by_process(root: Path, runtime: Runtime) -> Runtime:
@@ -661,6 +664,7 @@ _PROVIDER_JS_ENV_RE = re.compile(r"process\.env\.([A-Z][A-Z0-9_]*)")
 _ALIAS_PROVIDER_HINTS: dict[str, frozenset[str]] = {
     "GOOGLE_API_KEY": frozenset({"google", "gemini"}),
     "GEMINI_API_KEY": frozenset({"gemini", "google"}),
+    "GOOGLE_GENERATIVE_AI_API_KEY": frozenset({"google", "gemini"}),
     "AWS_ACCESS_KEY_ID": frozenset({"bedrock"}),
     "AWS_BEARER_TOKEN_BEDROCK": frozenset({"bedrock"}),
 }
@@ -1845,7 +1849,10 @@ def _command_behavior(command):
 
 
 def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | None = None):
-    import tomllib
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        from ._toml import tomllib
 
     from .framework_servers import adk_server_evidenced
 
@@ -1876,6 +1883,8 @@ def _validate_ingress_command(root, runtime, evidence_files, *, declared: str | 
     pyproject = workdir / "pyproject.toml"
     project = {}
     if pyproject in evidence and pyproject.stat().st_size <= 1_000_000:
+        if sys.version_info < (3, 11) and tomllib is None:
+            raise ValueError("Install tomli on Python 3.10 to read pyproject.toml evidence")
         project = tomllib.loads(pyproject.read_text())
         package_dir = _nested_dict(project, "tool", "setuptools", "package-dir")
         if isinstance(package_dir.get(""), str):
@@ -1994,6 +2003,7 @@ _STANDARD_LLM_PROVIDER_ENV_VARS = frozenset(
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_GENAI_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "OPENROUTER_API_KEY",
         "AZURE_OPENAI_API_KEY",
         "AZURE_OPENAI_ENDPOINT",
@@ -3262,27 +3272,34 @@ def validate_runtime_plan_patch(
                 and original.interface.protocol == "json_template"
             ):
                 mutable_interface.add("response_path")
-            if (
-                allowed_diagnostic_codes
-                in ({"chat_ingress_failed"}, {"chat_ingress_timeout"})
-                and original.interface.kind in {"mcp", "callable"}
-            ):
+            if allowed_diagnostic_codes in (
+                {"chat_ingress_failed"},
+                {"chat_ingress_timeout"},
+            ) and original.interface.kind in {"mcp", "callable"}:
                 mutable_interface.update({"entrypoint", "mcp_tool", "mcp_arg_name"})
             if runtime.interface.model_dump(
                 exclude=mutable_interface
-            ) != original.interface.model_dump(
-                exclude=mutable_interface
-            ):
-                raise ValueError("runtime_repair_readiness_interface_changed" + ingress_hint)
+            ) != original.interface.model_dump(exclude=mutable_interface):
+                raise ValueError(
+                    "runtime_repair_readiness_interface_changed" + ingress_hint
+                )
             original_setup = original.interface.setup_requests
             repaired_setup = runtime.interface.setup_requests
-            added_setup = repaired_setup[len(original_setup):]
+            added_setup = repaired_setup[len(original_setup) :]
             setup_count_valid = len(repaired_setup) == len(original_setup) or (
                 add_local_auth and len(repaired_setup) == len(original_setup) + 1
             )
             if not setup_count_valid or any(
-                before.model_dump(exclude={"headers_template"} if repair_setup_auth else {"body_template"})
-                != after.model_dump(exclude={"headers_template"} if repair_setup_auth else {"body_template"})
+                before.model_dump(
+                    exclude={"headers_template"}
+                    if repair_setup_auth
+                    else {"body_template"}
+                )
+                != after.model_dump(
+                    exclude={"headers_template"}
+                    if repair_setup_auth
+                    else {"body_template"}
+                )
                 for before, after in zip(original_setup, repaired_setup)
             ):
                 raise ValueError("runtime_repair_readiness_setup_protocol_changed")
@@ -3590,8 +3607,16 @@ def validate_runtime_plan_patch(
         from .tools import _build_writes_the_interface
 
         problem = generated_chat_interface_problem(candidate.runtime)
-        if problem and not _build_writes_the_interface(candidate.runtime, root, recorded):
+        if problem and not _build_writes_the_interface(
+            candidate.runtime, root, recorded
+        ):
             raise ValueError(problem)
+    # Here, so the submit tool answers "patch rejected" naming the field and the model can send
+    # a placeholder; write_contract refuses the same contract when it is applied.
+    from .contract import ContractCredentialRefused, _credential_problems
+
+    if problems := _credential_problems(candidate, contract):
+        raise ContractCredentialRefused(" ".join(problems))
     return candidate
 
 
@@ -3625,7 +3650,10 @@ def apply_runtime_plan_patch(
 
 
 def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | None:
-    import tomllib
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        from ._toml import tomllib
 
     workdir = (root / runtime.workdir).resolve() if runtime.workdir else root
     if not workdir.is_relative_to(root) or not workdir.is_dir():
@@ -3640,6 +3668,9 @@ def _resolve_python_command_entrypoint(root: Path, runtime: Runtime) -> Path | N
     project: dict[str, object] = {}
     if pyproject.is_file() and pyproject.stat().st_size <= 1_000_000:
         try:
+            if tomllib is None:
+                # Python 3.10 without tomli: pyproject.toml is read as unreadable.
+                raise ValueError("Install tomli on Python 3.10 to read pyproject.toml")
             project = tomllib.loads(pyproject.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             project = {}

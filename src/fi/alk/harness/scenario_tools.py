@@ -94,13 +94,16 @@ from .json_file import write_json_atomic
 from .folder import (
     INDEX,
     SCENARIOS,
+    ScenarioCredentialRefused,
     apply_setup,
-    document_for,
-    plain_name,
     check_problems,
-    unasserted_behaviour,
+    document_for,
+    folder_for,
+    plain_name,
     read_all,
     refresh_check,
+    refuse_rewriting_replayed_text,
+    unasserted_behaviour,
     unchecked_sub_goals,
     write_folder,
     write_index,
@@ -108,13 +111,14 @@ from .folder import (
 from .checks import reference_of, run_check, same_id
 from .proofs import (
     discard_proofs,
+    forget_setup_rows,
     load_proofs,
     proof_key,
     record_proof,
     record_unprovable,
 )
 from .understand import load as load_contract
-from .source_grounding import reviewed_action_arguments
+from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .releases import ReleaseError
 from .prove import (
     RECORDED_NOT_RUN,
@@ -129,6 +133,7 @@ from .prove import (
     play_reference_step,
     prepared,
     prove,
+    setup_rows_binding,
     workspace_bindings,
     workspace_fixture,
 )
@@ -175,6 +180,8 @@ from .scenario import (
     tidy_keywords,
     uncovered_cells,
     vocabulary_from,
+    _fields_the_cleaner_would_change,
+    _made_up_values,
     validate_scenario,
     voicemail_enabled,
 )
@@ -1017,6 +1024,23 @@ _EMPTIED = (
 )
 
 
+def scenarios_left_as_saved(
+    scenarios: list[Scenario], destination: Path
+) -> dict[str, str]:
+    """Why, by name, for each saved scenario that cannot be written again without masking what
+    the run replays. Its folder stays as it is, so it never blocks the rest of the suite. One
+    with no folder yet raises `ScenarioCredentialRefused`."""
+    left: dict[str, str] = {}
+    for one in scenarios:
+        try:
+            refuse_rewriting_replayed_text(document_for(one), one.name)
+        except ScenarioCredentialRefused as refused:
+            if not (folder_for(destination, one.name) / "scenario.json").is_file():
+                raise
+            left[one.name] = str(refused)
+    return left
+
+
 def write_scenarios(
     scenarios: list[Scenario], destination: Path, catalogue: Catalogue | None = None
 ) -> Path:
@@ -1032,8 +1056,13 @@ def write_scenarios(
             len(load_scenarios(destination)),
         )
         return Path(destination) / INDEX
+    # Checked for the whole suite first, so a refusal leaves no folder half written.
+    left = scenarios_left_as_saved(scenarios, destination)
+    for why in left.values():
+        logger.warning("%s", why)
     for one in scenarios:
-        write_folder(one, catalogue, destination)
+        if one.name not in left:
+            write_folder(one, catalogue, destination)
     _forget_dropped(scenarios, destination)
     return write_index(scenarios, destination)
 
@@ -3857,6 +3886,10 @@ def _proofs_at_once() -> int:
     return max(1, min(os.cpu_count() or 1, 28))
 
 
+# One claim at a time on an environment's used keys (`used_keys`), which writers in other threads read and add to.
+_CLAIMING_KEYS = threading.Lock()
+
+
 def accept_scenario(
     payload: dict[str, Any],
     *,
@@ -3983,7 +4016,13 @@ def accept_scenario(
         else None
     )
     proof = None
+    single_call: list[str] = []
     if not renaming:
+        # The copy this one replaces: what has not changed since it was saved is not re-judged.
+        key = str(payload.get("scenario_key") or "").strip()
+        saved = next(
+            (one for one in kept if key and one.scenario_key == key), None
+        ) or next((one for one in kept if one.name == scenario.name), None)
         workspace = workspace_fixture(scenario, catalogue)
         native = native_runtime(world_root) or workspace
         if native:
@@ -3996,6 +4035,7 @@ def accept_scenario(
                 spoken=spoken,
                 require_task_sub_goal=not restoring_as_saved,
                 required_request_variables=required_request_vars,
+                saved=saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -4034,6 +4074,7 @@ def accept_scenario(
                     spoken=spoken,
                     require_task_sub_goal=not restoring_as_saved,
                     required_request_variables=required_request_vars,
+                    saved=saved,
                 )
                 problems.extend(
                     contract_sequence_problems(scenario, hard_constraints or [])
@@ -4081,63 +4122,22 @@ def accept_scenario(
                 "Not kept. Fix these and submit again:\n  - " + "\n  - ".join(problems)
             )
 
-        named_key = str(payload.get("scenario_key") or "").strip()
-        suite = [
-            one
-            for one in kept
-            if not (named_key and one.scenario_key == named_key)
-            and one.name != scenario.name
-        ] + [scenario]
-        goals = distinctive_goals(scenario, suite)
-        basis = _proof_basis(scenario, catalogue, goals)
-        proof = (
-            proved[1]
-            if proved is not None and proved[0] == basis
-            else prove(
-                scenario,
-                catalogue,
-                world_root,
-                postgres_only=attached,
-                case_goals=goals,
-            )
-        )
-        if prove_only:
-            return {"proved": (basis, proof)}
-        if single_call and not _a_read_that_declines(scenario, proof, world_root):
-            return _err(
-                "Not kept. Fix these and submit again:\n  - "
-                + "\n  - ".join(single_call)
-            )
-        if refuses_keeping(proof):
-            said = f"Not kept. {proof.why()}"
-            # Code written against the wrong collection shape is the commonest way setup, ready and a
-            # check fail here, and the exception alone does not say which collections are mappings and
-            # which are lists. The world is asked, so the answer names them.
-            if "attribute" in said.lower() or "not subscriptable" in said.lower():
-                world = restore(world_root)
-                try:
-                    said += f"\n\n{world.shapes()}"
-                finally:
-                    world.close()
-            return _err(said)
-
     # The scenario this one replaces: the one whose key it carries, else the one with its name. It
     # keeps that key, so a rename is the same scenario under a new name, not a new one.
     named = str(payload.get("scenario_key") or "").strip()
     previous = next(
         (one for one in kept if named and one.scenario_key == named), None
     ) or next((one for one in kept if one.name == scenario.name), None)
-    # A replaced or renamed scenario keeps its place in the suite.
-    spot = next((index for index, one in enumerate(kept) if one is previous), None)
     renamed_from = ""
+    remaining = kept
     if previous is not None and previous.name != scenario.name:
         if any(one.name == scenario.name for one in kept):
             return _err(
                 f"Not kept. Another scenario is already named {scenario.name}; choose another name."
             )
         renamed_from = previous.name
-        del kept[spot]
-    keys = {one.scenario_key for one in kept} | (used or set())
+        remaining = [one for one in kept if one is not previous]
+    keys = {one.scenario_key for one in remaining} | (used or set())
     restored = str((scenario.restored_from or {}).get("key") or "").strip()
     if restored and restored != named:
         return _err(
@@ -4148,7 +4148,7 @@ def accept_scenario(
     lost, readable = (
         ("", False)
         if restored
-        else _removed_case_matching(world_root, scenario, named, kept, keys)
+        else _removed_case_matching(world_root, scenario, named, remaining, keys)
     )
     if previous is not None and lost == previous.scenario_key:
         lost = ""
@@ -4162,44 +4162,118 @@ def accept_scenario(
             f'scenario_key {lost!r} and restored_from {{"key": "{lost}"}}. Only if the person asked for a copy or a new case, submit it again with as_new '
             "true; it is then a new case with no history."
         )
+    # What a new key is drawn from, so it can be drawn again; empty for a key the case already holds.
+    fresh = ""
     # Restored and already back (an edit of the restored case) is an ordinary edit of it.
     if previous is not None:
         scenario.scenario_key = previous.scenario_key
     elif restored:
         # A case this environment had and lost comes back as itself, under its own key, so its history is its own.
         scenario.scenario_key = restored
-    elif case_key and proof is not None:
-        scenario.scenario_key = unused_key(
-            "reviewed-" + proof.reviewed_source_digest.removeprefix("sha256:")[:24],
-            keys,
-        )
+    elif case_key and not renaming:
+        # The reviewed source digest the proof records. It reads neither name nor key, so it is known before the proof.
+        case = (getattr(scenario, "fixture", None) or {}).get(SOURCE_FIXTURE)
+        digest = semantic_source_digest(case, scenario) if isinstance(case, dict) else ""
+        fresh = "reviewed-" + digest.removeprefix("sha256:")[:24]
+        scenario.scenario_key = unused_key(fresh, keys)
     else:
-        scenario.scenario_key = unused_key(
-            scenario_slug(scenario.name) if named else scenario.scenario_key, keys
-        )
-    if used is not None:
-        used.add(scenario.scenario_key)
-    replaced = any(one.name == scenario.name for one in kept)
+        fresh = scenario_slug(scenario.name) if named else scenario.scenario_key
+        scenario.scenario_key = unused_key(fresh, keys)
+    peers = [one for one in remaining if one.name != scenario.name]
+    replaced = len(peers) != len(remaining)
     # An edit names its scenario by key, so it replaces that one; only a new submission that
     # repeats a name is kept beside it under a numbered name.
-    if replaced and rename_on_collision and not (named and previous is not None):
+    beside = replaced and rename_on_collision and not (named and previous is not None)
+    if beside:
         taken = {one.name for one in kept}
         stem, suffix = scenario.name, 2
         while f"{stem}-{suffix}" in taken:
             suffix += 1
         renamed = f"{stem}-{suffix}"
+        fresh = scenario_slug(renamed)
         scenario = scenario.model_copy(
             update={
                 "name": renamed,
-                "scenario_key": unused_key(scenario_slug(renamed), keys),
+                "scenario_key": unused_key(fresh, keys),
             }
         )
-        if used is not None:
-            used.add(scenario.scenario_key)
         replaced = False
         spot = None
-    else:
-        kept[:] = [one for one in kept if one.name != scenario.name]
+
+    # Asked before the held suite or a proof changes.
+    if renaming and (
+        problems := _fields_the_cleaner_would_change(
+            scenario, _made_up_values(scenario), previous
+        )
+    ):
+        # A rename skips the proof, but not the check that the saved name and its folder match
+        # what was submitted.
+        return _err(
+            "Not kept. Fix these and submit again:\n  - " + "\n  - ".join(problems)
+        )
+    try:
+        refuse_rewriting_replayed_text(document_for(scenario), scenario.name)
+    except ScenarioCredentialRefused as refused:
+        return _err(f"Not kept. {refused}")
+
+    # Setup evidence binds the saved key (and the name of a case without one). Commit neither until the proof succeeds.
+    while True:
+        if not renaming:
+            goals = distinctive_goals(scenario, [*peers, scenario])
+            basis = _proof_basis(scenario, catalogue, goals)
+            proof = (
+                proved[1]
+                if proved is not None and proved[0] == basis
+                else prove(
+                    scenario,
+                    catalogue,
+                    world_root,
+                    postgres_only=attached,
+                    case_goals=goals,
+                )
+            )
+            if prove_only:
+                return {"proved": (basis, proof)}
+            if single_call and not _a_read_that_declines(scenario, proof, world_root):
+                return _err(
+                    "Not kept. Fix these and submit again:\n  - "
+                    + "\n  - ".join(single_call)
+                )
+            if refuses_keeping(proof):
+                said = f"Not kept. {proof.why()}"
+                # Code written against the wrong collection shape is the commonest way setup, ready and a
+                # check fail here, and the exception alone does not say which collections are mappings and
+                # which are lists. The world is asked, so the answer names them.
+                if "attribute" in said.lower() or "not subscriptable" in said.lower():
+                    world = restore(world_root)
+                    try:
+                        said += f"\n\n{world.shapes()}"
+                    finally:
+                        world.close()
+                return _err(said)
+
+        if used is None:
+            break
+        # Writers beside this one share `used`. A new key one of them claimed while this case was proved is
+        # never kept twice: the case takes the next free key and is proved again under it.
+        with _CLAIMING_KEYS:
+            if not (fresh and scenario.scenario_key in used):
+                if previous is not None:
+                    used.add(previous.scenario_key)
+                used.add(scenario.scenario_key)
+                break
+            scenario.scenario_key = unused_key(fresh, keys | used)
+    # Made to the suite as it is now, not as it was read before the proof: a case another tool kept or dropped
+    # meanwhile stays so, and only this case's own entry changes. A replaced or renamed scenario keeps its place.
+    if not beside:
+        spot = (
+            next((index for index, one in enumerate(kept) if one is previous), None)
+            if previous is not None
+            else None
+        )
+        kept[:] = [
+            one for one in kept if one is not previous and one.name != scenario.name
+        ]
     if spot is None:
         kept.append(scenario)
     else:
@@ -4232,6 +4306,15 @@ def accept_scenario(
             proof,
             solution_steps=len(scenario.solution),
         )
+    elif renamed_from and (
+        not scenario.scenario_key
+        or previous is None
+        or setup_rows_binding(previous) != setup_rows_binding(scenario)
+    ):
+        # Setup-row digests bind the case's saved document (its name too when it has no key), its setup and its
+        # readiness. A keyed rename that leaves all of them as they were keeps its digests, which still hold; one that
+        # settles another of its fields on the way (a place for background noise left on) keeps its proof without them.
+        forget_setup_rows(world_root, proof_key(scenario))
     if persist:
         write_scenarios(kept, world_root, catalogue)
     else:
@@ -5469,7 +5552,10 @@ def scenario_tools(
                                 "instructions that names it, quoted. Checks and the judge are shown "
                                 "only these. Leave out any value you picked because the step needed "
                                 'one, and a date the person gives as a relative day ("tomorrow"): the '
-                                "run may happen on another day than the one you wrote. Empty when none is fixed.",
+                                "run may happen weeks after the day you wrote. A day that must still be "
+                                "to come when the run happens (a booking's) is given that way and left out "
+                                "too, never as a calendar date, unless the agent reads today from the "
+                                "world's own clock. Empty when none is fixed.",
                             },
                         },
                         "required": ["tool", "arguments", "fixed"],
@@ -5645,7 +5731,15 @@ def scenario_tools(
             if unwritable := session_problems(args.get("pre_run"), world_root):
                 return _refuse("Not kept. " + " ".join(unwritable))
             # The actors write their pre-run conversations now, once, so every trial replays the same thread.
-            args = await written(dict(args), world_root)
+            try:
+                args = await written(dict(args), world_root)
+            except Exception as failed:  # noqa: BLE001 - an actor model outage is the writer's to retry, not a fix
+                # Not counted as a refusal: nothing in the scenario is wrong, so the same case is submitted again.
+                return _err(
+                    "Not kept. The conversation before the run could not be written by its actors "
+                    f"({type(failed).__name__}), so the scenario would start without part of its history. "
+                    "Nothing was kept; submit this same scenario again."
+                )
         ahead = None
         if reviewed is None and _proves_on_its_own_copy(world_root):
             # The proof is the slow part, so it runs outside `admitting`: the gates are read first so a case with no
@@ -7137,16 +7231,16 @@ def scenario_tools(
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
-        # Only sub-goals the suite actually names ship.
-        dropped = unused_sub_goals(catalogue, kept)
-        if dropped:
-            catalogue.sub_goals = [
-                one for one in catalogue.sub_goals if one.name not in set(dropped)
-            ]
-            save_catalogue(catalogue, destination)
+        noted.extend(scenarios_left_as_saved(kept, destination).values())
+        # Reported, never removed: a save can come partway through a build, and the catalogue is
+        # shared with the other tools of the session, so a later scenario may still name these.
+        unnamed = unused_sub_goals(catalogue, kept)
+        if unnamed:
             noted.append(
-                f"{len(dropped)} sub-goals no scenario names were left out of the catalogue: "
-                + ", ".join(dropped[:12])
+                f"{len(unnamed)} sub-goals no scenario names yet; they stay in the catalogue so "
+                "later scenarios can name them: "
+                + ", ".join(unnamed[:12])
+                + (f" and {len(unnamed) - 12} more" if len(unnamed) > 12 else "")
             )
         # Advisory only: a remark that fails must never cost the save.
         for remark in (

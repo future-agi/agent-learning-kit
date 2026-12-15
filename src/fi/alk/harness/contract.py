@@ -49,6 +49,7 @@ from fi.simulate.agent.wrappers.http_events import (
 from fi.simulate.agent.wrappers.http_stream import HTTPStreamSpec
 
 from ..providers.agent import _redact
+from ..providers.secret_shapes import credential_in, credential_named_arg_values_refusal
 from .observations import HttpObservation
 
 # How a person reaches an agent. This decides how it is later run — voice goes out as a live
@@ -408,7 +409,19 @@ class ToolEntry(BaseModel):
     # Set at seal time when the world's door is bound to this tool but cannot stand in front of it (why, in words);
     # empty when it can. The platform reads it so a fault or acting actor on the tool is held back, not run.
     door_unreached: str = ""
+    # Set by the world builder when it adopts an `import` tool for a stdio MCP server the sandbox can't start: that
+    # server's name. The stdio plan keeps the tool on it, served by this function in the agent's process.
+    stdio_server: str = ""
     notes: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # An entry without `stdio_server` writes the same bytes as before the field existed, so no contract's
+        # fingerprint changes for it.
+        data = handler(self)
+        if not data.get("stdio_server"):
+            data.pop("stdio_server", None)
+        return data
 
 
 # What a separate worker's id may hold: it names the worker's channel placeholder (`WORKER_CHANNEL_<id>`).
@@ -912,7 +925,8 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command only for a noninteractive "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
@@ -1495,9 +1509,17 @@ class Runtime(BaseModel):
     required_environment: dict[str, list[str]] = Field(
         default_factory=dict,
         description=(
-            "Required environment names keyed by process name, never by environment name: "
-            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
-            "under Compose a process is its service name. No values."
+            "Always answer: the environment variables the selected process can't start or "
+            "answer without (an API key, a base URL, a token), keyed by process name, never by "
+            'environment name: {"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control '
+            "process is agent; under Compose a process is its service name. No values. A "
+            "variable is not required only when the code falls back to a value that works "
+            "without it (a port, a log level, a public base URL). A default that can't work "
+            'keeps it required: os.getenv("OPENAI_API_KEY", ""), os.environ.get("TOKEN", None), '
+            "a pydantic BaseSettings field with no default (the field's name after env_prefix), "
+            "a key read from .env through load_dotenv. If it needs none, give the process an "
+            'empty list, {"agent": []}: an empty object says nothing, and the save asks for an '
+            "answer."
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
@@ -1534,8 +1556,9 @@ class Runtime(BaseModel):
     interface: RuntimeInterface | None = None
     tool_service: RuntimeToolService | None = Field(
         default=None,
-        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
-        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+        description="The separate HTTP server the source ships for the agent's tools, when the agent's command "
+        "does not start it. Not available with Compose: a Compose selection starts its own services instead. "
+        "It needs neither execution native nor a runtime.command (auto with an empty command is fine).",
     )
 
     # The folder of the repository this agent lives in. The harness records it when the
@@ -1762,7 +1785,8 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "
         "({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
@@ -2013,6 +2037,10 @@ class AgentContract(BaseModel):
     # not grade on it. Copied lines are as written, not complete: they are the ones the reading
     # named.
     system_prompt_copied: bool = False
+    # Set by the save, never by the reading: true when the excerpt (and each part's own copy) is the
+    # prompt's text, read from the lines that hold it, rather than the lines as written. The agent
+    # document then keeps it whole instead of unwrapping a name or a key from its front.
+    system_prompt_is_text: bool = False
     # None is unknown. Kept only when its name was found on the line cited in the source.
     model: ModelSource | None = None
     hard_constraints: list[str] = Field(default_factory=list)
@@ -2068,6 +2096,8 @@ class AgentContract(BaseModel):
         # And for whether the prompt was copied, kept only when it was.
         if not data.get("system_prompt_copied"):
             data.pop("system_prompt_copied", None)
+        if not data.get("system_prompt_is_text"):
+            data.pop("system_prompt_is_text", None)
         if not data.get("amendment_records"):
             data.pop("amendment_records", None)
         if not data.get("rule_sources"):
@@ -2425,6 +2455,7 @@ KEPT_AS_WRITTEN = (
     "AgentContract.system_prompt_from",
     "AgentContract.unconfirmed_prompt_from",
     "AgentContract.system_prompt_copied",
+    "AgentContract.system_prompt_is_text",
     # Where a rule is written: the rule, the file and its line as quoted, matched against the cases' citations.
     "AgentContract.rule_sources",
     "RuleSource.rule",
@@ -2503,6 +2534,8 @@ KEPT_AS_WRITTEN = (
     # Set by the seal from the kit's own constant text, not written by a reader; the platform
     # tests it for emptiness and quotes it as set.
     "ToolEntry.door_unreached",
+    # Set by the world builder from a server name in the agent's `.mcp.json`, compared as written.
+    "ToolEntry.stdio_server",
     "Dependency.name",
     "Dependency.kind",
     "Dependency.used_by",
@@ -2665,6 +2698,12 @@ def _saved_record(path: Path) -> dict[str, Any]:
     return {READING_RECORD: saved[READING_RECORD]}
 
 
+class ContractCredentialRefused(ValueError):
+    """A contract that holds a credential in a field kept exactly as written; it is not saved.
+
+    The message names each field, never its value, since the value is the secret."""
+
+
 def write_contract(
     contract: AgentContract,
     destination: Path,
@@ -2685,7 +2724,15 @@ def write_contract(
 
     ``shape``, when given, is applied to what is written and the contract saved before it (an
     edit's save keeps the saved file's shape, with no new empty fields).
+
+    A contract with a credential in a field kept exactly as written (`_credential_problems`) is
+    refused with ``ContractCredentialRefused`` before anything is written, so the contract
+    already saved stays as it was. `validate_contract` names the same problems, but not every
+    writer calls it (a runtime repair, the data-store promotion), and every writer comes here.
     """
+    problems = _credential_problems(contract, saved_contract(destination))
+    if problems:
+        raise ContractCredentialRefused("contract not saved: " + " ".join(problems))
     body = contract.model_dump()
     places: list[tuple[Any, Any, Any, str]] = []
     for name in FREE_TEXT:
@@ -2833,12 +2880,100 @@ def validate_tool_workflow(contract: AgentContract) -> None:
     )
 
 
+_KEPT_AS_WRITTEN_ADVICE = (
+    "A tool's example values and endpoints, and the runtime, dependency and data store fields, "
+    "are kept as written, so give the agent the secret through its settings and use a "
+    "placeholder here."
+)
+
+
+def _credentials_held(contract: AgentContract) -> list[tuple[str, Any, str]]:
+    """Credentials in the fields that are stored and sent on exactly as written: a tool's values
+    and endpoints, the runtime, dependency and data store fields.
+
+    They are refused here rather than cleaned: the world answers with `arg_values`, the tool
+    proxy calls `endpoint` and the runtime starts as written, so a masked copy would break them. This runs in
+    `validate_contract` so a failed amend leaves the held contract as it was. A value is never
+    echoed back, since it is the secret."""
+    held: list[tuple[str, Any, str]] = []
+    for tool in contract.tools:
+        for arg, values in tool.arg_values.items():
+            where = f"tools[{tool.name}].arg_values.{arg}"
+            if credential_named_arg_values_refusal(arg, values):
+                problem = (
+                    f"{where} holds a credential: the argument's name says so, and it lists values. "
+                    "Leave its values out, since the agent's settings carry the secret."
+                )
+                held.append((where, values, problem))
+            elif credential_in(values):
+                problem = f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}"
+                held.append((where, values, problem))
+    for entry in contract.tool_entrypoints:
+        if credential_in(entry.endpoint):
+            where = f"tool_entrypoints[{entry.tool}].endpoint"
+            problem = f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}"
+            held.append((where, entry.endpoint, problem))
+    kept: dict[str, Any] = {}
+    if contract.runtime is not None:
+        # One entry per part, so a value an older contract holds in one part does not stop a
+        # change to another.
+        for field, value in contract.runtime.model_dump().items():
+            if field in ("interface", "tool_service") and value is not None:
+                kept.update(
+                    {f"runtime.{field}.{part}": one for part, one in value.items()}
+                )
+            else:
+                kept[f"runtime.{field}"] = value
+    for group in ("dependencies", "runtime_dependencies"):
+        for dependency in getattr(contract, group):
+            kept[f"{group}[{dependency.name}].reached"] = (
+                dependency.reached.model_dump()
+            )
+    if contract.data_store is not None:
+        kept["data_store"] = contract.data_store.model_dump()
+    held.extend(
+        (where, value, f"{where} holds a credential. {_KEPT_AS_WRITTEN_ADVICE}")
+        for where, value in kept.items()
+        if credential_in(value)
+        # A password is often the word after its flag, which only the whole command line shows.
+        or (where.endswith(".command") and credential_in(" ".join(value)))
+    )
+    return held
+
+
+def _credential_problems(
+    contract: AgentContract, saved: AgentContract | None = None
+) -> list[str]:
+    """Why the contract may not be saved. A value the `saved` contract already holds in the same
+    field is not refused again, so a contract saved by an older kit can still be changed."""
+    known = [
+        (where, value)
+        for where, value, _ in (_credentials_held(saved) if saved else [])
+    ]
+    return [
+        problem
+        for where, value, problem in _credentials_held(contract)
+        if (where, value) not in known
+    ]
+
+
+def saved_contract(folder: Path) -> AgentContract | None:
+    """The contract saved in `folder`, or None when there is none that can be read."""
+    try:
+        text = (Path(folder) / CONTRACT_FILE).read_text(encoding="utf-8")
+        return AgentContract.model_validate_json(text)
+    except (OSError, ValueError):
+        return None
+
+
 MOST_WORKERS = 100
 MOST_PROMPT_PARTS = 100
 LARGEST_WORKER_INSTRUCTIONS = 64 * 1024
 
 
-def validate_contract(contract: AgentContract) -> list[str]:
+def validate_contract(
+    contract: AgentContract, *, saved: AgentContract | None = None
+) -> list[str]:
     """Structural problems that make a contract unusable downstream.
 
     Deliberately narrow. This cannot tell whether the model read the agent correctly, only
@@ -2948,6 +3083,7 @@ def validate_contract(contract: AgentContract) -> list[str]:
                 problems.append(
                     f"tool[{tool.name}]:refusal-status-not-an-http-error:{refusal.status}"
                 )
+    problems.extend(_credential_problems(contract, saved))
     # Conversational agents may expose no tools. Zero-argument tools are also legitimate;
     # cardinality alone is not evidence that authoring omitted something.
     if not contract.real_use_cases:

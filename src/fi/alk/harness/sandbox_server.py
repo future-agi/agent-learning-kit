@@ -417,10 +417,19 @@ class LocalSandbox:
         # A sandbox-service restart orphans every in-flight worker. Secret files therefore have
         # no legitimate consumer after restart and must fail closed instead of lingering on disk.
         shutil.rmtree(self.secret_files_root, ignore_errors=True)
-        (self.secret_files_root / "pending").mkdir(parents=True, mode=0o700)
-        (self.secret_files_root / "jobs").mkdir(parents=True, mode=0o700)
+        for subdir in ("pending", "jobs"):
+            path = self.secret_files_root / subdir
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        if sys.version_info < (3, 11):
+            from weakref import WeakSet
+
+            self._cancel_requested: WeakSet[asyncio.Task[None]] = WeakSet()
         # Values supplied through the platform's .env flow live only for the lifetime of the
         # job. Persisted job/state artifacts contain the opaque mounted references created below.
         self._ephemeral_secrets: dict[str, dict[str, str]] = {}
@@ -1863,7 +1872,11 @@ class LocalSandbox:
         if task and not task.done():
             # The job's own task stops its worker and environment (_cleanup_cancelled).
             # asyncio.wait neither raises the task's cancel into this request nor re-cancels it.
-            task.cancel()
+            if sys.version_info >= (3, 11):
+                task.cancel()
+            elif task.cancel():
+                # Without Task.cancelling(), shutdown needs a record of this request.
+                self._cancel_requested.add(task)
             await asyncio.wait({task}, timeout=_CANCEL_RESPONSE_SECONDS)
             # The job's task clears its secrets as it ends (_release_job), while it still holds
             # the job; clearing them here could take a rerun's that has already started.
@@ -2190,104 +2203,6 @@ def _json_artifact(path: Path, *, max_bytes: int = 1_000_000) -> Any | None:
         return None
 
 
-def _stage_outputs(root: Path) -> list[dict[str, Any]]:
-    outputs: list[dict[str, Any]] = []
-    contract = _json_artifact(root / "contract.json")
-    if isinstance(contract, dict):
-        outputs.append(
-            {
-                "id": "contract",
-                "stage": HarnessStage.UNDERSTANDING_AGENT.value,
-                "title": "Agent contract",
-                "summary": (
-                    f"{len(contract.get('tools') or [])} tools, "
-                    f"{len(contract.get('hard_constraints') or [])} constraints and "
-                    f"{len(contract.get('real_use_cases') or [])} use cases"
-                ),
-                "kind": "contract",
-                "data": _presentation_value(contract),
-                "updated_at": datetime.fromtimestamp(
-                    (root / "contract.json").stat().st_mtime, timezone.utc
-                ).isoformat(),
-            }
-        )
-    environment = _json_artifact(root / "environment.json")
-    if isinstance(environment, dict):
-        visible = _presentation_value(
-            {
-                key: value
-                for key, value in environment.items()
-                if key
-                not in {
-                    "source",
-                    "compose_file",
-                    "compose_override_file",
-                    "internal_overrides",
-                    "runtime_trace_path",
-                    "source_fingerprint",
-                }
-            }
-        )
-        untestable = (
-            load_untestable_rules(root)
-            or load_untestable_rules(root / "environment-bundle")
-        )
-        if untestable and isinstance(visible, dict):
-            visible["untestable_rules"] = _presentation_value(untestable)
-        outputs.append(
-            {
-                "id": "environment",
-                "stage": HarnessStage.GENERATING_ENVIRONMENT.value,
-                "title": "Execution environment",
-                "summary": (
-                    f"{len(environment.get('services') or [])} services ready"
-                    + (
-                        f" in {environment.get('provision_seconds')}s"
-                        if environment.get("provision_seconds") is not None
-                        else ""
-                    )
-                    + (f"; {len(untestable)} untestable rule(s)" if untestable else "")
-                ),
-                "kind": "environment",
-                "data": visible,
-                "updated_at": datetime.fromtimestamp(
-                    (root / "environment.json").stat().st_mtime, timezone.utc
-                ).isoformat(),
-            }
-        )
-    scenarios = _json_artifact(root / "scenarios.json")
-    if isinstance(scenarios, list):
-        outputs.append(
-            {
-                "id": "scenarios",
-                "stage": HarnessStage.GENERATING_SCENARIOS.value,
-                "title": "Generated scenarios",
-                "summary": f"{len(scenarios)} grounded scenarios",
-                "kind": "scenarios",
-                "data": scenarios,
-                "updated_at": datetime.fromtimestamp(
-                    (root / "scenarios.json").stat().st_mtime, timezone.utc
-                ).isoformat(),
-            }
-        )
-    results = _json_artifact(root / "results.json")
-    if isinstance(results, dict):
-        outputs.append(
-            {
-                "id": "results",
-                "stage": HarnessStage.GRADING.value,
-                "title": "Run results",
-                "summary": "Scenario execution and grading evidence",
-                "kind": "results",
-                "data": results,
-                "updated_at": datetime.fromtimestamp(
-                    (root / "results.json").stat().st_mtime, timezone.utc
-                ).isoformat(),
-            }
-        )
-    return outputs
-
-
 def _presentation_value(value: Any, key: str = "") -> Any:
     lowered = key.lower()
     if any(marker in lowered for marker in ("password", "secret", "token", "api_key")):
@@ -2413,7 +2328,7 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
         data = {
             "one_liner": one_liner,
             "modality": str(contract.get("modality") or "unknown"),
-            "runtime": contract.get("runtime") or {},
+            "runtime": _redact(contract.get("runtime") or {}, key="runtime"),
             "tools": tools,
             "hard_constraints": rules,
         }
@@ -2430,10 +2345,10 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
     environment = _read_json_value(run_root / "environment.json")
     if isinstance(environment, dict):
         services = [str(item) for item in environment.get("services", [])]
-        # Endpoint values are useful operational feedback, but credentials embedded in a URI
-        # must never reach the platform response.
+        # Endpoint values are useful operational feedback, but a credential under its name
+        # or inside a URI must never reach the platform response.
         overrides = {
-            str(name): re.sub(r"(://)[^/@]+@", r"\1***@", str(value))
+            str(name): _redact(str(value), key=str(name))
             for name, value in dict(environment.get("overrides") or {}).items()
         }
         # Names only: the job's settings the kit skipped because Compose
@@ -2443,9 +2358,8 @@ def _stage_outputs(run_root: Path) -> list[dict[str, Any]]:
             for name in environment.get("skipped_setting_names") or []
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", str(name))
         )
-        untestable = (
-            load_untestable_rules(run_root)
-            or load_untestable_rules(run_root / "environment-bundle")
+        untestable = load_untestable_rules(run_root) or load_untestable_rules(
+            run_root / "environment-bundle"
         )
         env_data: dict[str, Any] = {
             "services": services,
@@ -2770,8 +2684,11 @@ def create_app(
         # and its environment before the server exits.
         tasks = [task for task in sandbox._tasks.values() if not task.done()]
         for task in tasks:
-            if not task.cancelling():
-                task.cancel()
+            if sys.version_info >= (3, 11):
+                if not task.cancelling():
+                    task.cancel()
+            elif task not in sandbox._cancel_requested and task.cancel():
+                sandbox._cancel_requested.add(task)
         if tasks:
             await asyncio.wait(tasks, timeout=_CANCEL_WAIT_SECONDS)
 
@@ -3360,7 +3277,9 @@ def isolation_state() -> str:
     return isolation_mode().value
 
 
-app = create_app()
+# No module-level app: creating one wipes and recreates the secret-file root (a restart's
+# fail-closed sweep), which must happen when the server starts, never when a test, a tool or a
+# second interpreter merely imports this module. `main` has uvicorn call `create_app` once.
 
 
 def main() -> None:
@@ -3390,7 +3309,8 @@ def main() -> None:
     import uvicorn
 
     uvicorn.run(
-        "fi.alk.harness.sandbox_server:app",
+        "fi.alk.harness.sandbox_server:create_app",
+        factory=True,
         host=host,
         port=int(os.getenv("ALK_SANDBOX_PORT", "8788")),
     )

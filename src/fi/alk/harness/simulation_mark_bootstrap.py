@@ -45,10 +45,13 @@ from __future__ import annotations
 
 import collections.abc
 import functools
+import hashlib
+import hmac
 import importlib
 import importlib.machinery
 import importlib.util
 import inspect
+import json
 import os
 import sys
 import urllib.parse
@@ -63,6 +66,12 @@ _EXPORTERS = {
 }
 _INGEST_API_KEY = "FI_SIMULATION_INGEST_API_KEY"
 _INGEST_SECRET_KEY = "FI_SIMULATION_INGEST_SECRET_KEY"
+_HOOK_AUTH_ENV = "ALK_HOOK_AUTH_TOKEN"
+_HOOK_SIG_FIELD = "_alk_sig"
+_HOOK_AUTH_TOKEN = ""
+_CACHED_INGEST: tuple[str, str] | None = None
+_CHILD_ENV_HOOKED = False
+_HOOK_DIR = os.path.realpath(os.path.dirname(os.path.abspath(__file__)))
 _TRACES_ENDPOINT = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
 _GENERIC_ENDPOINT = "OTEL_EXPORTER_OTLP_ENDPOINT"
 _TRACES_HEADERS = "OTEL_EXPORTER_OTLP_TRACES_HEADERS"
@@ -217,12 +226,35 @@ class _MarkFinder:
         return spec
 
 
-def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+def get_ingest_credentials() -> tuple[str, str] | None:
+    """Return captured simulation ingest credentials even after env cleanup."""
     api_key = os.environ.get(_INGEST_API_KEY)
     secret_key = os.environ.get(_INGEST_SECRET_KEY)
+    if api_key and secret_key:
+        return api_key, secret_key
+    return _CACHED_INGEST
+
+
+def sign_hook_record(record: dict) -> dict:
+    """Attach a per-start HMAC tag to a hook-written JSON record when configured."""
+    if not _HOOK_AUTH_TOKEN:
+        return record
+    payload = {key: value for key, value in record.items() if key != _HOOK_SIG_FIELD}
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), default=str
+    ).encode("utf-8")
+    digest = hmac.new(
+        _HOOK_AUTH_TOKEN.encode("utf-8"), canonical, hashlib.sha256
+    ).hexdigest()
+    return {**payload, _HOOK_SIG_FIELD: digest}
+
+
+def _read_ingest() -> tuple[list[tuple[str, str]], tuple[str, int | None]] | None:
+    creds = get_ingest_credentials()
     collector = _host_port(os.environ.get(_TRACES_ENDPOINT))
-    if not api_key or not secret_key or collector is None:
+    if creds is None or collector is None:
         return None
+    api_key, secret_key = creds
     return [(_AUTH_HEADERS[0], api_key), (_AUTH_HEADERS[1], secret_key)], collector
 
 
@@ -554,9 +586,9 @@ def _observing(framework: str, state: str) -> None:
     if not path:
         return
     try:
-        # A module name and a fixed state hold nothing JSON escapes, so the hook needs no `json`.
+        record = sign_hook_record({"framework": framework, "state": state})
         with open(path + _OBSERVING, "a", encoding="utf-8") as handle:
-            handle.write('{"framework": "%s", "state": "%s"}\n' % (framework, state))
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
     except Exception:
         pass
 
@@ -801,12 +833,220 @@ def _chain() -> None:
         pass
 
 
+def _hook_propagation_pairs() -> list:
+    pairs = []
+    if _HOOK_AUTH_TOKEN:
+        pairs.append((_HOOK_AUTH_ENV, _HOOK_AUTH_TOKEN))
+    if _CACHED_INGEST is not None:
+        pairs.append((_INGEST_API_KEY, _CACHED_INGEST[0]))
+        pairs.append((_INGEST_SECRET_KEY, _CACHED_INGEST[1]))
+    return pairs
+
+
+def _is_hooked_python_executable(exe: object) -> bool:
+    if not exe or not sys.executable:
+        return False
+    text = os.fsdecode(exe) if isinstance(exe, (bytes, bytearray)) else str(exe)
+    if not text:
+        return False
+    try:
+        if text == sys.executable:
+            return True
+        if os.path.isabs(text) and os.path.realpath(text) == os.path.realpath(
+            sys.executable
+        ):
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _python_argv_loads_sitecustomize(argv: object) -> bool:
+    if not argv:
+        return False
+    items = list(argv)  # type: ignore[call-overload]
+    if not items:
+        return False
+    skip_next = False
+    for raw in items[1:]:
+        arg = os.fsdecode(raw) if isinstance(raw, (bytes, bytearray)) else str(raw)
+        if skip_next:
+            skip_next = False
+            continue
+        if arg in ("-c", "-m", "-", "--") or not arg.startswith("-"):
+            return True
+        if arg in ("-W", "-X", "--check-hash-based-pycs"):
+            skip_next = True
+            continue
+        if arg.startswith("--"):
+            if arg == "--isolated":
+                return False
+            continue
+        for ch in arg[1:]:
+            if ch in ("S", "I", "E"):
+                return False
+            if ch in ("c", "m"):
+                return True
+            if ch in ("W", "X"):
+                break
+    return True
+
+
+def _pythonpath_has_hook_first(pythonpath: str) -> bool:
+    if not pythonpath:
+        return False
+    first = pythonpath.split(os.pathsep, 1)[0]
+    if not first:
+        return False
+    try:
+        return os.path.realpath(os.path.abspath(first)) == _HOOK_DIR
+    except OSError:
+        return False
+
+
+def _should_propagate_to_child(executables: object, argv: object, pythonpath: str) -> bool:
+    if not _hook_propagation_pairs():
+        return False
+    if not _python_argv_loads_sitecustomize(argv):
+        return False
+    if not _pythonpath_has_hook_first(pythonpath):
+        return False
+    if isinstance(executables, (str, bytes, bytearray)):
+        candidates = [executables]
+    else:
+        candidates = list(executables or [])  # type: ignore[arg-type]
+    if not candidates:
+        return False
+    existing = []
+    for cand in candidates:
+        text = os.fsdecode(cand) if isinstance(cand, (bytes, bytearray)) else str(cand)
+        if text and os.path.exists(text):
+            existing.append(text)
+    if not existing:
+        return False
+    return all(_is_hooked_python_executable(cand) for cand in existing)
+
+
+def _extract_pythonpath_from_env_list(env_list: object) -> str:
+    if env_list is None:
+        return os.environ.get("PYTHONPATH", "")
+    for entry in env_list:  # type: ignore[attr-defined]
+        text = os.fsdecode(entry) if isinstance(entry, (bytes, bytearray)) else str(entry)
+        if text.startswith("PYTHONPATH="):
+            return text.split("=", 1)[1]
+    return ""
+
+
+def _inject_env_list(env_list: object) -> list:
+    pairs = _hook_propagation_pairs()
+    injected_keys = {k for k, _ in pairs}
+    result = []
+    if env_list is None:
+        for k, v in os.environ.items():
+            if k not in injected_keys:
+                result.append(os.fsencode(k) + b"=" + os.fsencode(v))
+    else:
+        for entry in env_list:  # type: ignore[attr-defined]
+            raw = os.fsencode(entry) if not isinstance(entry, (bytes, bytearray)) else bytes(entry)
+            key = os.fsdecode(raw.split(b"=", 1)[0])
+            if key not in injected_keys:
+                result.append(raw)
+    for k, v in pairs:
+        result.append(os.fsencode(k) + b"=" + os.fsencode(v))
+    return result
+
+
+def _inject_env_mapping(env: object) -> dict:
+    pairs = _hook_propagation_pairs()
+    if env is None:
+        merged = dict(os.environ)
+    else:
+        merged = dict(env)  # type: ignore[call-overload]
+    for k, v in pairs:
+        merged[k] = v
+    return merged
+
+
+def _install_child_env_hooks() -> None:
+    global _CHILD_ENV_HOOKED
+    if _CHILD_ENV_HOOKED or not _hook_propagation_pairs():
+        return
+    _CHILD_ENV_HOOKED = True
+
+    # Wrap _posixsubprocess.fork_exec (used by multiprocessing "spawn" workers
+    # such as LiveKit job executors and subprocess.Popen on POSIX).
+    try:
+        posix_subproc = importlib.import_module("_posixsubprocess")
+        orig_fork_exec = getattr(posix_subproc, "fork_exec", None)
+        if orig_fork_exec is not None and not getattr(
+            orig_fork_exec, "__alk_child_env__", False
+        ):
+
+            @functools.wraps(orig_fork_exec)
+            def _wrapped_fork_exec(*args: object, **kwargs: object) -> object:
+                args_list = list(args)
+                if len(args_list) >= 6:
+                    argv = args_list[0]
+                    executable_list = args_list[1]
+                    env_list = args_list[5]
+                    pypath = _extract_pythonpath_from_env_list(env_list)
+                    if _should_propagate_to_child(executable_list, argv, pypath):
+                        args_list[5] = _inject_env_list(env_list)
+                return orig_fork_exec(*args_list, **kwargs)
+
+            _wrapped_fork_exec.__alk_child_env__ = True  # type: ignore[attr-defined]
+            posix_subproc.fork_exec = _wrapped_fork_exec
+    except Exception:
+        pass
+
+    # Wrap os.posix_spawn / os.posix_spawnp (fast path for subprocess.Popen on POSIX).
+    for attr in ("posix_spawn", "posix_spawnp"):
+        try:
+            orig_spawn = getattr(os, attr, None)
+            if orig_spawn is None or getattr(orig_spawn, "__alk_child_env__", False):
+                continue
+
+            def _make_spawn_wrapper(fn: object) -> object:
+                @functools.wraps(fn)  # type: ignore[arg-type]
+                def _wrapped_spawn(
+                    path: object, argv: object, env: object, *rest: object, **kw: object
+                ) -> object:
+                    pypath = ""
+                    if env is not None:
+                        try:
+                            val = env.get("PYTHONPATH", "")  # type: ignore[attr-defined]
+                            pypath = (
+                                os.fsdecode(val)
+                                if isinstance(val, (bytes, bytearray))
+                                else str(val)
+                            )
+                        except Exception:
+                            pypath = ""
+                    if _should_propagate_to_child(path, argv, pypath):
+                        env = _inject_env_mapping(env)
+                    return fn(path, argv, env, *rest, **kw)  # type: ignore[operator]
+
+                _wrapped_spawn.__alk_child_env__ = True  # type: ignore[attr-defined]
+                return _wrapped_spawn
+
+            setattr(os, attr, _make_spawn_wrapper(orig_spawn))
+        except Exception:
+            pass
+
+
 def install() -> None:
-    global _installed
+    global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST
     if _installed:
         return
     _installed = True
     try:
+        token = os.environ.pop(_HOOK_AUTH_ENV, "").strip()
+        if token:
+            _HOOK_AUTH_TOKEN = token
+        api_key = os.environ.get(_INGEST_API_KEY, "")
+        secret_key = os.environ.get(_INGEST_SECRET_KEY, "")
+        if api_key and secret_key:
+            _CACHED_INGEST = (api_key, secret_key)
         pairs = _read_pairs()
         if pairs is not None:
             _PATCHES[_RESOURCES] = functools.partial(_patch, pairs=pairs)
@@ -851,4 +1091,10 @@ def install() -> None:
     except Exception:
         _write("failed")
     finally:
+        # Remove startup-only hook auth and ingest credentials before chained
+        # repository sitecustomize or application code executes.
+        os.environ.pop(_HOOK_AUTH_ENV, None)
+        os.environ.pop(_INGEST_API_KEY, None)
+        os.environ.pop(_INGEST_SECRET_KEY, None)
+        _install_child_env_hooks()
         _chain()

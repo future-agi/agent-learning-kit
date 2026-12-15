@@ -118,6 +118,97 @@ def test_runtime_patch_refuses_required_environment_keyed_by_environment_name(tm
     assert "Key it by one of: agent" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    "written, expected",
+    [
+        ({"PORT": ["agent"]}, {"agent": ["PORT"]}),
+        ({"TOKEN": ["agent"]}, {"agent": ["TOKEN"]}),
+        (
+            {"agent": ["A_B"], "DATABASE_URL": ["agent"]},
+            {"agent": ["A_B", "DATABASE_URL"]},
+        ),
+    ],
+)
+def test_runtime_patch_turns_back_any_upper_case_key_that_names_processes(
+    tmp_path, written, expected
+):
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment=written)
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == expected
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"PORT": ["worker"]},
+        {"TOKEN": []},
+        {"PORT": ["agent"], "TOKEN": ["OPENAI_API_KEY"]},
+    ],
+)
+def test_runtime_patch_refuses_a_single_word_key_that_is_not_a_process(tmp_path, written):
+    # Accepted, it would fail only at sealing with runtime_required_environment_scope_unknown.
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment=written)
+
+    with pytest.raises(ValueError, match="keyed_by_environment_name") as raised:
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert "Key it by one of: agent" in str(raised.value)
+
+
+def test_runtime_patch_keeps_a_native_key_naming_a_root_compose_service(tmp_path):
+    # A native plan whose required names are all wired on a root Compose service runs on that
+    # file, so the service name is a valid key though the repair's native process set lacks it.
+    _service(tmp_path)
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  app:\n"
+        "    build: ./service\n"
+        "    environment:\n"
+        "      OPENAI_API_KEY: ${OPENAI_API_KEY}\n"
+    )
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    required = {"app": ["OPENAI_API_KEY"]}
+    patch = _patch(contract, execution="native", required_environment=required)
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == required
+
+
+@pytest.mark.parametrize("service", ["dialogue", "API"])
+def test_runtime_patch_keeps_a_compose_key_naming_its_own_service(tmp_path, service):
+    _service(tmp_path)
+    (tmp_path / "compose.yaml").write_text(
+        f"services:\n  {service}:\n    build: ./service\n"
+    )
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    required = {service: ["OPENAI_API_KEY"]}
+    patch = _patch(
+        contract,
+        execution="compose",
+        compose_file="compose.yaml",
+        service=service,
+        required_environment=required,
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == required
+
+
 @pytest.mark.parametrize("interface", [
     None,
     {"kind": "", "protocol": "acp"},
@@ -3823,6 +3914,85 @@ def test_a_program_a_safe_launcher_runs_needs_its_own_evidence(tmp_path, command
         _validate_native(tmp_path, command)
 
 
+def test_a_submitted_patch_holding_a_credential_is_rejected_by_the_tool_naming_the_field(
+    tmp_path, monkeypatch
+):
+    # The model hears "patch rejected" with the field, so it can resubmit with a placeholder,
+    # rather than "accepted" and a refusal only when the patch is applied.
+    import asyncio
+    from fi.alk.harness import runtime_repair
+    from fi.alk.harness.diagnostics import HarnessDiagnostic
+    from fi.alk.harness.job import HarnessStage
+
+    service = tmp_path / "service"
+    service.mkdir()
+    (service / "pyproject.toml").write_text("[project]\nname='agent'\nversion='1'\n")
+    (service / "app.py").write_text("# entrypoint\n")
+    contract = AgentContract(agent="support-agent", runtime=Runtime(language="python"))
+    password = "s3cretPass"
+    answers = []
+
+    class SubmittingStage:
+        def __init__(self, spec, **kwargs):
+            self.spec = spec
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def say(self, briefing, **kwargs):
+            if "runtime_repair" not in self.spec.servers:
+                return
+            (submit,) = [
+                t
+                for t in self.spec.servers["runtime_repair"].tools
+                if t.name == "submit_runtime_plan_patch"
+            ]
+            answers.append(
+                await submit.handler(
+                    {
+                        "runtime": {
+                            "language": "python",
+                            "workdir": "service",
+                            "install": f"pip install --index-url https://deploy:{password}"
+                            "@pypi.internal.example.com/simple -e .",
+                            "command": ["python", "app.py"],
+                            "interface": {
+                                "kind": "http",
+                                "port": 8080,
+                                "path": "/chat",
+                            },
+                        },
+                        "evidence_paths": ["service/pyproject.toml", "service/app.py"],
+                        "summary": "Run the HTTP service declared by the submitted component.",
+                    }
+                )
+            )
+
+    monkeypatch.setattr(runtime_repair, "Stage", SubmittingStage)
+    diagnostic = HarnessDiagnostic.create(
+        stage=HarnessStage.CONNECTING_AGENT,
+        component="runtime",
+        code="generated_runtime_plan_invalid",
+        message="no runtime plan",
+    )
+
+    # Nothing was accepted, so the repair ends with no patch.
+    with pytest.raises(RuntimeError, match="typed_runtime_plan_patch_not_submitted"):
+        asyncio.run(
+            runtime_repair.request_runtime_plan_patch(tmp_path, contract, (diagnostic,))
+        )
+    assert answers, "the tool was never called"
+    answer = answers[0]
+    text = answer["content"][0]["text"]
+    assert answer.get("is_error") is True
+    assert text.startswith("patch rejected: ContractCredentialRefused")
+    assert "runtime.install" in text
+    assert password not in text
+
+
 @pytest.mark.parametrize(("config", "refused"), [("pyproject.toml", True), ("langgraph.json", False)])
 def test_a_repair_that_points_langgraph_dev_at_a_file_other_than_its_config_is_refused(tmp_path, config, refused):
     """As a live repair tried it on the deep agents repository: `--config pyproject.toml`."""
@@ -6078,3 +6248,19 @@ def test_tool_observation_repair_allows_source_evidenced_request_variables(tmp_p
             ),
             allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
         )
+
+
+def test_google_generative_ai_api_key_allowed_in_runtime_repair() -> None:
+    from fi.alk.harness.runtime_repair import (
+        _alias_providers,
+        _is_allowed_required_env_addition,
+    )
+
+    assert _alias_providers(frozenset({"GOOGLE_GENERATIVE_AI_API_KEY"})) == frozenset(
+        {"google", "gemini"}
+    )
+    assert _is_allowed_required_env_addition(
+        {"agent": []},
+        {"agent": ["GOOGLE_GENERATIVE_AI_API_KEY"]},
+        frozenset(),
+    )

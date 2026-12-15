@@ -1,0 +1,664 @@
+"""Tests for HTTP / OpenAI-compatible chat endpoint adaptation, composition, preflight, and runner."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from _provider_drift_helpers import stub_postgres_proof
+from fi.alk import environments
+from fi.alk.environments import designed
+from fi.alk.harness.adaptation import auto
+from fi.alk.harness.adaptation.errors import AdaptationFailure
+from fi.alk.harness.adaptation.profile import (
+    ADAPTABLE_CONNECTORS,
+    http_chat_profile,
+    profile_from_file,
+    profile_from_job,
+    provider_of,
+)
+from fi.alk.harness.adaptation.workbench import RESULT, Workbench
+from fi.alk.harness.bundle_v2 import EvidenceSeam, load_bundle_v2
+from fi.alk.harness.call_runner import CallRunnerContext
+from fi.alk.harness.chat_worker import IsolatedChatCallRunner
+from fi.alk.harness.contract import AgentContract
+from fi.alk.harness.hosted_entrypoint import _default_build_call_runner
+from fi.alk.harness.hosted_scheduler import CallAborted
+from fi.alk.harness.http_chat_call_runner import HttpChatCallRunner
+from fi.alk.harness.job import HarnessJob
+from fi.alk.harness.outbound import ArtifactKind
+from fi.alk.harness.process_preflight import preflight_bundle
+from fi.alk.harness.process_runtime import EnvironmentRuntime, RuntimeState
+from fi.alk.harness.provider_import import provider_profile_digest
+from fi.alk.harness.releases import (
+    CHAT_CONNECTORS,
+    RELEASES_ENVIRONMENT,
+    RELEASES_SUITE,
+    BindingMode,
+    ReleaseError,
+    compose_bundle,
+    load_environment_release,
+    load_suite_release,
+    seal_agent_binding,
+    seal_run_manifest,
+)
+from fi.alk.harness.run.conversation import FINISHED, Exchange, Transcript
+
+
+class _MemoryAdapter:
+    def __init__(self) -> None:
+        self.uploads: list[tuple[ArtifactKind, bytes]] = []
+
+    async def upload_artifact(
+        self,
+        data: bytes,
+        *,
+        kind: ArtifactKind,
+        scenario_key: str,
+        filename: str | None = None,
+    ) -> str:
+        del scenario_key, filename
+        self.uploads.append((kind, data))
+        return f"{kind.value}-{len(self.uploads)}"
+
+
+class _FakeWorld:
+    def __init__(self) -> None:
+        self.calls: list[Any] = []
+
+    def _record(self, call: Any) -> None:
+        self.calls.append(call)
+
+
+def _clinic_releases(tmp_path: Path) -> tuple[Path, Path, str, str, list[str]]:
+    src = Path(environments.__file__).parent / "clinic_scheduling"
+    releases = tmp_path / "releases"
+    env_tmp = tmp_path / "env_build"
+    suite_dir = releases / RELEASES_SUITE
+    designed.build_environment(src, env_tmp)
+    designed.build_suite(src, suite_dir, env_tmp)
+    stub_postgres_proof(suite_dir)
+    env_release = load_environment_release(env_tmp)
+    env_dir = releases / RELEASES_ENVIRONMENT / env_release.digest.removeprefix("sha256:")
+    env_dir.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(env_tmp), str(env_dir))
+    suite_release = load_suite_release(suite_dir)
+    scenario_keys = [entry.key for entry in suite_release.scenarios]
+    return releases, env_dir, env_release.digest, suite_release.digest, scenario_keys
+
+
+def _agent_ref(connector: str, digest: str, url: str = "https://agent.example.com/v1/chat/completions") -> dict[str, Any]:
+    return {
+        "agent_definition_id": "def-1",
+        "agent_version_id": "ver-1",
+        "configuration_digest": digest,
+        "agent_config_digest": digest,
+        "connector": connector,
+        "provider_target_id": url,
+        "provider_digest": digest,
+    }
+
+
+def test_http_chat_connector_registered_across_adaptation_and_compose() -> None:
+    assert "http" in ADAPTABLE_CONNECTORS
+    assert "chat_endpoint" in ADAPTABLE_CONNECTORS
+    assert {"http", "chat_endpoint"} <= CHAT_CONNECTORS
+    assert provider_of("http") is None
+    assert provider_of("chat_endpoint") is None
+
+
+def test_http_chat_profile_from_file_and_job_redacts_secrets_and_validates_url() -> None:
+    expected_digest = provider_profile_digest(
+        http_chat_profile(
+            {
+                "url": "https://agent.example.com/v1/chat/completions",
+                "model": "gpt-4o-mini",
+                "instructions": "Be helpful.",
+            }
+        )
+    )
+    profile = profile_from_file(
+        {
+            "provider": "http",
+            "url": "https://agent.example.com/v1/chat/completions",
+            "model": "gpt-4o-mini",
+            "instructions": "Be helpful.",
+            "api_key": "should-never-appear-in-profile",
+            "agent": _agent_ref("chat_endpoint", expected_digest),
+        }
+    )
+    assert profile.connector == "chat_endpoint"
+    assert profile.agent.provider_target_id == "https://agent.example.com/v1/chat/completions"
+    assert "should-never-appear-in-profile" not in json.dumps(profile.target)
+    assert profile.agent.provider_digest == expected_digest
+
+    local_profile = profile_from_file(
+        {
+            "provider": "http",
+            "url": "https://agent.example.com/v1/chat/completions",
+        }
+    )
+    assert local_profile.connector == "http"
+
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-http-1",
+            "run_id": "run-http-1",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {
+                "connector": "chat_endpoint",
+                "config": {
+                    "url": "https://agent.example.com/v1/chat/completions",
+                    "model": "gpt-4o-mini",
+                    "target_system_prompt": "Be helpful.",
+                },
+            },
+            "metadata": {"adaptation": {"agent": _agent_ref("chat_endpoint", expected_digest)}},
+        }
+    )
+    job_profile = profile_from_job(job, credentials={})
+    assert job_profile.agent.provider_digest == expected_digest
+
+    bad_job = job.model_copy(
+        update={
+            "agent": job.agent.model_copy(update={"config": {"url": "ftp://invalid.local/chat"}})
+        }
+    )
+    with pytest.raises(AdaptationFailure, match="adaptation_job_invalid"):
+        profile_from_job(bad_job, credentials={})
+
+
+def test_workbench_and_auto_adapt_complete_conversation_only_http_chat(
+    tmp_path: Path, monkeypatch
+) -> None:
+    releases, env_dir, _env_digest, _suite_digest, _keys = _clinic_releases(tmp_path)
+    cfg = {
+        "url": "https://agent.example.com/v1/chat/completions",
+        "model": "gpt-4o-mini",
+        "instructions": "Follow clinic policy.",
+    }
+    digest = provider_profile_digest(http_chat_profile(cfg))
+    profile = profile_from_file(
+        {"provider": "http", **cfg, "agent": _agent_ref("chat_endpoint", digest)}
+    )
+    out = tmp_path / "adapt_out"
+    workbench = Workbench(
+        environments=[env_dir],
+        suite_root=releases / RELEASES_SUITE,
+        output=out,
+        postgres_dsn="postgresql://unused/db",
+        profile=profile,
+    )
+    assert workbench.mode is BindingMode.CONVERSATION_ONLY
+    assert workbench.is_http_chat is True
+    assert workbench.alignment["unscorable"] == []
+
+    async def fake_complete(_messages):
+        return json.dumps({"conflicts": []})
+
+    monkeypatch.setattr(auto, "_complete", fake_complete)
+    asyncio.run(auto.adapt(workbench))
+
+    result = json.loads((out / RESULT).read_text(encoding="utf-8"))
+    assert result["status"] == "completed"
+    assert result["binding"]["mode"] == "conversation_only"
+    assert result["alignment"]["unscorable"] == []
+    approval = workbench.approval_data()
+    assert approval["scorable"] == approval["total"] > 0
+    assert (out / "binding.json").is_file()
+
+
+@pytest.mark.parametrize("connector", ["http", "chat_endpoint"])
+def test_compose_bundle_and_preflight_support_http_chat_conversation_only(
+    tmp_path: Path, connector: str
+) -> None:
+    releases, env_dir, env_digest, suite_digest, scenario_keys = _clinic_releases(tmp_path)
+    cfg = {
+        "url": "https://agent.example.com/v1/chat/completions",
+        "model": "gpt-4o-mini",
+        "instructions": "Help patients book appointments.",
+    }
+    digest = provider_profile_digest(http_chat_profile(cfg))
+    profile = profile_from_file(
+        {"provider": "http", **cfg, "agent": _agent_ref(connector, digest)}
+    )
+    binding = seal_agent_binding(
+        {"agent": profile.agent.model_dump(mode="json"), "mode": BindingMode.CONVERSATION_ONLY.value},
+        environment_root=env_dir,
+    )
+    manifest = seal_run_manifest(
+        {
+            "environment": [{"digest": env_digest, "name": "clinic_scheduling"}],
+            "suite": {"digest": suite_digest},
+            "binding": {"digest": binding.digest},
+            "agent": profile.agent.model_dump(mode="json"),
+            "selection": {"scenario_keys": [scenario_keys[0]], "trials": 1},
+            "simulator": {"llm": {"provider": "vertex", "model": "gemini-2.5-flash"}},
+            "scorer": {"alk_version": "0.3.9"},
+            "runtime": {"provider": "e2b", "image_name": "alk", "image_digest": "sha256:" + "1" * 64},
+        }
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": f"job-{connector}",
+            "run_id": f"run-{connector}",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": connector, "config": cfg},
+        }
+    )
+    case_dir = tmp_path / f"case_{connector}"
+    case_dir.mkdir()
+    b_path, m_path, j_path = case_dir / "binding.json", case_dir / "manifest.json", case_dir / "job.json"
+    b_path.write_text(json.dumps(binding.model_dump(mode="json")), encoding="utf-8")
+    m_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
+    j_path.write_text(json.dumps(job.model_dump(mode="json")), encoding="utf-8")
+
+    bundle_dir = case_dir / "bundle"
+    bundle = compose_bundle(
+        releases,
+        binding_path=b_path,
+        manifest_path=m_path,
+        job_path=j_path,
+        output=bundle_dir,
+    )
+    loaded = load_bundle_v2(bundle_dir)
+    assert loaded.digest == bundle.digest
+    assert "provider_import" not in bundle.metadata
+    assert bundle.metadata["provider_connect_only"] == {"connector": connector}
+    contract = AgentContract.model_validate_json((bundle_dir / "contract.json").read_text(encoding="utf-8"))
+    assert contract.modality == "chat"
+    assert len(contract.tools) > 0
+
+    # Both with ALK_RUNNER_TARGET_API_KEY and with no API key pass preflight cleanly.
+    preflight_bundle(
+        bundle_dir,
+        loaded,
+        parallelism=1,
+        secret_refs={"ALK_RUNNER_TARGET_API_KEY": "target_provider"},
+    )
+    preflight_bundle(bundle_dir, loaded, parallelism=1, secret_refs={})
+
+    # Provider URL mismatch still fails closed.
+    wrong_job_path = case_dir / "wrong_job.json"
+    wrong_job = job.model_copy(
+        update={
+            "agent": job.agent.model_copy(
+                update={"config": {**cfg, "url": "https://other.example.com/v1/chat/completions"}}
+            )
+        }
+    )
+    wrong_job_path.write_text(json.dumps(wrong_job.model_dump(mode="json")), encoding="utf-8")
+    with pytest.raises(ReleaseError, match="run_inputs_mismatch"):
+        compose_bundle(
+            releases,
+            binding_path=b_path,
+            manifest_path=m_path,
+            job_path=wrong_job_path,
+            output=case_dir / "wrong_bundle",
+        )
+
+
+def test_compose_bundle_still_refuses_retell_chat_conversation_only(tmp_path: Path) -> None:
+    releases, env_dir, env_digest, suite_digest, scenario_keys = _clinic_releases(tmp_path)
+    agent = _agent_ref("retell_chat", "sha256:" + "a" * 64, url="agent-1")
+    binding = seal_agent_binding(
+        {"agent": agent, "mode": BindingMode.CONVERSATION_ONLY.value},
+        environment_root=env_dir,
+    )
+    manifest = seal_run_manifest(
+        {
+            "environment": [{"digest": env_digest, "name": "clinic_scheduling"}],
+            "suite": {"digest": suite_digest},
+            "binding": {"digest": binding.digest},
+            "agent": agent,
+            "selection": {"scenario_keys": [scenario_keys[0]], "trials": 1},
+            "simulator": {"llm": {"provider": "vertex", "model": "gemini-2.5-flash"}},
+            "scorer": {"alk_version": "0.3.9"},
+            "runtime": {"provider": "e2b", "image_name": "alk", "image_digest": "sha256:" + "1" * 64},
+        }
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-retell-conv",
+            "run_id": "run-retell-conv",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": "retell_chat", "config": {"agent_id": "agent-1"}},
+        }
+    )
+    b_path, m_path, j_path = tmp_path / "b.json", tmp_path / "m.json", tmp_path / "j.json"
+    b_path.write_text(json.dumps(binding.model_dump(mode="json")), encoding="utf-8")
+    m_path.write_text(json.dumps(manifest.model_dump(mode="json")), encoding="utf-8")
+    j_path.write_text(json.dumps(job.model_dump(mode="json")), encoding="utf-8")
+
+    with pytest.raises(ReleaseError) as caught:
+        compose_bundle(
+            releases,
+            binding_path=b_path,
+            manifest_path=m_path,
+            job_path=j_path,
+            output=tmp_path / "out",
+        )
+    assert caught.value.code == "compose_unsupported"
+
+
+@pytest.mark.parametrize("connector", ["http", "chat_endpoint"])
+def test_entrypoint_routes_http_chat_to_isolated_worker(
+    tmp_path: Path, connector: str
+) -> None:
+    bundle_dir = tmp_path / "bundle"
+    bundle_dir.mkdir()
+    (bundle_dir / "contract.json").write_text(
+        json.dumps({"agent": "chat", "one_liner": "HTTP chat agent", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-route",
+            "run_id": "run-route",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {"connector": connector, "config": {"url": "https://example.com/chat"}},
+        }
+    )
+    context = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=EvidenceSeam.TOOL_TRACE,
+        target_provider_secret_values={},
+        attempt_number=1,
+    )
+    runner = _default_build_call_runner(SimpleNamespace(), context)
+    assert isinstance(runner, IsolatedChatCallRunner)
+
+
+def test_http_chat_call_runner_executes_openai_chat_turns_and_tool_calls(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    observed_requests: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            del format, args
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            observed_requests.append((headers, body))
+            has_tool_result = any(m.get("role") == "tool" for m in body.get("messages") or [])
+            if not has_tool_result:
+                reply = {
+                    "id": "chatcmpl-1",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "tc-1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "lookup_balance",
+                                            "arguments": json.dumps({"account_id": "acc-42"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ],
+                }
+            else:
+                reply = {
+                    "id": "chatcmpl-2",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "Your balance for acc-42 is $420.",
+                            }
+                        }
+                    ],
+                }
+            encoded = json.dumps(reply).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        endpoint = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
+        bundle_dir = tmp_path / "bundle"
+        (bundle_dir / "scenarios" / "check-balance").mkdir(parents=True)
+        (bundle_dir / "contract.json").write_text(
+            json.dumps(
+                {
+                    "agent": "banking-chat",
+                    "one_liner": "Banking chat agent",
+                    "modality": "chat",
+                    "tools": [
+                        {
+                            "name": "lookup_balance",
+                            "args": ["account_id"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (bundle_dir / "scenarios" / "check-balance" / "scenario.json").write_text(
+            json.dumps(
+                {
+                    "scenario_key": "check-balance",
+                    "scenario_id": "sc-1",
+                    "instruction": "Check account acc-42 balance.",
+                    "expected_outcome": "Agent tells customer the balance.",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        job = HarnessJob.model_validate(
+            {
+                "job_id": "job-live-http",
+                "run_id": "run-live-http",
+                "execution": "hosted",
+                "source": {"kind": "provider"},
+                "runtime": {"isolation": "dedicated_vm"},
+                "agent": {
+                    "connector": "chat_endpoint",
+                    "config": {
+                        "url": endpoint,
+                        "model": "gpt-4o-mini",
+                        "target_system_prompt": "Always verify balances with lookup_balance.",
+                        "headers": {"X-Custom-Tenant": "tenant-1"},
+                    },
+                },
+            }
+        )
+        secret_token = "tok-super-secret-999"
+        context = CallRunnerContext(
+            job=job,
+            bundle_dir=bundle_dir,
+            work_directory=tmp_path / "work",
+            evidence_seam=None,
+            target_provider_secret_values={"ALK_RUNNER_TARGET_API_KEY": secret_token},
+            attempt_number=1,
+        )
+
+        class _Door:
+            def enter(self, tool_call):
+                world.calls.append(
+                    SimpleNamespace(
+                        name=tool_call.name,
+                        arguments=tool_call.arguments,
+                        result={"balance": 420},
+                        ok=True,
+                        refused=False,
+                        error=None,
+                        at=0.0,
+                        runtime_ids={},
+                        source="agent",
+                    )
+                )
+                return SimpleNamespace(
+                    fault=None, answer=lambda: b'{"balance": 420}'
+                )
+
+        world = _FakeWorld()
+
+        class _TargetDoorWorld:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(world, name)
+
+        async def _drive_once(target, scenario, _contract, _bundle):
+            target._door = _Door()
+            reply = await target.say("What is the balance for acc-42?")
+            return Transcript(
+                exchanges=[
+                    Exchange("customer", scenario.instruction),
+                    Exchange("agent", reply),
+                ],
+                calls=list(world.calls),
+                ended=FINISHED,
+            )
+
+        monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: world)
+        monkeypatch.setattr(runner_mod, "_drive_conversation", _drive_once)
+        adapter = _MemoryAdapter()
+        runner = HttpChatCallRunner(adapter, context)
+        runtime = EnvironmentRuntime(
+            runtime_id="rt-http-1",
+            world_index=0,
+            bundle_digest="sha256:" + "b" * 64,
+            state=RuntimeState.READY,
+        )
+        runner.started_before_setup(runtime, {"seed": "ok"})
+        outcome = asyncio.run(
+            runner.run(
+                SimpleNamespace(
+                    scenario_key="check-balance",
+                    source_scenario_key="check-balance",
+                    scenario_id="sc-1",
+                ),
+                runtime,
+            )
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert len(observed_requests) == 2
+    first_headers, first_body = observed_requests[0]
+    assert first_headers["authorization"] == f"Bearer {secret_token}"
+    assert first_headers["x-custom-tenant"] == "tenant-1"
+    assert first_body["model"] == "gpt-4o-mini"
+    assert first_body["tools"][0]["function"]["name"] == "lookup_balance"
+    assert first_body["messages"][0] == {
+        "role": "system",
+        "content": "Always verify balances with lookup_balance.",
+    }
+    assert any(m.get("role") == "tool" and "420" in m.get("content", "") for m in observed_requests[1][1]["messages"])
+    assert outcome.messages[-1]["content"] == "Your balance for acc-42 is $420."
+    assert [c.name for c in outcome.calls] == ["lookup_balance"]
+
+
+def test_http_chat_call_runner_sanitizes_secrets_on_http_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import fi.alk.harness.http_chat_call_runner as runner_mod
+
+    secret = "sk-secret-do-not-leak-123"
+    bundle_dir = tmp_path / "bundle"
+    (bundle_dir / "scenarios" / "err").mkdir(parents=True)
+    (bundle_dir / "contract.json").write_text(
+        json.dumps({"agent": "chat", "one_liner": "HTTP chat agent", "modality": "chat", "tools": []}),
+        encoding="utf-8",
+    )
+    (bundle_dir / "scenarios" / "err" / "scenario.json").write_text(
+        json.dumps(
+            {
+                "scenario_key": "err",
+                "scenario_id": "s-1",
+                "instruction": "Hi",
+                "expected_outcome": "Done",
+            }
+        ),
+        encoding="utf-8",
+    )
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "job-err",
+            "run_id": "run-err",
+            "execution": "hosted",
+            "source": {"kind": "provider"},
+            "runtime": {"isolation": "dedicated_vm"},
+            "agent": {
+                "connector": "chat_endpoint",
+                "config": {"url": "https://example.com/v1/chat/completions"},
+            },
+        }
+    )
+    context = CallRunnerContext(
+        job=job,
+        bundle_dir=bundle_dir,
+        work_directory=tmp_path / "work",
+        evidence_seam=None,
+        target_provider_secret_values={"ALK_RUNNER_TARGET_API_KEY": secret},
+        attempt_number=1,
+    )
+
+    class _FailingWrapper:
+        def __init__(self, **_kwargs):
+            pass
+
+        async def aclose(self):
+            return
+
+    async def _boom(*_args, **_kwargs):
+        raise runner_mod.HTTPCallFailure(
+            {"status_code": 503, "error": f"bad bearer {secret}"}
+        )
+
+    monkeypatch.setattr(runner_mod, "HTTPAgentWrapper", _FailingWrapper)
+    monkeypatch.setattr(runner_mod, "tool_world", lambda *_args: _FakeWorld())
+    monkeypatch.setattr(runner_mod, "_drive_conversation", _boom)
+
+    runner = HttpChatCallRunner(_MemoryAdapter(), context)
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-err",
+        world_index=0,
+        bundle_digest="sha256:" + "c" * 64,
+        state=RuntimeState.READY,
+    )
+    with pytest.raises(CallAborted) as caught:
+        asyncio.run(
+            runner.run(
+                SimpleNamespace(scenario_key="err", source_scenario_key="err", scenario_id="s-1"),
+                runtime,
+            )
+        )
+    assert caught.value.code == "call_failed"
+    assert secret not in str(caught.value)

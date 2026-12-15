@@ -41,20 +41,31 @@ def test_voice_and_chat_discovered_skills_are_byte_identical_to_pre_surface_snap
 ):
     assert declared_modalities() == ("chat", "voice")
 
+    # Every voice agent is also handed the outbound-calls module (modules/outbound.md, moved
+    # out of the scenario skill). The snapshots pin everything else, so they are taken without it.
+    outbound = "\n\n---\n\n" + (SKILLS_ROOT / "modules" / "outbound.md").read_text(
+        encoding="utf-8"
+    )
+
     voice = discovered_skills(modality="voice")
     assert voice == discovered_skills(modality="voice", surface="")
+    assert outbound in voice
+    voice = voice.replace(outbound, "")
     assert hashlib.sha256(voice.encode("utf-8")).hexdigest()[:16] == "eae11c51abd7aba2"
     assert "Writing scenarios for a browser agent" not in voice
     assert "Writing scenarios for a desktop agent" not in voice
 
     voice_vm = discovered_skills(modality="voice", voicemail="on")
     assert voice_vm == discovered_skills(modality="voice", voicemail="on", surface="")
+    assert outbound in voice_vm
+    voice_vm = voice_vm.replace(outbound, "")
     assert (
         hashlib.sha256(voice_vm.encode("utf-8")).hexdigest()[:16] == "e2900c477a5c9bfe"
     )
 
     chat = discovered_skills(modality="chat")
     assert chat == discovered_skills(modality="chat", surface="")
+    assert outbound not in chat
     assert hashlib.sha256(chat.encode("utf-8")).hexdigest()[:16] == "998c2bb78e6de731"
     assert "Writing scenarios for a browser agent" not in chat
     assert "Writing scenarios for a desktop agent" not in chat

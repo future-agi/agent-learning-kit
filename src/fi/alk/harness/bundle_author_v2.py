@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 from contextlib import closing
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from urllib.parse import urlsplit
 import yaml
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 
+from ._toml import tomllib
 from .actors import (
     ACTOR_RULES_FILE,
     ACTORS_FILE,
@@ -40,11 +42,13 @@ from .actors import (
 from .bundle import CapabilityProtocol
 from .call_runner import write_worker_limits
 from .catalogue import CATALOGUE
+from .source_model import LogicalType
 from .source_schema.alembic import AlembicSchemaError, alembic_revision_ddl
 from .source_schema.ddl import (
     documented_ddl_statements as _documented_ddl_statements,
     safe_schema_name,
 )
+from .source_schema.postgres import _logical_scalar
 from .world_roles import SPLIT_DATABASE_SETTINGS, WORLD_DATABASE_PARTS
 from .bundle_v2 import (
     BUNDLE_V2_MANIFEST,
@@ -198,6 +202,10 @@ class BundleAuthorError(RuntimeError):
         self.reason: FailureReason | None = reason
 
 
+class SealedScenarioRefused(BundleAuthorError):
+    """A scenario's replayed text holds a key or a credential URL, so the suite is not sealed."""
+
+
 class AlembicSchemaUnsupported(BundleAuthorError):
     """Static Alembic AST translation encountered an unsupported construct."""
 
@@ -268,8 +276,8 @@ _TOOL_TRACE_DDL = (
     "ADD COLUMN IF NOT EXISTS status text, ADD COLUMN IF NOT EXISTS effect text, ADD COLUMN IF NOT EXISTS attribution text, "
     # How each call was made and the scenario's fault the door applied on it.
     "ADD COLUMN IF NOT EXISTS method text, ADD COLUMN IF NOT EXISTS fault jsonb, "
-    # The HTTP path a call through the tool proxy went to.
-    "ADD COLUMN IF NOT EXISTS endpoint text;\n"
+    # The HTTP path a call through the tool proxy went to, and the active call execution identifier.
+    "ADD COLUMN IF NOT EXISTS endpoint text, ADD COLUMN IF NOT EXISTS call_execution_id text;\n"
     # Each trial's own tables, made here so they are in the sealed template, owned by the harness, and the rights on
     # them are set before any world is cloned; a role that owns no table cannot make one later.
     + "".join(f"{statement};\n" for statement in HARNESS_TABLES_DDL)
@@ -2336,6 +2344,99 @@ def _is_node_command(command: Sequence[str]) -> bool:
     return _node_command_body(command) is not None
 
 
+_FILE_RUNNERS = frozenset(
+    {
+        "node",
+        "uv",
+        "poetry",
+        "pipenv",
+        "tsx",
+        "ts-node",
+        "ts-node-esm",
+        "bun",
+        "deno",
+        "npx",
+    }
+)
+_PYTHON_RUNNER = re.compile(r"python(?:\d+(?:\.\d+)?)?")
+_INLINE_CODE_OPTIONS = frozenset({"-m", "-c", "-e", "--eval", "-p", "--print"})
+_STARTED_FAMILIES = {
+    **dict.fromkeys((".py",), "python"),
+    **dict.fromkeys((".ts", ".tsx", ".mts", ".cts"), "typescript"),
+    **dict.fromkeys((".js", ".jsx", ".mjs", ".cjs"), "javascript"),
+}
+
+
+def _started_operand(command: Sequence[str]) -> int | None:
+    if not command:
+        return None
+    if _is_node_command(command):
+        try:
+            operands = _node_startup_operands(command)
+        except BundleAuthorError:
+            operands = None
+        if operands is not None:
+            return next(
+                (index for index, role, _ in operands if role == "entry script"), None
+            )
+    head = Path(command[0]).name
+    if head not in _FILE_RUNNERS and not _PYTHON_RUNNER.fullmatch(head):
+        return None
+    for index in range(1, len(command)):
+        token = command[index]
+        if token in _INLINE_CODE_OPTIONS:
+            return None
+        if not token.startswith("-") and Path(token).suffix in _STARTED_FAMILIES:
+            return index
+    return None
+
+
+def _job_entry(root: Path, job: HarnessJob) -> Path | None:
+    entry = getattr(job.source, "entry", None)
+    return root / entry if entry else None
+
+
+def _starting_entry(command: list[str], folder: Path, entry: Path | None) -> list[str]:
+    index = _started_operand(command)
+    if entry is None or index is None:
+        return command
+    try:
+        folder = folder.resolve()
+        wanted = entry.resolve()
+        started = (folder / command[index]).resolve()
+    except (OSError, RuntimeError):
+        return command
+    family = _STARTED_FAMILIES.get(wanted.suffix)
+    if (
+        family is None
+        or family != _STARTED_FAMILIES.get(started.suffix)
+        or wanted == started
+        or not wanted.is_relative_to(folder)
+        or not started.is_relative_to(folder)
+        or not wanted.is_file()
+        or not started.is_file()
+    ):
+        return command
+    return [
+        *command[:index],
+        wanted.relative_to(folder).as_posix(),
+        *command[index + 1 :],
+    ]
+
+
+def _python_entry(folder: Path, entry: Path | None) -> str | None:
+    if entry is None or entry.suffix != ".py":
+        return None
+    try:
+        folder = folder.resolve()
+        wanted = entry.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if not wanted.is_relative_to(folder) or not wanted.is_file():
+        return None
+    return wanted.relative_to(folder).as_posix()
+
+
 def _node_install_step_info(process: Any) -> tuple[str, str] | None:
     """Return ``(lockfile, install_folder)`` when ``process`` carries an admitted Node install step."""
     if not isinstance(process, SourceProcess):
@@ -3519,7 +3620,7 @@ def _docker_python(root: Path) -> str:
         elif direct:
             candidate = direct.group(1)
 
-    doc = _pyproject_document(root / "pyproject.toml")
+    doc = {} if tomllib is None else _pyproject_document(root / "pyproject.toml")
     project_table = doc.get("project")
     requires = (
         str(project_table.get("requires-python") or "").strip()
@@ -3540,15 +3641,81 @@ def _docker_python(root: Path) -> str:
     return f"python{candidate}"
 
 
-def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None:
+class DockerfileUnread(ValueError):
+    """A Dockerfile the save leaves unread (a link to a file, or one past its byte budget or
+    unreadable, or a link or pipe put at the path after it was checked). Bundling may read it and
+    start its CMD, so the command is not known. Not a BundleAuthorError, so a caller that passes
+    over a refused CMD does not pass over this."""
+
+
+def _bounded_dockerfile(dockerfile: Path, largest: int) -> str | None:
+    """The Dockerfile's text when it is a regular file, not a link, of at most ``largest`` bytes;
+    None when no regular file is there: none at all, a folder, or a link that leads to no regular
+    file (dangling, looping or to a folder). Bundling reads none of them. A link to a file, or a
+    file past ``largest`` or unreadable, raises DockerfileUnread. A larger one is not cut short,
+    since its last CMD could lie past the cut. A link, a pipe or a device put at the path after
+    the checks raises it too: the open does not follow the link or wait on the pipe."""
+    try:
+        # The followed type first: a link to no regular file passes on like a missing one.
+        if not dockerfile.is_file():
+            return None
+        if dockerfile.is_symlink():
+            raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is a link")
+        # Read what is opened, not the path again. A link put at the path since the checks isn't
+        # followed (ELOOP, an OSError, so unread as a link is); a pipe or a device put there is
+        # opened without waiting on it, then refused as no regular file.
+        descriptor = os.open(dockerfile, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            status = os.fstat(descriptor)
+            if not stat.S_ISREG(status.st_mode):
+                raise DockerfileUnread(
+                    f"dockerfile_unread: {dockerfile} is not a regular file"
+                )
+            if status.st_size > largest:
+                raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+            chunks: list[bytes] = []
+            held = 0
+            # A read can return less than asked for; what counts is largest + 1 or the end.
+            while held <= largest:
+                chunk = os.read(descriptor, largest + 1 - held)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                held += len(chunk)
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile}") from exc
+    # The file can grow after its size was read, so what was read is measured too.
+    raw = b"".join(chunks)
+    if len(raw) > largest:
+        raise DockerfileUnread(f"dockerfile_unread: {dockerfile} is too large")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _dockerfile_run(
+    root: Path,
+    project: Path | None = None,
+    entry: Path | None = None,
+    *,
+    largest: int | None = None,
+) -> list[str] | None:
     # ``project`` is where dependencies are installed when that isn't the folder holding the
     # Dockerfile, because the launcher differs between a requirements file and a uv project.
+    # With ``largest`` (the save's reading), a Dockerfile that is a link to a file, larger than
+    # that many bytes or unreadable raises DockerfileUnread: the CMD it may name is not known.
     project = project or root
     dockerfile = root / "Dockerfile"
-    if not dockerfile.is_file():
+    if largest is not None:
+        text = _bounded_dockerfile(dockerfile, largest)
+    elif dockerfile.is_file():
+        text = dockerfile.read_text(encoding="utf-8", errors="replace")
+    else:
+        text = None
+    if text is None:
         return None
     commands = []
-    for line in dockerfile.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         stripped = line.strip()
         if stripped.upper().startswith("CMD "):
             commands.append(stripped[4:].strip())
@@ -3569,6 +3736,7 @@ def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None
         or not all(isinstance(item, str) for item in argv)
     ):
         raise BundleAuthorError(f"dockerfile_command_invalid: {dockerfile}")
+    argv = _starting_entry(argv, root, entry)
     if argv[0] == "python":
         argv[0] = (
             ".venv/bin/python" if (project / "requirements.txt").is_file() else "uv"
@@ -3583,7 +3751,9 @@ def _dockerfile_run(root: Path, project: Path | None = None) -> list[str] | None
     return argv
 
 
-def _undeclared_node_dockerfile_run(root: Path, workdir: str) -> list[str] | None:
+def _undeclared_node_dockerfile_run(
+    root: Path, workdir: str, entry: Path | None = None
+) -> list[str] | None:
     """The Node launcher CMD of the Dockerfile in runtime.workdir, for a process that declares no language.
 
     That CMD can be the only sign of a Node agent. It is read only when the root Dockerfile has no
@@ -3593,7 +3763,7 @@ def _undeclared_node_dockerfile_run(root: Path, workdir: str) -> list[str] | Non
     if folder == root or not folder.is_relative_to(root) or not folder.is_dir():
         return None
     try:
-        command = _dockerfile_run(folder)
+        command = _dockerfile_run(folder, entry=entry)
     except BundleAuthorError:
         # Not proven Node: the plan goes on with no command, as before the Node lane.
         return None
@@ -4284,6 +4454,84 @@ def _langgraph_command_cannot_run(
         return False
 
 
+def _callable_graph_without_callback(
+    source_root: Path,
+    run_folder: Path,
+    runtime: dict[str, Any],
+    *,
+    input_policy: InputPolicy | None = None,
+) -> str | None:
+    """The one graph ``langgraph.json`` declares, when a chat reading wrote a ``callable``
+    interface with a command but the source exports no ``agent_callback`` to call.
+
+    A command can't establish a callable interface, so that contract is refused as written; the
+    graph is what the kit serves for it, as with no command. Every one of these must hold, and
+    any doubt returns None, which keeps the refusal: the interface is ``callable`` with
+    ``fi.alk``; the command is not empty; it is not a framework server the kit already describes;
+    no Compose selection and no Dockerfile; ``langgraph.json`` is at most 64 KB, has no ``http``
+    or ``auth`` key, and declares one valid graph; no explicit ``interface.entrypoint``
+    names the callable; and no module-level ``agent_callback`` is found (more than one keeps its
+    own error).
+    """
+    graph = _callable_graph_route(source_root, run_folder, runtime)
+    try:
+        if (
+            graph is None
+            or _discover_callback_entrypoint(run_folder, input_policy=input_policy)
+            is not None
+        ):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two callbacks keep their own error.
+        return None
+    return graph
+
+
+def _callable_graph_route(
+    source_root: Path, run_folder: Path, runtime: dict[str, Any]
+) -> str | None:
+    """The graph a ``callable`` interface with a command is served as, when it has no
+    ``agent_callback``: every condition of ``_callable_graph_without_callback`` but the search
+    for a callback."""
+    interface = runtime.get("interface")
+    if (
+        not isinstance(interface, dict)
+        or str(interface.get("kind") or "").strip().lower() != "callable"
+        or str(interface.get("protocol") or "fi.alk") != "fi.alk"
+        or not runtime.get("command")
+        # An explicit module:callable entrypoint is what the build calls; no graph replaces it.
+        or str(interface.get("entrypoint") or "").strip()
+    ):
+        return None
+    if runtime.get("execution") == "compose" or runtime.get("compose_file") or runtime.get("service"):
+        return None
+    lookup = (
+        source_root / runtime["source_subfolder"]
+        if runtime.get("source_subfolder")
+        else source_root
+    )
+    if any((lookup / name).is_file() for name in COMPOSE_FILE_NAMES):
+        return None
+    if (run_folder / "Dockerfile").is_file() or runtime.get("dockerfile"):
+        return None
+    if server_runtime(source_root, runtime) is not None:
+        return None
+    path = run_folder / "langgraph.json"
+    try:
+        if not path.is_file() or path.stat().st_size > _LANGGRAPH_JSON_LARGEST:
+            return None
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, RecursionError, ValueError):
+        return None
+    if not isinstance(document, dict) or {"http", "auth"} & set(document):
+        return None
+    try:
+        return _langgraph_entrypoint(run_folder)
+    except (OSError, RuntimeError, ValueError):
+        # BundleAuthorError is a RuntimeError: two graphs or an invalid one.
+        return None
+
+
 def _submitted_command(process: SourceProcess, command: list[str]) -> list[str]:
     """Run a contract argv inside the dependency environment selected for the source."""
 
@@ -4690,7 +4938,32 @@ def in_process_door_bindings(
 ) -> list[dict[str, str]]:
     """The contract tools a Python agent runs in its own process that the world's door can stand in front of: a
     module-level callable (`import`) or a method on an object the agent builds (`construct`). A tool in a tools
-    service already has the proxy; one with no runnable seam has nothing to wrap."""
+    service already has the proxy; one with no runnable seam has nothing to wrap. Tools that name one callable
+    between them are left out (`tools_sharing_a_callable`)."""
+    # Sharing is read across every in-process tool, whichever modes are asked for: the door binds them all.
+    shared = tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))
+    return [item for item in in_process_callables(tool_entrypoints, language, modes) if item["name"] not in shared]
+
+
+DOOR_UNREACHED_SHARED = "it names the same callable as another tool, so the world's door cannot tell their calls apart"
+
+
+def tools_sharing_a_callable(named: list[dict[str, str]]) -> set[str]:
+    """The tools whose entry names a callable another tool's entry names too (a factory that builds them both, say).
+    The door holds a callable under one tool's name, so it would record that callable's calls as one of them and
+    never record the other: none of them is bound."""
+    tools: dict[tuple[str, str], set[str]] = {}
+    for item in named:
+        tools.setdefault((item["module"], item["callable"]), set()).add(item["name"])
+    return {name for names in tools.values() if len(names) > 1 for name in names}
+
+
+def in_process_callables(
+    tool_entrypoints: list[dict[str, Any]] | None,
+    language: str = "python",
+    modes: Iterable[str] = ("import", "construct"),
+) -> list[dict[str, str]]:
+    """Each in-process tool of a Python agent (of `modes`) with the module and callable its entry names."""
     if str(language or "python").strip().lower() not in {"", "python", "py"}:
         return []
     bound = []
@@ -5322,15 +5595,17 @@ def door_unreached_tools(
     ):
         return {}
     bound = in_process_door_bindings(tool_entrypoints, language)
+    shared = dict.fromkeys(
+        sorted(tools_sharing_a_callable(in_process_callables(tool_entrypoints, language))), DOOR_UNREACHED_SHARED
+    )
     for process in processes:
         if isinstance(process, SourceProcess) and process.name == control_service:
             scripts = _modules_started_as_scripts(process.run_command, bound)
             return {
-                item["name"]: DOOR_UNREACHED_SCRIPT
-                for item in bound
-                if item["module"] in scripts
+                **shared,
+                **{item["name"]: DOOR_UNREACHED_SCRIPT for item in bound if item["module"] in scripts},
             }
-    return {}
+    return shared
 
 
 def with_door_unreached(
@@ -5532,6 +5807,7 @@ def unstartable_stdio_servers(
     agent's door bindings. The plan is None, and nothing is listed, when there is no file to plan or it can't be
     read. The one reading for authoring the bundle and for deciding which tools stay the agent's own."""
     from .mcp_stdio_plan import (
+        adopted_stdio_tools,
         is_browser_only,
         mcp_dependency_tools,
         plan_process_stdio_servers,
@@ -5544,16 +5820,20 @@ def unstartable_stdio_servers(
         if isinstance(tool, Mapping) and str(tool.get("name") or "").strip()
     ]
     bound = in_process_door_bindings(contract.get("tool_entrypoints"), language)
+    # Every tool the agent runs in its own process, door-bound or not: one left off the door for sharing a callable
+    # is still the agent's own, and must not be planned onto a stdio server as well.
+    own = in_process_callables(contract.get("tool_entrypoints"), language)
     result = plan_process_stdio_servers(
         source,
         run_command,
         working_directory=working_directory,
         agent_tools=agent_tools,
-        in_process=bound,
+        in_process=own,
         language=language,
         browser_only=browser_only
-        or is_browser_only(contract.get("environment_needs") or (), agent_tools, bound),
+        or is_browser_only(contract.get("environment_needs") or (), agent_tools, own),
         mcp_tools=mcp_dependency_tools(contract.get("dependencies")),
+        adopted=adopted_stdio_tools(contract.get("tool_entrypoints")),
     )
     if result.plan is None or result.plan.unreadable:
         return None, {}, bound
@@ -6473,7 +6753,9 @@ def resolve_environment_plan(
             not isinstance(selected, ComposeSelection)
             and runtime_model.execution == "native"
             and (
-                runtime_model.required_environment
+                # A process named with an empty list needs nothing; only a listed name moves
+                # the agent to a topology that can supply it.
+                any(runtime_model.required_environment.values())
                 or calls_tool_service
                 or any(
                     dependency.get("kind", "").lower()
@@ -6509,7 +6791,7 @@ def resolve_environment_plan(
             # Only a tool service shipped as `tools-api` puts the world's door in front of the tools; for any other
             # name the native choice stands.
             if isinstance(topology, ComposeSelection) and (
-                runtime_model.required_environment
+                any(runtime_model.required_environment.values())
                 or "tools-api" in topology.services
                 or not calls_tool_service
             ):
@@ -6618,12 +6900,15 @@ def resolve_environment_plan(
     # A generated contract may correctly identify the HTTP seam but omit its start command.
     # The repository's exec-form Dockerfile CMD is an explicit source-owned declaration; use it
     # before falling back to a guessed agent.py entrypoint. This works for any HTTP framework.
+    named_entry = _job_entry(root, job)
     if not runtime_command and interface.get("kind") == "http" and not compose:
         language = runtime_model.language.lower()
         if subfolder:
             runtime_command = (
                 _dockerfile_run(
-                    run_folder, project=_runtime_component(root, runtime_workdir)
+                    run_folder,
+                    project=_runtime_component(root, runtime_workdir),
+                    entry=named_entry,
                 )
                 or []
             )
@@ -6631,17 +6916,20 @@ def resolve_environment_plan(
             # A declared Node process launches in runtime.workdir, so that Dockerfile is the one.
             runtime_command = (
                 _dockerfile_run(
-                    _runtime_component(root, runtime_workdir, python_project=False)
+                    _runtime_component(root, runtime_workdir, python_project=False),
+                    entry=named_entry,
                 )
                 or []
             )
         else:
             # The root Dockerfile first, as before the Node lane; a workdir `node` CMD only fills its gap.
             runtime_command = (
-                _dockerfile_run(run_folder)
+                _dockerfile_run(run_folder, entry=named_entry)
                 or (
                     not language
-                    and _undeclared_node_dockerfile_run(root, runtime_workdir)
+                    and _undeclared_node_dockerfile_run(
+                        root, runtime_workdir, entry=named_entry
+                    )
                 )
                 or []
             )
@@ -7122,6 +7410,8 @@ def resolve_environment_plan(
             or bool(runtime_model.execution == "native" and runtime_command)
         )
         entry = "agent.py"
+        if not (run_folder / entry).is_file():
+            entry = _python_entry(run_folder, named_entry) or entry
         if is_declared_runtime or is_graph:
             if js_runtime == "node" and runtime_workdir.strip():
                 _reject_node_workdir_symlinks(root, runtime_workdir)
@@ -7265,9 +7555,9 @@ def resolve_environment_plan(
                 # A framework server runs as the sandbox needs it (`langgraph dev` without its file watcher).
                 else server_command(runtime_command)
                 or (
-                    _dockerfile_run(run_folder, project=component)
+                    _dockerfile_run(run_folder, project=component, entry=named_entry)
                     if subfolder
-                    else _dockerfile_run(component)
+                    else _dockerfile_run(component, entry=named_entry)
                 )
             ),
             run_folder=(
@@ -8378,8 +8668,19 @@ def _copy_scenarios(
             body.get("scenario_key") or body.get("name") or folder.name
         )
         body["scenario_id"] = str(body.get("scenario_id") or "")
+        from .folder import (
+            ScenarioCredentialRefused,
+            clean_scenario_document,
+            refuse_rewriting_replayed_text,
+        )
+
+        try:
+            refuse_rewriting_replayed_text(body, folder.name)
+        except ScenarioCredentialRefused as refused:
+            raise SealedScenarioRefused(str(refused)) from None
         document.write_text(
-            json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            json.dumps(clean_scenario_document(body), indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
         )
 
 
@@ -8729,6 +9030,41 @@ def _author_bundle_v2_impl(
             }
             contract_body = {**contract_body, "runtime": runtime}
             interface = runtime["interface"]
+        graph = (
+            _callable_graph_without_callback(
+                source_root,
+                run_folder,
+                runtime,
+                input_policy=active_input_policy()
+                or InputPolicy.from_job(job, authoring=authoring_root),
+            )
+            if contract_modality == "chat"
+            else None
+        )
+        if graph is not None:
+            # A callable interface with a command and no `agent_callback` can't run as written:
+            # serve the graph `langgraph.json` declares, as with no command. A native run needs
+            # a command (`runtime_native_command_missing`), so it becomes `auto`.
+            logger.info(
+                "runtime.command %.200s replaced: callable interface has no agent_callback; "
+                "serving langgraph.json graph %s",
+                runtime.get("command"),
+                graph,
+            )
+            runtime = {
+                **runtime,
+                "command": [],
+                **({"execution": "auto"} if runtime.get("execution") == "native" else {}),
+                "interface": {
+                    "kind": "callable",
+                    "protocol": "fi.alk",
+                    "path": "",
+                    "health_path": "",
+                    "include_tools": False,
+                },
+            }
+            contract_body = {**contract_body, "runtime": runtime}
+            interface = runtime["interface"]
         if isinstance(interface, dict):
             contract_interface_kind = str(interface.get("kind") or "").strip().lower()
             native_runtime = server_runtime(source_root, runtime)
@@ -8834,7 +9170,10 @@ def _author_bundle_v2_impl(
                 "generated_runtime_entrypoint_ambiguous: callable interface requires a "
                 "source-exported module-level agent_callback (or interface.entrypoint); "
                 "runtime.command alone does not establish a one-shot chat interface. "
-                "Inspect the source and declare its native chat transport, or kind=command "
+                "For a graph that a langgraph.json declares (exactly one graph), keep "
+                "kind=callable, leave runtime.command empty and set execution to auto. "
+                "Otherwise inspect the source and declare its native chat transport, or "
+                "kind=command "
                 "if the command accepts a chat request (stdin / {{user_message}} argv "
                 "placeholder) or launches `streamlit run <script>.py`.",
                 reason=FailureReason(
@@ -10072,16 +10411,19 @@ def _sql_code(text: str) -> str:
 
 
 def _column_kind(definition: str) -> str | None:
-    """What a column definition declares, as the gates read it: ``boolean``, ``text[]`` (any
-    array), ``jsonb`` or ``json``. Read off the type alone, never its default or constraints,
-    so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` an array."""
+    """What a column definition declares, as the gates read it: ``boolean``, an array
+    with its element type such as ``int[]`` or ``uuid[]`` (``text[]`` when it names
+    none), ``jsonb`` or ``json``. Read off the type alone, never its default or
+    constraints, so ``jsonb DEFAULT '[]'`` is JSON and ``jsonb[]`` and ``boolean[]`` are
+    arrays."""
     kind = (
         _COLUMN_TYPE_END.split(" " + definition.strip(), maxsplit=1)[0].strip().upper()
     )
+    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
+        element = re.split(r"\[|\bARRAY\b", kind, maxsplit=1)[0]
+        return " ".join(element.lower().split() or ["text"]) + "[]"
     if kind.startswith("BOOL"):
         return "boolean"
-    if "[" in kind or kind.startswith("ARRAY") or kind.endswith(" ARRAY"):
-        return "text[]"
     if kind.startswith("JSONB"):
         return "jsonb"
     if kind.startswith("JSON"):
@@ -10178,3 +10520,57 @@ def declared_json_columns(
         # A missing or unreadable schema is reported where the bundle is compiled.
         return set()
     return {key for key, kind in declared.items() if kind in ("json", "jsonb")}
+
+
+# PostgreSQL's catalogue names for the types a schema may spell another way.
+_CATALOGUE_TYPE_NAMES = {
+    "smallint": "int2",
+    "int": "int4",
+    "integer": "int4",
+    "bigint": "int8",
+    "real": "float4",
+    "float": "float8",
+    "double precision": "float8",
+    "boolean": "bool",
+    "character varying": "varchar",
+    "character": "bpchar",
+    "timestamp without time zone": "timestamp",
+    "timestamp with time zone": "timestamptz",
+}
+
+
+def _array_element(kind: str) -> LogicalType:
+    """The element type of an array ``kind`` such as ``int[]``, as ``inspect_postgres``
+    reads it off the running database: a type it has no scalar for, such as an enum, is
+    text."""
+    element = re.sub(r"\([^)]*\)", "", kind.removesuffix("[]"))
+    element = " ".join(element.strip('" ').split())
+    return (
+        _logical_scalar(_CATALOGUE_TYPE_NAMES.get(element, element))
+        or LogicalType.STRING
+    )
+
+
+def declared_array_columns(
+    source: Path | str | None, *, contract: dict[str, Any] | None = None
+) -> dict[tuple[str, str], LogicalType]:
+    """The ``(table, column)`` pairs the agent's own schema declares as arrays, each
+    with its element type, read as `declared_json_columns` reads JSON columns.
+
+    The seed import converts an array cell by its element type, so a Postgres literal
+    such as ``{1,2}`` is a list of text in a ``text[]`` column and refused in an
+    ``int[]`` one. Empty when the source exposes no schema this can read.
+    """
+    if not source:
+        return {}
+    try:
+        artifacts = _source_schema_artifacts(Path(source), contract=contract)
+        declared = _schema_column_types([artifact.sql for artifact in artifacts])
+    except (OSError, ValueError, BundleAuthorError):
+        # A missing or unreadable schema is reported where the bundle is compiled.
+        return {}
+    return {
+        key: _array_element(kind)
+        for key, kind in declared.items()
+        if kind.endswith("[]")
+    }

@@ -357,6 +357,7 @@ def test_a_digest_rebuild_opens_the_directories_it_just_recreated(tmp_path, monk
     provider._manifest = object()
     provider._bundle_digest = "old"
     provider._secrets_loaded = True
+    provider._build_inputs_path = None
 
     def teardown(work_directory):
         for name in ("build", "worlds", "managed", "provider"):
@@ -1005,7 +1006,7 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
         staged = run_dir / "staged"
         here = Path(retail.__file__).parent
         with monkeypatch.context() as m:
-            m.delenv("ALK_HANDLER_ISOLATION", raising=False)
+            m.setenv("ALK_HANDLER_ISOLATION", "in-process")
             designed.build_environment(here, staged / "environment")
             designed.build_suite(here, staged / "suite", staged / "environment")
         roster = dict(split_suite(staged / "suite"))
@@ -1123,3 +1124,4 @@ def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
             server.terminate()
             server.wait(timeout=5)
         shutil.rmtree(run_dir, ignore_errors=True)
+

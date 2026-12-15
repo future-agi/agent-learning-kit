@@ -245,6 +245,27 @@ def test_a_livekit_agents_variable_is_set(tmp_path: Path) -> None:
     assert _process(plan).environment[X] == WORLD
 
 
+@pytest.mark.parametrize("scenario_build", [False, True])
+def test_a_livekit_agent_that_requires_database_url_is_given_the_worlds(
+    tmp_path: Path, scenario_build: bool
+) -> None:
+    # No Compose file and no Dockerfile: the agent checks DATABASE_URL when it starts.
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    plan = _plan(
+        source,
+        {"language": "python", "required_environment": {"agent": ["DATABASE_URL"]}},
+        modality="voice",
+        interface="",
+        scenario_build=scenario_build,
+        data_store=_store("DATABASE_URL"),
+    )
+
+    assert _process(plan).environment["DATABASE_URL"] == WORLD
+    assert plan.deferred_agent_settings == ()
+
+
 def test_a_callback_agents_variable_is_set(tmp_path: Path) -> None:
     source = tmp_path / "source"
     (source / "app").mkdir(parents=True)

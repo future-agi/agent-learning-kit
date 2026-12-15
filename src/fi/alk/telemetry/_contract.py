@@ -102,7 +102,9 @@ FI_KIT_PHASE_ATTR = "fi.kit.phase"
 FI_KIT_WORLD_ATTR = "fi.kit.world"
 
 # --- sync states the viewer renders (UI-UX §1.1 SYNCED column) ---------------
-SYNC_STATES = ("local", "metadata", "metadata+content", "queued", "off")
+# ``trace``: an AGENT_LEARNING_SYNC=auto run emitted its trace; `runs sync` has
+# not sent its ledger row yet.
+SYNC_STATES = ("local", "metadata", "metadata+content", "trace", "queued", "off")
 
 
 def sync_mode() -> str:

@@ -4,7 +4,7 @@ import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fi.simulate.artifacts.manifest import ArtifactManifestEntry
 from fi.simulate.evidence.base import EvidenceSourceSummary
@@ -26,6 +26,10 @@ class EvidenceContext:
     caller_phone: str | None = None
     callee_phone: str | None = None
     termination_source: str | None = None
+    # Which way the provider's call ran: "inbound" means the provider's agent
+    # dialed our number, so caller_phone is the agent's number and
+    # callee_phone is ours.
+    direction: Literal["inbound", "outbound"] | None = None
 
 
 @dataclass

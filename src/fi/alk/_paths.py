@@ -12,3 +12,12 @@ def project_root(start: str | Path) -> Path:
         ).is_dir():
             return candidate
     raise RuntimeError(f"agent_learning_kit_project_root_not_found: {path}")
+
+
+def try_project_root(start: str | Path) -> Path | None:
+    """Return the repository root when running from a source checkout, or None
+    when running from an installed wheel/package outside any checkout."""
+    try:
+        return project_root(start)
+    except RuntimeError:
+        return None

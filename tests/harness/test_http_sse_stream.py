@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from fi.alk.harness.chat_transport import create_chat_wrapper
 from fi.alk.harness.contract import RuntimeInterface
 from fi.simulate.agent.wrapper import AgentInput
+from fi.simulate.agent.wrappers import http as http_wrapper_module
 from fi.simulate.agent.wrappers.http import HTTPAgentWrapper, _ResponseFailure
 from fi.simulate.agent.wrappers.http_stream import (
     HTTPStreamSpec,
@@ -658,6 +659,50 @@ def test_stream_disconnect_is_reported_as_a_network_error(monkeypatch):
     trace = response.metadata["external_agent"]
     assert trace["network_error"] is True
     assert trace["failure_stage"] == "stream"
+
+
+class _AsyncioTimeoutErrorBefore311(Exception):
+    """asyncio.TimeoutError as Python 3.10 defines it: not a subclass of the builtin TimeoutError."""
+
+
+class _AsyncioBefore311:
+    """asyncio as Python 3.10 presents it; all but TimeoutError is the real module."""
+
+    TimeoutError = _AsyncioTimeoutErrorBefore311
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+
+@pytest.mark.parametrize(
+    "deadline_error",
+    [_AsyncioTimeoutErrorBefore311, TimeoutError],
+    ids=["asyncio_timeout_as_on_python_3_10", "builtin_timeout"],
+)
+def test_a_request_deadline_is_recorded_as_a_network_timeout_on_every_supported_python(
+    monkeypatch, deadline_error
+):
+    # The declared floor is Python 3.10, where asyncio.TimeoutError is its own class; CI runs a
+    # newer Python, so the wrapper is given the 3.10 shape of asyncio for this call.
+    assert not issubclass(_AsyncioTimeoutErrorBefore311, TimeoutError)
+    monkeypatch.setattr(http_wrapper_module, "asyncio", _AsyncioBefore311())
+    wrapper = HTTPAgentWrapper(
+        endpoint="http://127.0.0.1:1/chat",
+        protocol="json_template",
+        request_template={"message": "{{new_message_content}}"},
+        response_path="delta",
+    )
+
+    def deadline(*_args, **_kwargs):
+        raise deadline_error("HTTP call deadline exceeded")
+
+    monkeypatch.setattr(wrapper, "_post_json", deadline)
+    response = asyncio.run(wrapper.call(_input("delta")))
+    trace = response.metadata["external_agent"]
+    assert trace["success"] is False
+    assert trace["failure_stage"] == "transport"
+    assert trace["network_error"] is True
+    assert trace["timeout_error"] is True
 
 
 def test_completed_response_tools_are_retained_only_after_success():

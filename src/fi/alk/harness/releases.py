@@ -992,7 +992,15 @@ class SuiteReleaseV1(_Strict):
 
 
 Connector = Literal[
-    "livekit", "vapi", "retell", "retell_chat", "phone", "hosted_agent", "mcp_client"
+    "livekit",
+    "vapi",
+    "retell",
+    "retell_chat",
+    "phone",
+    "hosted_agent",
+    "mcp_client",
+    "http",
+    "chat_endpoint",
 ]
 _PROVIDER_IMPORT_CONNECTORS = frozenset({"vapi", "retell", "retell_chat"})
 
@@ -2756,8 +2764,18 @@ SITE_KEY_HEADER = "x-alk-site-key"
 ORIGINAL_HOST_HEADER = "x-alk-original-host"
 ORIGINAL_SCHEME_HEADER = "x-alk-original-scheme"
 SIMULATED_SITES = "simulated_sites"
-_COMPOSABLE_CONNECTORS = {"retell_chat", "retell", "vapi", HOSTED_AGENT, MCP_CLIENT}
-CHAT_CONNECTORS = frozenset({"retell_chat", HOSTED_AGENT, MCP_CLIENT})
+HTTP_CHAT_CONNECTORS = frozenset({"http", "chat_endpoint"})
+_COMPOSABLE_CONNECTORS = {
+    "retell_chat",
+    "retell",
+    "vapi",
+    HOSTED_AGENT,
+    MCP_CLIENT,
+    *HTTP_CHAT_CONNECTORS,
+}
+CHAT_CONNECTORS = frozenset(
+    {"retell_chat", HOSTED_AGENT, MCP_CLIENT, *HTTP_CHAT_CONNECTORS}
+)
 _COMPOSABLE_MODES = {BindingMode.CANONICAL, BindingMode.TOOL_ROUTED}
 _ARG_TYPES = {"string": "str", "integer": "int", "number": "float", "boolean": "bool"}
 
@@ -3142,10 +3160,12 @@ def _code_agent_process(
     from .bundle_author_v2 import (
         ROUTE_START_FORMS,
         BundleAuthorError,
+        in_process_callables,
         in_process_door_bindings,
         resolve_environment_plan,
         route_start_refusal,
         run_bound_script_as_module,
+        tools_sharing_a_callable,
     )
 
     runtime = code_agent.get("runtime")
@@ -3228,9 +3248,13 @@ def _code_agent_process(
         )
     else:
         bound = in_process_door_bindings(entrypoints, language)
+        own = in_process_callables(entrypoints, language)
         # Tools served by a stdio server the agent's `.mcp.json` starts: the server is swapped for
         # the world's stand-in at spawn (`mcp_stdio_plan`), so the door is not put in front of them.
-        stdio = _code_agent_stdio_plan(source, control, agent_tools, bound, language)
+        # The planner is told every tool the agent runs itself, a door-unbound one included.
+        stdio = _code_agent_stdio_plan(
+            source, control, agent_tools, own, language
+        )
         if stdio is not None and stdio.unreadable:
             # Its servers can't be read, so they can't be swapped for the stand-in, and the agent
             # would start them for real.
@@ -3242,6 +3266,16 @@ def _code_agent_process(
         if stdio is not None:
             bound = [item for item in bound if item["name"] not in stdio.moved]
         stdio_tools = stdio.tools if stdio is not None else set()
+        # Only the tools this binding gives the agent: a shared function it is not given does not block it.
+        shared = (tools_sharing_a_callable(own) & set(agent_tools)) - stdio_tools
+        if shared:
+            # The door can't tell their calls apart, so it binds none of them: say why, not "not in its process".
+            functions = sorted({f"{item['module']}.{item['callable']}" for item in own if item["name"] in shared})
+            raise ReleaseError(
+                "compose_agent_tools_unbound",
+                f"{', '.join(sorted(shared))} share one function ({', '.join(functions)}), so the world can't "
+                "tell their calls apart; give each tool its own function",
+            )
         if (
             not bound
             and not stdio_tools
@@ -3582,6 +3616,7 @@ def _compose_benchmark_bundle(
         )
     hosted = connector == HOSTED_AGENT
     declared = connector == MCP_CLIENT
+    http_chat = connector in HTTP_CHAT_CONNECTORS
     over_mcp = hosted or declared
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
@@ -3602,7 +3637,10 @@ def _compose_benchmark_bundle(
             "isolation (ALK_PROCESS_ISOLATION=required) is enabled",
         )
     if (
-        binding.mode not in _COMPOSABLE_MODES
+        (
+            binding.mode not in _COMPOSABLE_MODES
+            and not (http_chat and binding.mode is BindingMode.CONVERSATION_ONLY)
+        )
         or connector not in _COMPOSABLE_CONNECTORS
         or (hosted and binding.mode is not BindingMode.CANONICAL)
     ):
@@ -3636,6 +3674,19 @@ def _compose_benchmark_bundle(
             raise ReleaseError(
                 "run_inputs_mismatch", "the run's declared agent is not the one bound"
             )
+    elif http_chat:
+        from .adaptation.profile import http_chat_profile
+        from .provider_import import provider_profile_digest
+
+        try:
+            chat_profile = http_chat_profile(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if provider_profile_digest(chat_profile) != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's HTTP chat agent is not the one bound"
+            )
+        target_id = chat_profile["url"]
     else:
         target_key = "assistant_id" if connector == "vapi" else "agent_id"
         target_id = str(job.agent.config.get(target_key) or "").strip()
@@ -3823,7 +3874,9 @@ def _compose_benchmark_bundle(
             ),
             metadata={
                 **(
-                    {}
+                    {"provider_connect_only": {"connector": connector}}
+                    if http_chat
+                    else {}
                     if over_mcp
                     else {
                         "provider_import": ProviderImportSpec(
@@ -3981,6 +4034,7 @@ def compose_bundle(
         )
     hosted = connector == HOSTED_AGENT
     declared = connector == MCP_CLIENT
+    http_chat = connector in HTTP_CHAT_CONNECTORS
     over_mcp = hosted or declared
     code_agent = (job.metadata or {}).get(CODE_AGENT) if declared else None
     if code_agent is not None and not isinstance(code_agent, Mapping):
@@ -3992,7 +4046,10 @@ def compose_bundle(
             "compose_job_invalid", "a code agent is run from its source; pass --source"
         )
     if (
-        binding.mode not in _COMPOSABLE_MODES
+        (
+            binding.mode not in _COMPOSABLE_MODES
+            and not (http_chat and binding.mode is BindingMode.CONVERSATION_ONLY)
+        )
         or connector not in _COMPOSABLE_CONNECTORS
         or (hosted and binding.mode is not BindingMode.CANONICAL)
     ):
@@ -4027,6 +4084,19 @@ def compose_bundle(
             raise ReleaseError(
                 "run_inputs_mismatch", "the run's declared agent is not the one bound"
             )
+    elif http_chat:
+        from .adaptation.profile import http_chat_profile
+        from .provider_import import provider_profile_digest
+
+        try:
+            chat_profile = http_chat_profile(job.agent.config)
+        except ValueError as exc:
+            raise ReleaseError("compose_job_invalid", str(exc)) from exc
+        if provider_profile_digest(chat_profile) != binding.agent.provider_digest:
+            raise ReleaseError(
+                "run_inputs_mismatch", "the run's HTTP chat agent is not the one bound"
+            )
+        target_id = chat_profile["url"]
     else:
         target_key = "assistant_id" if connector == "vapi" else "agent_id"
         target_id = str(job.agent.config.get(target_key) or "").strip()
@@ -4271,7 +4341,9 @@ def compose_bundle(
             ),
             metadata={
                 **(
-                    {}
+                    {"provider_connect_only": {"connector": connector}}
+                    if http_chat
+                    else {}
                     if over_mcp
                     else {
                         "provider_import": ProviderImportSpec(

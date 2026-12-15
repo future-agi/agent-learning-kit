@@ -46,19 +46,21 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Mapping, Protocol, Sequence
+from typing import Any, Awaitable, Callable, Iterable, Mapping, Protocol, Sequence
 
 from . import observability
+from .agent_skills import skill_usage
 from .egress_failure import (
     EGRESS_BLOCKED,
     append_egress_blocked_note,
     clear_runtime_proxy_blocked_hosts,
 )
-from .job import FailureDomain, HarnessStage
+from .job import FailureDomain, HarnessStage, JobSkill
 from .checks import check_reads, reference_of, takes_reference
-from .joint_judge import OFF_SCRIPT
+from .joint_judge import OFF_SCRIPT, OFF_SCRIPT_CAUSED
 from .judge import INCONCLUSIVE, NOT_APPLICABLE, UNMEASURED, verdict_named
 from .terminal_verdict import decide as decide_terminal
+from .terminal_verdict import off_script_view
 from .world_door import (
     AGENT,
     LIMITS_UNREADABLE,
@@ -570,6 +572,7 @@ class CallOutcome:
     mode: str | None = None
     # A local path the judge can play; the artifacts above are ids the sandbox cannot read back.
     recording: str | None = None
+    skill_usage: dict[str, Any] | None = None
     # The calls came from a trace this harness wrote (the world's `_alk_tool_trace`) and reading
     # it succeeded, so an empty `calls` means the agent made none: the scenario is graded rather
     # than retried as missing evidence.
@@ -607,6 +610,8 @@ class CallOutcome:
     benchmark_verdict: dict[str, Any] | None = None
     # Advisory blocked outbound host(s) observed during the trial without confirming egress_blocked.
     blocked_egress_notes: tuple[str, ...] = ()
+    # (artifact_id_or_none, local_path) for uploaded/attempted media files safe to release after judging.
+    uploaded_files: tuple[tuple[str | None, str], ...] = ()
 
 
 class CallAborted(RuntimeError):
@@ -767,6 +772,7 @@ class CallSummary:
     recording_artifacts: tuple[str, ...] = ()
     stop_reason: str | None = None
     target_metrics: dict[str, Any] | None = None
+    skill_usage: dict[str, Any] | None = None
     # Writes the world applied twice after the agent's answer was lost: the agent's failure, whatever the checks say.
     duplicate_commits: int = 0
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; None on every other run.
@@ -967,8 +973,10 @@ _NOT_RUN_AGAIN = frozenset(
         "text_rehearsal_call_actors_unsupported",
     }
 )
+# `caller_off_script` reaches `_fault` only when no hard failure is left: the try runs once more on a
+# fresh world, and a second off-script try stays errored.
 _RETRYABLE_CODES = frozenset(
-    {"evidence_missing", "target_agent_stalled", "simulator_stalled"}
+    {"evidence_missing", "target_agent_stalled", "simulator_stalled", "caller_off_script"}
 )
 
 # C3 §4.5 step 5: unknown codes must never KeyError inside the `CallAborted` handler (that would
@@ -2513,6 +2521,7 @@ class _ScenarioContext:
     attempt: int = 1
     call: CallSummary | None = None
     visual_recorder: Any = None
+    uploaded_files: list[tuple[str | None, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -2580,6 +2589,8 @@ class HostedScheduler:
         judge: JudgeFn | None = None,
         require_tool_workflow: bool = False,
         joint_judge: JointJudgeFn | None = None,
+        skills: tuple[JobSkill, ...] = (),
+        instrumentation: str | None = None,
         worker_processes: dict[str, str] | None = None,
         worker_names: dict[str, str] | None = None,
         benchmark_release_path: str | Path | None = None,
@@ -2593,6 +2604,8 @@ class HostedScheduler:
     ) -> None:
         self._rl_attempt = _resolve_rl_attempt(rl_attempt)
         self._pool = pool
+        self._skills = skills
+        self._instrumentation = instrumentation
         self._simulated_sites = (
             [dict(item) for item in simulated_sites]
             if simulated_sites is not None
@@ -2786,14 +2799,15 @@ class HostedScheduler:
         calls: Sequence[Any],
         call_outcome: Any,
         offered: dict[str, Any],
-    ) -> tuple[dict[str, Any], str]:
-        """The verdicts one conversation reached for a call's judged sub-goals, by name, and any
-        report that the customer left their side. Sub-goals it left out are judged each alone."""
+    ) -> tuple[dict[str, Any], str, frozenset[str]]:
+        """The verdicts one conversation reached for a call's judged sub-goals, by name, any
+        report that the customer left their side, and the failed checks it said that caused.
+        Sub-goals it left out are judged each alone."""
         if (
             self._joint_judge is None
             or os.environ.get(JUDGE_MODE_ENV, "").strip().lower() == "separate"
         ):
-            return {}, ""
+            return {}, "", frozenset()
         try:
             accepted = inspect.signature(self._joint_judge).parameters
             context = {
@@ -2803,16 +2817,19 @@ class HostedScheduler:
                 goals, world, calls, messages=call_outcome.messages, **context
             )
             off_script = str(decided.get(OFF_SCRIPT, (None, ""))[1] or "")
+            caused = frozenset(str(one) for one in decided.get(OFF_SCRIPT_CAUSED) or ())
         except Exception as exc:  # noqa: BLE001 - a failed shared judge falls back, never errors the call
             logger.warning(
                 "judging %d sub-goals together failed, judging each alone: %r",
                 len(goals),
                 exc,
             )
-            return {}, ""
-        return {
-            goal.name: decided[goal.name] for goal in goals if goal.name in decided
-        }, off_script
+            return {}, "", frozenset()
+        return (
+            {goal.name: decided[goal.name] for goal in goals if goal.name in decided},
+            off_script,
+            caused if off_script else frozenset(),
+        )
 
     async def run(self, scenarios: Sequence[Scenario]) -> RunResult:
         results: list[ResultReceipt | None] = [None] * len(scenarios)
@@ -2971,6 +2988,22 @@ class HostedScheduler:
             except Exception:  # noqa: BLE001
                 pass
 
+    def _release_uploaded(
+        self, files: Iterable[tuple[str | None, str | Path]]
+    ) -> None:
+        """Hosted only: remove media the platform acked or permanently refused. Local sinks keep every file."""
+        acknowledged = getattr(self._outbound, "acknowledged", None)
+        if not callable(acknowledged):
+            return
+        if self._pool.fenced is not None or getattr(self._outbound, "is_fenced", False):
+            return
+        for artifact_id, path in files:
+            if artifact_id is None or (artifact_id and acknowledged(artifact_id)):
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("uploaded file not removed: %s", type(exc).__name__)
+
     async def _upload_visual_artifacts(
         self, visual_recorder: Any, *, scenario_key: str, score: float | None = None
     ) -> None:
@@ -3048,6 +3081,7 @@ class HostedScheduler:
             if fp.is_file() and fp.stat().st_size > 0:
                 items.append((ArtifactKind.SCREENSHOT, fp))
 
+        media: list[tuple[str | None, Path]] = []
         for kind, path in items:
             if self._pool.fenced is not None:
                 return
@@ -3055,7 +3089,9 @@ class HostedScheduler:
                 data = await asyncio.to_thread(path.read_bytes)
                 if not data:
                     continue
-                await upload_fn(data, kind=kind, scenario_key=scenario_key)
+                artifact_id = await upload_fn(
+                    data, kind=kind, scenario_key=scenario_key
+                )
             except _FATAL_OUTBOUND as exc:
                 self._pool.mark_fenced(exc)
                 raise
@@ -3067,6 +3103,10 @@ class HostedScheduler:
                     path.name,
                     exc,
                 )
+            else:
+                if kind in (ArtifactKind.RECORDING_VIDEO, ArtifactKind.SCREENSHOT):
+                    media.append((artifact_id, path))
+        self._release_uploaded(media)
 
     async def _driver_crashed_receipt(
         self,
@@ -3450,16 +3490,22 @@ class HostedScheduler:
             context.visual_recorder = None
 
             if isinstance(outcome, _Retry):
-                assert not world_resolved, "deferred off-slot judging must never produce _Retry"
+                # Off-slot judging released the world before it judged, so a retry it asks for (an
+                # off-script try with no hard failure left) has no world left to hand back. It never
+                # marks one unhealthy: the world did nothing wrong.
+                assert not (world_resolved and outcome.mark_unhealthy), (
+                    "deferred off-slot judging must never mark its released world unhealthy"
+                )
                 # R6: `mark_unhealthy()` itself emits `world_unhealthy` now (every demotion path
                 # goes through it) — no separate emit needed here.
-                if outcome.mark_unhealthy:
-                    await self._pool.mark_unhealthy(
-                        world_index, cause=outcome.failure.message
-                    )
-                else:
-                    await self._pool.release(world_index)
-                world_resolved = True
+                if not world_resolved:
+                    if outcome.mark_unhealthy:
+                        await self._pool.mark_unhealthy(
+                            world_index, cause=outcome.failure.message
+                        )
+                    else:
+                        await self._pool.release(world_index)
+                    world_resolved = True
 
                 if attempt >= 2:
                     receipt = ResultReceipt(
@@ -3568,24 +3614,28 @@ class HostedScheduler:
             await self._emit(self._outbound.receipt(outcome), what="receipt")
             return outcome
         finally:
-            if not world_resolved:
-                if self._pool.fenced is not None:
-                    # The exception that skipped every path above was a fence (or the pool was
-                    # already fenced by something else) -- the world itself never did anything
-                    # wrong. `mark_unhealthy()` here would emit a false `world_unhealthy` after the
-                    # run already stopped emitting, and schedule a `provision()` reconcile for a
-                    # job that is not coming back for it.
-                    await self._pool.release(world_index)
-                else:
-                    # Something blew past every handled path above (a bug in this module
-                    # itself) — the world must not be silently stranded outside the pool's
-                    # bookkeeping. Discarded rather than released: an exception here leaves its
-                    # state unknown, and world-handle-interface.md's own exception rule is
-                    # "discarded and re-provisioned, never reused."
-                    await self._pool.mark_unhealthy(
-                        world_index,
-                        cause="scenario driver crashed while holding this world",
-                    )
+            try:
+                if not world_resolved:
+                    if self._pool.fenced is not None:
+                        # The exception that skipped every path above was a fence (or the pool was
+                        # already fenced by something else) -- the world itself never did anything
+                        # wrong. `mark_unhealthy()` here would emit a false `world_unhealthy` after the
+                        # run already stopped emitting, and schedule a `provision()` reconcile for a
+                        # job that is not coming back for it.
+                        await self._pool.release(world_index)
+                    else:
+                        # Something blew past every handled path above (a bug in this module
+                        # itself) — the world must not be silently stranded outside the pool's
+                        # bookkeeping. Discarded rather than released: an exception here leaves its
+                        # state unknown, and world-handle-interface.md's own exception rule is
+                        # "discarded and re-provisioned, never reused."
+                        await self._pool.mark_unhealthy(
+                            world_index,
+                            cause="scenario driver crashed while holding this world",
+                        )
+            finally:
+                self._release_uploaded(context.uploaded_files)
+                context.uploaded_files.clear()
 
     async def _execute(
         self,
@@ -3884,7 +3934,14 @@ class HostedScheduler:
                 call_task.add_done_callback(lambda _done: stopping.cancel())
             try:
                 call_outcome = await self._await_call(call_task)
+                if self._skills:
+                    call_outcome = replace(
+                        call_outcome,
+                        skill_usage=skill_usage(self._skills, self._instrumentation),
+                    )
             except CallCancelled as exc:
+                if exc.partial is not None:
+                    context.uploaded_files.extend(exc.partial.uploaded_files)
                 # Checks never run on a cancelled call: every sub-goal unmeasured, the receipt points at what was kept.
                 return self._fault(
                     scenario,
@@ -3903,6 +3960,8 @@ class HostedScheduler:
                     mark_unhealthy=True,
                 )
             except CallAborted as exc:
+                if exc.partial is not None:
+                    context.uploaded_files.extend(exc.partial.uploaded_files)
                 call = self._call_summary(exc.partial)
                 code = _call_aborted_code(exc)
                 details: dict[str, Any] | None = None
@@ -3976,6 +4035,8 @@ class HostedScheduler:
         # Set the moment the call step returns, so a crash later in this method (e.g.
         # `world.read_only()` below) still reports the call that genuinely ran, not `null`.
         context.call = self._call_summary(call_outcome)
+        if call_outcome is not None:
+            context.uploaded_files.extend(call_outcome.uploaded_files)
         unenforced = next(
             (
                 str(one.get("message") or "")
@@ -4028,7 +4089,8 @@ class HostedScheduler:
             # M10: unconditioned on `turns` — an empty list must never reach checks regardless of
             # whether the simulator observed a turn (world-handle-interface.md "Coverage
             # guarantee": "An empty list is never handed to checks"), unless the trace this
-            # harness itself wrote was read in full (`evidence_collected`): then no call is a
+            # harness itself wrote, or the agent's own where its tracer covers every declared
+            # tool, was read in full (`evidence_collected`): then no call is a
             # result, and the scenario is graded. A scenario that needs no tool call still stops
             # here when capture failed: a call nothing recorded can hold what its claim forbids.
             evidence_message = (
@@ -4126,7 +4188,7 @@ class HostedScheduler:
                 sub_goal_results.append(
                     _worker_unmeasured(
                         goal,
-                        f"not graded: {worker} used the app's connection instead of its own",
+                        f"not graded: a call by or through {worker} bypassed the caller's own connection",
                     )
                 )
                 continue
@@ -4439,6 +4501,23 @@ class HostedScheduler:
         judge_permit_held: bool = False,
     ) -> "ResultReceipt | _Retry":
         off_script = ""
+        caused: frozenset[str] = frozenset()
+        # Each sub-goal whose code check failed, and whether that check reads the scenario's fixed facts
+        # (`reference`). Should the customer go off script, the judge decides which of the fact-based ones
+        # the contradiction caused; the rest still count against the agent.
+        failed_checks: dict[str, bool] = {}
+        failed_said: dict[str, str] = {}
+        for slot, (goal, result) in enumerate(zip(scenario.sub_goals, sub_goal_results)):
+            if slot in checked:
+                if checked[slot].held:
+                    continue
+                said = _sub_goal_reason(goal, checked[slot])
+            elif result.judged or result.held is not False:
+                continue
+            else:
+                said = result.reason
+            failed_checks[goal.name] = takes_reference(goal.check)
+            failed_said[goal.name] = said or ""
         if judged_pending and evidence:
             # Bound concurrent judge batches (default 1, opt-in higher via ALK_JUDGE_MAX_CONCURRENCY)
             # while early world release overlaps judging with the next scenario's reset + call.
@@ -4448,14 +4527,22 @@ class HostedScheduler:
                         self._resolve_judge_max_concurrency()
                     )
                     await judge_stack.enter_async_context(active_semaphore)
-                offered = {"scenario": scenario, "recording": call_outcome.recording}
+                offered = {
+                    "scenario": scenario,
+                    "recording": call_outcome.recording,
+                    "failed_checks": [
+                        {"name": name, "said": failed_said[name]}
+                        for name, fact_based in failed_checks.items()
+                        if fact_based
+                    ],
+                }
                 if call_outcome.call_actors or call_outcome.world_actions:
                     offered["actors"] = {
                         "summary": list(call_outcome.call_actors),
                         "actions": list(call_outcome.world_actions),
                         "briefs": dict(call_outcome.actor_briefs),
                     }
-                joint_verdicts, off_script = await self._judge_jointly(
+                joint_verdicts, off_script, caused = await self._judge_jointly(
                     [goal for _, goal in judged_pending],
                     check_handle,
                     calls,
@@ -4557,15 +4644,42 @@ class HostedScheduler:
                 reason=note,
             )
         if off_script:
-            return self._fault(
-                scenario,
-                world_index,
-                attempt,
-                _failure("caller_off_script", off_script),
-                sub_goals=tuple(sub_goal_results),
-                call=self._call_summary(call_outcome),
-                retry=False,
-                reason=note,
+            # The customer contradicted a fact fixed for them. What the contradiction cannot explain still
+            # counts: a write applied twice, and a failed check the judge did not say it caused.
+            off_script_decision = decide_terminal(
+                sub_goal_results,
+                unmeasured=call_outcome.unmeasured,
+                world_failures=call_outcome.world_failures,
+                duplicates=call_outcome.duplicates,
+                off_script=off_script,
+                failed_checks=failed_checks,
+                caused_by_contradiction=caused,
+            )
+            if not off_script_decision.graded:
+                # Nothing is left against the agent: run the try once more on a fresh world (`_RETRYABLE_CODES`).
+                # A second off-script try stays errored, with what it found, never graded.
+                return self._fault(
+                    scenario,
+                    world_index,
+                    attempt,
+                    _failure("caller_off_script", off_script),
+                    sub_goals=tuple(sub_goal_results),
+                    call=self._call_summary(call_outcome),
+                    reason=note,
+                )
+            sub_goal_results = off_script_view(
+                sub_goal_results,
+                off_script=off_script,
+                failed_checks=failed_checks,
+                caused_by_contradiction=caused,
+            )
+            note = "; ".join(
+                one
+                for one in (
+                    note,
+                    f"The customer went off script ({off_script}); only what that cannot explain was graded.",
+                )
+                if one
             )
 
         sub_goal_results = [
@@ -4721,7 +4835,9 @@ class HostedScheduler:
             unmeasured=call_outcome.unmeasured,
             world_failures=call_outcome.world_failures,
             duplicates=call_outcome.duplicates,
-            off_script=None,  # already returned above, before per-actor evidence was attached
+            off_script=off_script or None,
+            failed_checks=failed_checks,
+            caused_by_contradiction=caused,
             lacking_evidence=frozenset(
                 goal.name
                 for goal in scenario.sub_goals
@@ -4866,6 +4982,7 @@ class HostedScheduler:
             recording_artifacts=outcome.recording_artifacts,
             stop_reason=outcome.stop_reason,
             target_metrics=outcome.target_metrics,
+            skill_usage=outcome.skill_usage,
             duplicate_commits=len(outcome.duplicates),
             mode=outcome.mode,
         )

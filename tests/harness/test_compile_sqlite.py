@@ -332,3 +332,195 @@ def test_foreign_key_cycles_fail_with_a_stable_diagnostic() -> None:
     with pytest.raises(SQLiteCompileError, match="seed_order_invalid") as error:
         compile_sqlite(source, world)
     assert error.value.code == "seed_order_invalid"
+
+
+def _integer_row(identity: str, **values: int | None) -> WorldRow:
+    return WorldRow(
+        identity=identity,
+        values={
+            name: (
+                WorldValue.null(LogicalType.INTEGER)
+                if value is None
+                else WorldValue.present(LogicalType.INTEGER, value)
+            )
+            for name, value in values.items()
+        },
+    )
+
+
+def _id_key(column: str, table: str) -> ForeignKey:
+    return ForeignKey(
+        columns=(column,), referenced_table=table, referenced_columns=("id",)
+    )
+
+
+def _tree(*rows: WorldRow) -> tuple[SourceModel, WorldIR]:
+    node = SourceTable(
+        name="node",
+        columns=(
+            _column("id", LogicalType.INTEGER, "INTEGER"),
+            _column("parent_id", LogicalType.INTEGER, "INTEGER", nullable=True),
+        ),
+        primary_key=("id",),
+        foreign_keys=(_id_key("parent_id", "node"),),
+    )
+    source = SourceModel.create(
+        source_digest="sha256:" + "e" * 64, engine="sqlite", tables=(node,)
+    )
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(WorldTable(source_name="node", rows=rows),),
+    )
+    return source, world
+
+
+def test_self_referencing_rows_are_inserted_parent_first() -> None:
+    # Identities sort each child before its parent.
+    source, world = _tree(
+        _integer_row("a-leaf", id=3, parent_id=2),
+        _integer_row("b-child", id=2, parent_id=1),
+        _integer_row("c-root", id=1, parent_id=None),
+    )
+
+    compiled = compile_sqlite(source, world)
+
+    assert [operation.params for operation in compiled.operations] == [
+        (1, None),
+        (2, 1),
+        (3, 2),
+    ]
+    database = sqlite3.connect(":memory:")
+    database.execute(
+        "CREATE TABLE node (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES node(id))"
+    )
+    apply_sqlite(database, compiled)
+    assert database.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    assert database.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert database.execute(
+        "SELECT id, parent_id FROM node ORDER BY id"
+    ).fetchall() == [(1, None), (2, 1), (3, 2)]
+
+
+def test_a_row_that_references_itself_is_not_a_cycle() -> None:
+    source, world = _tree(_integer_row("root", id=1, parent_id=1))
+
+    compiled = compile_sqlite(source, world)
+
+    database = sqlite3.connect(":memory:")
+    database.execute(
+        "CREATE TABLE node (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES node(id))"
+    )
+    apply_sqlite(database, compiled)
+    assert database.execute("SELECT id, parent_id FROM node").fetchall() == [(1, 1)]
+
+
+def _staff_source() -> SourceModel:
+    teams = SourceTable(
+        name="teams",
+        columns=(_column("id", LogicalType.INTEGER, "INTEGER"),),
+        primary_key=("id",),
+    )
+    employees = SourceTable(
+        name="employees",
+        columns=(
+            _column("id", LogicalType.INTEGER, "INTEGER"),
+            _column("team_id", LogicalType.INTEGER, "INTEGER"),
+            _column("manager_id", LogicalType.INTEGER, "INTEGER", nullable=True),
+            _column("mentor_id", LogicalType.INTEGER, "INTEGER", nullable=True),
+        ),
+        primary_key=("id",),
+        foreign_keys=(
+            _id_key("manager_id", "employees"),
+            _id_key("mentor_id", "employees"),
+            _id_key("team_id", "teams"),
+        ),
+    )
+    return SourceModel.create(
+        source_digest="sha256:" + "f" * 64,
+        engine="sqlite",
+        tables=(employees, teams),
+    )
+
+
+def test_rows_ordered_by_every_self_key_after_their_other_tables() -> None:
+    source = _staff_source()
+    # Ordering by only one of the two self keys puts a row before a row it references.
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="employees",
+                rows=(
+                    _integer_row("a", id=3, team_id=1, manager_id=1, mentor_id=2),
+                    _integer_row("b", id=2, team_id=1, manager_id=1, mentor_id=None),
+                    _integer_row("c", id=1, team_id=1, manager_id=None, mentor_id=None),
+                ),
+            ),
+            WorldTable(source_name="teams", rows=(_integer_row("team", id=1),)),
+        ),
+    )
+
+    compiled = compile_sqlite(source, world)
+
+    assert [
+        (operation.table, operation.params[0]) for operation in compiled.operations
+    ] == [("teams", 1), ("employees", 1), ("employees", 2), ("employees", 3)]
+    database = sqlite3.connect(":memory:")
+    database.executescript(
+        "CREATE TABLE teams (id INTEGER PRIMARY KEY); CREATE TABLE employees (id INTEGER PRIMARY KEY, team_id INTEGER NOT NULL REFERENCES teams(id), manager_id INTEGER REFERENCES employees(id), mentor_id INTEGER REFERENCES employees(id));"
+    )
+    apply_sqlite(database, compiled)
+    assert database.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert database.execute("SELECT count(*) FROM employees").fetchone() == (3,)
+
+
+def test_self_referencing_row_cycles_fail_with_a_stable_diagnostic() -> None:
+    # A row below the cycle cannot be placed either, but it is not in the cycle.
+    source, world = _tree(
+        _integer_row("below", id=4, parent_id=1),
+        _integer_row("first", id=1, parent_id=2),
+        _integer_row("root", id=3, parent_id=None),
+        _integer_row("second", id=2, parent_id=1),
+    )
+
+    with pytest.raises(SQLiteCompileError, match="seed_order_invalid") as error:
+        compile_sqlite(source, world)
+    assert error.value.code == "seed_order_invalid"
+    assert error.value.message == (
+        "rows of node reference each other in a cycle: first, second"
+    )
+
+
+def test_a_row_between_two_row_cycles_is_not_named_as_in_a_cycle() -> None:
+    source = _staff_source()
+    # "bridge" follows one cycle by manager and leads to the other by mentor.
+    world = WorldIR.create(
+        source_model_fingerprint=source.fingerprint,
+        tables=(
+            WorldTable(
+                source_name="employees",
+                rows=(
+                    _integer_row("a1", id=1, team_id=1, manager_id=2, mentor_id=None),
+                    _integer_row("a2", id=2, team_id=1, manager_id=1, mentor_id=None),
+                    _integer_row("b1", id=4, team_id=1, manager_id=5, mentor_id=3),
+                    _integer_row("b2", id=5, team_id=1, manager_id=4, mentor_id=None),
+                    _integer_row(
+                        "below", id=6, team_id=1, manager_id=4, mentor_id=None
+                    ),
+                    _integer_row(
+                        "bridge", id=3, team_id=1, manager_id=1, mentor_id=None
+                    ),
+                    _integer_row(
+                        "root", id=7, team_id=1, manager_id=None, mentor_id=None
+                    ),
+                ),
+            ),
+            WorldTable(source_name="teams", rows=(_integer_row("team", id=1),)),
+        ),
+    )
+
+    with pytest.raises(SQLiteCompileError, match="seed_order_invalid") as error:
+        compile_sqlite(source, world)
+    assert error.value.message == (
+        "rows of employees reference each other in a cycle: a1, a2, b1, b2"
+    )

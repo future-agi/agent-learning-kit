@@ -51,7 +51,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Protocol, Sequence
 from urllib.parse import quote as urlquote, unquote as urlunquote, urlsplit
 
 from pydantic import BaseModel, Field, JsonValue, PrivateAttr, ValidationError
@@ -832,6 +832,101 @@ _SIMULATION_MARK_SITECUSTOMIZE = (
 # The Node counterpart of `simulation_mark_bootstrap.py`, loaded with `--require` so that it runs
 # before CommonJS and ES module code alike, on every Node version the image carries.
 _NODE_MARK_HOOK = "simulation_mark_node.cjs"
+
+
+def _hook_auth_token_path(world_dir: Path) -> Path:
+    """Harness-owned per-world secret file storing the start's hook auth token outside world_dir."""
+    return world_dir.parent / f".{world_dir.name}.hook-auth"
+
+
+def _write_hook_auth_token(world_dir: Path, token: str) -> None:
+    path = _hook_auth_token_path(world_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        os.write(fd, token.encode("utf-8"))
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+
+
+def _read_hook_auth_token(world_dir: Path) -> str | None:
+    path = _hook_auth_token_path(world_dir)
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return token or None
+
+
+def _process_writable_roots(
+    *,
+    world_dir: Path,
+    runtime_dir: Path,
+    build_dir: Path | None = None,
+    env: Mapping[str, str],
+) -> tuple[Path, ...]:
+    candidates: list[Path] = [world_dir, runtime_dir]
+    if build_dir is not None:
+        candidates.append(build_dir)
+    for key in ("TMPDIR", "HOME", "XDG_CACHE_HOME", "PYTHONPYCACHEPREFIX"):
+        value = env.get(key, "").strip()
+        if value:
+            candidates.append(Path(value))
+    resolved: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if real not in seen:
+            seen.add(real)
+            resolved.append(real)
+    return tuple(resolved)
+
+
+def _validate_hook_pythonpath(
+    raw_pythonpath: str,
+    *,
+    writable_roots: Sequence[Path],
+    process_name: str,
+) -> str:
+    """Refuse repository PYTHONPATH entries that could shadow stdlib from a writable tree."""
+    if not raw_pythonpath.strip():
+        return ""
+    kept: list[str] = []
+    for entry in raw_pythonpath.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned or not os.path.isabs(cleaned):
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"{process_name}: refusing relative or empty PYTHONPATH entry {entry!r} when startup hooks are enabled",
+                process=process_name,
+                domain=FailureDomain.AGENT,
+            )
+        try:
+            resolved = Path(cleaned).resolve()
+        except OSError as exc:
+            raise ProcessRuntimeError(
+                "spawn",
+                "spawn_failed",
+                f"{process_name}: refusing unreadable PYTHONPATH entry {entry!r}: {exc}",
+                process=process_name,
+                domain=FailureDomain.AGENT,
+            ) from exc
+        for root in writable_roots:
+            if resolved == root or root in resolved.parents:
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"{process_name}: refusing writable PYTHONPATH entry {entry!r} under {root}",
+                    process=process_name,
+                    domain=FailureDomain.AGENT,
+                )
+        kept.append(cleaned)
+    return os.pathsep.join(kept)
 
 
 def _node_require_option(path: Path) -> str:
@@ -1715,6 +1810,13 @@ def hosted_user_resolution() -> dict[str, Any]:
     }
 
 
+def world_process_username(user: ProcessUser, world_index: int | None) -> str:
+    """Return the per-world pooled OS username (`<user>-<world_index>`) when `world_index` is set."""
+    if world_index is None:
+        return user.value
+    return f"{user.value}-{world_index}"
+
+
 def _resolve_process_user(
     user: ProcessUser,
     *,
@@ -1723,6 +1825,7 @@ def _resolve_process_user(
     process_name: str,
     stage: str,
     domain: FailureDomain,
+    world_index: int | None = None,
 ) -> "pwd.struct_passwd | None":
     """F1, p5-round1-review: every build tree and every spawned process must run under its
     declared `user`, not the harness's own `svc-control` — otherwise an untrusted `agent` process
@@ -1737,7 +1840,11 @@ def _resolve_process_user(
     §2f `spawn_failed` split (managed vs source) — this function has no process-kind knowledge of
     its own, so it never guesses it.
     """
-    resolved = resolver(user.value)
+    resolved = None
+    if world_index is not None:
+        resolved = resolver(world_process_username(user, world_index))
+    if resolved is None:
+        resolved = resolver(user.value)
     if resolved is None:
         if require:
             raise ProcessRuntimeError(
@@ -1926,9 +2033,9 @@ def _rewrite_stdio_servers(
     except OSError as exc:
         raise refuse(str(exc)) from exc
     try:
-        if not stand_in.exists():
-            stand_in.write_bytes(Path(__file__).with_name(STDIO_STAND_IN).read_bytes())
-            stand_in.chmod(0o444)
+        user_files.place_file(
+            stand_in, Path(__file__).with_name(STDIO_STAND_IN).read_bytes(), 0o444
+        )
         # The copy may be a link into the shared build tree; replace it rather than write through it.
         target.unlink()
         target.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
@@ -1978,9 +2085,16 @@ _TRANSIENT_BUILD_NETWORK_MARKERS = (
 
 
 def _is_agent_user(user: Any) -> bool:
-    if user == ProcessUser.SVC_AGENT.value:
-        return True
+    prefix = f"{ProcessUser.SVC_AGENT.value}-"
+    if isinstance(user, str):
+        return user == ProcessUser.SVC_AGENT.value or user.startswith(prefix)
     if isinstance(user, int) and not isinstance(user, bool):
+        try:
+            name = pwd.getpwuid(user).pw_name
+            if name == ProcessUser.SVC_AGENT.value or name.startswith(prefix):
+                return True
+        except KeyError:
+            pass
         entry = default_user_resolver(ProcessUser.SVC_AGENT.value)
         return user == (entry.pw_uid if entry is not None else 2001)
     return False
@@ -2089,10 +2203,14 @@ def _classify_build_step_failure(
     requires_python: str | None = None
     pyproject_evidence: tuple[DiagnosticLocation, ...] = ()
     if pyproject_path.is_file():
-        try:
-            import tomllib
+        from ._toml import tomllib
 
-            doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+        try:
+            doc = (
+                {}
+                if tomllib is None
+                else tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+            )
         except (OSError, ValueError):
             doc = {}
         project_table = doc.get("project") if isinstance(doc, dict) else None
@@ -3714,6 +3832,7 @@ def spawn_managed_process(
     user_resolver: Callable[[str], "pwd.struct_passwd | None"] = default_user_resolver,
     require_declared_user: bool = False,
     chown: user_files.Chown = user_files.chown_no_follow,
+    world_index: int | None = None,
 ) -> SpawnedWorldProcess:
     """Spawns one managed-engine daemon. Postgres alone needs a one-time synchronous bootstrap
     (`initdb`) before the daemon can start at all — run through `sync_run`, not `runner`, since
@@ -3731,6 +3850,7 @@ def spawn_managed_process(
         process_name=process.name,
         stage="spawn",
         domain=FailureDomain.INFRASTRUCTURE,
+        world_index=world_index,
     )
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
@@ -3838,22 +3958,24 @@ def spawn_managed_process(
         plugins_path = data_dir / "enabled_plugins"
         conf_path = data_dir / "rabbitmq.conf"
         try:
-            plugins_path.write_text(rabbitmq_enabled_plugins_text(), encoding="utf-8")
-            # N5, p6-review-r2: 0600 on CREATE — this file carries the generated password in
-            # cleartext (`rabbitmq_conf_text`). Plain `O_TRUNC`, not `O_EXCL`: unlike the postgres
-            # pwfile, `data_dir` legitimately already HAS this file on a `datadir_copy` restore
-            # (it was copied in from the baseline snapshot along with everything else), and the
-            # mode set at CREATE time already carried through that copy (`shutil.copytree`'s
-            # default `copy2` preserves permission bits) — `O_EXCL` would just raise
-            # `FileExistsError` on every world after the first.
-            fd = os.open(conf_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(
-                    rabbitmq_conf_text(
-                        management_port=_rabbitmq_management_port(port),
-                        credentials=credentials,
-                    )
-                )
+            # Write both files without following symlinks or hardlinks while still replacing
+            # stale regular files carried over by a `datadir_copy` restore.
+            user_files.place_file(
+                plugins_path,
+                rabbitmq_enabled_plugins_text().encode("utf-8"),
+                0o644,
+                verify_content=True,
+            )
+            # 0600 on CREATE — this file carries the generated password in cleartext.
+            user_files.place_file(
+                conf_path,
+                rabbitmq_conf_text(
+                    management_port=_rabbitmq_management_port(port),
+                    credentials=credentials,
+                ).encode("utf-8"),
+                0o600,
+                verify_content=True,
+            )
             if resolved_user is not None:
                 chown(plugins_path, resolved_user.pw_uid, resolved_user.pw_gid)
                 chown(conf_path, resolved_user.pw_uid, resolved_user.pw_gid)
@@ -4002,8 +4124,12 @@ def spawn_source_process(
     runtime_validation: bool = False,
     build_inputs: Mapping[str, str] | None = None,
 ) -> SpawnedWorldProcess:
-    """§2b: `run_command` "exec'd once per world with cwd `/work/build/<name>/`" — the build tree
-    is read-only by convention at run time; `world_dir` (`{{WORLD_DIR}}`) is this process's own
+    """§2b: `run_command` is exec'd once per world. A tool process (`svc-tools`) starts in
+    `/work/build/<name>/`, read-only by convention at run time, unless it needs a private copy
+    (more than one world, or declared workspaces, config files or directories). The agent
+    (`svc-agent`) always starts in a private copy at `world_dir/runtime`, rebuilt from the build
+    tree on every spawn, so each reset hands the next trial or retry the sealed build output
+    again. `world_dir` (`{{WORLD_DIR}}`) is this process's own
     per-world writable scratch, created here since nothing upstream of spawn needs it to exist.
     Chowned to the process's declared `user` before spawn (F1, p5-round1-review) — otherwise a
     process running as anyone but the harness's own uid could not write into its own `{{WORLD_
@@ -4022,6 +4148,7 @@ def spawn_source_process(
         process_name=process.name,
         stage="spawn",
         domain=FailureDomain.AGENT,
+        world_index=world_index,
     )
     sitecustomize_hook: Path | None = None
     try:
@@ -4047,23 +4174,26 @@ def spawn_source_process(
         if livekit_hook_due or mark_hook_due:
             sitecustomize_hook = world_dir / "sitecustomize.py"
             # Reset reuses this agent-owned directory. The hook is immutable for the job,
-            # so preserve an existing copy instead of overwriting a 0444 file after ownership
-            # has already moved from svc-control to svc-agent. One job's hooks never change
-            # between attempts, so a copy of the other kind is not expected here.
-            if not sitecustomize_hook.exists():
-                if livekit_hook_due:
-                    # The LiveKit file carries the mark hook's guarded import itself, so
-                    # both hooks share this one file.
-                    sitecustomize_hook.write_bytes(
-                        Path(__file__)
-                        .with_name("livekit_tool_trace_bootstrap.py")
-                        .read_bytes()
-                    )
-                else:
-                    sitecustomize_hook.write_text(
-                        _SIMULATION_MARK_SITECUSTOMIZE, encoding="utf-8"
-                    )
-                sitecustomize_hook.chmod(0o444)
+            # so place_file keeps an existing copy instead of overwriting a 0444 file after
+            # ownership has already moved from svc-control to svc-agent. One job's hooks never
+            # change between attempts, so a copy of the other kind is not expected here. The
+            # agent's user can leave a link at any of these names, so none is written through
+            # one: place_file refuses it, failing the spawn below.
+            # Under PER_USER isolation the agent user owns world_dir, while under
+            # FIXED_USER isolation the child shares the harness UID; verifying content
+            # on every spawn/reset prevents a modified hook from loading into later
+            # children, while OS-enforced non-replacement during a live run holds
+            # strictly under IsolationMode.PER_USER.
+            user_files.place_file(
+                sitecustomize_hook,
+                # The LiveKit file carries the mark hook's guarded import itself, so
+                # both hooks share this one file.
+                Path(__file__).with_name("livekit_tool_trace_bootstrap.py").read_bytes()
+                if livekit_hook_due
+                else _SIMULATION_MARK_SITECUSTOMIZE.encode("utf-8"),
+                0o444,
+                verify_content=True,
+            )
         if (
             sitecustomize_hook is not None
             or process.environment.get("ALK_OBSERVE_FRAMEWORKS") == "1"
@@ -4076,56 +4206,47 @@ def spawn_source_process(
                 "simulation_worker_events.py",
                 "simulation_measure.py",
             ):
-                mark_module = world_dir / module_name
-                if not mark_module.exists():
-                    mark_module.write_bytes(
-                        Path(__file__).with_name(module_name).read_bytes()
-                    )
-                    mark_module.chmod(0o444)
+                user_files.place_file(
+                    world_dir / module_name,
+                    Path(__file__).with_name(module_name).read_bytes(),
+                    0o444,
+                    verify_content=True,
+                )
         if mark_hook_due:
             # The Node counterpart of the mark hook, which NODE_OPTIONS names below.
-            node_hook = world_dir / _NODE_MARK_HOOK
-            if not node_hook.exists():
-                node_hook.write_bytes(
-                    Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes()
-                )
-                node_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / _NODE_MARK_HOOK,
+                Path(__file__).with_name(_NODE_MARK_HOOK).read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_WORLD_DOOR_URL" in process.environment:
             # The world's door for tools the agent runs in its own process, imported by the hook above.
-            door_hook = world_dir / "in_process_door_bootstrap.py"
-            if not door_hook.exists():
-                door_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("in_process_door_bootstrap.py")
-                    .read_bytes()
-                )
-                door_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "in_process_door_bootstrap.py",
+                Path(__file__).with_name("in_process_door_bootstrap.py").read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if process.environment.get("ALK_CREWAI_TOOL_TRACE") == "1":
-            observer = world_dir / "crewai_runtime_observer_bootstrap.py"
-            if not observer.exists():
-                observer.write_bytes(
-                    Path(__file__)
-                    .with_name("crewai_runtime_observer_bootstrap.py")
-                    .read_bytes()
-                )
-                observer.chmod(0o444)
+            user_files.place_file(
+                world_dir / "crewai_runtime_observer_bootstrap.py",
+                Path(__file__).with_name("crewai_runtime_observer_bootstrap.py").read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if process.environment.get("ALK_LANGGRAPH_POSTGRES_SETUP") == "1":
-            lg_hook = world_dir / "langgraph_postgres_bootstrap.py"
-            if not lg_hook.exists():
-                lg_hook.write_bytes(
-                    Path(__file__)
-                    .with_name("langgraph_postgres_bootstrap.py")
-                    .read_bytes()
-                )
-                lg_hook.chmod(0o444)
+            user_files.place_file(
+                world_dir / "langgraph_postgres_bootstrap.py",
+                Path(__file__).with_name("langgraph_postgres_bootstrap.py").read_bytes(),
+                0o444,
+                verify_content=True,
+            )
         if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
             # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
             # before world_dir is chowned to svc-tools, so the harness can update it in-place
             # under PER_USER isolation while svc-tools reads it.
-            proxy_target = world_dir / "benchmark_world_url.txt"
-            if not proxy_target.exists():
-                proxy_target.write_text("", encoding="utf-8")
-                proxy_target.chmod(0o644)
+            user_files.place_file(world_dir / "benchmark_world_url.txt", b"", 0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -4247,8 +4368,12 @@ def spawn_source_process(
         elif result.plan is not None and not result.plan.unreadable:
             stdio_plan = result.plan.as_environment()
             validation = True
+    # The agent (`svc-agent`) always runs from a fresh private copy, even with one world: reset
+    # respawns it, so the copy is rebuilt from the sealed build output before every trial and
+    # every same-world retry, and nothing one attempt wrote reaches the next.
     private_tree = bool(
-        port_plan.effective_instances > 1
+        process.user is ProcessUser.SVC_AGENT
+        or port_plan.effective_instances > 1
         or process.workspaces
         or process.config_files
         or process.directories
@@ -4263,10 +4388,11 @@ def spawn_source_process(
                 raise OSError("runtime directory must not be a symlink")
             if runtime_dir.exists():
                 shutil.rmtree(runtime_dir)
-            _copytree_preserving_symlinks(build_dir, runtime_dir)
-            for path in (runtime_dir, *runtime_dir.rglob("*")):
-                if not path.is_symlink():
-                    path.chmod(path.stat().st_mode | 0o200)
+            # The declared user owns build_dir and may swap an entry for a link mid-copy, so the
+            # copy goes by descriptor and never follows one. Copies come out writable.
+            user_files.copy_tree(
+                build_dir, runtime_dir, ignore=_IGNORED_GENERATED_SOURCE_DIRECTORIES
+            )
             from .runtime_files import relocate_runtime_files
 
             relocate_runtime_files(build_dir, runtime_dir)
@@ -4279,6 +4405,8 @@ def spawn_source_process(
                 )
             _link_shared_build_outputs(build_dir, runtime_dir)
         except OSError as exc:
+            if not runtime_dir.is_symlink():
+                shutil.rmtree(runtime_dir, ignore_errors=True)
             raise ProcessRuntimeError(
                 "spawn",
                 "spawn_failed",
@@ -4404,6 +4532,12 @@ def spawn_source_process(
             env[name] = value
     if mark_hook_due:
         env["FI_SIMULATION_CALL_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
+    if (
+        process.user is ProcessUser.SVC_DOOR
+        or process.source_origin == "bundle"
+        or livekit_hook_due
+    ):
+        env["ALK_CALL_EXECUTION_FILE"] = str(world_dir.parent / SIMULATION_CALL_FILE)
     if process.local_auth:
         process.local_auth.reject_collisions(set(env) | set(secret_values))
         token = (local_auth_values or {}).get(process.local_auth.server_environment)
@@ -4498,18 +4632,35 @@ def spawn_source_process(
     if sitecustomize_hook is not None:
         # Python imports ``sitecustomize`` at interpreter startup. Put the ALK-owned hook first
         # on PYTHONPATH so it is installed in the parent worker and every LiveKit job child.
-        # Preserve any repository-supplied path after it.
-        existing_pythonpath = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = os.pathsep.join(
-            part for part in (str(world_dir), existing_pythonpath) if part
+        # Refuse any repository-supplied PYTHONPATH entry that is relative/empty or resolves
+        # inside a process-writable tree before preserving it after the harness hook folder.
+        raw_pythonpath = env.get("PYTHONPATH", "")
+        writable_roots = _process_writable_roots(
+            world_dir=world_dir,
+            runtime_dir=runtime_dir,
+            build_dir=build_dir,
+            env=env,
         )
+        safe_pythonpath = _validate_hook_pythonpath(
+            raw_pythonpath,
+            writable_roots=writable_roots,
+            process_name=process.name,
+        )
+        env["PYTHONPATH"] = os.pathsep.join(
+            part for part in (str(world_dir), safe_pythonpath) if part
+        )
+    if sitecustomize_hook is not None or env.get("HARNESS_TOOL_TRACE"):
+        hook_auth_token = secrets.token_hex(32)
+        env["ALK_HOOK_AUTH_TOKEN"] = hook_auth_token
+        _write_hook_auth_token(world_dir, hook_auth_token)
     if env.get("HARNESS_TOOL_TRACE"):
-        # The mark hook notes beside the trace which framework span sources this start turned on;
-        # a note left by an earlier start never speaks for this one.
-        try:
-            Path(env["HARNESS_TOOL_TRACE"] + ".observing").unlink(missing_ok=True)
-        except OSError:
-            pass
+        # The mark hook notes beside the trace which framework span sources this start turned on, and the tool
+        # tracer which declared tools it is in place for; a note left by an earlier start never speaks for this one.
+        for note in (".observing", ".armed"):
+            try:
+                Path(env["HARNESS_TOOL_TRACE"] + note).unlink(missing_ok=True)
+            except OSError:
+                pass
     if env.get("ALK_WORLD_DOOR_MARK"):
         # The door's mark speaks for the start that wrote it, never for this one.
         try:
@@ -5695,27 +5846,21 @@ def apply_postgres_sqlite_world(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
+        source = _inspect_and_compose_seed_source_model(
+            postgres,
+            inspect_postgres=inspect_postgres,
+            source_digest=canonical_source_digest,
+            seed_file=file,
+            artifact_root=artifact_root,
+        )
         if artifact_root is not None:
             from .certification import GenericHarnessArtifactStore
 
             artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
-        )
+        unsupported = _unsupported_source_diagnostics(source)
         if unsupported:
             raise GenericWorldSeedError(unsupported)
         try:
@@ -5862,6 +6007,66 @@ def _compose_seed_source_model(source, seed_file: Path, artifact_root: Path | No
     return source
 
 
+def _has_source_model_conflict(error: GenericWorldSeedError) -> bool:
+    return any(item.code == "source_model_conflict" for item in error.diagnostics)
+
+
+def _has_fingerprint_mismatch(error: Exception) -> bool:
+    issues = getattr(error, "issues", ())
+    return any(
+        getattr(issue, "code", None) == "source_model_fingerprint_mismatch"
+        for issue in issues
+    )
+
+
+def _inspect_and_compose_seed_source_model(
+    postgres: Any,
+    *,
+    inspect_postgres: Callable[..., Any],
+    source_digest: str,
+    seed_file: Path,
+    artifact_root: Path | None,
+):
+    """Inspect and compose the live schema, retrying once with legacy schema visibility.
+
+    Environments recorded before ``PINNED_SEARCH_PATH`` stored PostgreSQL defaults,
+    enums, and check constraints without a ``public.`` prefix. Retry once with
+    ``include_schema_in_search_path=True`` when composition hits ``source_model_conflict``,
+    keeping the pinned error when the schema genuinely drifted.
+    """
+    source = inspect_postgres(postgres, source_digest=source_digest)
+    try:
+        return _compose_seed_source_model(source, seed_file, artifact_root)
+    except GenericWorldSeedError as first_error:
+        if not _has_source_model_conflict(first_error):
+            raise
+        try:
+            legacy = inspect_postgres(
+                postgres,
+                source_digest=source_digest,
+                include_schema_in_search_path=True,
+            )
+            return _compose_seed_source_model(legacy, seed_file, artifact_root)
+        except GenericWorldSeedError:
+            raise first_error from None
+
+
+def _unsupported_source_diagnostics(source) -> tuple[HarnessDiagnostic, ...]:
+    return tuple(
+        HarnessDiagnostic.create(
+            stage=HarnessStage.VALIDATING_ENVIRONMENT,
+            component=item.component,
+            code="unsupported_source_construct",
+            message=f"unsupported source construct: {item.code}",
+            location=DiagnosticLocation(source_path=item.location)
+            if item.location
+            else None,
+            evidence_refs=("artifact://source-model",),
+        )
+        for item in source.unsupported
+    )
+
+
 def apply_postgres_world_ir(
     file: Path,
     *,
@@ -5913,36 +6118,33 @@ def apply_postgres_world_ir(
         user=credentials.username,
         password=credentials.password,
         dbname=dbname,
+        autocommit=True,
         options=PINNED_SEARCH_PATH,
     ) as postgres:
-        source = inspect_postgres(postgres, source_digest=canonical_source_digest)
-        source = _compose_seed_source_model(source, file, artifact_root)
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-        unsupported = tuple(
-            HarnessDiagnostic.create(
-                stage=HarnessStage.VALIDATING_ENVIRONMENT,
-                component=item.component,
-                code="unsupported_source_construct",
-                message=f"unsupported source construct: {item.code}",
-                location=DiagnosticLocation(source_path=item.location)
-                if item.location
-                else None,
-                evidence_refs=("artifact://source-model",),
-            )
-            for item in source.unsupported
+        artifacts = (
+            GenericHarnessArtifactStore(artifact_root)
+            if artifact_root is not None
+            else None
         )
-        if unsupported:
-            raise GenericWorldSeedError(unsupported)
-        try:
-            if artifact_root is not None:
-                artifacts.write_source_model(source)
-                artifacts.write_world_ir(world)
-            compiled = compile_postgres(source, world, reconcile_existing=True)
-        except WorldIRValidationError as error:
-            raise GenericWorldSeedError(diagnose_world_ir_error(error)) from error
-        except PostgresCompileError as error:
-            raise GenericWorldSeedError(
+
+        def _prepare(include_schema_in_search_path: bool):
+            inspected = (
+                inspect_postgres(
+                    postgres,
+                    source_digest=canonical_source_digest,
+                    include_schema_in_search_path=True,
+                )
+                if include_schema_in_search_path
+                else inspect_postgres(postgres, source_digest=canonical_source_digest)
+            )
+            composed = _compose_seed_source_model(inspected, file, artifact_root)
+            unsupported = _unsupported_source_diagnostics(composed)
+            if unsupported:
+                raise GenericWorldSeedError(unsupported)
+            return composed
+
+        def _wrap_compile_error(error: PostgresCompileError) -> GenericWorldSeedError:
+            return GenericWorldSeedError(
                 (
                     HarnessDiagnostic.create(
                         stage=HarnessStage.VALIDATING_ENVIRONMENT,
@@ -5955,7 +6157,70 @@ def apply_postgres_world_ir(
                         ),
                     ),
                 )
-            ) from error
+            )
+
+        def _write_artifacts(candidate) -> None:
+            if artifacts is not None and candidate is not None:
+                artifacts.write_source_model(candidate)
+                artifacts.write_world_ir(world)
+
+        def _retry_legacy(
+            *,
+            on_unresolved: Callable[[], None],
+        ):
+            try:
+                legacy_source = _prepare(True)
+            except GenericWorldSeedError:
+                on_unresolved()
+                raise
+            try:
+                return legacy_source, compile_postgres(
+                    legacy_source, world, reconcile_existing=True
+                )
+            except WorldIRValidationError as legacy_error:
+                if _has_fingerprint_mismatch(legacy_error):
+                    on_unresolved()
+                    raise
+                _write_artifacts(legacy_source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(legacy_error)
+                ) from legacy_error
+            except PostgresCompileError as legacy_error:
+                _write_artifacts(legacy_source)
+                raise _wrap_compile_error(legacy_error) from legacy_error
+
+        source = None
+        compiled = None
+        try:
+            source = _prepare(False)
+            compiled = compile_postgres(source, world, reconcile_existing=True)
+        except GenericWorldSeedError as first_error:
+            if not _has_source_model_conflict(first_error):
+                raise
+
+            def _raise_first_conflict() -> None:
+                raise first_error from None
+
+            source, compiled = _retry_legacy(on_unresolved=_raise_first_conflict)
+        except WorldIRValidationError as first_error:
+            if _has_fingerprint_mismatch(first_error):
+
+                def _raise_first_validation() -> None:
+                    _write_artifacts(source)
+                    raise GenericWorldSeedError(
+                        diagnose_world_ir_error(first_error)
+                    ) from first_error
+
+                source, compiled = _retry_legacy(on_unresolved=_raise_first_validation)
+            else:
+                _write_artifacts(source)
+                raise GenericWorldSeedError(
+                    diagnose_world_ir_error(first_error)
+                ) from first_error
+        except PostgresCompileError as error:
+            _write_artifacts(source)
+            raise _wrap_compile_error(error) from error
+        _write_artifacts(source)
         try:
             apply_postgres(postgres, compiled)
         except Exception as error:
@@ -5972,10 +6237,7 @@ def apply_postgres_world_ir(
                     ),
                 )
             ) from error
-        if artifact_root is not None:
-            artifacts = GenericHarnessArtifactStore(artifact_root)
-            artifacts.write_source_model(source)
-            artifacts.write_world_ir(world)
+        _write_artifacts(source)
 
 
 class GenericWorldSeedError(ValueError):
@@ -6277,13 +6539,35 @@ def _sql_state_after(line: str, state: str | None) -> str | None:
             state = f"/*{depth}" if depth else None
 
 
+# pg_dump's one-line `COPY ... FROM stdin;`: its rows follow, up to a `\.` line, and are data, never SQL.
+_COPY_FROM_STDIN = re.compile(r"^\s*COPY\b[^;]*\bFROM\s+STDIN\b[^;]*;", re.IGNORECASE)
+
+
+def _lines_outside_sql(lines: list[str]) -> Iterator[tuple[str, bool]]:
+    """Each line, and whether it starts outside any string, comment, dollar-quoted body or COPY ... FROM stdin data.
+    The data runs to its `\\.` line and leaves the lexer where the COPY left it, as `bundle_sql.bundle_statements`
+    reads it, so a lone apostrophe in a row (O'Brien) hides nothing after it."""
+    state: str | None = None
+    copying = False
+    for line in lines:
+        if copying:
+            yield line, False
+            copying = line not in ("\\.\n", "\\.")
+            continue
+        yield line, state is None
+        if state is None and _COPY_FROM_STDIN.match(line):
+            copying = True
+        else:
+            state = _sql_state_after(line, state)
+
+
 def _rewrite_sql_lines(
     file: Path,
     *,
     prefix: str,
-    transform: Callable[[str, str | None], str | None],
+    transform: Callable[[str, bool], str | None],
 ) -> tuple[Path, int]:
-    """Rewrite matching top-level SQL lines outside strings, comments, and dollar-quoted blocks."""
+    """Rewrite matching top-level SQL lines outside strings, comments, dollar-quoted blocks and COPY data."""
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
@@ -6291,16 +6575,14 @@ def _rewrite_sql_lines(
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
-    state: str | None = None
     changed = 0
-    for line in lines:
-        replacement = transform(line, state)
+    for line, outside in _lines_outside_sql(lines):
+        replacement = transform(line, outside)
         if replacement is not None:
             changed += 1
             kept.append(replacement)
             continue
         kept.append(line)
-        state = _sql_state_after(line, state)
     if not changed:
         return file, 0
     descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
@@ -6313,14 +6595,14 @@ def _rewrite_sql_lines(
 
 def _without_ownership(file: Path) -> tuple[Path, int]:
     """A migration file without the dump's ownership and extension-comment statements, and how many it left out; the
-    file itself when it has none. Only a line that starts outside any string, comment or dollar-quoted body is
-    considered."""
+    file itself when it has none. Only a line that starts outside any string, comment, dollar-quoted body or COPY
+    data is considered."""
     return _rewrite_sql_lines(
         file,
         prefix="migration-",
-        transform=lambda line, state: (
+        transform=lambda line, outside: (
             "-- left out by the harness (ownership): " + line.strip() + "\n"
-            if state is None and _OWNERSHIP_ONLY.match(line)
+            if outside and _OWNERSHIP_ONLY.match(line)
             else None
         ),
     )
@@ -6338,8 +6620,8 @@ def _without_trigger_toggles(file: Path) -> tuple[Path, int]:
     """A file whose dump DISABLE / ENABLE TRIGGER ALL lines each become a replica-mode switch in place (replica mode
     suspends the same triggers and foreign-key checks), and how many it changed. The file itself when it has none."""
 
-    def _transform(line: str, state: str | None) -> str | None:
-        toggle = _TRIGGER_TOGGLE.match(line) if state is None else None
+    def _transform(line: str, outside: bool) -> str | None:
+        toggle = _TRIGGER_TOGGLE.match(line) if outside else None
         if not toggle:
             return None
         mode = "replica" if toggle.group(1) == "DISABLE" else "DEFAULT"
@@ -6867,6 +7149,9 @@ def spawn_world(
                     user_resolver=context.user_resolver,
                     require_declared_user=context.require_declared_user,
                     chown=context.chown,
+                    world_index=None
+                    if context.port_plan.is_job_shared(name)
+                    else world_index,
                 )
             else:
                 agent_environment = None
@@ -7936,6 +8221,7 @@ def _seal_world_store(
             user_resolver=context.user_resolver,
             require_declared_user=context.require_declared_user,
             chown=context.chown,
+            world_index=world_index,
         )
         # B4, p6-review-r1: fresh spawn from a just-restored data directory — the next line talks
         # to it immediately.
@@ -12697,6 +12983,10 @@ class ProcessRuntimeProvider:
                         self._context.work_directory, world_index, tracer.name
                     ),
                 )
+        if metadata.get("tool_trace_path"):
+            token = _read_hook_auth_token(Path(metadata["tool_trace_path"]).parent)
+            if token:
+                metadata["hook_auth_token"] = token
         return metadata
 
     def _drop_world_shared_databases(self, world_index: int) -> None:
@@ -13556,6 +13846,7 @@ __all__ = [
     "default_redis_command_runner",
     "default_sql_runner",
     "default_user_resolver",
+    "world_process_username",
     "freeze_baseline",
     "generate_engine_credentials",
     "healthy",

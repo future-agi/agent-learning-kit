@@ -30,6 +30,10 @@ ALLOWED: dict[tuple[str, str], frozenset[str]] = {
     ("bundle_author_v2.py", "_author_bundle_v2_impl"): frozenset(
         {"install_ladder.promote", "observe.promote"}
     ),
+    # A proof reads, without running anything, whether the bundle adopts a live
+    # schema and which capture it would accept; it never captures or adapts.
+    ("prove.py", "_captures_live_schema"): frozenset({"live.detect"}),
+    ("prove.py", "_hosted_schema"): frozenset({"live.captured", "live.CAPTURED"}),
 }
 GUARDED_MODULES = ("kit_adapt", "source_schema.live", "install_ladder", "observe")
 RUN_TIME_FILES = (

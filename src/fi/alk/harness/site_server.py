@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import hmac
+import inspect
 import json
 import logging
 import math
@@ -39,6 +40,10 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fi.alk.harness.releases import ORIGINAL_HOST_HEADER, REPLAY, SITE_KEY_HEADER
+from fi.alk.harness.world_door import (
+    CALL_EXECUTION_ID_HEADER,
+    read_call_execution_id_file,
+)
 from fi.alk.harness.url_gym.route_aliases import (
     RouteAlias,
     RouteAliasError,
@@ -89,7 +94,12 @@ DirectAccessRecorder = Callable[[str, str, str], None]
 
 
 def record_direct_access(
-    database_url: str, *, name: str, method: str, path: str
+    database_url: str,
+    *,
+    name: str,
+    method: str,
+    path: str,
+    call_execution_id: str | None = None,
 ) -> None:
     """Insert one refused `site_direct_access` row directly into `_alk_tool_trace`.
 
@@ -98,6 +108,11 @@ def record_direct_access(
     changes. Database errors are logged by type only (never leaking DSN credentials) so the caller
     always still receives 403.
     """
+    active_call_id = (
+        call_execution_id.strip()
+        if isinstance(call_execution_id, str) and call_execution_id.strip()
+        else None
+    )
     try:
         with psycopg.connect(
             database_url, autocommit=True, connect_timeout=5
@@ -123,6 +138,7 @@ def record_direct_access(
                 "effect": "write",
                 "method": method,
                 "endpoint": path,
+                "call_execution_id": active_call_id,
             }
             for column, value in optional.items():
                 if column in logged:
@@ -457,6 +473,28 @@ def build_app(
             known_tools=known_world_tools,
         )
     expected_key_bytes = site_key.encode("utf-8")
+    try:
+        call_params = inspect.signature(world.call).parameters
+        pass_call_execution_id = "call_execution_id" in call_params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in call_params.values()
+        )
+    except (TypeError, ValueError):
+        pass_call_execution_id = False
+
+    def _call_world(
+        tool_name: str, arguments: Any, call_execution_id: str | None
+    ) -> Any:
+        if pass_call_execution_id:
+            return world.call(
+                tool_name, arguments, call_execution_id=call_execution_id
+            )
+        return world.call(tool_name, arguments)
+
+    def _request_call_execution_id(request: Request) -> str | None:
+        return (
+            request.headers.get(CALL_EXECUTION_ID_HEADER) or ""
+        ).strip() or read_call_execution_id_file()
 
     async def _check_site_key(request: Request) -> JSONResponse | None:
         provided = request.headers.get(SITE_KEY_HEADER) or ""
@@ -465,9 +503,21 @@ def build_app(
         ):
             return None
         action_name = _direct_access_name(request.url.path)
-        await anyio.to_thread.run_sync(
-            lambda: recorder(action_name, request.method, request.url.path)
-        )
+        call_execution_id = _request_call_execution_id(request)
+        if on_direct_access is not None:
+            await anyio.to_thread.run_sync(
+                lambda: on_direct_access(action_name, request.method, request.url.path)
+            )
+        else:
+            await anyio.to_thread.run_sync(
+                lambda: record_direct_access(
+                    world.database_url,
+                    name=action_name,
+                    method=request.method,
+                    path=request.url.path,
+                    call_execution_id=call_execution_id,
+                )
+            )
         return JSONResponse(
             {"ok": False, "error": DIRECT_ACCESS_MESSAGE},
             status_code=403,
@@ -529,8 +579,9 @@ def build_app(
                     status_code=400,
                 )
             coerced = _coerce_form_arguments(world, tool_name, arguments)
+            call_execution_id = _request_call_execution_id(request)
             outcome = await anyio.to_thread.run_sync(
-                lambda: world.call(tool_name, coerced)
+                lambda: _call_world(tool_name, coerced, call_execution_id)
             )
             if outcome.status == "ok":
                 return JSONResponse(
@@ -553,8 +604,9 @@ def build_app(
         except RouteAliasError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         coerced = _coerce_form_arguments(world, alias.tool, extracted)
+        call_execution_id = _request_call_execution_id(request)
         outcome = await anyio.to_thread.run_sync(
-            lambda: world.call(alias.tool, coerced)
+            lambda: _call_world(alias.tool, coerced, call_execution_id)
         )
         if outcome.status == "ok":
             if alias.status_ok == 204:
@@ -633,8 +685,9 @@ def build_app(
                 status_code=400,
             )
         coerced_arguments = _coerce_form_arguments(world, tool, arguments)
+        call_execution_id = _request_call_execution_id(request)
         outcome = await anyio.to_thread.run_sync(
-            lambda: world.call(tool, coerced_arguments)
+            lambda: _call_world(tool, coerced_arguments, call_execution_id)
         )
         if outcome.status == "ok":
             return JSONResponse({"ok": True, "result": outcome.result}, status_code=200)

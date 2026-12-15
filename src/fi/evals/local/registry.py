@@ -160,6 +160,7 @@ def _register_builtin_metrics(registry: LocalMetricRegistry) -> None:
     registry.register("contains_link", ContainsLink)
     registry.register("contains_valid_link", ContainsValidLink)
     registry.register("equals", Equals)
+    registry.register("exact_match", Equals)
     registry.register("starts_with", StartsWith)
     registry.register("ends_with", EndsWith)
     registry.register("length_less_than", LengthLessThan)
@@ -175,6 +176,7 @@ def _register_builtin_metrics(registry: LocalMetricRegistry) -> None:
 
     registry.register("contains_json", ContainsJson)
     registry.register("is_json", IsJson)
+    registry.register("json_validity", IsJson)
     registry.register("json_schema", JsonSchema)
 
     # Register similarity metrics with lazy loading (they have heavy dependencies)
