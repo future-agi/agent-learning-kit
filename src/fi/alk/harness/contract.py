@@ -323,8 +323,6 @@ class ToolSpec(BaseModel):
     arg_units: dict[str, str] = Field(default_factory=dict)
     arg_required: list[str] = Field(default_factory=list)
     arg_bounds: dict[str, dict[str, int | float]] = Field(default_factory=dict)
-    # Argument names that take free-text search/query strings whose wording is the agent's own choice.
-    arg_free_text: list[str] = Field(default_factory=list)
     # What the tool hands back, by output field: its type and, where the name does not say it, its unit or format.
     returns: dict[str, str] = Field(default_factory=dict)
     # The world's tables the tool reads, and the ones it adds to, changes or deletes from, declared from its code.
@@ -372,7 +370,7 @@ class ToolSpec(BaseModel):
         # A tool with none of these fields set writes the same bytes as before those fields existed, so no
         # contract's fingerprint changes for it.
         data = handler(self)
-        for field in ("arg_required", "arg_bounds", "arg_free_text", "world_free", "refusals"):
+        for field in ("arg_required", "arg_bounds", "world_free", "refusals"):
             if not data.get(field):
                 data.pop(field, None)
         return data

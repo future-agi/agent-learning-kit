@@ -379,7 +379,7 @@ def settled_by(sub_goal: SubGoal) -> str:
     return ""
 
 
-def validate_sub_goal(sub_goal: SubGoal, *, contract: Any | None = None) -> list[str]:
+def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
     """Problems that make a sub-goal unusable.
 
     A sub-goal that settles nothing is the expensive kind of wrong: every scenario referencing it
@@ -422,7 +422,6 @@ def validate_sub_goal(sub_goal: SubGoal, *, contract: Any | None = None) -> list
         )
     problems.extend(_presence_only_problems(sub_goal))
     problems.extend(_reference_overwrite_problems(sub_goal))
-    problems.extend(_query_text_comparison_problems(sub_goal, contract=contract))
     problems.extend(_judged_problems(sub_goal))
     problems.extend(_text_leak_problems(sub_goal))
     return problems
@@ -463,7 +462,6 @@ def authored_sub_goal(
     worker_ids: set[str],
     actor_ids: set[str],
     tool_names: set[str] | frozenset[str] | None = None,
-    contract: Any | None = None,
 ) -> tuple[SubGoal, list[str]]:
     """The sub-goal an `add_sub_goal` call writes, and what makes it unusable. Every stage that writes one goes
     through here. A repair (`previous`) keeps whose result it checks and the actor it depends on when the call leaves
@@ -502,7 +500,7 @@ def authored_sub_goal(
     )
     # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
     sub_goal.verifier = settled_by(sub_goal)
-    problems = validate_sub_goal(sub_goal, contract=contract)
+    problems = validate_sub_goal(sub_goal)
     if sub_goal.worker and sub_goal.worker not in worker_ids:
         problems.append(
             f"subject_unknown_worker: {sub_goal.worker} is not one of the contract's workers"
@@ -692,30 +690,6 @@ def _reads_outcome(source: str) -> bool:
     return False
 
 
-_FREE_TEXT_METADATA_VALUES = frozenset(
-    {"free_text", "free-text", "freetext", "search_query", "search-query"}
-)
-
-
-def _contract_free_text_args(contract: Any | None) -> frozenset[str]:
-    if contract is None:
-        return frozenset()
-    keys: set[str] = set()
-    for tool in getattr(contract, "tools", None) or ():
-        for name in getattr(tool, "arg_free_text", None) or ():
-            cleaned = str(name or "").strip().lower()
-            if cleaned:
-                keys.add(cleaned)
-        for mapping in (getattr(tool, "arg_units", None), getattr(tool, "arg_types", None)):
-            if isinstance(mapping, dict):
-                for arg_name, meta in mapping.items():
-                    if str(meta or "").strip().lower() in _FREE_TEXT_METADATA_VALUES:
-                        cleaned = str(arg_name or "").strip().lower()
-                        if cleaned:
-                            keys.add(cleaned)
-    return frozenset(keys)
-
-
 def _uses_name(node: ast.AST, name: str) -> bool:
     return any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(node))
 
@@ -872,167 +846,6 @@ def _reference_overwrite_problems(sub_goal: SubGoal) -> list[str]:
                 "calls the tool more than once. Collect every matching step in a list (e.g. `wanted = []` "
                 "with `wanted.append(...)`) and assert each one is matched"
             ]
-    return []
-
-
-def _is_call_arguments_expr(node: ast.AST, call_vars: set[str], call_args_vars: set[str]) -> bool:
-    if isinstance(node, ast.Name) and node.id in call_args_vars:
-        return True
-    if isinstance(node, ast.Attribute) and node.attr in ("arguments", "args"):
-        return isinstance(node.value, ast.Name) and node.value.id in call_vars
-    if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        return any(_is_call_arguments_expr(v, call_vars, call_args_vars) for v in node.values)
-    return False
-
-
-def _reads_call_query_expr(
-    node: ast.AST,
-    call_vars: set[str],
-    call_args_vars: set[str],
-    call_query_vars: set[str],
-    free_text_keys: frozenset[str],
-) -> bool:
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and sub.id in call_query_vars:
-            return True
-        if (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Attribute)
-            and sub.func.attr == "get"
-            and sub.args
-            and _is_call_arguments_expr(sub.func.value, call_vars, call_args_vars)
-        ):
-            key = _const_str(sub.args[0])
-            if key and key.lower() in free_text_keys:
-                return True
-        if isinstance(sub, ast.Subscript) and _is_call_arguments_expr(sub.value, call_vars, call_args_vars):
-            key = _const_str(sub.slice)
-            if key and key.lower() in free_text_keys:
-                return True
-    return False
-
-
-def _query_text_comparison_problems(sub_goal: SubGoal, *, contract: Any | None = None) -> list[str]:
-    """Refuse a check that compares a contract-declared free-text query argument against `reference`.
-
-    A free-text search's wording is the agent's own choice; compare `call.result` or the record
-    acted on in `world.state()`, never the query string. When `contract` is None or declares no
-    free-text arguments, nothing is refused.
-    """
-    free_text_keys = _contract_free_text_args(contract)
-    if not free_text_keys:
-        return []
-    body = sub_goal.check
-    if not body.strip():
-        return []
-    try:
-        tree = ast.parse(textwrap.dedent(body))
-    except SyntaxError:
-        return []
-    check_fn = next(
-        (node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "check"),
-        None,
-    )
-    if check_fn is None or len(check_fn.args.args) < 3:
-        return []
-
-    calls_param = check_fn.args.args[1].arg
-    ref_param = check_fn.args.args[2].arg
-
-    call_collections: set[str] = {calls_param}
-    call_vars: set[str] = set()
-    call_args_vars: set[str] = set()
-    call_query_vars: set[str] = set()
-    ref_derived: set[str] = {ref_param}
-
-    for _ in range(5):
-        before = (
-            len(call_collections),
-            len(call_vars),
-            len(call_args_vars),
-            len(call_query_vars),
-            len(ref_derived),
-        )
-        for node in ast.walk(check_fn):
-            if isinstance(node, (ast.For, ast.comprehension)):
-                if any(_uses_name(node.iter, c) for c in call_collections):
-                    call_vars.update(_target_names(node.target))
-                if any(_uses_name(node.iter, r) for r in ref_derived):
-                    ref_derived.update(_target_names(node.target))
-            elif isinstance(node, ast.Assign):
-                val = node.value
-                uses_call = any(
-                    _uses_name(val, n) for n in (call_collections | call_vars | call_args_vars | call_query_vars)
-                )
-                if _reads_call_query_expr(val, call_vars, call_args_vars, call_query_vars, free_text_keys):
-                    for tgt in node.targets:
-                        call_query_vars.update(_target_names(tgt))
-                elif _is_call_arguments_expr(val, call_vars, call_args_vars):
-                    for tgt in node.targets:
-                        call_args_vars.update(_target_names(tgt))
-                elif (
-                    isinstance(val, ast.Subscript)
-                    and not isinstance(val.slice, ast.Slice)
-                    and isinstance(val.value, ast.Name)
-                    and val.value.id in call_collections
-                ):
-                    for tgt in node.targets:
-                        call_vars.update(_target_names(tgt))
-                elif any(_uses_name(val, c) for c in call_collections):
-                    for tgt in node.targets:
-                        call_collections.update(_target_names(tgt))
-                if any(_uses_name(val, r) for r in ref_derived) and not uses_call:
-                    for tgt in node.targets:
-                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
-                            ref_derived.add(tgt.value.id)
-                        else:
-                            ref_derived.update(_target_names(tgt))
-        if (
-            len(call_collections),
-            len(call_vars),
-            len(call_args_vars),
-            len(call_query_vars),
-            len(ref_derived),
-        ) == before:
-            break
-
-    def _is_ref_expr(expr: ast.AST) -> bool:
-        return any(_uses_name(expr, r) for r in ref_derived)
-
-    def _is_call_query(expr: ast.AST) -> bool:
-        return _reads_call_query_expr(expr, call_vars, call_args_vars, call_query_vars, free_text_keys)
-
-    compares_query = False
-    for sub in ast.walk(check_fn):
-        if isinstance(sub, ast.Compare):
-            operands = [sub.left, *sub.comparators]
-            for lhs, op, rhs in zip(operands, sub.ops, operands[1:]):
-                if not isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
-                    continue
-                if (_const_str(lhs) or "").lower() in free_text_keys:
-                    continue
-                if (_is_call_query(lhs) and _is_ref_expr(rhs)) or (_is_call_query(rhs) and _is_ref_expr(lhs)):
-                    compares_query = True
-                    break
-            if compares_query:
-                break
-        if (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Name)
-            and sub.func.id in ("same_value", "same_id")
-            and len(sub.args) >= 2
-        ):
-            a, b = sub.args[0], sub.args[1]
-            if (_is_call_query(a) and _is_ref_expr(b)) or (_is_call_query(b) and _is_ref_expr(a)):
-                compares_query = True
-                break
-    if compares_query:
-        return [
-            f"{sub_goal.name}: the check compares a search query argument as text, which fails valid agents "
-            "that search by <a search field> or <a value the caller gave> instead of the reference's exact query "
-            "wording. Compare what the search returned (`call.result`) or <the record> acted on in `world.state()`, "
-            "never the search query text"
-        ]
     return []
 
 

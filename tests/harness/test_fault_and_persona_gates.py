@@ -200,3 +200,18 @@ def test_edit_existing_scenario_with_blank_age_group_and_occupation_is_allowed(t
         persist=False,
     )
     assert not edit_res.get("is_error"), edit_res
+
+    # Resubmitting an existing scenario by its name without scenario_key -> NOT refused.
+    resubmit_by_name = {
+        k: v for k, v in edited_payload.items() if k != "scenario_key"
+    }
+    resubmit_res = accept_scenario(
+        resubmit_by_name,
+        world_root=tmp_path,
+        catalogue=catalogue,
+        kept=[existing],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+    )
+    assert not resubmit_res.get("is_error"), resubmit_res

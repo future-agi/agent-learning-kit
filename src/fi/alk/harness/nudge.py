@@ -361,7 +361,7 @@ def environment_gate(workspace: Path) -> tuple[list[dict], list[str]]:
         ], not_checked
     for one in catalogue.sub_goals:
         problems.extend(
-            _problem(one.name, "sub_goal", said) for said in validate_sub_goal(one, contract=contract)
+            _problem(one.name, "sub_goal", said) for said in validate_sub_goal(one)
         )
         if one.deterministic():
             try:
