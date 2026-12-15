@@ -4298,6 +4298,39 @@ def test_a_local_agents_package_adds_no_openai_key(
     assert described is not None and "OPENAI_API_KEY" not in described.env_names
 
 
+def test_the_agents_sdk_default_key_is_optional_when_models_carry_their_own_client(
+    tmp_path: Path,
+) -> None:
+    _write(
+        tmp_path,
+        {
+            "app/engine.py": "import os\n"
+            "from agents import Agent, OpenAIChatCompletionsModel, Runner\n"
+            "from openai import AsyncOpenAI\n"
+            "model = OpenAIChatCompletionsModel(\n"
+            "    model='m',\n"
+            "    openai_client=AsyncOpenAI(api_key=os.environ['GATEWAY_API_KEY']),\n"
+            ")\n"
+            "triage = Agent(name='triage', model=model)\n"
+            "Runner.run_sync(triage, 'hi')\n",
+            "app/chat.py": "from agents import Agent\n"
+            "from app.engine import model, triage\n"
+            "helper = Agent(name='helper', model=model)\n"
+            "tool = helper.as_tool(tool_name='helper', tool_description='d')\n",
+        },
+    )
+
+    agent = _agent(_walk(tmp_path), "app/chat.py")
+    described = describe_entry(tmp_path, "app/chat.py", "", deadline=FOREVER)
+
+    for row in (agent, described):
+        assert row is not None
+        assert "OPENAI_API_KEY" in row.env_names
+        assert "OPENAI_API_KEY" not in row.required_env
+        assert "OPENAI_API_KEY" not in row.unclear_env
+        assert "GATEWAY_API_KEY" in row.required_env
+
+
 def test_a_local_agents_package_keeps_the_frameworks_an_entry_absorbs(
     tmp_path: Path,
 ) -> None:
