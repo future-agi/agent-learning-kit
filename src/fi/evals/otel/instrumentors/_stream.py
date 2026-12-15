@@ -9,23 +9,34 @@ if OTEL_AVAILABLE:
     from opentelemetry.trace import Status, StatusCode
 
 
-def _stream_failure(error, transform=None):
+def _failure(error, transform, prefix):
     message = transform(error) if transform is not None else None
-    return message or f"Stream failed: {type(error).__name__}"
+    return message or f"{prefix}: {type(error).__name__}"
+
+
+def _stream_failure(error, transform=None):
+    return _failure(error, transform, "Stream failed")
+
+
+def _record_failure(span, description, error):
+    # Never record_exception: its message and stacktrace carry the unfiltered text.
+    span.set_status(Status(StatusCode.ERROR, description))
+    span.add_event("exception", {"exception.type": type(error).__name__})
 
 
 @contextmanager
-def response_span(tracer, name, attributes, *, streaming, filters):
+def response_span(tracer, name, attributes, *, streaming, filters, error_filter=None):
     if not streaming:
-        # Unchanged span handling for non-streaming calls: OTel's defaults still
-        # record the failure and set the final "Type: message" ERROR description.
-        with tracer.start_as_current_span(name, attributes=attributes) as span:
+        # error_filter is the request's error filter (content_policy.stream_filters(...).error):
+        # None unless prompt and completion capture are both on and redaction rules are set.
+        with tracer.start_as_current_span(
+            name, attributes=attributes, record_exception=False, set_status_on_exception=False,
+        ) as span:
             try:
                 yield span
-            except Exception as error:
+            except BaseException as error:
                 if OTEL_AVAILABLE:
-                    span.set_status(Status(StatusCode.ERROR, str(error)))
-                    span.record_exception(error)
+                    _record_failure(span, _failure(error, error_filter, "Call failed"), error)
                 raise
         return
     # Disable OTel's automatic exception recording even for unwrapped streams:
@@ -40,8 +51,7 @@ def response_span(tracer, name, attributes, *, streaming, filters):
             try:
                 if OTEL_AVAILABLE:
                     description = _stream_failure(error, filters.error if filters is not None else None)
-                    span.set_status(Status(StatusCode.ERROR, description))
-                    span.add_event("exception", {"exception.type": type(error).__name__})
+                    _record_failure(span, description, error)
             finally:
                 if filters is not None:
                     span.end()

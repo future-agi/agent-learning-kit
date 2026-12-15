@@ -234,6 +234,134 @@ def test_capture_flags_follow_the_policy_unless_set_explicitly(publish_policy):
     assert attrs[PROMPT] == "[user]: hi" and attrs[COMPLETION_ATTR] == "hello"
 
 
+@pytest.mark.parametrize("library", ["openai", "anthropic"])
+def test_public_instrument_options_reach_the_patched_client(library, monkeypatch, publish_policy):
+    import sys
+
+    from fi.evals.otel import instrumentors
+
+    stream = iter(())
+    if library == "openai":
+        from openai.resources.chat.completions import Completions as resource
+
+        instrumentor = OpenAIInstrumentor()
+        reply = _chat_response("reply")
+    else:
+        resource = SimpleNamespace(create=None)
+        messages = SimpleNamespace(Messages=resource, AsyncMessages=SimpleNamespace(create=None))
+        monkeypatch.setitem(sys.modules, "anthropic.resources", SimpleNamespace(messages=messages))
+        instrumentor = AnthropicInstrumentor()
+        reply = _anthropic_reply()
+        reply.content = [SimpleNamespace(type="text", text="reply")]
+
+    def create(_self, **kwargs):
+        return stream if kwargs.get("stream") else reply
+
+    monkeypatch.setattr(resource, "create", create)
+    manager = instrumentors.InstrumentorManager()
+    manager.add(instrumentor)
+    monkeypatch.setattr(instrumentors, "get_manager", lambda: manager)
+    exporter = _export_to_memory(instrumentor)
+    request = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    direct = type(instrumentor)()
+    try:
+        direct.instrument()
+        assert direct.is_instrumented
+        owned_create = resource.create
+        with pytest.raises(RuntimeError, match="already patched by another instrumentor"):
+            instrumentors.instrument(library, capture_prompts=False)
+        with pytest.raises(RuntimeError, match="already patched by another instrumentor"):
+            instrumentors.instrument_all(capture_prompts=False)
+        assert not instrumentor.is_instrumented
+        assert resource.create is owned_create
+    finally:
+        instrumentor.uninstrument()
+        direct.uninstrument()
+    assert resource.create is create
+
+    try:
+        assert instrumentors.instrument(library, capture_prompts=False, capture_streaming=False)
+        assert resource.create(None, stream=True, **request) is stream
+        assert resource.create(None, **request) is reply
+        attrs = exporter.get_finished_spans()[-1].attributes
+        assert PROMPT not in attrs and attrs[COMPLETION_ATTR] == "reply"
+
+        # Reconfiguring an active patch does not wrap the provider a second time.
+        patched = resource.create
+        assert instrumentors.instrument_all(capture_completions=False) == []
+        assert resource.create is patched
+        with pytest.raises(TypeError, match="capture_streaming"):
+            instrumentors.instrument(library, capture_prompts=True, capture_streaming="false")
+        with pytest.raises(TypeError, match="unsupported_flag"):
+            instrumentors.instrument_all(unsupported_flag=True)
+        assert resource.create(None, **request) is reply
+        attrs = exporter.get_finished_spans()[-1].attributes
+        assert PROMPT not in attrs and COMPLETION_ATTR not in attrs
+
+        assert instrumentors.uninstrument(library)
+        assert instrumentors.instrument_all() == [library]
+        assert resource.create(None, **request) is reply
+        attrs = exporter.get_finished_spans()[-1].attributes
+        assert attrs[PROMPT] == "[user]: hi" and attrs[COMPLETION_ATTR] == "reply"
+    finally:
+        instrumentor.uninstrument()
+
+
+def test_cached_raw_response_method_traces_under_the_reinstalled_options(stub_url, publish_policy):
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+    request = {"model": "stub-model", "messages": [{"role": "user", "content": ACCOUNT}]}
+    with openai.OpenAI(api_key="placeholder-not-a-key", base_url=stub_url) as client:
+        instrumentor.instrument(capture_prompts=True)
+        try:
+            # The SDK caches this helper with the create method it saw on first access.
+            raw = client.chat.completions.with_raw_response
+            assert raw.create(**request).parse().choices[0].message.content == "hello"
+            instrumentor.uninstrument()
+            instrumentor.instrument(capture_prompts=False)
+            assert raw.create(**request).parse().choices[0].message.content == "hello"
+        finally:
+            instrumentor.uninstrument()
+    first, second = exporter.get_finished_spans()  # one span per cached call
+    assert first.attributes[PROMPT] == f"[user]: {ACCOUNT}"
+    assert second.attributes["gen_ai.request.model"] == "stub-model"
+    assert PROMPT not in second.attributes
+
+
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_reconfiguring_capture_leaves_an_in_flight_call_on_its_original_options(publish_policy, is_async):
+    instrumentor = OpenAIInstrumentor()
+    exporter = _export_to_memory(instrumentor)
+
+    def reconfigure():
+        # Stands in for another caller switching the options while the provider is busy.
+        instrumentor.instrument(capture_prompts=False, capture_completions=True)
+        assert instrumentor._capture_prompts is False and instrumentor._capture_completions is True
+        return _chat_response("hello")
+
+    def create(_self, **kwargs):
+        return reconfigure()
+
+    async def create_async(_self, **kwargs):
+        await asyncio.sleep(0)
+        return reconfigure()
+
+    instrumentor.instrument(capture_prompts=True, capture_completions=False)
+    try:
+        wrapped = instrumentor._wrap_chat_create(
+            create_async if is_async else create, is_async=is_async
+        )
+        result = wrapped(None, model="stub-model", messages=[{"role": "user", "content": "hi"}])
+        if is_async:
+            asyncio.run(result)
+    finally:
+        instrumentor.uninstrument()
+
+    attrs = _only_span(exporter)
+    assert attrs[PROMPT] == "[user]: hi"
+    assert COMPLETION_ATTR not in attrs
+
+
 def test_max_content_length_truncates_after_redaction(publish_policy):
     publish_policy(ContentConfig(redact_pii=True, max_content_length=20))
     instrumentor = OpenAIInstrumentor()
@@ -367,6 +495,235 @@ class _CustomInstrumentor(BaseInstrumentor):
 
     def uninstrument(self, **kwargs) -> None:
         return None
+
+
+def test_bulk_instrumentation_reports_only_confirmed_state_changes():
+    from fi.evals.otel.instrumentors import InstrumentorManager
+
+    manager = InstrumentorManager()
+    inst = _CustomInstrumentor()  # both methods return without changing state
+    manager.add(inst)
+    assert manager.instrument_all() == []
+    inst._instrumented = True
+    assert manager.uninstrument_all() == []
+
+
+def _assert_error_span(exporter, expected):
+    from opentelemetry.trace import StatusCode
+
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code == StatusCode.ERROR
+    assert span.status.description == expected
+    (event,) = span.events  # no second, raw SDK-generated event
+    assert event.name == "exception"
+    # The event names the type only; any text the policy permits is in the status.
+    assert dict(event.attributes) == {"exception.type": "ValueError"}
+    assert EMAIL not in span.to_json() and ACCOUNT not in span.to_json()
+    return span
+
+
+@pytest.mark.parametrize(
+    "endpoint,is_async",
+    [(endpoint, is_async) for endpoint in ("chat", "messages", "embeddings", "base")
+     for is_async in (False, True)] + [("legacy", False)],
+)
+def test_client_errors_reach_callers_but_export_only_redacted_text(publish_policy, endpoint, is_async):
+    publish_policy(ContentConfig(redact_pii=True, redact_patterns=[ACCOUNT_PATTERN], max_content_length=25))
+    error = ValueError(f"{ACCOUNT} {EMAIL} additional detail")
+
+    def fail(*args, **kwargs):
+        raise error
+
+    async def fail_async(*args, **kwargs):
+        raise error
+
+    original = fail_async if is_async else fail
+    if endpoint == "base":
+        inst = _CustomInstrumentor()
+        wrap = inst.wrap_async_method if is_async else inst.wrap_method
+        call = wrap(original, "custom.generate")
+    elif endpoint == "messages":
+        inst = AnthropicInstrumentor()
+        call = inst._wrap_messages_create(original, is_async)
+    else:
+        inst = OpenAIInstrumentor()
+        wrap = {"chat": inst._wrap_chat_create, "embeddings": inst._wrap_embeddings_create,
+                "legacy": inst._wrap_completions_create}[endpoint]
+        call = wrap(original, is_async)
+    exporter = _export_to_memory(inst)
+    with pytest.raises(ValueError) as caught:
+        result = call(None, model="m")
+        if is_async:
+            asyncio.run(result)
+    assert caught.value is error
+    _assert_error_span(exporter, "[REDACTED] [REDACTED] additional detail"[:25])
+
+
+@pytest.mark.parametrize("context", ["manual","eval", "eval-context", "guardrail"])
+def test_other_tracing_contexts_do_not_record_the_raw_exception(publish_policy, monkeypatch, context):
+    from opentelemetry import trace
+
+    from fi.evals.otel import enrichment, trace_llm_call
+
+    publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN]))
+    provider = TracerProvider()
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    error = ValueError(ACCOUNT)
+
+    with pytest.raises(ValueError) as caught:
+        if context == "guardrail":
+            from fi.evals.guardrails.base import _trace_guardrail
+
+            @_trace_guardrail
+            def screen(_self, content):
+                raise error
+
+            screen(None, "hi")
+        else:
+            span_context = {
+                "manual": trace_llm_call,
+                "eval": enrichment.create_evaluation_span,
+                "eval-context": enrichment.EvaluationSpanContext,
+            }[context]
+            with span_context("test"):
+                raise error
+    assert caught.value is error
+    _assert_error_span(exporter, "[REDACTED]")
+
+
+@pytest.mark.parametrize("endpoint", ["chat", "base"])
+@pytest.mark.parametrize("suppress", ["none", "prompt", "completion", "invalid-policy"])
+def test_unsafe_error_text_is_omitted_without_losing_the_failure(publish_policy, suppress, endpoint):
+    # Every case has a redaction rule, so each differs from the "none" control only in its veto.
+    content = ContentConfig(
+        redact_patterns=[ACCOUNT_PATTERN], capture_completions=suppress != "completion"
+    )
+    if suppress == "invalid-policy":
+        content.max_content_length = 0
+    publish_policy(content)
+    capture_prompts = False if suppress == "prompt" else None
+    kind = OpenAIInstrumentor if endpoint == "chat" else _CustomInstrumentor
+    inst = kind(capture_prompts=capture_prompts)
+    exporter = _export_to_memory(inst)
+
+    def fail(*args, **kwargs):
+        raise ValueError(f"{ACCOUNT} provider detail")
+
+    if endpoint == "chat":
+        call = inst._wrap_chat_create(fail, False)
+    else:
+        call = inst.wrap_method(fail, "custom.generate")
+    with pytest.raises(ValueError, match="provider detail"):
+        call(None, model="m")
+    if suppress == "none":
+        # The filtered diagnostic is exported when nothing vetoes it.
+        _assert_error_span(exporter, "[REDACTED] provider detail")
+    else:
+        span = _assert_error_span(exporter, "Call failed: ValueError")
+        assert "provider detail" not in span.to_json()
+
+
+# Span types outside the provider create calls; each follows the same error-text rule.
+_FAILING_SPANS = (
+    "embeddings", "embeddings-async", "base", "base-async", "manual", "guardrail", "eval",
+    "eval-context",
+)
+_PROVIDER_ERROR = f"{ACCOUNT} provider detail"
+
+
+def _fail_in_span(kind, monkeypatch, during=lambda: None):
+    """Fail one call inside a span of the given type; `during` runs in the call before it raises."""
+    from opentelemetry import trace
+
+    from fi.evals.otel import enrichment, trace_llm_call
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    error = ValueError(_PROVIDER_ERROR)
+
+    def fail(*args, **kwargs):
+        during()
+        raise error
+
+    async def fail_async(*args, **kwargs):
+        fail()
+
+    with pytest.raises(ValueError) as caught:
+        if kind.startswith(("embeddings", "base")):
+            is_async = kind.endswith("-async")
+            original = fail_async if is_async else fail
+            if kind.startswith("embeddings"):
+                inst = OpenAIInstrumentor()
+                call = inst._wrap_embeddings_create(original, is_async)
+            else:
+                inst = _CustomInstrumentor()
+                wrap = inst.wrap_async_method if is_async else inst.wrap_method
+                call = wrap(original, "custom.generate")
+            inst._tracer = provider.get_tracer("test")
+            result = call(None, model="m", input="hi")
+            if is_async:
+                asyncio.run(result)
+        elif kind == "guardrail":
+            from fi.evals.guardrails.base import _trace_guardrail
+
+            @_trace_guardrail
+            def screen(_self, content):
+                fail()
+
+            screen(None, "hi")
+        else:
+            span_context = {
+                "manual": trace_llm_call,
+                "eval": enrichment.create_evaluation_span,
+                "eval-context": enrichment.EvaluationSpanContext,
+            }[kind]
+            with span_context("test"):
+                fail()
+    assert caught.value is error
+    return exporter
+
+
+@pytest.mark.parametrize("kind", _FAILING_SPANS)
+@pytest.mark.parametrize("allowed", [False, True], ids=["default-policy", "policy-allows"])
+def test_failed_span_exports_error_text_only_when_the_policy_allows(
+    publish_policy, monkeypatch, kind, allowed,
+):
+    if allowed:
+        # Capture is on and redaction rules are set, so filtered error text is allowed.
+        publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN]))
+    exporter = _fail_in_span(kind, monkeypatch)
+    expected = "[REDACTED] provider detail" if allowed else "Call failed: ValueError"
+    span = _assert_error_span(exporter, expected)
+    if not allowed:
+        assert "provider detail" not in span.to_json()
+
+
+@pytest.mark.parametrize("kind", _FAILING_SPANS)
+@pytest.mark.parametrize("allowed_at_start", [False, True], ids=["default-first", "allowing-first"])
+def test_failed_span_error_text_follows_the_policy_at_call_start(
+    publish_policy, monkeypatch, kind, allowed_at_start,
+):
+    allowing = ContentConfig(redact_patterns=[ACCOUNT_PATTERN])
+    if allowed_at_start:
+        publish_policy(allowing)
+
+    def switch():
+        # The policy changes inside the call; the span keeps the decision taken when it started.
+        if allowed_at_start:
+            reset_content_policy()
+        else:
+            publish_policy(allowing)
+
+    exporter = _fail_in_span(kind, monkeypatch, during=switch)
+    expected = "[REDACTED] provider detail" if allowed_at_start else "Call failed: ValueError"
+    span = _assert_error_span(exporter, expected)
+    if not allowed_at_start:
+        assert "provider detail" not in span.to_json()
 
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
@@ -609,32 +966,70 @@ def test_failed_stream_create_exports_an_error_before_handoff(publish_policy, is
 
 @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
-def test_failed_create_keeps_the_error_status_description(provider, is_async):
+@pytest.mark.parametrize("mode", ["default", "capture-off", "no-prompts", "no-completions", "redacted"])
+def test_failed_non_streaming_create_exports_neither_secret_nor_prompt_text(
+    publish_policy, provider, is_async, mode,
+):
     from opentelemetry.trace import StatusCode
 
-    # The non-streaming create path keeps the committed "Type: message" text.
+    token, fragment = "sk-test-1234567890", "private prompt fragment"
+    filtered = "token=[REDACTED] prompt=[REDACTED]"
+    if mode != "default":
+        # Every mode but "default" configures rules, so only the capture flags decide.
+        publish_policy(ContentConfig(
+            capture_prompts=mode != "no-prompts", redact_patterns=[r"sk-test-\d+", fragment],
+            max_content_length=len(filtered),
+        ))
+    options = {}
+    if mode == "capture-off":
+        options = {"capture_prompts": False, "capture_completions": False}
+    elif mode == "no-completions":
+        options = {"capture_completions": False}
     if provider == "openai":
-        instrumentor = OpenAIInstrumentor()
+        instrumentor = OpenAIInstrumentor(**options)
         wrap = instrumentor._wrap_chat_create
     else:
-        instrumentor = AnthropicInstrumentor()
+        instrumentor = AnthropicInstrumentor(**options)
         wrap = instrumentor._wrap_messages_create
     exporter = _export_to_memory(instrumentor)
+    kind = asyncio.CancelledError if is_async else RuntimeError
+    text = f"token={token} prompt={fragment}; trailing diagnostics"
+    error = kind(text)
 
     def create(_self, **kwargs):
-        raise RuntimeError("create failed")
+        # Filtering must use the policy at request start, not the one at failure.
+        publish_policy(ContentConfig())
+        raise error
 
     async def create_async(_self, **kwargs):
-        raise RuntimeError("create failed")
+        return create(_self, **kwargs)
 
     wrapped = wrap(create_async if is_async else create, is_async=is_async)
-    with pytest.raises(RuntimeError, match="create failed"):
-        result = wrapped(None, model="m", messages=[])
-        if is_async:
-            asyncio.run(result)
+    # With no rules the prompt attribute is raw by design, so there the fragment is only in the error.
+    prompt = "hi" if mode == "default" else fragment
+    request = {"model": "m", "messages": [{"role": "user", "content": prompt}]}
+    if is_async:
+        async def call():
+            with pytest.raises(kind) as raised:
+                await wrapped(None, **request)
+            return raised.value
+
+        caught = asyncio.run(call())
+    else:
+        with pytest.raises(kind) as raised:
+            wrapped(None, **request)
+        caught = raised.value
+    assert caught is error and str(caught) == text  # the caller gets the original exception
+
     (span,) = exporter.get_finished_spans()
     assert span.status.status_code == StatusCode.ERROR
-    assert span.status.description == "RuntimeError: create failed"
+    assert span.status.description == (filtered if mode == "redacted" else f"Call failed: {kind.__name__}")
+    (event,) = span.events  # no second, SDK-recorded event with message and stacktrace
+    assert event.name == "exception"
+    assert dict(event.attributes) == {"exception.type": kind.__name__}
+    exported = span.to_json()
+    assert token not in exported and fragment not in exported
+    assert "trailing diagnostics" not in exported
 
 
 def test_disabled_stream_capture_does_not_take_ownership_of_the_response():
@@ -1195,11 +1590,13 @@ def test_framework_evaluator_result_and_error_text_follow_completion_policy(
     attrs = _only_span(exporter)
     assert not any(EMAIL in key for key in attrs)
     assert attrs["eval.automatic.score"] == 0.5
-    for key in ("eval.check.annotation", "eval.broken.error"):
-        if capture:
-            assert attrs[key] == "[REDACTED] [REDACTED] f"
-        else:
-            assert key not in attrs
+    if capture:
+        assert attrs["eval.check.annotation"] == "[REDACTED] [REDACTED] f"
+    else:
+        assert "eval.check.annotation" not in attrs
+    # capture_prompts is False when capture=True and capture_completions is False when capture=False,
+    # so the failed-call error rule omits eval.broken.error in both cases.
+    assert "eval.broken.error" not in attrs
     assert attrs["eval.check.score"] == 0.25 and attrs["eval.check.passed"] is False
     assert attrs["eval.check.status"] == "completed" and attrs["eval.check.version"] == "1.2"
     assert attrs["eval.broken.status"] == "failed" and attrs["eval.broken.latency_ms"] >= 0
@@ -1225,7 +1622,7 @@ def test_framework_public_enrichment_filters_attributes_and_events(publish_polic
         with pytest.raises(ValueError):
             with SpanEnricher("check", version) as enricher:
                 assert enricher.set_result({"annotation": text, "score": 0})
-                assert enricher.set_error(text)
+                assert enricher.set_error(text) is capture
                 raise ValueError(text)
 
     (finished,) = exporter.get_finished_spans()
@@ -1353,6 +1750,197 @@ def test_object_messages_are_redacted_as_their_text(publish_policy, provider):
         )
 
     assert _only_span(exporter)[PROMPT] == "[user]: [REDACTED]"
+
+
+@pytest.mark.parametrize("capture", [True, False])
+def test_framework_error_attributes_follow_policy_without_changing_the_result(publish_policy, capture):
+    from fi.evals.framework.enrichment import SpanEnricher
+    from fi.evals.framework.evaluators.blocking import BlockingEvaluator
+    from fi.evals.framework.evaluators.non_blocking import NonBlockingEvaluator
+    from fi.evals.framework.types import FrameworkEvalResult
+
+    publish_policy(ContentConfig(redact_pii=True, capture_prompts=capture))
+    expected = "[REDACTED]" if capture else None
+    result = FrameworkEvalResult.failure("metric", "1", EMAIL)
+    assert result.to_span_attributes().get("error") == expected
+    assert result.error == EMAIL and result.failed
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("evaluate") as span:
+        BlockingEvaluator()._enrich_span(None, result)
+        carrier = SimpleNamespace(enrich_span=span.set_attributes)
+        NonBlockingEvaluator()._enrich_span_failure("background", result, carrier)
+        with pytest.raises(ValueError):
+            with SpanEnricher("explicit") as enricher:
+                assert enricher.set_error(EMAIL) is capture
+                raise ValueError(EMAIL)
+        with SpanEnricher("handled") as enricher:
+            assert enricher.set_error(EMAIL) is capture
+        returned = {"error": EMAIL, "score": 0}
+        with SpanEnricher("returned") as enricher:
+            assert enricher.set_result(returned)
+        assert returned == {"error": EMAIL, "score": 0}
+
+    (finished,) = exporter.get_finished_spans()
+    assert finished.attributes["eval.returned.score"] == 0
+    for name in ("metric", "background", "explicit", "handled", "returned"):
+        assert finished.attributes[f"eval.{name}.status"] == "failed"
+        assert finished.attributes.get(f"eval.{name}.error") == expected
+    failures = {e.attributes["eval.name"]: e for e in finished.events if e.name == "eval.failed"}
+    assert set(failures) == {"explicit", "handled", "returned"}
+    assert failures["explicit"].attributes.get("error") == expected
+    assert all(e.name != "eval.completed" for e in finished.events)
+    assert EMAIL not in finished.to_json()
+
+
+@pytest.mark.parametrize("capture", [False, True])
+@pytest.mark.parametrize("background", [False, True])
+def test_returned_evaluation_error_is_filtered_on_export(publish_policy, capture, background):
+    from fi.evals.framework.evaluators.blocking import BlockingEvaluator
+    from fi.evals.framework.evaluators.non_blocking import NonBlockingEvaluator
+    from fi.evals.framework.protocols import create_evaluation
+
+    publish_policy(ContentConfig(capture_prompts=capture, redact_patterns=[ACCOUNT_PATTERN]))
+    evaluation = create_evaluation("metric", evaluate_fn=lambda _: {"error": ACCOUNT, "score": 0})()
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("evaluate"):
+        if background:
+            with NonBlockingEvaluator() as evaluator:
+                result = evaluator.evaluate_single(evaluation, {}).result(timeout=5)
+        else:
+            result = BlockingEvaluator().evaluate_single(evaluation, {})
+
+    assert result.value["error"] == ACCOUNT
+    attrs = _only_span(exporter)
+    assert attrs["eval.metric.score"] == 0
+    assert attrs["eval.metric.status"] == "failed"
+    assert attrs.get("eval.metric.error") == ("[REDACTED]" if capture else None)
+
+
+@pytest.mark.parametrize("api", ["local", "hybrid", "unified"])
+@pytest.mark.parametrize("capture", [False, True])
+def test_local_validation_error_is_not_exported_as_a_scored_explanation(
+    publish_policy, monkeypatch, capture, api,
+):
+    from opentelemetry import trace
+
+    from fi.evals import evaluate
+    from fi.evals.local import HybridEvaluator, LocalEvaluator
+
+    publish_policy(ContentConfig(capture_prompts=capture, redact_patterns=[ACCOUNT_PATTERN]))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    tracer = provider.get_tracer("test")
+    monkeypatch.setattr(trace, "get_tracer", provider.get_tracer)
+
+    def run(inputs):
+        if api == "unified":  # Creates its own evaluation span.
+            return evaluate("equals", engine="local", **inputs)
+        evaluator = HybridEvaluator() if api == "hybrid" else LocalEvaluator()
+        with tracer.start_as_current_span("evaluate"):
+            return evaluator.evaluate("equals", [inputs]).results.eval_results[0]
+
+    assert ACCOUNT in run({"response": [ACCOUNT]}).reason
+    run({"response": "a", "expected_response": "b"})
+
+    invalid, measured = exporter.get_finished_spans()
+    assert ACCOUNT not in invalid.to_json()
+    assert "gen_ai.evaluation.explanation" not in invalid.attributes
+    assert "gen_ai.evaluation.score.value" not in invalid.attributes
+    (failure,) = invalid.events
+    assert failure.name == "eval.failed"
+    assert failure.attributes["gen_ai.evaluation.name"] == "equals"
+    if capture:
+        assert "[REDACTED]" in failure.attributes["error"]
+    else:
+        assert "error" not in failure.attributes
+    assert measured.attributes["gen_ai.evaluation.score.value"] == 0
+    assert measured.attributes["gen_ai.evaluation.explanation"] == "Response does not match."
+
+
+@pytest.mark.parametrize("raises", [False, True])
+def test_local_judge_diagnostic_is_not_a_completion(publish_policy, raises):
+    from fi.evals.local import HybridEvaluator
+
+    def judge(**kwargs):
+        if raises:
+            raise ValueError(kwargs["query"])
+        return {"error": True, "score": 0, "reason": kwargs["query"]}
+
+    publish_policy(ContentConfig(capture_prompts=False, capture_completions=True))
+    evaluator = HybridEvaluator(local_llm=SimpleNamespace(is_available=lambda: True, judge=judge))
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("judge"):
+        result = evaluator.evaluate("custom_llm_judge", [{"query": ACCOUNT}])
+    assert ACCOUNT in result.results.eval_results[0].reason
+    (span,) = exporter.get_finished_spans()
+    (event,) = span.events
+    assert event.name == "eval.failed" and "error" not in event.attributes
+    assert ACCOUNT not in span.to_json()
+    assert "gen_ai.evaluation.score.value" not in span.attributes
+
+
+@pytest.mark.parametrize("policy", ["unset", "default", "patterns"])
+def test_eval_failure_text_follows_the_failed_call_rule(publish_policy, monkeypatch, policy):
+    from fi.evals.framework.enrichment import SpanEnricher
+    from fi.evals.framework.evaluators.blocking import BlockingEvaluator
+    from fi.evals.framework.protocols import create_evaluation
+    from fi.evals.otel import enrichment
+
+    if policy == "default":
+        publish_policy(ContentConfig())
+    elif policy == "patterns":
+        publish_policy(ContentConfig(redact_patterns=[ACCOUNT_PATTERN]))
+    monkeypatch.setattr(enrichment, "_auto_enrichment_enabled", True)
+    diagnostic = f"{ACCOUNT} provider detail"
+
+    def evaluate(_inputs):
+        raise ValueError(diagnostic)
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    with provider.get_tracer("test").start_as_current_span("evaluate") as span:
+        assert enrichment.enrich_span_with_evaluation(
+            "judge", 0, reason=diagnostic, span=span, metadata={"output_type": "error"}
+        )
+        result = BlockingEvaluator().evaluate_single(
+            create_evaluation("metric", evaluate_fn=evaluate)(), {}
+        )
+        with pytest.raises(ValueError):
+            with SpanEnricher("explicit"):
+                raise ValueError(diagnostic)
+
+    assert result.error == diagnostic and result.failed
+    (finished,) = exporter.get_finished_spans()
+    (judge,) = [e for e in finished.events if e.attributes.get("gen_ai.evaluation.name") == "judge"]
+    (explicit,) = [
+        e for e in finished.events
+        if e.name == "eval.failed" and e.attributes.get("eval.name") == "explicit"
+    ]
+    assert judge.name == "eval.failed"
+    for name in ("metric", "explicit"):
+        assert finished.attributes[f"eval.{name}.status"] == "failed"
+    errors = [
+        judge.attributes.get("error"),
+        finished.attributes.get("eval.metric.error"),
+        explicit.attributes.get("error"),
+    ]
+    if policy == "patterns":
+        # With redaction rules the filtered text is still exported.
+        assert errors == ["[REDACTED] provider detail"] * 3
+    else:
+        # Without them each path keeps the failure and exports no error text.
+        assert errors == [None] * 3
+        assert "provider detail" not in finished.to_json()
+    assert ACCOUNT not in finished.to_json()
 
 
 def test_evaluation_attributes_follow_the_completion_policy(publish_policy):

@@ -503,6 +503,7 @@ class HybridEvaluator:
                                 name=metric_name,
                                 output=None,
                                 reason=error_reason,
+                                output_type="error",
                                 runtime=runtime,
                                 status="failed",
                                 error=error_reason,
@@ -514,6 +515,7 @@ class HybridEvaluator:
                                 name=metric_name,
                                 output=score,
                                 reason=reason,
+                                output_type="error" if isinstance(judge_result, dict) and judge_result.get("error") else None,
                                 runtime=runtime,
                                 metrics=[{
                                     "name": metric_name,
@@ -532,6 +534,7 @@ class HybridEvaluator:
                             name=metric_name,
                             output=None,
                             reason=error_reason,
+                            output_type="error",
                             runtime=runtime,
                             status="failed",
                             error=error_reason,
@@ -566,6 +569,8 @@ class HybridEvaluator:
 
         if mode == RoutingMode.LOCAL:
             result = self.evaluate_local_partition([eval_spec])
+            if can_run_locally(template):
+                return result  # LocalEvaluator already enriched these heuristic rows.
         else:
             result = self._evaluate_cloud([eval_spec])
 
