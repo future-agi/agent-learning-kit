@@ -9596,6 +9596,9 @@ def test_platform_evals_bare_cli_atomic_precedence_and_explicit_base_url(monkeyp
                 items=[SimpleNamespace(name="agent-goal", id="t1", instructions="x")]
             )
 
+        def get_template(self, _template_id):
+            return SimpleNamespace(name="agent-goal", id="t1", instructions="x")
+
         def update_template(self, *_args, **_kwargs):
             return None
 

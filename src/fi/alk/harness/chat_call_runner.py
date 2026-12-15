@@ -2046,7 +2046,9 @@ class HostedChatCallRunner:
                     runtime,
                     self._context.evidence_seam,
                     transcript.calls,
-                    worker_names=contract_worker_names(self._context.bundle_dir),
+                    worker_names=contract_worker_names(
+                        self._context.bundle_dir, include_unlabelled=True
+                    ),
                     strict=True,
                     **(
                         {"call_execution_id": call_execution_id}

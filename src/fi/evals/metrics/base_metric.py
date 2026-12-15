@@ -115,6 +115,8 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
             reason = ""
             status = None
             error = None
+            usage = None
+            model = None
 
             # Check if the prepared_item is an exception from the validation step
             if isinstance(prepared_item, Exception):
@@ -129,6 +131,10 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 reason = result_dict.get("reason")
                 error = result_dict.get("error")
                 status = result_dict.get("status") or ("failed" if error else None)
+                raw_usage = result_dict.get("usage")
+                if isinstance(raw_usage, dict):
+                    usage = dict(raw_usage)
+                    model = usage.get("model")
 
             end_time = time.perf_counter()
             runtime_ms = int((end_time - start_time) * 1000)
@@ -139,8 +145,10 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 reason=reason,
                 runtime=runtime_ms,
                 output_type="score",  # Default, can be customized if needed
+                model=model,
                 status=status,
                 error=error,
+                usage=usage,
             )
             eval_results.append(eval_result)
 

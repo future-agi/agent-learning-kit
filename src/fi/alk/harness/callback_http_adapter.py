@@ -11,10 +11,12 @@ private copy of it, not an import.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import dataclasses
 import importlib
 import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -440,6 +442,12 @@ def _load_callback() -> Any:
     if not callable(obj):
         raise RuntimeError(f"callback entrypoint is not callable: {target!r}")
     return obj
+
+
+# Set by main(): the callback is loaded after the loop exists, and every coroutine runs
+# on that one loop so loop-bound resources survive between turns.
+CALLBACK: Any = None
+LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def _json_fields(value: dict[str, Any]) -> dict[str, Any]:
@@ -929,15 +937,8 @@ async def _drain_async_gen(gen: Any) -> Any:
     return last
 
 
-async def _await_result(result: Any) -> Any:
-    try:
-        return await result
-    except (SystemExit, KeyboardInterrupt) as exc:
-        raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
-
-
-async def _invoke_in_loop(callback: Any, payload: dict[str, Any]) -> Any:
-    result = _call_with_introspection(callback, payload)
+async def _invoke_in_loop(payload: dict[str, Any]) -> Any:
+    result = _call_with_introspection(CALLBACK, payload)
     if inspect.isasyncgen(result):
         return await _drain_async_gen(result)
     if inspect.isawaitable(result):
@@ -950,36 +951,100 @@ async def _invoke_in_loop(callback: Any, payload: dict[str, Any]) -> Any:
     return result
 
 
-class Handler(BaseHTTPRequestHandler):
-    callback: Any
-    loop: asyncio.AbstractEventLoop
+async def _guarded(awaitable: Any) -> Any:
+    # An exit in the callback must not stop the shared loop; answer it as an error.
+    try:
+        return await awaitable
+    except (SystemExit, KeyboardInterrupt) as exc:
+        raise RuntimeError(f"the callback raised {type(exc).__name__}") from exc
 
-    def _invoke(self, payload: dict[str, Any]) -> dict[str, Any]:
-        try:
-            result = _call_with_introspection(self.callback, payload)
-        except RuntimeError as exc:
-            if "no running event loop" in str(exc).lower():
-                return _json_body(
-                    asyncio.run_coroutine_threadsafe(
-                        _await_result(_invoke_in_loop(self.callback, payload)),
-                        self.loop,
-                    ).result()
-                )
+
+DEFAULT_TURN_TIMEOUT_SECONDS = 900.0
+
+
+def _read_turn_timeout() -> float | None:
+    raw = os.environ.get("ALK_CALLBACK_TURN_TIMEOUT_SECONDS")
+    if raw is None:
+        return DEFAULT_TURN_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        # A typo must not remove the limit: keep the default and say so.
+        print(
+            "callback_turn_timeout_invalid "
+            f"value={raw!r} using={DEFAULT_TURN_TIMEOUT_SECONDS:g}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return DEFAULT_TURN_TIMEOUT_SECONDS
+    if math.isnan(value) or math.isinf(value) or value <= 0:
+        return None
+    return value
+
+
+# Read once: the longest a request thread waits for one callback turn (None = no limit).
+TURN_TIMEOUT_SECONDS: float | None = _read_turn_timeout()
+HEALTH_LOOP_TIMEOUT_SECONDS = 2.0
+
+
+async def _noop() -> None:
+    return None
+
+
+def _loop_responsive() -> bool:
+    if LOOP is None:
+        return True
+    probe = _noop()
+    try:
+        future = asyncio.run_coroutine_threadsafe(probe, LOOP)
+    except RuntimeError:
+        probe.close()
+        return False
+    try:
+        future.result(HEALTH_LOOP_TIMEOUT_SECONDS)
+    except Exception:  # noqa: BLE001 - any failure means the loop cannot serve turns
+        future.cancel()
+        return False
+    return True
+
+
+def _run_on_loop(coro: Any) -> Any:
+    if LOOP is None:
+        coro.close()
+        raise RuntimeError("the callback event loop is not running")
+    future = asyncio.run_coroutine_threadsafe(coro, LOOP)
+    try:
+        return future.result(TURN_TIMEOUT_SECONDS)
+    except concurrent.futures.TimeoutError:
+        if future.done():
+            # The callback itself raised a timeout; report it as its own error.
             raise
-        if inspect.isasyncgen(result):
-            result = asyncio.run_coroutine_threadsafe(
-                _await_result(_drain_async_gen(result)), self.loop
-            ).result()
-        elif inspect.isawaitable(result):
-            result = asyncio.run_coroutine_threadsafe(
-                _await_result(result), self.loop
-            ).result()
-        elif inspect.isgenerator(result):
-            last: Any = None
-            for item in result:
-                last = item
-            result = last
-        return _json_body(result)
+        future.cancel()
+        raise RuntimeError(
+            f"the callback did not finish within {TURN_TIMEOUT_SECONDS:g} seconds"
+        ) from None
+
+
+def _invoke(payload: dict[str, Any]) -> dict[str, Any]:
+    try:
+        result = _call_with_introspection(CALLBACK, payload)
+    except RuntimeError as exc:
+        if "no running event loop" in str(exc).lower():
+            return _json_body(_run_on_loop(_guarded(_invoke_in_loop(payload))))
+        raise
+    if inspect.isasyncgen(result):
+        result = _run_on_loop(_guarded(_drain_async_gen(result)))
+    elif inspect.isawaitable(result):
+        result = _run_on_loop(_guarded(result))
+    elif inspect.isgenerator(result):
+        last: Any = None
+        for item in result:
+            last = item
+        result = last
+    return _json_body(result)
+
+
+class Handler(BaseHTTPRequestHandler):
     def _respond(self, status: int, body: dict[str, Any]) -> None:
         encoded = json.dumps(body, separators=(",", ":")).encode("utf-8")
         self.send_response(status)
@@ -990,7 +1055,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if self.path.rstrip("/") == "/health":
-            self._respond(200, {"status": "ok"})
+            if _loop_responsive():
+                self._respond(200, {"status": "ok"})
+            else:
+                self._respond(503, {"status": "loop_unresponsive"})
         else:
             self._respond(404, {"error": "not_found"})
 
@@ -1006,7 +1074,7 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(length) or b"{}")
             if not isinstance(payload, dict):
                 raise TypeError("request body must be a JSON object")
-            self._respond(200, self._invoke(payload))
+            self._respond(200, _invoke(payload))
             status = 200
         except SystemExit as exc:
             error_type = "SystemExit"
@@ -1041,23 +1109,24 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    global CALLBACK, LOOP
     port = int(os.environ.get("PORT", "8080"))
     loop = asyncio.new_event_loop()
+    # Set before the callback import so it sees a current loop on the main thread.
     asyncio.set_event_loop(loop)
     try:
-        # Import on the main thread, with the same loop available at import and on every turn.
-        Handler.loop = loop
-        Handler.callback = staticmethod(_load_callback())
-        with ThreadingHTTPServer(("0.0.0.0", port), Handler) as server:
-            listener = threading.Thread(target=server.serve_forever, daemon=True)
-            listener.start()
-            try:
-                loop.run_forever()
-            finally:
-                server.shutdown()
-                listener.join()
+        LOOP = loop
+        CALLBACK = _load_callback()
+        server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+        listener = threading.Thread(target=server.serve_forever, daemon=True)
+        listener.start()
+        try:
+            loop.run_forever()
+        finally:
+            server.shutdown()
+            listener.join()
+            server.server_close()
     finally:
-        asyncio.set_event_loop(None)
         loop.close()
 
 
