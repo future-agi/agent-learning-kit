@@ -187,6 +187,10 @@ packages = ["src/fi"]
 "examples/run_manifest.json" = "fi/alk/_bundled_examples/run_manifest.json"
 "examples/optimization_manifest.json" = "fi/alk/_bundled_examples/optimization_manifest.json"
 "examples/redteam_manifest.json" = "fi/alk/_bundled_examples/redteam_manifest.json"
+"examples/bench_suites/coding_starter.json" = "fi/alk/bench/_bundled_suites/coding_starter.json"
+"examples/bench_suites/coding_command_starter.json" = "fi/alk/bench/_bundled_suites/coding_command_starter.json"
+"examples/bench_suites/voice_starter.json" = "fi/alk/bench/_bundled_suites/voice_starter.json"
+"examples/bench_suites/pull_starter.json" = "fi/alk/bench/_bundled_suites/pull_starter.json"
 
 [tool.hatch.build.targets.sdist]
 only-include = [

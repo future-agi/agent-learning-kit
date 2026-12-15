@@ -58,7 +58,10 @@ def load_coding_suite(obj: Mapping[str, Any] | str | Path) -> dict[str, Any]:
     """Load + validate a coding bench suite (from a path or an in-memory mapping)."""
 
     if isinstance(obj, (str, Path)):
-        data: Mapping[str, Any] = json.loads(Path(obj).expanduser().read_text("utf-8"))
+        from ._bundled import resolve_bench_suite_path
+
+        resolved = resolve_bench_suite_path(obj)
+        data: Mapping[str, Any] = json.loads(resolved.read_text("utf-8"))
     else:
         data = obj
     if not is_bench_suite(data):
