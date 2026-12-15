@@ -821,7 +821,7 @@ def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
     if "provider_import" in preserved:
         contract_path = output / "contract.json"
         if contract_path.is_file():
-            from .bundle_author_v2 import environment_tools
+            from .bundle_author_v2 import _environment_tools
 
             try:
                 contract_body = json.loads(contract_path.read_text(encoding="utf-8"))
@@ -831,7 +831,7 @@ def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
                     f"provider_import_contract_unreadable: {_one_line(exc)}",
                 ) from exc
             if isinstance(contract_body, dict):
-                preserved["provider_import"]["environment_tools"] = environment_tools(
+                preserved["provider_import"]["environment_tools"] = _environment_tools(
                     contract_body
                 )
     return preserved
