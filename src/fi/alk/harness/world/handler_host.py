@@ -202,7 +202,7 @@ def _subordinate_id(ranges: Path) -> int:
     )
 
 
-def scenario_identity() -> dict[str, Any]:
+def _source_handler_identity() -> dict[str, Any]:
     from ..privilege import IsolationMode, isolation_mode
 
     if isolation_mode() is not IsolationMode.PER_USER:
@@ -279,15 +279,13 @@ def namespace_command(
 
 
 class _Child:
-    def __init__(
-        self, mode: str, *, authored: bool = False, source_root: Path | None = None
-    ) -> None:
+    def __init__(self, mode: str, *, source_root: Path | None = None) -> None:
         self.mode = mode
-        identity = scenario_identity() if authored and mode == "namespace" else {}
+        identity = _source_handler_identity() if source_root and mode == "namespace" else {}
         try:
             command = (
-                _command(mode, mapped_user=bool(identity), source=bool(source_root))
-                if identity or source_root
+                _command(mode, mapped_user=bool(identity), source=True)
+                if source_root
                 else _command(mode)
             )
             self.process = subprocess.Popen(
@@ -496,7 +494,7 @@ def run_handler(
 ) -> Any:
     """Run one handler in an isolated child: its value, or the exception it raised (a refusal as
     the world's ToolError, anything else as a HandlerFault named like the original)."""
-    child = _Child(mode, authored=True, source_root=source_root) if source_root else _take(mode)
+    child = _Child(mode, source_root=source_root) if source_root else _take(mode)
     deadline = time.monotonic() + timeout
     # A child that ran out its time or broke the protocol cannot be trusted with the next call.
     trusted = False
@@ -541,7 +539,7 @@ def run_authored(
     outcome; a child that could not run it (HandlerHostError) or finish it in time (HandlerTimeout)
     is raised, because it is no verdict: read as a check that failed, it would also prove a check
     that has to fail."""
-    child = _Child(mode, authored=True)
+    child = _Child(mode)
     deadline = time.monotonic() + timeout
     try:
         authored: dict[str, Any] = {

@@ -327,9 +327,8 @@ async def _run_json_worker(
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="worker-", dir=work_directory))
         root = Path(directory)
         result_path = root / "result.json"
-        identity: dict[str, Any] = {}
         if module == "fi.alk.harness.phase_worker":
-            from .world.handler_host import namespace_command, scenario_identity
+            from .world.handler_host import namespace_command
 
             # The worker cannot open the controller's private result directory.
             cwd = Path("/")
@@ -337,11 +336,9 @@ async def _run_json_worker(
             pass_fds = (*pass_fds, result_file.fileno())
             command = [sys.executable, "-I", "-m", module, str(result_file.fileno())]
             child_env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-            identity = scenario_identity()
             command = namespace_command(
                 command,
                 network=payload["world"]["kind"] == "native_observation",
-                mapped_user=bool(identity),
             )
         else:
             child_env = dict(environ)
@@ -365,7 +362,6 @@ async def _run_json_worker(
         creation = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *command,
-                **identity,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.DEVNULL if suppress_output else None,
                 stderr=asyncio.subprocess.DEVNULL if suppress_output else None,
