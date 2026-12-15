@@ -1204,6 +1204,33 @@ def _reseal_bundle_manifest(
     return sealed
 
 
+def _reseal_certified_bundle_and_update_records(
+    authoring: Path,
+    certified_bundle: Path,
+    *,
+    metadata_updates: Mapping[str, Any],
+) -> Any:
+    """Re-seal ``certified-bundle/`` and sync ``bundle_digest`` in validation/evidence records."""
+    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=metadata_updates)
+    artifact_root = authoring / "generic-harness"
+    for record_path in (
+        authoring / "runtime-validation.json",
+        artifact_root / "runtime-evidence.json",
+    ):
+        if not record_path.is_file():
+            continue
+        try:
+            doc = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and "bundle_digest" in doc:
+            doc["bundle_digest"] = sealed.digest
+            record_path.write_text(
+                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+            )
+    return sealed
+
+
 def stamp_certified_bundle_rl_eligibility(
     authoring: Path,
     *,
@@ -1229,22 +1256,9 @@ def stamp_certified_bundle_rl_eligibility(
             meta_updates["rl_blocked_reason"] = rl_blocked_reason
     elif "rl_blocked_reason" in bundle_v2.load_bundle_v2(certified_bundle).metadata:
         meta_updates["rl_blocked_reason"] = None
-    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
-    for record_path in (
-        authoring / "runtime-validation.json",
-        artifact_root / "runtime-evidence.json",
-    ):
-        if not record_path.is_file():
-            continue
-        try:
-            doc = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(doc, dict) and "bundle_digest" in doc:
-            doc["bundle_digest"] = sealed.digest
-            record_path.write_text(
-                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
+    _reseal_certified_bundle_and_update_records(
+        authoring, certified_bundle, metadata_updates=meta_updates
+    )
     return certified_bundle
 
 
@@ -1254,14 +1268,22 @@ def preserve_certified_bundle_provider_metadata(
 ) -> Path | None:
     """Restore missing ``provider_import`` / ``provider_lifecycle`` metadata on ``certified-bundle/``.
 
-    Re-seals ``manifest.json`` and updates ``bundle_digest`` in ``runtime-validation.json`` /
-    ``runtime-evidence.json`` so ``_reuse_certified_bundle`` keeps verifying cleanly.
+    Raises ``RuntimeValidationError`` when ``prior_provider_metadata`` carried ``provider_import``
+    and the certified bundle ends without it.
     """
     if not prior_provider_metadata:
         return None
+    requires_provider_import = isinstance(
+        prior_provider_metadata.get("provider_import"), dict
+    )
     artifact_root = authoring / "generic-harness"
     certified_bundle = artifact_root / "certified-bundle"
     if not certified_bundle.is_dir():
+        if requires_provider_import:
+            raise RuntimeValidationError(
+                "environment",
+                "provider_import_missing_after_certify: certified bundle directory is missing",
+            )
         return None
     manifest = bundle_v2.load_bundle_v2(certified_bundle)
     meta_updates: dict[str, Any] = {}
@@ -1269,25 +1291,21 @@ def preserve_certified_bundle_provider_metadata(
         prior = prior_provider_metadata.get(key)
         if isinstance(prior, dict) and not isinstance(manifest.metadata.get(key), dict):
             meta_updates[key] = dict(prior)
-    if not meta_updates:
-        return None
-    sealed = _reseal_bundle_manifest(certified_bundle, metadata_updates=meta_updates)
-    for record_path in (
-        authoring / "runtime-validation.json",
-        artifact_root / "runtime-evidence.json",
+    if meta_updates:
+        sealed = _reseal_certified_bundle_and_update_records(
+            authoring, certified_bundle, metadata_updates=meta_updates
+        )
+        final_meta = sealed.metadata
+    else:
+        final_meta = manifest.metadata
+    if requires_provider_import and not isinstance(
+        final_meta.get("provider_import"), dict
     ):
-        if not record_path.is_file():
-            continue
-        try:
-            doc = json.loads(record_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(doc, dict) and "bundle_digest" in doc:
-            doc["bundle_digest"] = sealed.digest
-            record_path.write_text(
-                json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-            )
-    return certified_bundle
+        raise RuntimeValidationError(
+            "environment",
+            "provider_import_missing_after_certify: certified bundle is missing provider_import metadata",
+        )
+    return certified_bundle if meta_updates else None
 
 
 def record_proven_input_files(

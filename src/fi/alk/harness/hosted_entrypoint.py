@@ -3614,7 +3614,11 @@ async def run_job(
 
 
 def _all_errored_failure(result: RunResult) -> dict[str, Any] | None:
-    """Return a FAILED terminal payload when every receipt in ``result`` errored."""
+    """Return a FAILED terminal payload when every receipt in ``result`` errored.
+
+    Takes the first receipt's ``domain``/``code``/``message``, falling back to
+    ``infrastructure`` / ``all_trials_errored`` when no receipt carries a failure.
+    """
     if not result.receipts or not all(
         receipt.status == "errored" for receipt in result.receipts
     ):

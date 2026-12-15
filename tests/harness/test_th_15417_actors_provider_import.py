@@ -357,3 +357,29 @@ def test_build_spec_vapi_missing_target_id_raises_typed_call_aborted(
     assert _call_aborted_code(exc) == "vapi_target_id_unavailable"
     assert _CODE_DOMAIN["vapi_target_id_unavailable"] is FailureDomain.ENVIRONMENT
     assert "vapi_target_id_unavailable" in _NOT_RUN_AGAIN
+
+
+def test_read_prior_provider_metadata_fails_loud_on_corrupt_manifest(
+    tmp_path: Path,
+) -> None:
+    manifest_path = tmp_path / "environment-bundle" / "manifest.json"
+    manifest_path.parent.mkdir(parents=True)
+    manifest_path.write_text("{not valid json", encoding="utf-8")
+    with pytest.raises(
+        arv.RuntimeValidationError,
+        match="provider_import_prior_manifest_unreadable",
+    ):
+        authoring_entrypoint._read_prior_provider_metadata(tmp_path)
+
+
+def test_preserve_provider_metadata_fails_loud_when_certified_bundle_missing(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(
+        arv.RuntimeValidationError,
+        match="provider_import_missing_after_certify",
+    ):
+        arv.preserve_certified_bundle_provider_metadata(
+            tmp_path,
+            {"provider_import": {"type": "vapi", "source_target_id": "asst-123"}},
+        )

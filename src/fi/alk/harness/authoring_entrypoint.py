@@ -798,13 +798,18 @@ def _discard_certify_report(path: Path) -> None:
 
 def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
     """Read ``provider_import`` / ``provider_lifecycle`` from an existing sealed bundle manifest."""
+    from .authoring_runtime_validation import RuntimeValidationError
+
     manifest_path = output / "environment-bundle" / "manifest.json"
     if not manifest_path.is_file():
         return {}
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as exc:
+        raise RuntimeValidationError(
+            "environment",
+            f"provider_import_prior_manifest_unreadable: {_one_line(exc)}",
+        ) from exc
     metadata = manifest.get("metadata") if isinstance(manifest, dict) else None
     if not isinstance(metadata, dict):
         return {}
@@ -816,16 +821,19 @@ def _read_prior_provider_metadata(output: Path) -> dict[str, Any]:
     if "provider_import" in preserved:
         contract_path = output / "contract.json"
         if contract_path.is_file():
-            try:
-                from .bundle_author_v2 import _environment_tools
+            from .bundle_author_v2 import environment_tools
 
+            try:
                 contract_body = json.loads(contract_path.read_text(encoding="utf-8"))
-                if isinstance(contract_body, dict):
-                    preserved["provider_import"]["environment_tools"] = (
-                        _environment_tools(contract_body)
-                    )
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                raise RuntimeValidationError(
+                    "environment",
+                    f"provider_import_contract_unreadable: {_one_line(exc)}",
+                ) from exc
+            if isinstance(contract_body, dict):
+                preserved["provider_import"]["environment_tools"] = environment_tools(
+                    contract_body
+                )
     return preserved
 
 

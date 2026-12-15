@@ -8788,7 +8788,8 @@ def _compile_source_tool_handlers(contract: dict[str, Any], staging: Path) -> li
     return written
 
 
-def _environment_tools(contract: dict[str, Any]) -> list[str]:
+def environment_tools(contract: dict[str, Any]) -> list[str]:
+    """Return sorted tool names from ``contract.json``; shared with certify-only."""
     return sorted(
         {
             str(tool.get("name") or "").strip()
@@ -9639,7 +9640,7 @@ def _author_bundle_v2_impl(
                 type=provider,
                 source_target_id=str(job.agent.config[target_key]),
                 public_capability=public_capability,
-                environment_tools=_environment_tools(contract_body),
+                environment_tools=environment_tools(contract_body),
                 event_path=str(
                     job.agent.config.get("event_path") or "/provider/events"
                 ),
@@ -10081,7 +10082,7 @@ def _carry_contract(
     if isinstance(metadata.get("provider_import"), dict):
         metadata["provider_import"] = {
             **metadata["provider_import"],
-            "environment_tools": _environment_tools(body),
+            "environment_tools": environment_tools(body),
         }
     runtime = body.get("runtime") or {}
     interface = runtime.get("interface") or {}
