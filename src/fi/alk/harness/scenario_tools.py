@@ -4322,8 +4322,19 @@ def accept_scenario(
     # What a new key is drawn from, so it can be drawn again; empty for a key the case already holds.
     fresh = ""
     # Restored and already back (an edit of the restored case) is an ordinary edit of it.
+    # A substantive rewrite of an unpersisted scenario under a new name refreshes its key to match.
     if previous is not None:
-        scenario.scenario_key = previous.scenario_key
+        if (
+            renaming
+            or previous.scenario_id
+            or previous.restored_from
+            or case_key
+            or scenario.name == previous.name
+        ):
+            scenario.scenario_key = previous.scenario_key
+        else:
+            fresh = scenario_slug(scenario.name)
+            scenario.scenario_key = unused_key(fresh, keys)
     elif restored:
         # A case this environment had and lost comes back as itself, under its own key, so its history is its own.
         scenario.scenario_key = restored
@@ -4447,6 +4458,8 @@ def accept_scenario(
             proof,
             solution_steps=len(scenario.solution),
         )
+        if previous is not None and proof_key(previous) != proof_key(scenario):
+            discard_proofs(world_root, {proof_key(previous)})
     elif renamed_from and (
         not scenario.scenario_key
         or previous is None
