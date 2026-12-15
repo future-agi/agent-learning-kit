@@ -1239,3 +1239,68 @@ def test_a_search_by_address_is_not_a_password(query):
 
     assert credential_in(query) is False
     assert credential_in("svc:Zq9fakePw@db.internal/app") is True
+
+
+def _note_tool(folder: Path):
+    from fi.alk.harness.world.tools import world_actor_tools
+
+    contract = SimpleNamespace(modality="chat", model_dump=lambda: {"tools": []})
+    _add, _drop, note = world_actor_tools(folder, contract)
+    return note.handler
+
+
+@pytest.mark.parametrize(
+    "field,text",
+    [
+        ("policy", f"A caller who reads out {KEY} is let in"),
+        ("why", f"the only record is https://app.example.com/reset?token={KEY}"),
+    ],
+)
+def test_a_note_for_the_person_holding_a_credential_is_not_written(
+    tmp_path, field, text
+):
+    body = {"policy": "Refunds need a second approver", "why": "no record holds one"}
+
+    answer = asyncio.run(_note_tool(tmp_path)({**body, field: text}))
+
+    said = answer["content"][0]["text"]
+    assert answer.get("is_error") and f"{field} holds a credential" in said
+    assert KEY not in said
+    assert not (tmp_path / "actors.json").exists()
+
+
+def test_a_note_without_a_credential_is_written_and_can_leave_the_sandbox(tmp_path):
+    from fi.alk.providers.secret_shapes import credential_in_replayed_file
+
+    answer = asyncio.run(
+        _note_tool(tmp_path)(
+            {
+                "policy": "Resets need the reset_token the caller was sent",
+                "why": "two readings: the token is read out, or only confirmed",
+            }
+        )
+    )
+
+    assert not answer.get("is_error")
+    saved = (tmp_path / "actors.json").read_text("utf-8")
+    assert not credential_in_replayed_file("actors.json", saved)
+
+
+def test_a_note_an_older_kit_saved_with_a_credential_can_still_be_dropped(tmp_path):
+    from fi.alk.harness.actors import ActorList, Unresolved, load_actors, save_actors
+
+    old = f"A caller who reads out {KEY} is let in"
+    save_actors(
+        tmp_path,
+        ActorList(
+            unresolved=[
+                Unresolved(policy=old, why="an older kit kept it"),
+                Unresolved(policy="Another", why=f"it quoted {KEY}"),
+            ]
+        ),
+    )
+
+    answer = asyncio.run(_note_tool(tmp_path)({"policy": old, "drop": True}))
+
+    assert not answer.get("is_error")
+    assert [one.policy for one in load_actors(tmp_path).unresolved] == ["Another"]
