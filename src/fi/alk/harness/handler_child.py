@@ -286,8 +286,10 @@ def _recorded(environment: dict[str, str]) -> Interpreter | None:
         if not isinstance(record, dict) or not record.get("tools") or not verify_hook_record(record, token):
             continue
         executable, prefix = record.get("executable"), record.get("prefix")
-        if isinstance(executable, str) and executable and isinstance(prefix, str) and prefix:
-            return Interpreter(executable, prefix, "agent's tool tracer") if _is_file(Path(executable)) else None
+        named = isinstance(executable, str) and executable and isinstance(prefix, str) and prefix
+        # A recorded interpreter that is gone is passed over like an unsigned record: the next one may still be there.
+        if named and _is_file(Path(executable)):
+            return Interpreter(executable, prefix, "agent's tool tracer")
     return None
 
 

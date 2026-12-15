@@ -1050,7 +1050,7 @@ def _install_child_env_hooks() -> None:
                         val = (os.environ if env is None else env).get("PYTHONPATH", "")  # type: ignore[attr-defined]
                         pypath = os.fsdecode(val) if isinstance(val, (bytes, bytearray)) else str(val)
                         propagate = _should_propagate_to_child(path, argv, pypath)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - the exec goes on as asked; only the token is not carried
                         propagate = False
                     if propagate:
                         return orig_execve(path, argv, _inject_env_mapping(env))  # type: ignore[misc]
@@ -1060,7 +1060,7 @@ def _install_child_env_hooks() -> None:
                 return _wrapped_exec
 
             setattr(os, attr, _make_exec_wrapper(orig_exec, attr == "execve"))
-        except Exception:
+        except Exception:  # noqa: BLE001, S110 - the hook must never cost the agent its start; nothing is logged here
             pass
 
 

@@ -912,6 +912,18 @@ def test_a_python_launcher_that_execs_the_agent_gets_the_agent_s_signed_record(t
     assert value == {"mark": "from the agent venv", "prefix": str(real)}
 
 
+def _signed_note(environment: dict[str, str], *prefixes: Path) -> None:
+    """The note as the hook signs it, one record per prefix, in order, each naming that prefix's `bin/python`."""
+    lines = []
+    for prefix in prefixes:
+        record = {"tracer": "declared_tools", "tools": ["refund"], "start": "1"}
+        record |= {"executable": str(prefix / "bin" / "python"), "prefix": str(prefix)}
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        signature = hmac.new(environment["ALK_HOOK_AUTH_TOKEN"].encode(), canonical, hashlib.sha256).hexdigest()
+        lines.append(json.dumps({**record, "_alk_sig": signature}) + "\n")
+    Path(environment["HARNESS_TOOL_TRACE"] + ".armed").write_text("".join(lines))
+
+
 def test_a_recorded_interpreter_that_is_no_longer_there_is_not_trusted(tmp_path):
     """A signed record names an interpreter that is gone (its venv removed since): the child takes the fallback, here
     the directory's `.venv`, instead of failing to start."""
@@ -919,15 +931,22 @@ def test_a_recorded_interpreter_that_is_no_longer_there_is_not_trusted(tmp_path)
     directory.mkdir()
     venv = _venv_with_mark(directory / ".venv")
     _, environment = _hooked(tmp_path)
-    gone = tmp_path / "gone"
-    record = {"tracer": "declared_tools", "tools": ["refund"], "start": "1"}
-    record |= {"executable": str(gone / "bin" / "python"), "prefix": str(gone)}
-    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
-    signature = hmac.new(environment["ALK_HOOK_AUTH_TOKEN"].encode(), canonical, hashlib.sha256).hexdigest()
-    note = Path(environment["HARNESS_TOOL_TRACE"] + ".armed")
-    note.write_text(json.dumps({**record, "_alk_sig": signature}) + "\n")
+    _signed_note(environment, tmp_path / "gone")
     value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("uv", "run", "python", "-m", "agent")))
     assert value == {"mark": "from the agent venv", "prefix": str(venv)}
+
+
+def test_a_gone_recorded_interpreter_is_passed_over_for_the_next_record(tmp_path):
+    """The first signed record names an interpreter that is gone, the next names venvA: venvA wins over the fallback
+    (here a stale `.venv` in the directory)."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    _signed_note(environment, tmp_path / "gone", real)
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("uv", "run", "python", "-m", "agent")))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
 
 
 def test_without_a_running_process_the_run_command_names_the_interpreter_over_a_stale_venv(tmp_path):
