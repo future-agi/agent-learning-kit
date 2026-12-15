@@ -60,6 +60,9 @@ _TOOL_TRACE_NEEDS_OWNER: bool | None = None
 # A declared tool's trace line is kept under this size by cutting its values, never the line.
 _MAX_RECORD_CHARS = 10000
 _MAX_VALUE_CHARS = 2000
+_MAX_DEPTH = 32
+_MAX_NODES = 256
+_MAX_LIST_ITEMS = 64
 
 
 def _sign_hook_record(record: dict[str, Any]) -> dict[str, Any]:
@@ -91,16 +94,37 @@ class _Cut(str):
     so `_cut_text` and `_bounded` leave one as it is."""
 
 
+class _CutList(list):
+    """A list already cut by `_bounded`, so a second pass leaves it intact."""
+
+
+def _has_cut(value: Any, *, _depth: int = 0) -> bool:
+    if isinstance(value, (_Cut, _CutList)):
+        return True
+    if _depth >= _MAX_DEPTH:
+        return False
+    if isinstance(value, Mapping):
+        return any(_has_cut(item, _depth=_depth + 1) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_cut(item, _depth=_depth + 1) for item in value)
+    return False
+
+
 def _cut_text(value: Any) -> Any:
     """The value unchanged when its JSON fits a value's share, otherwise its text cut, with a
     note giving the full length so that a reader knows the cut happened."""
-    if isinstance(value, _Cut):
+    if isinstance(value, (_Cut, _CutList)):
         return value
-    text = (
-        value
-        if isinstance(value, str)
-        else json.dumps(value, default=_text, sort_keys=True)
-    )
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, default=_text, sort_keys=True)
+        except (RecursionError, TypeError, ValueError):
+            text = _text(value)
+            if len(text) <= _MAX_VALUE_CHARS:
+                return text
+            return _cut_note(text)
     if len(text) <= _MAX_VALUE_CHARS:
         return value
     return _cut_note(text)
@@ -114,27 +138,69 @@ def _entry_value(value: Any) -> Any:
     """What a monitoring-path call records for one argument, taken when the call starts: the value
     as it was passed (a JSON round trip, so a list the tool mutates is recorded as passed), except
     that one too large to be written whole is cut there and then, as `write_record` would cut it,
-    so only what is written is copied. A mapping is kept whole: its cut is per key."""
+    so only what is written is copied. A mapping or list is bounded per element."""
     if isinstance(value, str):
         text = str.__str__(value)
     elif isinstance(value, (dict, list, tuple, int, float, bool, type(None))):
         try:
             text = json.dumps(value, default=_text, sort_keys=True)
         except TypeError:  # keys that do not sort together: as a round trip would have them
-            return json.loads(json.dumps(value, default=_text))
+            try:
+                return json.loads(json.dumps(value, default=_text))
+            except (RecursionError, TypeError, ValueError):
+                return _bounded(value)
+        except (RecursionError, ValueError):
+            return _bounded(value)
         if len(text) <= _MAX_RECORD_CHARS or isinstance(value, dict):
             return json.loads(text)
+        if isinstance(value, (list, tuple)):
+            return _bounded(json.loads(text))
         return _cut_note(text)
     else:
         text = _text(value)  # what `json.dumps(default=_text)` makes of it
     return _cut_text(text) if len(text) > _MAX_RECORD_CHARS else text
 
 
-def _bounded(value: Any) -> Any:
-    """Like `_cut_text`, but a mapping keeps its keys and each value is bounded the same way,
-    so a small value beside a large one keeps its JSON type."""
+def _bounded(
+    value: Any,
+    *,
+    _depth: int = 0,
+    _budget: list[int] | None = None,
+) -> Any:
+    """Like `_cut_text`, but mappings and lists keep their structure and each element is bounded
+    individually under a depth bound and shared node budget."""
+    if isinstance(value, (_Cut, _CutList)):
+        return value
+    budget = [_MAX_NODES] if _budget is None else _budget
     if isinstance(value, Mapping):
-        return {key: _bounded(item) for key, item in value.items()}
+        if _depth >= _MAX_DEPTH:
+            return _Cut(f"<mapping cut at depth {_MAX_DEPTH}>")
+        bounded_map: dict[Any, Any] = {}
+        omitted = 0
+        for key, item in value.items():
+            if budget[0] <= 0:
+                omitted += 1
+                continue
+            budget[0] -= 1
+            bounded_map[key] = _bounded(item, _depth=_depth + 1, _budget=budget)
+        if omitted:
+            bounded_map["..."] = _Cut(f"[{omitted} more keys cut]")
+        return bounded_map
+    if isinstance(value, (list, tuple)):
+        if _depth >= _MAX_DEPTH:
+            return _Cut(f"<list cut at depth {_MAX_DEPTH}>")
+        bounded_list: list[Any] = []
+        total = len(value)
+        cut_any = False
+        for index, item in enumerate(value):
+            if index >= _MAX_LIST_ITEMS or budget[0] <= 0:
+                remaining = total - index
+                bounded_list.append(_Cut(f"[{remaining} more items cut]"))
+                cut_any = True
+                break
+            budget[0] -= 1
+            bounded_list.append(_bounded(item, _depth=_depth + 1, _budget=budget))
+        return _CutList(bounded_list) if cut_any else bounded_list
     return _cut_text(value)
 
 
@@ -772,9 +838,7 @@ def _install_declared_python_tools() -> None:
             line = json.dumps(record, default=_text, sort_keys=True)
             # A value already cut when the call started means the whole line would have been too
             # long: it is bounded the same way, and marked.
-            cut_early = isinstance(arguments, dict) and any(
-                isinstance(item, _Cut) for item in arguments.values()
-            )
+            cut_early = isinstance(arguments, dict) and _has_cut(arguments)
             if len(line) > _MAX_RECORD_CHARS or cut_early:
                 # Cut the values, never the line: a cut line is not JSON, so the call would read
                 # as no evidence at all. Only an oversize value is cut, so the rest keep their

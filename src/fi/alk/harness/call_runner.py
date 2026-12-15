@@ -1550,7 +1550,7 @@ def _clear_tool_trace_calls(
 
 @dataclass(frozen=True)
 class _RequestBinding:
-    dsn: str
+    dsn: str | None
     token: str
     call_execution_id: str | None = None
 
@@ -1645,27 +1645,45 @@ def _bind_call(
         return None
     secret = runtime.metadata.get(request_binding.SECRET_METADATA_KEY)
     endpoint = _find_postgres_endpoint(runtime)
-    if not isinstance(secret, str) or not secret or endpoint is None:
+    raw_active_file = runtime.metadata.get("benchmark_active_call_file")
+    active_file = (
+        raw_active_file.strip()
+        if isinstance(raw_active_file, str) and raw_active_file.strip()
+        else None
+    )
+    if (
+        not isinstance(secret, str)
+        or not secret
+        or (endpoint is None and active_file is None)
+    ):
         raise CallAborted(
-            "request_binding_unavailable: the world has no clone secret or no PostgreSQL store"
+            "request_binding_unavailable: the world has no clone secret or no active-call store"
         )
     token = request_binding.new_token()
     try:
-        request_binding.register_active_call(
-            endpoint.address, token=token, secret=secret, scenario_key=scenario_key
-        )
+        if endpoint is not None:
+            request_binding.register_active_call(
+                endpoint.address, token=token, secret=secret, scenario_key=scenario_key
+            )
+        else:
+            assert active_file is not None
+            request_binding.register_active_call_file(
+                active_file, token=token, secret=secret, scenario_key=scenario_key
+            )
     except Exception as exc:  # noqa: BLE001 - str(exc) can carry the world DSN
         raise CallAborted(
             f"request_binding_register_failed: {type(exc).__name__}"
         ) from None
     return _RequestBinding(
-        dsn=endpoint.address,
+        dsn=endpoint.address if endpoint is not None else None,
         token=token,
         call_execution_id=_clean_call_execution_id(call_execution_id),
     )
 
 
 def _stray_calls(binding: _RequestBinding, scenario_key: str) -> dict[str, Any]:
+    if binding.dsn is None:
+        return {"count": None, "error": "unrecorded"}
     try:
         rows = request_binding.read_stray_calls(binding.dsn)
     except Exception as exc:  # noqa: BLE001 - str(exc) can carry the world DSN
@@ -7012,16 +7030,18 @@ class CallRunnerImpl:
         # every tool call from failed calls, making a real upstream tool error indistinguishable
         # from a proxy/transport failure.
         active_call_id = _clean_call_execution_id(call_execution_id)
+        pg_bound = binding is not None and binding.dsn is not None
+        file_bound = binding is not None and binding.dsn is None
         file_read_failed = False
         capture_failed = False
         try:
             calls = (
                 self._collect_calls(
                     runtime,
-                    request_bound=binding is not None,
+                    request_bound=pg_bound,
                     call_execution_id=active_call_id,
                 )
-                if case is not None
+                if case is not None and not file_bound
                 else ()
             )
         except ToolCaptureFailed as exc:
@@ -7037,7 +7057,7 @@ class CallRunnerImpl:
             and not capture_failed
             and not file_read_failed
             and (
-                binding is not None
+                pg_bound
                 or no_call_is_a_result(runtime, self._context.bundle_dir, self._context.evidence_seam)
             )
         )
@@ -7059,7 +7079,7 @@ class CallRunnerImpl:
         ran_elsewhere: tuple[str, ...] = ()
         # The platform's own actions, which the world's action log holds no row for.
         unlogged: set[int] = set()
-        if binding is not None:
+        if pg_bound:
             if collected:
                 reported = _collect_provider_tool_calls(case)
                 served = _served_tools(

@@ -12,6 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from _provider_drift_helpers import (
+    build_benchmark_releases as _build_benchmark_releases,
     legacy_retell_profile_with_inline_links,
     legacy_vapi_profile_with_inline_links,
     provider_context,
@@ -43,10 +44,8 @@ from fi.alk.harness.releases import (
     AgentRef,
     BindingMode,
     ReleaseError,
-    _benchmark_release_digest,
     check_run_inputs,
     compose_bundle,
-    list_files,
     load_agent_binding,
     load_environment_release,
     load_run_manifest,
@@ -211,69 +210,6 @@ def _build_clinic_releases(tmp_path: Path) -> tuple[Path, Path, Path, str, str, 
         suite_release.digest,
         first_scenario,
     )
-
-
-def _build_benchmark_releases(tmp_path: Path) -> tuple[Path, str, str]:
-    releases_root = tmp_path / "bench_releases"
-    env_tmp = tmp_path / "bench_env_build"
-    (env_tmp / "world").mkdir(parents=True)
-    (env_tmp / "world" / "world_config.json").write_text(
-        json.dumps({"benchmark_id": "bench-test"}) + "\n", encoding="utf-8"
-    )
-    (env_tmp / "tools.json").write_text("[]\n", encoding="utf-8")
-    env_raw: dict[str, Any] = {
-        "schema_version": "futureagi.environment-release.v1",
-        "name": "bench_test",
-        "source": "public_benchmark",
-        "benchmark_id": "bench-test",
-        "world_runtime": "tau_bench",
-        "files": [
-            record.model_dump() for record in list_files(env_tmp, "release.json")
-        ],
-    }
-    env_digest = _benchmark_release_digest(env_raw)
-    env_raw["digest"] = env_digest
-    (env_tmp / "release.json").write_text(
-        json.dumps(env_raw, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-
-    env_dir = releases_root / RELEASES_ENVIRONMENT / env_digest.removeprefix("sha256:")
-    env_dir.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(env_tmp), str(env_dir))
-
-    suite_dir = releases_root / RELEASES_SUITE
-    (suite_dir / "scenarios" / "s1").mkdir(parents=True)
-    (suite_dir / "scenarios" / "s1" / "scenario.json").write_text(
-        json.dumps({"key": "s1", "goal": "Help caller"}) + "\n", encoding="utf-8"
-    )
-    (suite_dir / "proofs.json").write_text(
-        json.dumps(
-            {
-                "parity_proof": {
-                    "engine": "benchmark_grader_parity",
-                    "parity_matched": True,
-                    "known_failure_matched": True,
-                }
-            }
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    suite_raw: dict[str, Any] = {
-        "schema_version": "futureagi.suite-release.v1",
-        "name": "bench_test",
-        "environment": {"digest": env_digest},
-        "scenarios": [{"key": "s1", "path": "scenarios/s1"}],
-        "files": [
-            record.model_dump() for record in list_files(suite_dir, "suite.json")
-        ],
-    }
-    suite_digest = _benchmark_release_digest(suite_raw)
-    suite_raw["digest"] = suite_digest
-    (suite_dir / "suite.json").write_text(
-        json.dumps(suite_raw, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
-    return releases_root, env_digest, suite_digest
 
 
 def test_agent_ref_refuses_null_unknown_and_non_provider_cleaning_rule(

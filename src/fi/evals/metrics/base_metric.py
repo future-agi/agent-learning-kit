@@ -120,7 +120,10 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
 
             # Check if the prepared_item is an exception from the validation step
             if isinstance(prepared_item, Exception):
+                output = None
                 reason = f"Input validation failed: {prepared_item}"
+                status = "failed"
+                error = reason
             else:
                 # If validation succeeded, run the actual metric computation
                 result_dict = self.compute_one(prepared_item)

@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from unittest.mock import patch
 
+import pytest
+
 from fi.evals.autoeval import AutoEvalConfig, AutoEvalPipeline, EvalConfig
 from fi.evals.autoeval.pipeline import register_eval_class
 from fi.evals.core.result import EvalResult
@@ -137,9 +139,9 @@ def test_autoeval_fails_when_framework_eval_missing_or_broken() -> None:
             scanners=[],
         )
     )
-    missing_res = missing_pipeline.evaluate({"response": "hello"})
-    assert missing_res.passed is False
-    assert any("definitely_missing_eval_xyz" in err for err in missing_res.errors)
+    # A configured evaluation that cannot be found fails closed at build time.
+    with pytest.raises(ValueError, match="definitely_missing_eval_xyz"):
+        missing_pipeline.evaluate({"response": "hello"})
 
     @dataclass
     class _BrokenEval:
@@ -154,9 +156,8 @@ def test_autoeval_fails_when_framework_eval_missing_or_broken() -> None:
             scanners=[],
         )
     )
-    broken_res = broken_pipeline.evaluate({"response": "hello"})
-    assert broken_res.passed is False
-    assert any("_BrokenInitEvalForTest" in err for err in broken_res.errors)
+    with pytest.raises(ValueError, match="_BrokenInitEvalForTest"):
+        broken_pipeline.evaluate({"response": "hello"})
 
 
 def test_autoeval_preserves_passing_behavior_when_metrics_succeed() -> None:

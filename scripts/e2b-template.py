@@ -3,12 +3,14 @@
 # requires-python = ">=3.10"
 # dependencies = ["e2b==2.37.1"]
 # ///
-"""Build, publish, and certify the complete hosted ALK E2B template.
+"""Build, publish, and certify the unified hosted ALK E2B template.
 
-E2B's Dockerfile parser does not support the multi-stage Dockerfile.hosted.
-This publisher therefore lets Docker BuildKit build the authoritative image,
-pushes that image by immutable digest, imports the digest into E2B, and then
-certifies every capability declared by hosted-snapshot/catalog.json.
+One template (`Dockerfile.hosted`) serves every hosted surface: chat, voice,
+DB/MCP, Browser CUA, and Desktop CUA. E2B's Dockerfile parser does not support
+the multi-stage Dockerfile.hosted, so this publisher lets Docker BuildKit build
+the authoritative image, pushes that image by immutable digest, imports the
+digest into E2B, and certifies every capability declared by
+hosted-snapshot/catalog.json alongside the browser and desktop toolchains.
 
 Usage from a clean ALK checkout:
 
@@ -42,8 +44,6 @@ from typing import Any
 E2B_SDK_VERSION = "2.37.1"
 DEFAULT_IMAGE_REPOSITORY = "futureagi/alk-hosted-runtime"
 DEFAULT_TEMPLATE_NAME = "alk-hosted-production"
-DEFAULT_DESKTOP_TEMPLATE_NAME = "alk-hosted-desktop"
-VALID_SURFACES = ("browser", "desktop")
 DEFAULT_CPU_COUNT = 4
 DEFAULT_MEMORY_MB = 8192
 DEFAULT_DISK_GB = 10
@@ -204,21 +204,16 @@ def _parse_image_digest(metadata_path: Path) -> str:
     return digest
 
 
-def dockerfile_for_surface(repo: Path, surface: str) -> Path:
-    """Resolve the authoritative Dockerfile for ``surface`` (``browser`` or ``desktop``)."""
-    if surface == "desktop":
-        return repo / "Dockerfile.hosted.desktop"
-    if surface == "browser":
-        return repo / "Dockerfile.hosted"
-    raise ValueError(f"unsupported surface {surface!r}; expected one of {VALID_SURFACES}")
-
-
 def _desktop_checks() -> list[tuple[str, str]]:
-    """Certification checks required for ``--surface desktop`` (Dockerfile.hosted.desktop)."""
+    """Certification checks for the Desktop CUA runtime in the unified hosted template."""
     return [
         (
             "desktop-runtime-marker",
-            "test -f /opt/alk/desktop-runtime",
+            (
+                "test -f /opt/alk/desktop-runtime && "
+                "test ! -L /opt/alk/desktop-runtime && "
+                "test \"$(stat -c '%a:%U' /opt/alk/desktop-runtime)\" = 444:root"
+            ),
         ),
         (
             "desktop-x11-tools",
@@ -246,6 +241,26 @@ def _desktop_checks() -> list[tuple[str, str]]:
                 "sys.exit('missing desktop apps: '+' '.join(m)) if m else None\""
             ),
         ),
+        (
+            "desktop-no-utmp-setgid",
+            "! find /usr/lib -path '*/utempter/utempter' -perm -2000 | grep -q .",
+        ),
+        (
+            "desktop-session-live",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, tempfile
+from fi.alk.harness.desktop_door import DesktopSession
+
+with tempfile.TemporaryDirectory() as d:
+    session = DesktopSession(pathlib.Path(d), start_browser=False)
+    try:
+        session.start()
+        assert session.screenshot()[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
+        assert session.dbus_address
+    finally:
+        session.close()
+PY""",
+        ),
     ]
 
 
@@ -256,16 +271,10 @@ def build_and_push_image(
     image_tag: str,
     source_revision: str,
     no_cache: bool,
-    surface: str = "browser",
-    base_image: str | None = None,
 ) -> PublishedImage:
-    dockerfile = dockerfile_for_surface(repo, surface)
+    dockerfile = repo / "Dockerfile.hosted"
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
-    if surface == "desktop" and not base_image:
-        raise SystemExit(
-            "--base-image (immutable image@sha256) is required when building --surface desktop"
-        )
     tag = f"{repository}:{image_tag}"
     with tempfile.TemporaryDirectory(prefix="alk-e2b-image-") as temporary:
         metadata_path = Path(temporary) / "metadata.json"
@@ -279,20 +288,14 @@ def build_and_push_image(
             str(dockerfile),
             "--build-arg",
             f"ALK_HOSTED_SOURCE_REVISION={source_revision}",
+            "--tag",
+            tag,
+            "--metadata-file",
+            str(metadata_path),
+            "--provenance=false",
+            "--sbom=false",
+            "--push",
         ]
-        if surface == "desktop" and base_image:
-            command.extend(["--build-arg", f"ALK_HOSTED_BASE_IMAGE={base_image}"])
-        command.extend(
-            [
-                "--tag",
-                tag,
-                "--metadata-file",
-                str(metadata_path),
-                "--provenance=false",
-                "--sbom=false",
-                "--push",
-            ]
-        )
         if no_cache:
             command.append("--no-cache")
         command.append(str(repo))
@@ -440,6 +443,16 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            # Image-baked build id read by seed_contract._build_id() when command sessions do not
+            # inherit the image's Dockerfile ENV.
+            "build-id-file",
+            (
+                "test -f /opt/alk/build-id && "
+                "test ! -L /opt/alk/build-id && "
+                "test \"$(stat -c '%a:%U' /opt/alk/build-id)\" = 444:root"
+            ),
+        ),
+        (
             "service-users",
             (
                 'test "$(id -u svc-control)" = 2000 && '
@@ -525,6 +538,7 @@ PY""",
             ),
         )
     )
+    checks.extend(_desktop_checks())
     for version in catalog["runtimes"].get("python", []):
         token = re.sub(r"[^0-9.]", "", str(version))
         if not re.fullmatch(r"\d+\.\d+", token):
@@ -694,7 +708,6 @@ def certify_template(
     ttl_seconds: int,
     required_disk_gb: int,
     compose_profile: bool = False,
-    surface: str = "browser",
 ) -> CertificationResult:
     from e2b import Sandbox
 
@@ -787,10 +800,6 @@ def certify_template(
             user="svc-tools",
         )
         checks.append("svc-tools-handler-namespace")
-        if surface == "desktop":
-            for label, command in _desktop_checks():
-                _sandbox_command(sandbox, command, label=label)
-                checks.append(label)
 
         engine_checks = {
             "postgres": _postgres_check,
@@ -887,19 +896,9 @@ def _parser() -> argparse.ArgumentParser:
         help="Existing immutable template-name:build-id; skips E2B template build",
     )
     parser.add_argument(
-        "--surface",
-        choices=VALID_SURFACES,
-        default="browser",
-        help="Runtime surface image to build/certify: 'browser' (Dockerfile.hosted) or 'desktop' (Dockerfile.hosted.desktop)",
-    )
-    parser.add_argument(
-        "--base-image",
-        help="Immutable ALK_HOSTED_BASE_IMAGE (image@sha256) required when building --surface desktop",
-    )
-    parser.add_argument(
         "--template-name",
         default=None,
-        help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production for browser, alk-hosted-desktop for desktop)",
+        help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production)",
     )
     parser.add_argument(
         "--template-alias", default=os.environ.get("E2B_TEMPLATE_ALIAS")
@@ -927,17 +926,13 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = _parser().parse_args()
     repo = Path(__file__).resolve().parent.parent
-    surface = args.surface
-    dockerfile = dockerfile_for_surface(repo, surface)
+    dockerfile = repo / "Dockerfile.hosted"
     catalog_path = repo / "hosted-snapshot" / "catalog.json"
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
-    default_template = (
-        os.environ.get("E2B_DESKTOP_TEMPLATE_NAME", DEFAULT_DESKTOP_TEMPLATE_NAME)
-        if surface == "desktop"
-        else os.environ.get("E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME)
+    template_name_arg = args.template_name or os.environ.get(
+        "E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME
     )
-    template_name_arg = args.template_name or default_template
     catalog = _load_catalog(catalog_path)
     if args.env_file:
         _load_selected_env(args.env_file.expanduser().resolve())
@@ -945,12 +940,9 @@ def main() -> int:
     dirty = _assert_clean_checkout(repo, allow_dirty=args.allow_dirty)
     # Set only when this run builds the image: a given image or template keeps its own.
     image_revision: str | None = None
-    image_tag = args.image_tag or (
-        f"{source_revision}-desktop" if surface == "desktop" else source_revision
-    )
+    image_tag = args.image_tag or source_revision
 
     print(f"ALK_SOURCE_REVISION={source_revision}")
-    print(f"SURFACE={surface}")
     print(f"DOCKERFILE={dockerfile}")
     print(f"CATALOG={catalog_path}")
     print(f"IMAGE_REPOSITORY={args.image_repository}")
@@ -988,8 +980,6 @@ def main() -> int:
             image_tag=image_tag,
             source_revision=image_revision,
             no_cache=args.no_cache,
-            surface=surface,
-            base_image=args.base_image,
         )
         image_reference = image.reference
         image_tag_value = image.tag
@@ -1032,11 +1022,9 @@ def main() -> int:
         api_key=api_key,
         ttl_seconds=args.certification_ttl_seconds,
         required_disk_gb=args.required_disk_gb,
-        surface=surface,
     )
 
-    manifest_prefix = "e2b-template-desktop" if surface == "desktop" else "e2b-template"
-    output = args.output or repo / "dist" / f"{manifest_prefix}-{source_revision}.json"
+    output = args.output or repo / "dist" / f"e2b-template-{source_revision}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     release = {
         "schema_version": "futureagi.e2b-template-release.v1",

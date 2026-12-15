@@ -373,18 +373,19 @@ class AutoEvalPipeline:
         for eval_config in self._get_class_configs():
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                msg = f"Evaluation class not found: {eval_config.name}"
-                logger.warning(msg)
-                self._eval_build_errors.append(msg)
-                continue
+                valid_names = sorted(_EVAL_CLASS_REGISTRY)
+                raise ValueError(
+                    f"unknown evaluation {eval_config.name!r}; "
+                    f"valid: {', '.join(valid_names)}"
+                )
 
             try:
                 instance = eval_class(**eval_config.params)
                 self._eval_instances.append(instance)
             except Exception as e:
-                msg = f"Failed to instantiate {eval_config.name}: {e}"
-                logger.warning(msg)
-                self._eval_build_errors.append(msg)
+                raise ValueError(
+                    f"Evaluation {eval_config.name} could not be built: {type(e).__name__}"
+                ) from e
 
         if self._eval_instances:
             mode = (
@@ -425,6 +426,12 @@ class AutoEvalPipeline:
 
                 if not isinstance(instance, BaseScanner):
                     raise TypeError(f"{scanner_config.name} did not return a scanner")
+                from fi.evals.guardrails.scanners.regex import RegexScanner
+
+                if isinstance(instance, RegexScanner) and not instance.patterns:
+                    raise ValueError(
+                        "RegexScanner requires at least one configured pattern"
+                    )
                 # Set threshold and action if the scanner supports them
                 if hasattr(instance, "threshold"):
                     instance.threshold = scanner_config.threshold

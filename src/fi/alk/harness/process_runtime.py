@@ -243,6 +243,19 @@ class ProcessRuntimeError(RuntimeError):
         super().__init__(f"{stage}/{code}{located}: {message}")
 
 
+_BENCHMARK_POINTER_FILES: tuple[tuple[str, str, str], ...] = (
+    (
+        "ALK_BENCHMARK_PROXY_TARGET_FILE",
+        "benchmark_proxy_target_file",
+        "benchmark_world_url.txt",
+    ),
+    (
+        "ALK_BENCHMARK_ACTIVE_CALL_FILE",
+        "benchmark_active_call_file",
+        "benchmark_active_call.json",
+    ),
+)
+
 # §2f's closed build/run failure-code table (hosted-execution-seams.md §4.6) -> FailureDomain.
 # THE single home for this map (v1.15's §2f-map cleanup) — `hosted_scheduler.py`/
 # `hosted_entrypoint.py` import it rather than keeping their own copies. It is a FALLBACK ONLY:
@@ -313,6 +326,7 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    unhealthy_cause: FailureCause | None = Field(default=None, exclude=True)
 
 
 # The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
@@ -2100,16 +2114,49 @@ def _is_agent_user(user: Any) -> bool:
     return False
 
 
+_WORLD_ACCOUNT_PATTERN = re.compile(r"(svc-(?:agent|tools|data|door))-\d+")
+
+
+def _base_groups_for_declared_user(user: Any) -> list[int]:
+    """Supplementary groups for a declared process user.
+
+    Per-world pool accounts (``svc-<role>-<n>``) receive their base role's primary GID so they
+    can read the base-owned shared build tree (made group-readable by ``share_tree_with_group``)
+    while keeping their own per-world primary GID for files they create. Base accounts and any
+    unrecognized account receive no supplementary groups.
+    """
+    if isinstance(user, str):
+        name = user
+    elif isinstance(user, int) and not isinstance(user, bool):
+        try:
+            name = pwd.getpwuid(user).pw_name
+        except KeyError:
+            return []
+    else:
+        return []
+    match = _WORLD_ACCOUNT_PATTERN.fullmatch(name)
+    if match is None:
+        return []
+    base = default_user_resolver(match.group(1))
+    if base is None:
+        return []
+    return [base.pw_gid]
+
+
 def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
     """The Popen arguments for a process ALK runs on a customer's behalf.
 
-    Under per-user isolation the process gets no supplementary groups, so it inherits no group
-    access to the harness's files, ``PR_SET_NO_NEW_PRIVS`` on ``svc-agent`` so setuid binaries
-    cannot elevate (world tool servers like ``svc-tools`` keep setuid available for ``newuidmap``
-    user-namespace isolation and lock ``NO_NEW_PRIVS`` inside the namespace via ``setpriv``),
-    and the usual umask back. One without a declared user is refused, so a missed call site
-    fails closed instead of running customer code as the harness. Without isolation every
-    process is the harness's own user, and nothing changes.
+    Under per-user isolation, base accounts get no supplementary groups and per-world pool
+    accounts (``svc-<role>-<n>``) receive only their base role's primary GID for read-only
+    access to the base-owned shared build tree — no account ever inherits group access to
+    ``svc-control``'s files, and each world's primary group stays its own so files created by
+    one world are not readable by another. ``svc-agent`` accounts also receive
+    ``PR_SET_NO_NEW_PRIVS`` so setuid binaries cannot elevate (world tool servers like
+    ``svc-tools`` keep setuid available for ``newuidmap`` user-namespace isolation and lock
+    ``NO_NEW_PRIVS`` inside the namespace via ``setpriv``), and every declared child gets the
+    usual umask back. One without a declared user is refused, so a missed call site fails
+    closed instead of running customer code as the harness. Without isolation every process is
+    the harness's own user, and nothing changes.
     """
     from .privilege import set_no_new_privs
 
@@ -2124,7 +2171,11 @@ def _as_declared_user(kwargs: dict[str, Any]) -> dict[str, Any]:
             "per-user isolation is on, and this process has no declared user",
             domain=FailureDomain.INFRASTRUCTURE,
         )
-    result = {"extra_groups": [], "umask": 0o022, **kwargs}
+    result = {
+        "extra_groups": _base_groups_for_declared_user(user),
+        "umask": 0o022,
+        **kwargs,
+    }
     if not _is_agent_user(user):
         return result
     existing_preexec = kwargs.get("preexec_fn")
@@ -2704,6 +2755,17 @@ def build_process_tree(
                 domain=FailureDomain.AGENT,
                 reason=build_reason,
             )
+    if resolved_user is not None and isolation_mode() is IsolationMode.PER_USER:
+        try:
+            user_files.share_tree_with_group(build_dir, owner_uid=resolved_user.pw_uid)
+        except OSError as exc:
+            raise ProcessRuntimeError(
+                "build",
+                "build_failed",
+                f"could not share build tree with base group: {exc}",
+                process=process.name,
+                domain=FailureDomain.INFRASTRUCTURE,
+            ) from exc
     return build_dir
 
 
@@ -4242,11 +4304,12 @@ def spawn_source_process(
                 0o444,
                 verify_content=True,
             )
-        if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
-            # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
-            # before world_dir is chowned to svc-tools, so the harness can update it in-place
-            # under PER_USER isolation while svc-tools reads it.
-            user_files.place_file(world_dir / "benchmark_world_url.txt", b"", 0o644)
+        for env_key, _meta_key, file_name in _BENCHMARK_POINTER_FILES:
+            if env_key in process.environment:
+                # Pre-create the per-trial benchmark pointer owned by the harness UID (0o644)
+                # before world_dir is chowned to svc-tools, so the harness can update it in-place
+                # under PER_USER isolation while svc-tools reads it.
+                user_files.place_file(world_dir / file_name, b"", 0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -4370,7 +4433,13 @@ def spawn_source_process(
             validation = True
     # The agent (`svc-agent`) always runs from a fresh private copy, even with one world: reset
     # respawns it, so the copy is rebuilt from the sealed build output before every trial and
-    # every same-world retry, and nothing one attempt wrote reaches the next.
+    # every same-world retry, and nothing one attempt wrote reaches the next. Per-world pool
+    # accounts (`svc-<role>-<n>`) also get a private copy so runtime caches (`.alk-runtime/cache`,
+    # `XDG_CACHE_HOME`, `HF_HOME`) are writable by the per-world account instead of pointing into
+    # the read-only base-owned build tree.
+    is_pooled_world_user = resolved_user is not None and bool(
+        _WORLD_ACCOUNT_PATTERN.fullmatch(getattr(resolved_user, "pw_name", ""))
+    )
     private_tree = bool(
         process.user is ProcessUser.SVC_AGENT
         or port_plan.effective_instances > 1
@@ -4378,6 +4447,7 @@ def spawn_source_process(
         or process.config_files
         or process.directories
         or stdio_plan
+        or is_pooled_world_user
     )
     if private_tree:
         runtime_dir = world_dir / "runtime"
@@ -4434,7 +4504,7 @@ def spawn_source_process(
 
     try:
         runtime_environment = prepare_runtime_environment(runtime_dir)
-        if resolved_user is not None:
+        if resolved_user is not None and private_tree:
             user_files.own_tree(
                 runtime_dir / ".alk-runtime",
                 uid=resolved_user.pw_uid,
@@ -4607,7 +4677,41 @@ def spawn_source_process(
             if part
         )
     if resolved_user is not None:
-        env["HOME"] = _declared_home(resolved_user, process)
+        home = _declared_home(resolved_user, process)
+        if not home or not Path(home).is_dir():
+            fallback_home = world_dir / "home"
+            try:
+                if fallback_home.is_symlink() or (
+                    fallback_home.exists() and not fallback_home.is_dir()
+                ):
+                    fallback_home.unlink()
+                elif private_tree and fallback_home.exists():
+                    shutil.rmtree(fallback_home)
+                fallback_home.mkdir(exist_ok=True)
+                home_fd = os.open(
+                    fallback_home,
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                )
+                try:
+                    os.fchmod(home_fd, 0o700)
+                finally:
+                    os.close(home_fd)
+                user_files.own_tree(
+                    fallback_home,
+                    uid=resolved_user.pw_uid,
+                    gid=resolved_user.pw_gid,
+                    chown=chown,
+                )
+            except OSError as exc:
+                raise ProcessRuntimeError(
+                    "spawn",
+                    "spawn_failed",
+                    f"{process.name}: preparing {fallback_home}: {exc}",
+                    process=process.name,
+                    domain=FailureDomain.INFRASTRUCTURE,
+                ) from exc
+            home = str(fallback_home)
+        env["HOME"] = home
     command = harness_interpreter(list(process.run_command))
     env, command = expand_surface_placeholders(env, command)
     # The plan, validation flag, and the world's address went into the rewritten file; the agent itself needs none of them.
@@ -5068,8 +5172,13 @@ def wait_for_dependency(
     processes_by_name = {process.name: process for process in manifest.processes}
     dependency = processes_by_name[dependency_name]
     # Only the control service is the agent: a helper service (tools-api, a generated proxy)
-    # that crashes or stalls is no `agent_*` cause, so it reads unknown.
+    # that crashes or stalls is no `agent_*` cause, so it reads unknown. A bundle-origin
+    # SourceProcess (world-door, world-mcp, generated proxies) is ALK's own code and must
+    # never be charged to the user as a source/compose failure.
     is_agent = dependency_name == manifest.runtime.control_service
+    is_repository_source = (
+        isinstance(dependency, SourceProcess) and dependency.source_origin != "bundle"
+    )
     environment = (
         dependency.environment if isinstance(dependency, SourceProcess) else {}
     )
@@ -5125,21 +5234,27 @@ def wait_for_dependency(
                     process=dependency_name,
                     domain=(
                         FailureDomain.AGENT
-                        if isinstance(dependency, SourceProcess)
+                        if is_repository_source
                         else FailureDomain.INFRASTRUCTURE
                     ),
-                    cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                    cause=(
+                        FailureCause.AGENT_EXITED_BEFORE_READY
+                        if is_agent and is_repository_source
+                        else None
+                    ),
                     reason=(
-                        FailureReason(
-                            code=ReasonCode.AGENT_CRASHED_ON_START,
-                            owner=RepairOwner.AGENT,
+                        (
+                            FailureReason(
+                                code=ReasonCode.AGENT_CRASHED_ON_START,
+                                owner=RepairOwner.AGENT,
+                            )
+                            if is_agent
+                            else FailureReason(
+                                code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                                owner=RepairOwner.SOURCE,
+                            )
                         )
-                        if is_agent
-                        else FailureReason(
-                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                            owner=RepairOwner.SOURCE,
-                        )
-                        if isinstance(dependency, SourceProcess)
+                        if is_repository_source
                         else None
                     ),
                 )
@@ -5148,9 +5263,7 @@ def wait_for_dependency(
         combined_timeout = max(probe.timeout_seconds for probe in probes)
 
         def _probe_timeout_error() -> ProcessRuntimeError:
-            exited_source = isinstance(dependency, SourceProcess) and _handle_exited(
-                spawned.handle
-            )
+            exited_source = is_repository_source and _handle_exited(spawned.handle)
             return ProcessRuntimeError(
                 "depends_on",
                 "depends_on_timeout",
@@ -5163,7 +5276,7 @@ def wait_for_dependency(
                 ),
                 cause=(
                     FailureCause.AGENT_NOT_READY_IN_TIME
-                    if is_agent
+                    if is_agent and is_repository_source
                     else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
                 ),
                 reason=(
@@ -5230,24 +5343,36 @@ def wait_for_dependency(
                 f"{dependency_name}: exited before started_check passed{given}"
                 f"{_output_tail(spawned.handle, spawned.local_auth_values)}",
                 process=dependency_name,
-                domain=FailureDomain.AGENT,
-                cause=FailureCause.AGENT_EXITED_BEFORE_READY if is_agent else None,
+                domain=(
+                    FailureDomain.AGENT
+                    if is_repository_source
+                    else FailureDomain.INFRASTRUCTURE
+                ),
+                cause=(
+                    FailureCause.AGENT_EXITED_BEFORE_READY
+                    if is_agent and is_repository_source
+                    else None
+                ),
                 reason=(
-                    FailureReason(
-                        code=ReasonCode.AGENT_CRASHED_ON_START,
-                        owner=RepairOwner.AGENT,
+                    (
+                        FailureReason(
+                            code=ReasonCode.AGENT_CRASHED_ON_START,
+                            owner=RepairOwner.AGENT,
+                        )
+                        if is_agent
+                        else FailureReason(
+                            code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
+                            owner=RepairOwner.SOURCE,
+                        )
                     )
-                    if is_agent
-                    else FailureReason(
-                        code=ReasonCode.COMPOSE_DEPENDENCY_EXITED,
-                        owner=RepairOwner.SOURCE,
-                    )
+                    if is_repository_source
+                    else None
                 ),
             )
         return False
 
     def _started_check_timeout_error() -> ProcessRuntimeError:
-        exited = _handle_exited(spawned.handle)
+        exited = is_repository_source and _handle_exited(spawned.handle)
         return ProcessRuntimeError(
             "depends_on",
             "depends_on_timeout",
@@ -5258,7 +5383,7 @@ def wait_for_dependency(
             domain=FailureDomain.AGENT if exited else FailureDomain.INFRASTRUCTURE,
             cause=(
                 FailureCause.AGENT_NOT_READY_IN_TIME
-                if is_agent
+                if is_agent and is_repository_source
                 else FailureCause.DEPENDENCY_NOT_READY_IN_TIME
             ),
             reason=(
@@ -7635,11 +7760,24 @@ def _wait_for_store_ready(
 # --- N2, p6-review-r2 (BLOCKER): poll the promote-path health check, don't sample it once -------
 
 
+def _control_handle_exited(control_handle: Any) -> bool:
+    if control_handle is None:
+        return False
+    target = (
+        control_handle.handle
+        if isinstance(control_handle, SpawnedWorldProcess)
+        else control_handle
+    )
+    is_running = getattr(target, "is_running", None)
+    return callable(is_running) and not is_running()
+
+
 def _poll_runtime_health(
     manifest: EnvironmentBundleV2,
     runtime: EnvironmentRuntime,
     *,
     prober: CapabilityProber,
+    control_handle: Any = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -7665,9 +7803,14 @@ def _poll_runtime_health(
         (probe.interval_seconds for probe in manifest.readiness),
         default=_DEFAULT_STORE_READY_INTERVAL_SECONDS,
     )
+    runtime.unhealthy_cause = None
     deadline = clock() + timeout
     while True:
+        if _control_handle_exited(control_handle):
+            runtime.unhealthy_cause = FailureCause.AGENT_EXITED_BEFORE_READY
+            return False
         if probe_runtime_health(manifest, runtime, prober=prober):
+            runtime.unhealthy_cause = None
             return True
         if clock() >= deadline:
             return False
@@ -12090,7 +12233,10 @@ class ProcessRuntimeProvider:
                 # bearing process is terminal `UNHEALTHY` on every provision, regardless of how
                 # quickly it actually came up.
                 healthy_now = _poll_runtime_health(
-                    self._manifest, runtime, prober=context.prober
+                    self._manifest,
+                    runtime,
+                    prober=context.prober,
+                    control_handle=self._control_handle_for(world_index),
                 )
                 runtime.state = (
                     RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
@@ -12102,6 +12248,17 @@ class ProcessRuntimeProvider:
                 self._ensure_provider_target(world_index, runtime)
 
         return [self._runtimes[index] for index in range(effective)]
+
+    def _control_handle_for(self, world_index: int) -> Any:
+        if self._manifest is None or self._manifest.runtime.control_service is None:
+            return None
+        handles = self._world_handles.get(world_index)
+        if not handles:
+            return None
+        spawned = handles.get(self._manifest.runtime.control_service)
+        if spawned is None:
+            return None
+        return spawned.handle if isinstance(spawned, SpawnedWorldProcess) else spawned
 
     def _provider_spec(self) -> ProviderLifecycleSpec | None:
         if self._manifest is None:
@@ -12904,6 +13061,24 @@ class ProcessRuntimeProvider:
         metadata: dict[str, Any] = (
             {"workspace_roots": workspace_roots} if workspace_roots else {}
         )
+        for env_key, meta_key, file_name in _BENCHMARK_POINTER_FILES:
+            proxy_proc = next(
+                (
+                    one
+                    for one in self._manifest.processes
+                    if env_key in (getattr(one, "environment", None) or {})
+                ),
+                None,
+            )
+            if proxy_proc is not None:
+                # Always publish the fixed pre-created scratch file rather than trusting the
+                # manifest env string, so a crafted bundle cannot steer harness writes elsewhere.
+                metadata[meta_key] = str(
+                    world_scratch_dir(
+                        self._context.work_directory, world_index, proxy_proc.name
+                    )
+                    / file_name
+                )
         control = self._manifest.runtime.control_service
         if control is None:
             return metadata
@@ -12940,27 +13115,6 @@ class ProcessRuntimeProvider:
             metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
             if env.get("ALK_WORLD_DOOR_MARK"):
                 metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
-        proxy_proc = next(
-            (
-                one
-                for one in self._manifest.processes
-                if (getattr(one, "environment", None) or {}).get(
-                    "ALK_BENCHMARK_PROXY_TARGET_FILE"
-                )
-            ),
-            None,
-        )
-        if proxy_proc is not None:
-            proxy_target = (getattr(proxy_proc, "environment", None) or {}).get(
-                "ALK_BENCHMARK_PROXY_TARGET_FILE"
-            )
-            if proxy_target:
-                metadata["benchmark_proxy_target_file"] = _fill(
-                    proxy_target,
-                    world_scratch_dir(
-                        self._context.work_directory, world_index, proxy_proc.name
-                    ),
-                )
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)
@@ -13314,7 +13468,10 @@ class ProcessRuntimeProvider:
         # agent still mid-boot. N2, p6-review-r2: polls (`_poll_runtime_health`), the same helper
         # `provision()`'s own promotion uses, instead of sampling `probe_runtime_health` once.
         healthy_now = _poll_runtime_health(
-            self._manifest, current, prober=self._context.prober
+            self._manifest,
+            current,
+            prober=self._context.prober,
+            control_handle=self._control_handle_for(world_index),
         )
         # READY is set last, once the world names its provider clone (when the bundle
         # declares one): a raise on the way leaves it UNHEALTHY, never READY.
