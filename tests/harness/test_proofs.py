@@ -748,3 +748,77 @@ def test_apply_live_preserves_offline_judged_control_when_live_omits_judged_key(
     assert updated.controls[0]["verdicts"]["explains_the_limit"]["verdict"] == "fail"
     assert updated.proved is True
     assert updated.blocked_reason() is None
+
+
+def test_misses_case_goals_counts_judged_control_failures_for_mixed_case():
+    from fi.alk.harness.prove import misses_case_goals
+
+    controls = [
+        {
+            "name": "wrong_code",
+            "why": "skips shared check",
+            "ran": True,
+            "failed": True,
+            "failing": ["shared_lookup"],
+            "held": ["explains"],
+            "judged": False,
+        },
+        {
+            "name": "wrong_reply",
+            "why": "misstates the policy",
+            "ran": True,
+            "failed": True,
+            "judged": True,
+            "verdicts": {"explains": {"verdict": "fail", "reason": "misstated"}},
+        },
+    ]
+    assert (
+        misses_case_goals(
+            controls,
+            {"shared_lookup": ["tool_calls"], "explains": ["transcript"]},
+            ["explains"],
+            judged_only=False,
+        )
+        is False
+    )
+
+
+def test_as_written_mixed_case_not_dropped_when_judged_control_passes():
+    from fi.alk.harness.prove import Proof
+
+    proof = Proof(
+        ready=True,
+        solvable=True,
+        vacuous=False,
+        as_written=True,
+        outcome="change",
+        with_solution=[
+            {"name": "record_updated", "held": True, "said": None, "broken": False},
+            {"name": "explains", "held": True, "said": None, "broken": False, "judged": True},
+        ],
+        with_nothing=[
+            {"name": "record_updated", "held": False, "said": "missing", "broken": False},
+        ],
+        controls=[
+            {
+                "name": "wrong_code",
+                "why": "skips update",
+                "ran": True,
+                "failed": True,
+                "failing": ["record_updated"],
+                "held": [],
+                "judged": False,
+            },
+            {
+                "name": "wrong_reply",
+                "why": "bad explanation",
+                "ran": True,
+                "failed": False,
+                "judged": True,
+                "verdicts": {"explains": {"verdict": "pass", "reason": "ok"}},
+            },
+        ],
+    )
+    assert proof.controls_failed is True
+    assert proof.proved is True
+    assert proof.blocked_reason() is None

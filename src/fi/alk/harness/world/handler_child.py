@@ -1496,7 +1496,12 @@ if __name__ == "__main__":
 
         _door = ModuleType("world_door")
         sys.modules["world_door"] = _door
-        exec(compile(sys.argv[1], "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
+        _world_door_src = (
+            sys.argv[1]
+            if len(sys.argv) > 1
+            else str(json.loads(sys.stdin.buffer.readline())["world_door"])
+        )
+        exec(compile(_world_door_src, "world_door.py", "exec"), _door.__dict__)  # noqa: S102 - the kit's own module
         from world_door import (  # noqa: E402
             AGENT,
             is_committed,

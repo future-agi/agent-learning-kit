@@ -11477,6 +11477,8 @@ def test_an_edit_sends_only_what_changes_and_keeps_the_rest(tmp_path):
             "communication_style": "Direct and concise",
             "initial_message": "Hi, I want a Big Mac.",
             "languages": ["English"],
+            "age_group": "25-34",
+            "occupation": "Designer",
         }
     }
     said = asyncio.run(submit.handler(_delta(**person)))
@@ -12595,6 +12597,8 @@ def test_a_chat_case_without_setup_is_saved_as_it_is_held_and_restoring_it_as_sa
         "communication_style": "Direct and concise",
         "initial_message": "Hi, I want a Big Mac.",
         "languages": ["Spanish"],
+        "age_group": "25-34",
+        "occupation": "Designer",
     }
     kept = []
     said = accept_scenario(
@@ -14938,6 +14942,7 @@ def test_editing_a_scenario_written_before_call_actors_existed_is_never_refused_
         "accent": "Neutral",
         "gender": "female",
         "age_group": "25-32",
+        "occupation": "Designer",
     }
     for name, caller in (
         ("adds-one", "Asha Rao"),
@@ -15041,7 +15046,7 @@ def test_aim_for_reports_the_default_share_and_takes_the_person_s_own(
     save_call_actors(root, _listed(_SECOND))
     server, _kept = scenario_tools(contract, root, root, wanted=40)
     aim = next(one.handler for one in server.tools if one.name == "aim_for")
-    axes = {axis: ["plain", "with_second"] for axis in CANONICAL_AXES}
+    axes = {axis: (["plain", "second_task"] if axis == "task" else ["plain", "with_second"]) for axis in CANONICAL_AXES}
 
     def said(**extra):
         return asyncio.run(aim({"count": 40, "axes": axes, **extra}))["content"][0][

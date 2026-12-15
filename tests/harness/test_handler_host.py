@@ -708,3 +708,23 @@ def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_n
     from fi.alk.harness.world.runtime import _is_refusal
 
     assert not _is_refusal(HandlerHostError("the isolated handler process exited"), "raises RuntimeError when not found")
+
+
+def test_handler_host_passes_world_door_over_stdin_past_128kib(monkeypatch):
+    from fi.alk.harness.world import handler_host
+
+    padded = handler_host._WORLD_DOOR + "\n" + ("# " + "x" * 100 + "\n") * 200
+    assert len(padded.encode("utf-8")) > 131072
+    handler_host._close_all()
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", padded)
+    try:
+        out = run_handler(
+            "def handle(args, db):\n    return {'v': args.get('v')}\n",
+            "echo",
+            {"v": 42},
+            None,
+            mode="process",
+        )
+        assert out == {"v": 42}
+    finally:
+        handler_host._close_all()

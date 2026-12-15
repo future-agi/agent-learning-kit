@@ -260,9 +260,17 @@ class Proof:
         return [one for one in self.controls if one.get("judged") and one.get("failed") is not None]
 
     @property
+    def _effective_controls(self) -> list[ControlResult]:
+        if self.judged_only:
+            return self.judged_controls
+        if self.as_written:
+            return self.ran_controls
+        return [*self.ran_controls, *self.judged_controls]
+
+    @property
     def controls_failed(self) -> bool:
         """Every control that ran failed, and at least one ran: by code, or by the judge for a judged-only case."""
-        ran = self.judged_controls if self.judged_only else [*self.ran_controls, *self.judged_controls]
+        ran = self._effective_controls
         return bool(ran) and all(one.get("failed") for one in ran)
 
     @property
@@ -372,7 +380,7 @@ class Proof:
             if not self.judged_only:
                 if not self.controls:
                     return NO_NEGATIVE_CONTROL
-                if any(one.get("failed") is False for one in [*self.ran_controls, *self.judged_controls]):
+                if any(one.get("failed") is False for one in self._effective_controls):
                     return BlockedReason.NEGATIVE_CONTROL_PASSED
                 if self.misses_case_goal:
                     return BlockedReason.CONTROL_MISSES_CASE_GOAL
@@ -551,7 +559,7 @@ class Proof:
         if self.controls:
             passed = [
                 one
-                for one in (self.judged_controls if self.judged_only else [*self.ran_controls, *self.judged_controls])
+                for one in self._effective_controls
                 if one.get("failed") is False
             ]
             if passed:
@@ -646,7 +654,15 @@ def misses_case_goals(
         return False
     shown: set[str] = set()
     for one in controls:
-        if one.get("judged") or "failing" not in one:
+        if one.get("judged"):
+            if one.get("failed") is True and isinstance(one.get("verdicts"), Mapping):
+                verdicts = one["verdicts"]
+                for goal in case_goals:
+                    entry = verdicts.get(goal)
+                    if isinstance(entry, Mapping) and entry.get("verdict") == "fail":
+                        return False
+            continue
+        if "failing" not in one:
             continue
         for goal in case_goals:
             if one.get("ran") or evidence.get(goal) == ["tool_calls"]:
@@ -3529,6 +3545,29 @@ def prove(
                 ]
             finally:
                 alt_world.close()
+        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
+            if proof.excused and label.split(".", 1)[0] in assumed:
+                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
+                # cannot: no evidence that nothing checks it.
+                continue
+            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
+            try:
+                # Only a value a later step sets again, leaving the right end state, is a corrected draft
+                # no check must notice; a read-only lookup leaves the same state and is still checked.
+                if corrected:
+                    ended = _end_state(wrong_world)
+                    if not (ended is not None and ended == right_state) and all(
+                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                        for name, source in held
+                    ):
+                        proof.unchecked.append(label)
+                elif all(
+                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
+                    for name, source in held
+                ):
+                    proof.unchecked.append(label)
+            finally:
+                wrong_world.close()
         proof.refused = refused
         proof.faulted = list(getattr(world, "faulted", None) or [])
         proof.recorded = list(getattr(world, "recorded", None) or [])
@@ -3584,35 +3623,6 @@ def prove(
                 ]
         finally:
             untouched.close()
-        for label, steps, corrected in _with_one_wrong(scenario) if held else ():
-            step_tool = label.split(".", 1)[0]
-            if proof.excused and step_tool in assumed:
-                # A wrong value on an assumed step never reaches the world, so the excused checks that would notice it
-                # cannot: no evidence that nothing checks it.
-                continue
-            wrong_world, wrong_calls, _, _ = run_variant(scenario, world_root, with_solution=True, steps=steps)
-            try:
-                # Only a state-changing value a later step sets again, leaving the right end state, is a corrected
-                # draft no check must notice; a read-only lookup leaves the same state and is always checked.
-                step_is_write = (
-                    step_tool in state_changing
-                    if state_changing
-                    else (untouched_state is not None and right_state is not None and right_state != untouched_state)
-                )
-                if corrected and step_is_write:
-                    ended = _end_state(wrong_world)
-                    if not (ended is not None and ended == right_state) and all(
-                        run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                        for name, source in held
-                    ):
-                        proof.unchecked.append(label)
-                elif all(
-                    run_check(source, wrong_world, wrong_calls, name=name, reference=reference).held
-                    for name, source in held
-                ):
-                    proof.unchecked.append(label)
-            finally:
-                wrong_world.close()
         # Record every check that passes without an action. Even when another checkpoint makes the
         # overall scenario non-vacuous, showing this one as green would award unsupported credit —
         # exactly the misleading partial-pass display the proof gate exists to prevent.

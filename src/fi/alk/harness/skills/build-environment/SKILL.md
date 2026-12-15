@@ -623,7 +623,7 @@ def check(world, calls, reference):
     return None
 ```
 
-For a search/lookup tool, never compare `query` text against `reference` (an agent may legitimately
+For a search/lookup tool, never compare free-text search query arguments against `reference` (an agent may legitimately
 search by `<a search field>` or `<a value the caller gave>`); assert on what `call.result` returned or on `<the record>` acted on
 in `world.state()`. For a refusal or forbidden-write sub-goal (`verifier: "both"`), check both
 `world.state()` and `calls` (no forbidden write committed or called) and prove it with a negative

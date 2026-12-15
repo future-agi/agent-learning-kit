@@ -428,10 +428,11 @@ def _check_wrong_answer_via_scenarios(
             issues.append(
                 f"{scenario.name}: checks passed without world mutation ({', '.join(proof.no_effect)})"
             )
-        if proof.ran_controls and not proof.controls_failed:
+        checked_controls = [*proof.ran_controls, *proof.judged_controls]
+        if checked_controls and not proof.controls_failed:
             passing_controls = ", ".join(
                 str(c.get("name") or "<unnamed>")
-                for c in proof.ran_controls
+                for c in checked_controls
                 if not c.get("failed")
             )
             issues.append(
