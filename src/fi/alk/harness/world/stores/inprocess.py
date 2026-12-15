@@ -22,11 +22,31 @@ import json
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from ..handler_child import (
+    AUTHORED_EXCEPTIONS,
+    guarded_builtins,
+    should_propagate_authored_exception,
+    track_interrupt,
+)
 from . import Snapshot, StoreError
 
 # Carried alongside a record whose group is keyed rather than listed, because the key is usually
 # the id a check needs to name and rebuilding the group without it would throw it away.
 ID = "_id"
+
+
+def collection_rows(group: Any) -> list[dict[str, Any]]:
+    """Expose keyed records and scalar values as rows for state inspection."""
+    if isinstance(group, dict):
+        return [
+            {ID: key, **value} if isinstance(value, dict) else {ID: key, "value": value}
+            for key, value in group.items()
+        ]
+    if isinstance(group, (list, tuple)):
+        return [row if isinstance(row, dict) else {"value": row} for row in group]
+    if group is None:
+        return []
+    return [{"value": group}]
 
 
 class InProcessStore:
@@ -128,11 +148,18 @@ class InProcessStore:
         """
         if not script.strip():
             return
-        namespace: dict[str, Any] = {"data": self.data, "json": json}
-        try:
-            exec(compile(script, "<seed>", "exec"), namespace)  # nosec B102
-        except Exception as exc:  # noqa: BLE001 - the caller's snippet, reported as given
-            raise StoreError(f"{type(exc).__name__}: {exc}") from exc
+        namespace: dict[str, Any] = {
+            "__builtins__": guarded_builtins(),
+            "data": self.data,
+            "json": json,
+        }
+        with track_interrupt() as interrupted:
+            try:
+                exec(compile(script, "<seed>", "exec"), namespace)  # nosec B102
+            except AUTHORED_EXCEPTIONS as exc:  # noqa: BLE001 - the caller's snippet, reported as given
+                if should_propagate_authored_exception(exc, interrupted=interrupted()):
+                    raise
+                raise StoreError(f"{type(exc).__name__}: {exc}") from exc
 
     def execute(self, statement: str, params: Sequence[Any] = ()) -> int:
         raise StoreError(
@@ -153,7 +180,7 @@ class InProcessStore:
         return collection in self.data
 
     def records(self, collection: str) -> list[dict[str, Any]]:
-        return self._rows(self.data.get(collection))
+        return collection_rows(self.data.get(collection))
 
     def state(self) -> dict[str, list[dict[str, Any]]]:
         """Every group and its records, in the shape the checks already expect.
@@ -162,22 +189,7 @@ class InProcessStore:
         records with the key carried along. Without that a check counting records in a group
         would be counting nothing, and the id it needs to name would have been thrown away.
         """
-        return {name: self._rows(group) for name, group in self.data.items()}
-
-    @staticmethod
-    def _rows(group: Any) -> list[dict[str, Any]]:
-        if isinstance(group, dict):
-            return [
-                {ID: key, **value}
-                if isinstance(value, dict)
-                else {ID: key, "value": value}
-                for key, value in group.items()
-            ]
-        if isinstance(group, list):
-            return [row if isinstance(row, dict) else {"value": row} for row in group]
-        if group is None:
-            return []
-        return [{"value": group}]
+        return {name: collection_rows(group) for name, group in self.data.items()}
 
     def start_collection(self, collection: str, *, keyed: bool = False) -> None:
         """Make a collection that does not exist yet.

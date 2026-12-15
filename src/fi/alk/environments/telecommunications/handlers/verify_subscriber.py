@@ -108,6 +108,11 @@ def _next_id(db, table, column, prefix, start):
         n += 1
     return f"{prefix}{n}"
 
+def _kept(error):
+    """A refusal whose writes stand: a failed verification is counted even though the call fails."""
+    error.keep_writes = True
+    return error
+
 def handle(args, db):
     s = _session(db)
     if not s.get("account_number"):
@@ -120,6 +125,6 @@ def handle(args, db):
     row = db.one("SELECT * FROM subscribers WHERE account_number = ?", [account])
     if row is None or account != s["account_number"] or row["pin"] != pin:
         db.execute("UPDATE session_caller SET failed_attempts = failed_attempts + 1 WHERE id = 'default'")
-        raise ToolError("The account number and PIN do not match the subscriber in this conversation.", category="permission_denied")
+        raise _kept(ToolError("The account number and PIN do not match the subscriber in this conversation.", category="permission_denied"))
     db.execute("UPDATE session_caller SET verified = 1, failed_attempts = 0 WHERE id = 'default'")
     return {"verified": True, "account_number": account, "name": row["name"]}

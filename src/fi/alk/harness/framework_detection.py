@@ -17,11 +17,18 @@ import re
 import stat
 import tokenize
 import warnings
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from .instrumentation_evidence import _SKIPPED_DIRECTORIES
+from .instrumentation_evidence import _SKIPPED_DIRECTORIES, runs_javascript
+from .js_scan import (
+    JS_SCRIPT_SUFFIXES,
+    is_js_built_or_config_path,
+    is_js_test_path,
+    scan_js_framework,
+)
 from .source_folder import agent_folder
 
 logger = logging.getLogger(__name__)
@@ -34,6 +41,7 @@ _VERSION_MAX = 64
 _MAX_WORK = 100_000_000_000
 _WORK_PER_TARGET = 2_000
 _MAX_ALIASES = 10_000
+_MAX_AGENTS_NAMES = 32
 # A backslash-continued dotted name has no length limit of its own, and no real
 # name comes near this.
 _MAX_DOTTED_PARTS = 64
@@ -112,7 +120,7 @@ _CLOSING = frozenset(")]}")
 @dataclass(frozen=True)
 class Finding:
     framework: str
-    strength: Literal["builds", "model", "import"]
+    strength: Literal["builds", "invokes", "model", "import"]
     file: str
     line: int
 
@@ -122,6 +130,10 @@ class FolderFindings:
     findings: tuple[Finding, ...]
     blockers: frozenset[str]
     over_limit: bool
+    js_findings: tuple[Finding, ...] = ()
+    js_blockers: frozenset[str] = frozenset()
+    js_over_limit: bool = False
+    js_seen: bool = False
 
 
 @dataclass(frozen=True)
@@ -138,6 +150,7 @@ class _Row:
     builders: frozenset[str]
     packages: tuple[str, ...]
     label: str | None = None
+    invokers: frozenset[str] = frozenset()
 
     @property
     def framework(self) -> str:
@@ -149,20 +162,37 @@ def _named(
     imports: tuple[str, ...],
     builders: tuple[str, ...],
     packages: tuple[str, ...],
+    *,
+    invokers: tuple[str, ...] = (),
 ) -> _Row:
-    return _Row(result, imports, frozenset(builders), packages)
+    return _Row(result, imports, frozenset(builders), packages, invokers=frozenset(invokers))
 
 
-def _other(label: str, imports: tuple[str, ...], packages: tuple[str, ...]) -> _Row:
-    return _Row("other", imports, frozenset(), packages, label)
+def _other(
+    label: str,
+    imports: tuple[str, ...],
+    packages: tuple[str, ...],
+    *,
+    builders: tuple[str, ...] = (),
+    invokers: tuple[str, ...] = (),
+) -> _Row:
+    return _Row(
+        "other",
+        imports,
+        frozenset(builders),
+        packages,
+        label,
+        invokers=frozenset(invokers),
+    )
 
 
 _ROWS = (
     _named(
         "deepagents",
         ("deepagents",),
-        ("create_deep_agent", "middleware"),
+        ("create_deep_agent",),
         ("deepagents",),
+        invokers=("middleware",),
     ),
     _named(
         "langgraph",
@@ -195,24 +225,41 @@ _ROWS = (
     _named(
         "livekit",
         ("livekit.agents",),
-        ("AgentSession", "Agent", "WorkerOptions", "cli"),
+        (
+            "AgentSession",
+            "Agent",
+            "WorkerOptions",
+            "cli",
+            "VoicePipelineAgent",
+            "MultimodalAgent",
+            "AgentServer",
+        ),
         ("livekit-agents",),
     ),
-    _named("pipecat", ("pipecat",), ("Pipeline", "PipelineTask"), ("pipecat-ai",)),
+    _named(
+        "pipecat",
+        ("pipecat", "pipecat_flows"),
+        ("Pipeline", "PipelineTask", "PipelineRunner", "FlowManager"),
+        ("pipecat-ai",),
+    ),
     _named(
         "claude_agent_sdk",
         ("claude_agent_sdk", "claude_code_sdk"),
-        ("query", "ClaudeSDKClient"),
+        ("query", "ClaudeSDKClient", "AgentDefinition"),
         ("claude-agent-sdk", "claude-code-sdk"),
     ),
     _named(
         "openai_agents",
         ("agents",),
-        ("Agent", "Runner", "RealtimeAgent", "RealtimeRunner"),
+        ("Agent", "RealtimeAgent"),
         ("openai-agents",),
+        invokers=("Runner", "RealtimeRunner"),
     ),
     _named(
-        "pydantic_ai", ("pydantic_ai",), ("Agent",), ("pydantic-ai", "pydantic-ai-slim")
+        "pydantic_ai",
+        ("pydantic_ai", "pydantic_graph"),
+        ("Agent", "Graph"),
+        ("pydantic-ai", "pydantic-ai-slim"),
     ),
     _named(
         "google_adk",
@@ -224,26 +271,124 @@ _ROWS = (
             "ParallelAgent",
             "LoopAgent",
             "BaseAgent",
-            "Runner",
-            "InMemoryRunner",
+            "App",
         ),
         ("google-adk",),
+        invokers=("Runner", "InMemoryRunner"),
     ),
     _named("crewai", ("crewai",), ("Crew", "Agent", "CrewBase", "Flow"), ("crewai",)),
-    _other("llama_index", ("llama_index",), ("llama-index-core", "llama-index")),
+    _other(
+        "llama_index",
+        ("llama_index", "workflows"),
+        ("llama-index-core", "llama-index", "llama-index-workflows"),
+        builders=(
+            "ReActAgent",
+            "FunctionAgent",
+            "AgentWorkflow",
+            "OpenAIAgent",
+            "FunctionCallingAgent",
+            "FunctionCallingAgentWorker",
+            "ReActAgentWorker",
+            "AgentRunner",
+            "Workflow",
+        ),
+    ),
     _other(
         "autogen",
         ("autogen", "autogen_agentchat", "autogen_core", "autogen_ext"),
         ("autogen-agentchat", "pyautogen", "autogen"),
+        builders=(
+            "AssistantAgent",
+            "ConversableAgent",
+            "UserProxyAgent",
+            "RoundRobinGroupChat",
+            "SelectorGroupChat",
+            "MagenticOneGroupChat",
+            "Swarm",
+            "GroupChat",
+            "GroupChatManager",
+            "SocietyOfMindAgent",
+            "CodeExecutorAgent",
+            "Team",
+            "GraphFlow",
+            "DiGraphBuilder",
+            "MagenticOne",
+        ),
     ),
-    _other("semantic_kernel", ("semantic_kernel",), ("semantic-kernel",)),
-    _other("haystack", ("haystack",), ("haystack-ai",)),
-    _other("agno", ("agno",), ("agno",)),
-    _other("beeai_framework", ("beeai_framework",), ("beeai-framework",)),
-    _other("dspy", ("dspy",), ("dspy", "dspy-ai")),
-    _other("smolagents", ("smolagents",), ("smolagents",)),
-    _other("strands", ("strands",), ("strands-agents",)),
+    _other(
+        "semantic_kernel",
+        ("semantic_kernel",),
+        ("semantic-kernel",),
+        builders=(
+            "ChatCompletionAgent",
+            "OpenAIAssistantAgent",
+            "AzureAssistantAgent",
+            "BedrockAgent",
+            "AgentGroupChat",
+            "AutoFunctionChoiceBehavior",
+            "MagenticOrchestration",
+            "SequentialOrchestration",
+            "ConcurrentOrchestration",
+            "HandoffOrchestration",
+            "GroupChatOrchestration",
+        ),
+    ),
+    _other(
+        "haystack",
+        ("haystack",),
+        ("haystack-ai",),
+        builders=("Agent", "ToolInvoker"),
+    ),
+    _other(
+        "agno",
+        ("agno",),
+        ("agno",),
+        builders=("Agent", "Team", "Workflow"),
+    ),
+    _other(
+        "beeai_framework",
+        ("beeai_framework",),
+        ("beeai-framework",),
+        builders=(
+            "ReActAgent",
+            "RequirementAgent",
+            "ToolCallingAgent",
+            "AgentWorkflow",
+            "Workflow",
+        ),
+    ),
+    _other(
+        "dspy",
+        ("dspy",),
+        ("dspy", "dspy-ai"),
+        builders=("ReAct", "CodeAct", "Predict", "ChainOfThought", "ProgramOfThought"),
+    ),
+    _other(
+        "smolagents",
+        ("smolagents",),
+        ("smolagents",),
+        builders=("CodeAgent", "ToolCallingAgent", "MultiStepAgent", "ManagedAgent"),
+    ),
+    _other(
+        "strands",
+        ("strands",),
+        ("strands-agents",),
+        builders=("Agent", "GraphBuilder", "Swarm", "AgentGraph"),
+    ),
+    _other(
+        "browser_use",
+        ("browser_use",),
+        ("browser-use",),
+        builders=("Agent",),
+    ),
+    _other(
+        "mcp_agent",
+        ("mcp_agent",),
+        ("mcp-agent",),
+        builders=("Agent", "MCPApp"),
+    ),
 )
+_RUNNERS = frozenset({"InMemoryRunner", "RealtimeRunner", "Runner"})
 _NAMED_FRAMEWORKS = frozenset(row.result for row in _ROWS if row.label is None)
 _ROW_BY_FRAMEWORK = {row.framework: row for row in _ROWS}
 
@@ -306,22 +451,55 @@ class _Work:
         # None follows _MAX_WORK; the agent scan gives each file its own, smaller limit.
         self._limit = limit
 
+    @property
+    def spent(self) -> int:
+        return self._spent
+
     def charge(self, amount: int) -> None:
         self._spent += amount
         if self._spent > (_MAX_WORK if self._limit is None else self._limit):
             raise _OverBudget()
 
 
-def _visible_tokens(data: bytes, work: _Work) -> Iterator[tokenize.TokenInfo]:
+def _visible_tokens(
+    data: bytes, work: _Work, *, fstrings: bool = False
+) -> Iterator[tokenize.TokenInfo]:
     fstring_depth = 0
+    fstring_start = (0, 0)
+    encoding = "utf-8"
+    lines: list[str] = []
     for token in tokenize.tokenize(io.BytesIO(data).readline):
         work.charge(len(token.line))
-        if token.type == _FSTRING_START:
+        if token.type == tokenize.ENCODING:
+            encoding = token.string
+        elif token.type == _FSTRING_START:
+            if not fstring_depth:
+                fstring_start = token.start
             fstring_depth += 1
         elif token.type == _FSTRING_END:
             fstring_depth -= 1
+            if fstrings and not fstring_depth:
+                if not lines:
+                    lines = data.decode(encoding).split("\n")
+                yield token._replace(
+                    type=tokenize.STRING,
+                    string=_span(lines, fstring_start, token.end),
+                    start=fstring_start,
+                )
         elif not fstring_depth and token.type not in _HIDDEN_TOKENS:
             yield token
+
+
+def _span(lines: list[str], start: tuple[int, int], end: tuple[int, int]) -> str:
+    if start[0] == end[0]:
+        return lines[start[0] - 1][start[1] : end[1]]
+    return "\n".join(
+        [
+            lines[start[0] - 1][start[1] :],
+            *lines[start[0] : end[0] - 1],
+            lines[end[0] - 1][: end[1]],
+        ]
+    )
 
 
 def _is_type_checking_header(words: list[str]) -> bool:
@@ -421,8 +599,13 @@ class _FileScan:
         self.aliases: dict[str, set[tuple[str, ...]]] = {}
         self._alias_count = 0
         self.found: dict[tuple[str, str], int] = {}
+        # A runner identifies the framework but takes an agent someone else may have built.
+        self.has_non_runner_build = False
         self.has_row_import = False
+        self.ignored_builders: frozenset[str] = frozenset()
         self.imports_outside = False
+        self.agents_names: set[str] = set()
+        self.llama_roots: set[str] = set()
 
     def read_imports(self, tokens: Iterator[tokenize.TokenInfo]) -> None:
         # Both are keywords: `import` only ever starts an import, and `_from_import`
@@ -483,12 +666,20 @@ class _FileScan:
         top = imported[0]
         if top in self._outside_names:
             self.imports_outside = True
+        if (
+            top == "agents"
+            and len(imported) > 1
+            and len(self.agents_names) < _MAX_AGENTS_NAMES
+        ):
+            self.agents_names.add(imported[1])
         if top in self._shadowed:
             return
         match = _row_match(imported)
         if match is not None:
             self.has_row_import = True
             self.found.setdefault((match[0].framework, "import"), line)
+            if match[0].framework == "llama_index":
+                self.llama_roots.add(top)
         if alias is None or target is None or not _is_row_top(top):
             return
         targets = self.aliases.setdefault(alias, set())
@@ -572,13 +763,27 @@ class _FileScan:
             self.found.setdefault((row.framework, "import"), line)
             if kind == "mention":
                 continue
-            if row.label is not None:
-                # `other` means "called something from it": a base class or a
-                # decorator alone says too little about what the agent runs on.
-                if kind == "call":
-                    self.found.setdefault((row.framework, "builds"), line)
-            elif any(part in row.builders for part in full[taken:]):
+            matched_builder = next(
+                (
+                    part
+                    for part in full[taken:]
+                    if part in row.builders and part not in self.ignored_builders
+                ),
+                None,
+            )
+            if matched_builder is not None:
                 self.found.setdefault((row.framework, "builds"), line)
+                if matched_builder not in _RUNNERS:
+                    self.has_non_runner_build = True
+            elif row.invokers and any(
+                part in row.invokers and part not in self.ignored_builders
+                for part in full[taken:]
+            ):
+                self.found.setdefault((row.framework, "invokes"), line)
+            elif row.label is not None and not row.builders and kind == "call":
+                # Fallback for an `other` row with no explicit builder list.
+                self.found.setdefault((row.framework, "builds"), line)
+                self.has_non_runner_build = True
             if (
                 row.result == "langchain"
                 and full[0] != "langchain_core"
@@ -703,13 +908,16 @@ def _is_side_part(part: str) -> bool:
     return part in _SIDE_FOLDERS or part.startswith(".")
 
 
-def _is_side_file(name: str) -> bool:
+def _is_test_file(name: str) -> bool:
     return (
         name == "conftest.py"
         or (name.startswith("test_") and name.endswith(".py"))
         or name.endswith("_test.py")
-        or name.startswith(".")
     )
+
+
+def _is_side_file(name: str) -> bool:
+    return _is_test_file(name) or name.startswith(".")
 
 
 def _folder_bytes(top: str, below: str) -> int:
@@ -751,9 +959,17 @@ class _FolderWalk:
         self.python_seen = 0
         self.bytes_read = 0
         self.has_counted_python = False
-        self.agents_in_counted_path = False
+        self.agents_folders: set[str] = set()
+        self.llama_roots: set[str] = set()
         self.over_limit = False
         self._work = _Work()
+        self.js_found: dict[tuple[str, str, str], int] = {}
+        self.js_blockers: set[str] = set()
+        self.js_seen_files = 0
+        self.js_bytes_read = 0
+        self.js_over_limit = False
+        self.js_seen_any = False
+        self._js_work = _Work()
 
     def take(self, directory: str, relative: tuple[str, ...], name: str) -> None:
         counted = not (
@@ -763,7 +979,44 @@ class _FolderWalk:
             if counted and (
                 name.endswith(_OTHER_SOURCE_SUFFIXES) or name == _OTHER_SOURCE_NAME
             ):
-                self.blockers.add(_OTHER_SOURCE)
+                if name.endswith(JS_SCRIPT_SUFFIXES):
+                    rel_path = "/".join((*relative, name))
+                    if is_js_test_path(rel_path):
+                        return
+                    self.blockers.add(_OTHER_SOURCE)
+                    self.js_seen_any = True
+                    if self.js_over_limit or is_js_built_or_config_path(rel_path):
+                        return
+                    self.js_seen_files += 1
+                    if self.js_seen_files > _MAX_FILES:
+                        self.js_over_limit = True
+                        return
+                    try:
+                        data = _read_file(
+                            os.path.join(directory, name),
+                            _MAX_TOTAL_BYTES - self.js_bytes_read + 1,
+                        )
+                    except Exception:
+                        self.js_blockers.add(_FILE_SKIPPED)
+                        return
+                    self.js_bytes_read += len(data)
+                    if self.js_bytes_read > _MAX_TOTAL_BYTES:
+                        self.js_over_limit = True
+                        return
+                    if _has_long_line(data):
+                        self.js_blockers.add(_FILE_SKIPPED)
+                        return
+                    try:
+                        js_found = scan_js_framework(data, self._js_work)
+                    except _OverBudget:
+                        self.js_over_limit = True
+                        return
+                    for (framework, strength), line in js_found.items():
+                        self.js_found[(rel_path, framework, strength)] = line
+                else:
+                    self.blockers.add(_OTHER_SOURCE)
+            return
+        if self.over_limit:
             return
         self.python_seen += 1
         if self.python_seen > _MAX_FILES:
@@ -771,8 +1024,6 @@ class _FolderWalk:
             return
         if counted:
             self.has_counted_python = True
-            if "agents" in relative or name == "agents.py":
-                self.agents_in_counted_path = True
         try:
             data = _read_file(
                 os.path.join(directory, name), _MAX_TOTAL_BYTES - self.bytes_read + 1
@@ -803,6 +1054,9 @@ class _FolderWalk:
             self.blockers.add(_FILE_UNREADABLE)
         if scan.imports_outside:
             self.blockers.add(_OUTSIDE_IMPORT)
+        self.llama_roots |= scan.llama_roots
+        if scan.agents_names and len(self.agents_folders) < _MAX_AGENTS_NAMES:
+            self.agents_folders.add(directory)
         file = "/".join((*relative, name))
         for (framework, strength), line in scan.found.items():
             self.found[(file, framework, strength)] = line
@@ -839,29 +1093,198 @@ def _installed(sites: list[str], package: str) -> list[str]:
     return matches
 
 
+def _plain_file(path: str) -> bool:
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
+def _local_agents_shadows_sdk(base: Path) -> bool:
+    """Whether ``agents`` resolves to the customer's own code under ``base``: Python
+    imports a regular ``agents`` package or an ``agents.py`` ahead of the installed SDK,
+    whatever it defines. A package reached through a link is never looked into, and
+    counts as the customer's own."""
+    root = os.fspath(base)
+    package = os.path.join(root, "agents")
+    if os.path.islink(base) or os.path.islink(package):
+        return True
+    return os.path.lexists(os.path.join(package, "__init__.py")) or os.path.lexists(
+        os.path.join(root, "agents.py")
+    )
+
+
+_JS_SDK_SELF_PACKAGES = frozenset(
+    {
+        "openai",
+        "@anthropic-ai/sdk",
+        "@anthropic-ai/claude-agent-sdk",
+        "@anthropic-ai/claude-code",
+        "@openai/agents",
+        "@openai/agents-core",
+        "deepagents",
+        "@langchain/langgraph",
+        "@langchain/langgraph-supervisor",
+        "@langchain/langgraph-swarm",
+        "@langchain/core",
+        "langchain",
+        "@mastra/core",
+        "@livekit/agents",
+        "@google/adk",
+        "@google/genai",
+        "@google/generative-ai",
+        "ai",
+        "@voltagent/core",
+    }
+)
+_JS_PACKAGE_FRAMEWORKS: tuple[tuple[tuple[str, ...], str, str | None], ...] = (
+    (("deepagents",), "deepagents", None),
+    (("@livekit/agents",), "livekit", None),
+    (
+        ("@anthropic-ai/claude-agent-sdk", "@anthropic-ai/claude-code"),
+        "claude_agent_sdk",
+        None,
+    ),
+    (("@openai/agents", "@openai/agents-core"), "openai_agents", None),
+    (("@google/adk",), "google_adk", None),
+    (
+        (
+            "@langchain/langgraph",
+            "@langchain/langgraph-supervisor",
+            "@langchain/langgraph-swarm",
+        ),
+        "langgraph",
+        None,
+    ),
+    (("langchain", "@langchain/core"), "langchain", None),
+    (("@mastra/core",), "other", "mastra"),
+    (("@voltagent/core",), "other", "voltagent"),
+    (("ai",), "other", "vercel_ai"),
+)
+
+
+def _package_folders(folder: Path, repo_root: Path | None) -> list[Path]:
+    folders = [folder]
+    if repo_root is None or folder == repo_root:
+        return folders
+    try:
+        parts = folder.relative_to(repo_root).parts
+    except ValueError:
+        return folders
+    for depth in range(len(parts) - 1, -1, -1):
+        folders.append(repo_root.joinpath(*parts[:depth]))
+    return folders
+
+
+def _js_package_state(
+    folder: Path, repo_root: Path | None
+) -> tuple[Literal["sdk_self", "unreadable", "ok", "missing"], tuple[str, str | None] | None]:
+    """Inspect the nearest `package.json` at or above `folder` up to `repo_root`."""
+    for base in _package_folders(folder, repo_root):
+        pkg_path = base / "package.json"
+        if not os.path.lexists(pkg_path):
+            continue
+        if not pkg_path.is_symlink() and pkg_path.is_dir():
+            continue
+        try:
+            raw = _read_file(os.fspath(pkg_path), _METADATA_BYTES + 1)
+            if len(raw) > _METADATA_BYTES:
+                return "unreadable", None
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            return "unreadable", None
+        if not isinstance(data, dict):
+            return "unreadable", None
+        pkg_name = str(data.get("name") or "").strip().lower()
+        if pkg_name in _JS_SDK_SELF_PACKAGES:
+            return "sdk_self", None
+        deps: set[str] = set()
+        for section in ("dependencies", "devDependencies", "peerDependencies"):
+            block = data.get(section)
+            if isinstance(block, dict):
+                deps.update(str(k) for k in block)
+        for packages, fw_name, label in _JS_PACKAGE_FRAMEWORKS:
+            if any(p in deps for p in packages):
+                return "ok", (fw_name, label)
+        return "ok", None
+    return "missing", None
+
+
+def _js_framework_from_package(
+    folder: Path, repo_root: Path | None
+) -> tuple[str, str | None] | None:
+    """Identify a JS/TS agent framework from the nearest `package.json` at or above the
+    folder, when no Python framework was found. A package that is one of the SDKs is not
+    an agent of it."""
+    state, fw = _js_package_state(folder, repo_root)
+    return fw if state == "ok" else None
+
+
+_LLAMA_INDEX_MANIFESTS = (
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "setup.cfg",
+    "Pipfile",
+)
+_DECLARES_LLAMA_INDEX = re.compile(rb"(?i)llama[-_.]index")
+
+
+def _declares_llama_index(bases: Iterable[Path | str | None]) -> bool:
+    for base in dict.fromkeys(os.fspath(base) for base in bases if base is not None):
+        for name in _LLAMA_INDEX_MANIFESTS:
+            path = os.path.join(base, name)
+            if not _plain_file(path):
+                continue
+            try:
+                data = _read_file(path, _METADATA_BYTES)
+            except OSError:
+                continue
+            if _DECLARES_LLAMA_INDEX.search(data):
+                return True
+    return False
+
+
+def _bare_workflows(roots: set[str]) -> bool:
+    return "workflows" in roots and "llama_index" not in roots
+
+
+def _workflows_rule(
+    walk: _FolderWalk, folder: Path, repo_root: Path | None, package_dir: Path | None
+) -> None:
+    if not _bare_workflows(walk.llama_roots) or _declares_llama_index(
+        (folder, repo_root, package_dir)
+    ):
+        return
+    walk.found = {
+        key: line for key, line in walk.found.items() if key[1] != "llama_index"
+    }
+
+
 def _agents_rule(
-    walk: _FolderWalk, repo_root: Path | None, package_dir: Path | None
+    walk: _FolderWalk, folder: Path, repo_root: Path | None, package_dir: Path | None
 ) -> None:
     """`agents` is a common name for a customer's own package, so an import of it
     only counts with evidence that the real one is meant."""
-    if not any(framework == "openai_agents" for _, framework, _ in walk.found):
+    if not any(
+        file.endswith(".py") and framework == "openai_agents"
+        for file, framework, _ in walk.found
+    ):
         return
     sites = _site_packages(package_dir)
     if sites:
         keep = bool(_installed(sites, "openai-agents"))
     else:
-        keep = not walk.agents_in_counted_path and not (
-            repo_root is not None
-            and (
-                os.path.lexists(repo_root / "agents")
-                or os.path.lexists(repo_root / "agents.py")
-            )
-        )
+        bases = [folder, folder / "src"]
+        if repo_root is not None:
+            bases.extend([repo_root, repo_root / "src"])
+        bases.extend(Path(found) for found in sorted(walk.agents_folders))
+        shadowed = any(_local_agents_shadows_sdk(base) for base in bases)
+        keep = not shadowed
         if not keep:
             walk.blockers.add(_AGENTS_AMBIGUOUS)
     if not keep:
         walk.found = {
-            key: line for key, line in walk.found.items() if key[1] != "openai_agents"
+            key: line
+            for key, line in walk.found.items()
+            if not (key[0].endswith(".py") and key[1] == "openai_agents")
         }
 
 
@@ -870,6 +1293,7 @@ def folder_findings(
 ) -> FolderFindings:
     folder = Path(folder)
     blockers: set[str] = set()
+    dir_blockers: set[str] = set()
     walk = _FolderWalk(
         _own_modules(folder, blockers),
         _outside_names(folder, repo_root, blockers),
@@ -877,7 +1301,7 @@ def folder_findings(
     )
 
     def on_walk_error(_: OSError) -> None:
-        blockers.add(_FILE_SKIPPED)
+        dir_blockers.add(_FILE_SKIPPED)
 
     top = os.fspath(folder)
     listed = 0
@@ -894,7 +1318,7 @@ def folder_findings(
                 directories[:] = []
                 continue
             directories[:] = _directories_to_enter(
-                directory, directories, at_top=not relative, blockers=blockers
+                directory, directories, at_top=not relative, blockers=dir_blockers
             )
             here = "/".join(relative)
             listed += sum(
@@ -903,19 +1327,23 @@ def folder_findings(
             if listed > _MAX_FOLDER_BYTES:
                 # Before this folder's files, so os.walk takes none of its folders on.
                 walk.over_limit = True
+                walk.js_over_limit = True
                 break
             for name in files:
                 walk.take(directory, relative, name)
-                if walk.over_limit:
+                if walk.over_limit and walk.js_over_limit:
                     break
-            if walk.over_limit:
+            if walk.over_limit and walk.js_over_limit:
                 break
     except (OSError, RecursionError):
         # A tree deep enough to fail outside `onerror`.
-        blockers.add(_FILE_SKIPPED)
+        dir_blockers.add(_FILE_SKIPPED)
+    blockers.update(dir_blockers)
+    walk.js_blockers.update(dir_blockers)
     if not walk.has_counted_python:
         blockers.add(_NO_PYTHON)
-    _agents_rule(walk, repo_root, package_dir)
+    _agents_rule(walk, folder, repo_root, package_dir)
+    _workflows_rule(walk, folder, repo_root, package_dir)
     findings = sorted(
         (
             Finding(framework, strength, file, line)  # type: ignore[arg-type]
@@ -923,14 +1351,30 @@ def folder_findings(
         ),
         key=lambda f: (f.file, f.line, f.framework, f.strength),
     )
-    return FolderFindings(tuple(findings), frozenset(blockers), walk.over_limit)
+    js_findings = sorted(
+        (
+            Finding(framework, strength, file, line)  # type: ignore[arg-type]
+            for (file, framework, strength), line in walk.js_found.items()
+        ),
+        key=lambda f: (f.file, f.line, f.framework, f.strength),
+    )
+    return FolderFindings(
+        tuple(findings),
+        frozenset(blockers),
+        walk.over_limit,
+        js_findings=tuple(js_findings),
+        js_blockers=frozenset(walk.js_blockers),
+        js_over_limit=walk.js_over_limit,
+        js_seen=walk.js_seen_any,
+    )
 
 
-def _decide(found: FolderFindings) -> tuple[str, str | None]:
-    """The result word, and the framework whose row it was read from."""
+def _decide(found: FolderFindings) -> tuple[str, str | None, bool]:
+    """The result word, the framework whose row it was read from, and whether multiple
+    frameworks conflicted."""
     if found.over_limit:
-        return "unknown", None
-    builds = {f.framework for f in found.findings if f.strength == "builds"}
+        return "unknown", None, False
+    builds = {f.framework for f in found.findings if f.strength in ("builds", "invokes")}
     named = builds & _NAMED_FRAMEWORKS
     # A voice agent often drives a LangChain graph inside: the voice side is the agent.
     if len(named & {"livekit", "pipecat"}) == 1:
@@ -942,22 +1386,48 @@ def _decide(found: FolderFindings) -> tuple[str, str | None]:
         named -= {"langchain"}
     if len(named) == 1:
         name = next(iter(named))
-        return name, name
+        return name, name, False
     if named:
-        return "unknown", None
+        return "unknown", None, True
     labels = builds - _NAMED_FRAMEWORKS
     if len(labels) == 1:
-        return "other", next(iter(labels))
+        return "other", next(iter(labels)), False
     if labels:
-        return "unknown", None
+        return "unknown", None, True
     # A chat model names LangChain only when nothing unseen could be building the agent.
     if found.blockers:
-        return "unknown", None
+        return "unknown", None, False
     if any(f.strength == "model" for f in found.findings):
-        return "langchain", "langchain"
+        return "langchain", "langchain", False
     if any(f.strength == "import" for f in found.findings):
-        return "unknown", None
-    return "none", None
+        return "unknown", None, False
+    return "none", None, False
+
+
+def _decide_js(found: FolderFindings) -> tuple[str, str | None, bool]:
+    if found.js_over_limit:
+        return "unknown", None, False
+    builds = {
+        f.framework for f in found.js_findings if f.strength in ("builds", "invokes")
+    }
+    named = builds & _NAMED_FRAMEWORKS
+    if len(named & {"livekit", "pipecat"}) == 1:
+        named -= {"langchain", "langgraph", "deepagents"}
+    if "deepagents" in named:
+        named -= {"langgraph", "langchain"}
+    if "langgraph" in named:
+        named -= {"langchain"}
+    if len(named) == 1:
+        name = next(iter(named))
+        return name, name, False
+    if named:
+        return "unknown", None, True
+    labels = builds - _NAMED_FRAMEWORKS
+    if len(labels) == 1:
+        return "other", next(iter(labels)), False
+    if labels:
+        return "unknown", None, True
+    return "unknown", None, False
 
 
 def _version_from_metadata(dist_info: str) -> str | None:
@@ -984,37 +1454,151 @@ def _read_version(row: _Row, package_dir: Path | None) -> str | None:
     return None
 
 
+def _format_framework(
+    name: str,
+    framework: str | None,
+    package_dir: Path | None,
+    *,
+    read_version: bool,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"name": name, "version": None}
+    if framework is not None:
+        if read_version:
+            row = _ROW_BY_FRAMEWORK[framework]
+            result["version"] = _read_version(row, package_dir)
+        if name == "other":
+            result["label"] = framework
+    return result
+
+
+def _detect_frameworks_detail(
+    folder: Path | None,
+    *,
+    repo_root: Path | None = None,
+    package_dir: Path | None = None,
+    raise_faults: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool, bool, bool]:
+    unknown: dict[str, Any] = {"name": "unknown", "version": None}
+    try:
+        if folder is None or not Path(folder).is_dir():
+            logger.info("framework detection: name=%s blockers=%s", "unknown", [])
+            return dict(unknown), dict(unknown), False, False, False
+        folder_path = Path(folder)
+        found = folder_findings(folder_path, repo_root=repo_root, package_dir=package_dir)
+        py_name, py_fw, py_conflict = _decide(found)
+        py_result = _format_framework(py_name, py_fw, package_dir, read_version=True)
+        pkg_state, pkg_fw = _js_package_state(folder_path, repo_root)
+        if pkg_state in ("sdk_self", "unreadable"):
+            js_name = "unknown"
+            js_result = dict(unknown)
+        else:
+            js_name, js_fw, js_conflict = _decide_js(found)
+            if (
+                js_name == "unknown"
+                and not js_conflict
+                and not found.js_over_limit
+                and found.js_seen
+                and pkg_fw is not None
+            ):
+                js_name, js_label = pkg_fw
+                js_result = _format_framework(js_name, js_label, None, read_version=False)
+            else:
+                js_result = _format_framework(js_name, js_fw, None, read_version=False)
+        logger.info(
+            "framework detection: name=%s js_name=%s blockers=%s",
+            py_name,
+            js_name,
+            sorted(found.blockers),
+        )
+        return py_result, js_result, found.js_seen, found.over_limit, py_conflict
+    except Exception as exc:
+        if raise_faults:
+            raise
+        logger.warning("framework detection failed: class=%s", type(exc).__name__)
+        return dict(unknown), dict(unknown), False, False, False
+
+
+def detect_frameworks(
+    folder: Path | None,
+    *,
+    repo_root: Path | None = None,
+    package_dir: Path | None = None,
+    raise_faults: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], bool]:
+    """Python and JS/TS framework answers from one walk of ``folder``, plus whether counted
+    non-test JS/TS files were seen."""
+    py_result, js_result, js_seen, _, _ = _detect_frameworks_detail(
+        folder,
+        repo_root=repo_root,
+        package_dir=package_dir,
+        raise_faults=raise_faults,
+    )
+    return py_result, js_result, js_seen
+
+
 def detect_framework(
     folder: Path | None,
     *,
     repo_root: Path | None = None,
     package_dir: Path | None = None,
     raise_faults: bool = False,
+    language: Literal["auto", "python", "javascript"] = "auto",
 ) -> dict[str, Any]:
     """The folder's framework word. A fault in the check is ``unknown`` for a build; the agent
     scan passes ``raise_faults=True`` to see it, so it can log the trace and mark the row
     unfinished instead of reporting a finished ``unknown``."""
-    try:
-        if folder is None or not Path(folder).is_dir():
-            logger.info("framework detection: name=%s blockers=%s", "unknown", [])
-            return {"name": "unknown", "version": None}
-        found = folder_findings(folder, repo_root=repo_root, package_dir=package_dir)
-        name, framework = _decide(found)
-        result: dict[str, Any] = {"name": name, "version": None}
-        if framework is not None:
-            row = _ROW_BY_FRAMEWORK[framework]
-            result["version"] = _read_version(row, package_dir)
-            if name == "other":
-                result["label"] = framework
-        logger.info(
-            "framework detection: name=%s blockers=%s", name, sorted(found.blockers)
-        )
-        return result
-    except Exception as exc:
-        if raise_faults:
-            raise
-        logger.warning("framework detection failed: class=%s", type(exc).__name__)
+    py_result, js_result, _, py_over_limit, py_conflict = _detect_frameworks_detail(
+        folder,
+        repo_root=repo_root,
+        package_dir=package_dir,
+        raise_faults=raise_faults,
+    )
+    if language == "python":
+        return py_result
+    if language == "javascript":
+        return js_result
+    if py_over_limit:
         return {"name": "unknown", "version": None}
+    if py_result["name"] != "unknown":
+        return py_result
+    if py_conflict:
+        return {"name": "unknown", "version": None}
+    if js_result["name"] != "unknown":
+        return js_result
+    return py_result
+
+
+def contract_framework_language(
+    contract_text: str | None,
+) -> Literal["auto", "python", "javascript"]:
+    """Derive framework-detection language from a sealed contract's ``runtime`` block."""
+    if not contract_text:
+        return "auto"
+    try:
+        document = json.loads(contract_text)
+    except ValueError:
+        return "auto"
+    if not isinstance(document, dict):
+        return "auto"
+    runtime = document.get("runtime")
+    if not isinstance(runtime, dict):
+        return "auto"
+    raw_lang = runtime.get("language")
+    lang = raw_lang if isinstance(raw_lang, str) else ""
+    raw_cmd = runtime.get("command")
+    cmd = (
+        tuple(part for part in raw_cmd if isinstance(part, str))
+        if isinstance(raw_cmd, list)
+        else ()
+    )
+    if runs_javascript(lang, cmd) is True:
+        return "javascript"
+    lowered = lang.strip().lower()
+    if lowered in ("python", "py"):
+        return "python"
+    if not lowered and cmd and Path(cmd[0]).name.lower().startswith("python"):
+        return "python"
+    return "auto"
 
 
 def _contract_workdir(

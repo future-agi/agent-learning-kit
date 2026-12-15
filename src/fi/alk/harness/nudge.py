@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,20 @@ from .catalogue import (
     validate_sub_goal,
 )
 from .contract import validate_contract
+from .failure_file import write_retryable_timeout_failure
+from .folder import read_all
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .prove import (
     KEPT_THROUGH_REBUILD,
     NO_NEGATIVE_CONTROL,
@@ -237,6 +249,14 @@ def retire_sub_goal(
         return f"No scenario names {name}; nothing to retire."
     for one in touched:
         one.sub_goals = [goal for goal in one.sub_goals if goal != name]
+        controls = []
+        for control in one.negative_controls:
+            if name in control.must_fail:
+                control.must_fail = [goal for goal in control.must_fail if goal != name]
+                if not control.must_fail:
+                    continue
+            controls.append(control)
+        one.negative_controls = controls
     write_scenarios(kept, workspace, catalogue)
     empty = [one.name for one in touched if not one.sub_goals]
     return f"{name} dropped from {len(touched)} scenario(s): {why}" + (
@@ -425,7 +445,14 @@ def suite_gate(
     earlier = load_proofs(workspace)
     catalogue = load_catalogue(workspace)
     tools = _contract_tools(workspace)
-    scenarios = load_scenarios(workspace)
+    unreadable: list[str] = []
+    scenarios = read_all(workspace, unreadable=unreadable)
+    if unreadable:
+        # Settle which keys left the suite only after every folder can be identified.
+        return [
+            _problem(name, "scenario_folder", "could not load the saved scenario")
+            for name in unreadable
+        ], [], []
     present = {one.scenario_key for one in scenarios}
     before = set(earlier) if started_with is None else set(started_with)
     left_out = [
@@ -437,7 +464,9 @@ def suite_gate(
     ]
     problems: list[dict] = []
     not_checked: list[str] = []
-    for scenario in scenarios:
+    total = len(scenarios)
+    for index, scenario in enumerate(scenarios, start=1):
+        report_progress(f"checking {index} of {total}")
         key = scenario.scenario_key
         # prove() skips names the catalogue lacks, so it would hold on what is left.
         said = scenario_problems(scenario, catalogue.names(), tools)
@@ -533,12 +562,13 @@ def _invariant_world(workspace: Path, scenario: Scenario | None) -> Any:
 
 
 def invariant_problems(
-    workspace: Path, source: Path | None
+    workspace: Path, source: Path | None, *, stage: str = ENVIRONMENT
 ) -> tuple[list[dict], list[str]]:
     """Saved source-data invariants the saved world breaks: (problems, not_checked).
 
     As certify runs them: checks quoting a line the source no longer has are skipped (certify
-    drops them), unscoped ones run on the saved world, scoped ones after each scenario's setup.
+    drops them). Unscoped checks run on the saved world and after every scenario's setup;
+    scoped checks run only after the named scenarios' setups.
     Their Postgres is rewritten for SQLite; what SQLite still cannot run is not checked.
     """
     workspace = Path(workspace)
@@ -551,43 +581,64 @@ def invariant_problems(
         return [], []
     files = source_files(Path(source)) if source and Path(source).is_dir() else None
     scenarios = {one.scenario_key: one for one in load_scenarios(workspace)}
-    worlds: dict[str | None, Any] = {}
+    pending = []
+    for check in checks:
+        if files is not None:
+            try:
+                validate_evidence(check, files)
+            except (ValueError, AttributeError, TypeError):
+                continue
+        pending.append(check)
+
     problems: list[dict] = []
     unrun: list[str] = []
-    try:
-        for check in checks:
-            if files is not None:
-                try:
-                    validate_evidence(check, files)
-                except (ValueError, AttributeError, TypeError):
+    for key, scenario in [(None, None), *scenarios.items()]:
+        applicable = [
+            check for check in pending if not check.get("scenarios") or key in check["scenarios"]
+        ]
+        if not applicable:
+            continue
+        world = _invariant_world(workspace, scenario)
+        try:
+            for check in applicable:
+                name = str(check.get("name") or "a check")
+                if world is None:
+                    unrun.append(name)
                     continue
-            name = str(check.get("name") or "a check")
-            for key in check.get("scenarios") or [None]:
-                if key is not None and key not in scenarios:
-                    continue
-                if key not in worlds:
-                    worlds[key] = _invariant_world(workspace, scenarios.get(key))
                 try:
                     sql = sqlite_dialect(str(check["violations_sql"]))
-                    rows = worlds[key].store.query(sql, ())
+                    rows = world.store.query(sql, ())
                 except Exception:  # noqa: BLE001 - SQL SQLite cannot run is not checked
                     unrun.append(name)
-                    break
+                    continue
                 if rows:
+                    after = f" after {key}'s setup" if key is not None else ""
+                    if key is not None:
+                        remedy = (
+                            f"Change {key}'s setup so the world meets this invariant. "
+                            "If the invariant is out of date, revise it in an environment "
+                            "update with revise_invariant."
+                        )
+                    elif stage == SUITE:
+                        remedy = (
+                            "The saved world needs an environment update: fix the data or, "
+                            "if the invariant is out of date, revise it with revise_invariant."
+                        )
+                    else:
+                        remedy = (
+                            "Fix the data, or if it pins the agent's old seed, "
+                            "revise or drop it with revise_invariant."
+                        )
                     problems.append(
                         _problem(
                             name,
                             "invariant",
-                            f"the saved world breaks this source-data invariant "
-                            f"({len(rows)} violating rows"
-                            + (f" after {key}'s setup" if key else "")
-                            + "). Fix the data, or if it pins the agent's old seed, "
-                            "revise or drop it with revise_invariant.",
+                            "the saved world breaks this source-data invariant "
+                            f"({len(rows)} violating rows{after}). {remedy}",
                         )
                     )
-                    break
-    finally:
-        for world in worlds.values():
+                    pending.remove(check)
+        finally:
             if world is not None:
                 world.close()
     if not unrun:
@@ -827,16 +878,20 @@ def report_update(
             started_with=started_with,
             new_sub_goals=list(nudge.get("new_sub_goals") or []),
         )
-        problems, left_out, restored_rows, restore_failed = _settle_drops(
-            workspace,
-            nudge,
-            problems,
-            left_out,
-            before=before,
-            restored=restored or {},
-            unrestorable=unrestorable or [],
-        )
-        warnings.extend(unproved_without_control(workspace))
+        if not any(one["kind"] == "scenario_folder" for one in problems):
+            problems, left_out, restored_rows, restore_failed = _settle_drops(
+                workspace,
+                nudge,
+                problems,
+                left_out,
+                before=before,
+                restored=restored or {},
+                unrestorable=unrestorable or [],
+            )
+            broken, unrun = invariant_problems(workspace, source, stage=SUITE)
+            problems += broken
+            not_checked += unrun
+            warnings.extend(unproved_without_control(workspace))
     write_result(
         workspace,
         nudge_id=str(nudge.get("nudge_id") or ""),
@@ -1137,6 +1192,8 @@ def nudge_server(
     kept: list[Scenario] | None = None,
     reported: dict[str, Any] | None = None,
     world: dict[str, Any] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    report_guard: StepGuard | None = None,
 ) -> ToolServer:
     """``retire_sub_goal`` and ``report_update`` for one nudge turn.
 
@@ -1190,11 +1247,17 @@ def nudge_server(
         )
         return _err(said) if said.startswith("Not retired") else _ok(said)
 
+    guard = report_guard if report_guard is not None else StepGuard("suite update check")
+
     @tool(
         "report_update",
         "End the update with this. Runs this stage's checks and records what changed; fix what "
         "it reports and call it again. `changed` is false when nothing needed to change.",
         schema({"changed": bool, "notes": str}, ["changed", "notes"]),
+    )
+    @with_tool_timeout(
+        "Checking updated suite",
+        hint="Fix or drop any scenario that hangs and call report_update again.",
     )
     async def report(args: dict[str, Any]) -> dict[str, Any]:
         done = {
@@ -1208,7 +1271,21 @@ def nudge_server(
             "restored": restored,
             "unrestorable": unrestorable,
         }
-        result = report_update(workspace, nudge=nudge, **done)
+        suite_count = len(kept) if kept is not None else len(before or {})
+        try:
+            result = await run_blocking_with_progress(
+                report_update,
+                workspace,
+                nudge=nudge,
+                max_duration_seconds=suite_budget_seconds(suite_count),
+                progress_factory=progress_factory,
+                keepalive_message="checking updated suite",
+                guard=guard,
+                **done,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(workspace, code="step_abandoned", message=str(exc))
+            return tool_error_result(str(exc))
         if kept is not None and result["restore_failed"]:
             # Saving the session's list again must not bring a failed restore back.
             out = {one["key"] for one in result["restore_failed"]}

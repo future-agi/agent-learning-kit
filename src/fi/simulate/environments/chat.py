@@ -5,12 +5,14 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional
 
 from fi.simulate._logging import redacted_exc_info
+from fi.simulate.agent.generic import reply_content
 from fi.simulate.agent.generic import wrap_agent
 from fi.simulate.agent.wrapper import AgentInput, AgentResponse, AgentWrapper, SimulationArtifact, SimulationEvent
 from fi.simulate.environment import (
     EnvironmentAdapter,
     EnvironmentSnapshot,
     ToolExecutionResult,
+    WorldContractEnvironment,
     coerce_environment_adapters,
 )
 from fi.simulate.simulation.fidelity import attach_fidelity
@@ -222,10 +224,25 @@ class ChatEnvironment:
             _agent_t0 = time.perf_counter()
             raw_response = await wrapper.call(agent_input)
             _agent_latency_ms = int((time.perf_counter() - _agent_t0) * 1000)
-            response = raw_response if isinstance(raw_response, AgentResponse) else AgentResponse(content=str(raw_response))
+            if isinstance(raw_response, AgentResponse):
+                response = raw_response
+                if not isinstance(response.content, str):
+                    response = response.model_copy(
+                        update={"content": reply_content(response.content)}
+                    )
+            else:
+                response = AgentResponse(content=reply_content(raw_response))
             # Per-turn agent latency (wall-clock around the target call) so the
             # platform's avg_latency_ms populates for every target type.
-            assistant_message = {"role": "assistant", "content": response.content, "latency_ms": _agent_latency_ms}
+            assistant_message = {
+                "role": "assistant",
+                "content": response.content,
+                "latency_ms": _agent_latency_ms,
+            }
+            unreadable = (response.metadata or {}).get("reply_unreadable")
+            if unreadable:
+                # So the report says why this turn is empty.
+                assistant_message["reply_unreadable"] = unreadable
             if response.tool_calls:
                 assistant_message["tool_calls"] = response.tool_calls
                 tool_calls.extend(response.tool_calls)
@@ -290,15 +307,21 @@ class ChatEnvironment:
                     )
                 )
             if response.state:
-                memory.setdefault("state", {}).update(response.state)
-                _deep_merge(environment_state, response.state)
-                events.append(
-                    SimulationEvent(
-                        type="state_update",
-                        name="agent_state_update",
-                        payload=response.state,
+                agent_state = {
+                    key: value
+                    for key, value in response.state.items()
+                    if key != "world_contract"
+                }
+                if agent_state:
+                    memory.setdefault("state", {}).update(agent_state)
+                    _deep_merge(environment_state, agent_state)
+                    events.append(
+                        SimulationEvent(
+                            type="state_update",
+                            name="agent_state_update",
+                            payload=agent_state,
+                        )
                     )
-                )
 
             for adapter in environment_adapters:
                 snapshot = adapter.observe(
@@ -323,7 +346,7 @@ class ChatEnvironment:
                     scenario_goal,
                     verification_spec,
                     environment_state=environment_state,
-                    world_status=environment_state.get("world_contract") or {},
+                    world_status=_goal_world_status(environment_adapters, environment_state),
                     messages=messages,
                 )
                 for name in verdict["states_reached"]:
@@ -362,13 +385,15 @@ class ChatEnvironment:
                 scenario_goal,
                 verification_spec,
                 environment_state=environment_state,
-                world_status=environment_state.get("world_contract") or {},
+                world_status=_goal_world_status(environment_adapters, environment_state),
                 messages=messages,
             )
             for name in settle["states_reached"]:
                 if name not in goal_states_reached:
                     goal_states_reached.append(name)
             goal_checks.extend(settle["checks"])
+            if settle["stop"] and stop_reason != "goal_failure":
+                stop_reason = settle["stop"]
 
         transcript = self._format_transcript(messages)
         metadata: Dict[str, Any] = {
@@ -545,6 +570,20 @@ def _coerce_event(value: SimulationEvent | Dict[str, Any]) -> SimulationEvent:
     if isinstance(value, SimulationEvent):
         return value
     return SimulationEvent(**value)
+
+
+def _goal_world_status(
+    adapters: List[EnvironmentAdapter],
+    environment_state: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    for adapter in reversed(adapters):
+        if isinstance(adapter, WorldContractEnvironment):
+            return {
+                "invariant_results": adapter.invariant_results,
+                "success_results": adapter.success_results,
+            }
+    # Composite adapters publish their world's status in the reserved snapshot.
+    return environment_state.get("world_contract") or {}
 
 
 def _apply_environment_snapshot(

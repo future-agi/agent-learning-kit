@@ -143,6 +143,9 @@ class EvalResult(BaseModel):
     skipped_step: Optional[str] = None
     refusal_code: Optional[str] = None
     status_code: Optional[int] = None  # HTTP status of a refused request
+    status: Optional[str] = None
+    error: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
     # Internal: why this row has no verdict. A completed verdict can have output=None.
     poll_failure: Optional[Literal["unfinished", "failed", "invalid", "request_error"]] = Field(
         default=None, exclude=True, repr=False

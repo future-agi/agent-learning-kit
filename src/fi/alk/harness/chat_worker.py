@@ -44,6 +44,7 @@ _CHAT_ENV = frozenset(
         GOOGLE_ADK_APPROVAL_ENV,
         "ALK_HARNESS_MODEL",
         "ALK_HARNESS_THINKING",
+        "ALK_HARNESS_THINKING_LEVEL",
         "ALK_VERTEX_LOCATION",
         "ALK_CHAT_TARGET_TIMEOUT_SECONDS",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -303,6 +304,7 @@ async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
     from .hosted_agent import CONNECTOR as HOSTED_AGENT
     from .hosted_agent import HostedAgentCallRunner
+    from .http_chat_call_runner import HttpChatCallRunner
     from .job import HarnessJob
     from .retell_chat_call_runner import RetellChatCallRunner
 
@@ -311,12 +313,14 @@ async def main() -> None:
     usage = _UsageCollector()
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
-        native = (
-            payload["runtime"].get("metadata", {}).get("observation_mode") == "native"
-        )
+        runtime_meta = payload["runtime"].get("metadata", {})
+        native = runtime_meta.get("observation_mode") == "native"
+        # Public benchmark worlds execute all world tools in TauWorldToolServer /
+        # benchmark_mcp_proxy (never inside this worker process), so no handler child exists.
+        benchmark_world = isinstance(runtime_meta.get("benchmark_observation"), dict)
         if isolated and (
             payload.get("source_directory")
-            or (payload.get("handler_fd") is None and not native)
+            or (payload.get("handler_fd") is None and not native and not benchmark_world)
         ):
             # The tool handlers, and the agent's code they import, run only in their handler
             # child; this process never runs them as the harness.
@@ -345,12 +349,14 @@ async def main() -> None:
         runner_type = {
             "retell_chat": RetellChatCallRunner,
             HOSTED_AGENT: HostedAgentCallRunner,
-        }.get(job.agent.connector, HostedChatCallRunner)
+            "http": HttpChatCallRunner,
+            "chat_endpoint": HttpChatCallRunner,
+        }.get(job.agent.connector.lower(), HostedChatCallRunner)
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)
         started = payload.get("start")
-        if isinstance(started, dict) and isinstance(runner, HostedChatCallRunner):
+        if isinstance(started, dict) and hasattr(runner, "started_before_setup"):
             runner.started_before_setup(runtime, started)
         outcome = await runner.run(
             SimpleNamespace(

@@ -57,6 +57,9 @@ class BayesianSearchOptimizer(BaseOptimizer):
     """
     An optimizer that uses Bayesian optimization (via Optuna) to find the
     best prompt by intelligently selecting few-shot examples.
+
+    Each trial is scored only on dataset rows that are not used as few-shot
+    examples in that trial's prompt, so at least one row is always held out.
     """
 
     def __init__(
@@ -172,6 +175,20 @@ class BayesianSearchOptimizer(BaseOptimizer):
         initial_prompt = initial_prompts[0]
         history: List[IterationHistory] = []
 
+        # Rows shown as few-shot examples are never scored, so every trial must
+        # leave at least one row out of its examples.
+        fixed_rows = (
+            {i % len(dataset) for i in self.fixed_example_indices} if dataset else set()
+        )
+        if len(dataset) - len(fixed_rows) < 1:
+            raise ValueError(
+                "BayesianSearchOptimizer needs at least one dataset row that is "
+                f"not a few-shot example to score on; got {len(dataset)} row(s) "
+                f"and {len(fixed_rows)} fixed example row(s)."
+            )
+        max_examples = min(self.max_examples, len(dataset) - 1)
+        min_examples = min(self.min_examples, max_examples)
+
         # Optionally infer the example template via a teacher model from a sample of the dataset
         self._runtime_example_template = None
         if self.infer_example_template_via_teacher:
@@ -186,9 +203,7 @@ class BayesianSearchOptimizer(BaseOptimizer):
 
         def objective(trial: optuna.Trial) -> float:
             # Suggest number of few-shot examples
-            n_examples = trial.suggest_int(
-                "n_examples", self.min_examples, self.max_examples
-            )
+            n_examples = trial.suggest_int("n_examples", min_examples, max_examples)
 
             # Use a single seed to derive indices, avoiding dynamic value spaces in Optuna
             example_seed = trial.suggest_int("example_seed", 0, 2_000_000_000)
@@ -221,9 +236,11 @@ class BayesianSearchOptimizer(BaseOptimizer):
             # Build the full prompt
             full_prompt = self._build_prompt(initial_prompt, few_shot_block)
 
-            # Score the prompt
+            # Score the prompt only on rows it does not show as examples.
+            shown = {i % len(dataset) for i in selected_indices}
+            held_out = [row for i, row in enumerate(dataset) if i not in shown]
             iteration_history = self._score_prompt(
-                full_prompt, evaluator, data_mapper, dataset
+                full_prompt, evaluator, data_mapper, held_out
             )
 
             if not iteration_history:
@@ -239,7 +256,7 @@ class BayesianSearchOptimizer(BaseOptimizer):
 
             # Check early stopping
             if checker:
-                eval_size = len(self._select_eval_subset(dataset))
+                eval_size = len(self._select_eval_subset(held_out))
                 if checker.should_stop(avg_score, eval_size):
                     logging.info(
                         f"Early stopping triggered: {checker.get_state()['stop_reason']}"

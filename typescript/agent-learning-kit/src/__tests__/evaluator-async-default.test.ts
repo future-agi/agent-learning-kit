@@ -399,8 +399,8 @@ describe('Evaluator.evaluate with isAsync omitted', () => {
         };
         const realRequest = (config: any, handler?: any) => HttpClient.prototype.request.call(transport as any, config, handler);
 
-        // Control: without retry_attempts this transport sends the same POST three times.
-        await expect(realRequest({ method: HttpMethod.POST, url: EVAL_URL, json: {} }, EvalResponseHandler)).rejects.toThrow();
+        // Control: without retry_attempts this transport retries an idempotent GET three times.
+        await expect(realRequest({ method: HttpMethod.GET, url: EVAL_URL }, EvalResponseHandler)).rejects.toThrow();
         expect(axiosRequest).toHaveBeenCalledTimes(3);
         axiosRequest.mockClear();
 

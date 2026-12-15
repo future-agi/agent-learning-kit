@@ -289,6 +289,116 @@ def test_pre_run_sessions_replay_in_order_and_a_reply_takes_the_id_the_world_gav
     assert all(one["play"] == "history" for one in dispatcher.fired)
 
 
+def _history_sessions():
+    actors = {
+        "priya": Actor(id="priya", name="Priya", permitted_actions=["slack.post"]),
+        "ravi": Actor(
+            id="ravi", name="Ravi", permitted_actions=["slack.post", "slack.reply"]
+        ),
+    }
+    sessions = [
+        PreRunSession.model_validate(
+            {
+                "actors": ["priya", "ravi"],
+                "thread": [
+                    {
+                        "actor": "priya",
+                        "action": "slack.post",
+                        "arguments": {"channel": "#leads", "text": "20% for Acme?"},
+                    },
+                    {
+                        "actor": "ravi",
+                        "action": "slack.reply",
+                        "arguments": {"text": "Too much."},
+                        "refers": {"thread_ts": {"message": 1, "field": "ts"}},
+                    },
+                ],
+            }
+        ),
+        PreRunSession.model_validate(
+            {
+                "actors": ["ravi"],
+                "thread": [
+                    {
+                        "actor": "ravi",
+                        "action": "slack.post",
+                        "arguments": {"channel": "#eng"},
+                    }
+                ],
+            }
+        ),
+    ]
+    return actors, sessions
+
+
+@pytest.mark.parametrize(
+    "first, outcome",
+    [({"status": 403}, "refused"), ({"status": 500}, "faulted"), (None, "faulted")],
+    ids=["refused", "faulted", "raises"],
+)
+def test_pre_run_write_failure_stops_replay(first, outcome):
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    sent: list = []
+
+    def send(url, headers, arguments):
+        sent.append((url, headers, arguments))
+        if len(sent) == 1:
+            if first is None:
+                raise ConnectionError("the world is down")
+            return {**first, "result": None}
+        return {"status": 200, "result": {"ts": f"ts-{len(sent)}"}}
+
+    actors, sessions = _history_sessions()
+    dispatcher = ActorDispatcher(
+        actors,
+        [],
+        act=door_acts(send),
+        trial_id="t",
+        read_log=list,
+        seed="t",
+        pre_run=sessions,
+    )
+    with pytest.raises(PreRunWriteFailed) as caught:
+        asyncio.run(dispatcher.replay())
+    failed = caught.value
+    assert (failed.message, failed.actor, failed.action, failed.outcome) == (
+        1,
+        "priya",
+        "slack.post",
+        outcome,
+    )
+    # Nothing the history did not hold reaches the world: no later message is sent.
+    assert len(sent) == 1
+    # The reason names the message, not what it said.
+    assert "20% for Acme?" not in str(failed)
+    assert dispatcher.fired[0]["outcome"] == outcome
+
+
+def test_a_duplicate_history_write_still_replays_and_a_reply_takes_its_id():
+    sent: list = []
+
+    async def act(actor, action, arguments, *, key, parent, form="tool", identity=""):
+        sent.append((actor, action, arguments))
+        if len(sent) == 1:
+            return {"status": 200, "outcome": "duplicate", "result": {"ts": "ts-1"}}
+        return {"status": 200, "outcome": "committed", "result": {"ts": f"ts-{len(sent)}"}}
+
+    actors, sessions = _history_sessions()
+    dispatcher = ActorDispatcher(
+        actors,
+        [],
+        act=act,
+        trial_id="t",
+        read_log=list,
+        seed="t",
+        pre_run=sessions,
+    )
+    asyncio.run(dispatcher.replay())
+    assert len(sent) == 3
+    assert sent[1][2] == {"text": "Too much.", "thread_ts": "ts-1"}
+
+
 def test_limits_are_settings_with_channel_defaults_and_a_scenario_override():
     voice = Limits().resolved("voice")
     chat = Limits().resolved("chat")
@@ -682,6 +792,67 @@ def test_a_session_whose_actor_record_changed_is_written_again_before_sealing(tm
     assert sealed["fingerprint"] != fresh.fingerprint
 
 
+@pytest.mark.parametrize("good_lines", [0, 1], ids=["fails_first", "fails_second"])
+def test_failed_pre_run_refresh_preserves_history_and_retries(tmp_path, good_lines):
+    import json
+
+    from fi.alk.harness.actor_model import ActorModelFailed
+    from fi.alk.harness.actors import save_actors, session_fingerprint
+    from fi.alk.harness.pre_run import refresh_stale
+
+    priya = Actor(
+        id="priya", name="Priya", play="live", permitted_actions=["slack.post"]
+    )
+    save_actors(tmp_path, ActorList(actors=[priya]))
+    session = PreRunSession(
+        actors=["priya"],
+        where={"action": "slack.post", "arguments": {"channel": "#leads"}},
+        about="Acme wants 20%",
+    )
+    fresh = session.model_copy(
+        update={
+            "thread": [
+                {"actor": "priya", "action": "slack.post", "arguments": {"text": "old"}}
+            ],
+            "fingerprint": session_fingerprint(session, {"priya": priya}),
+        }
+    )
+    folder = tmp_path / "scenarios" / "acme"
+    folder.mkdir(parents=True)
+    (folder / "scenario.json").write_text(
+        json.dumps({"name": "acme", "pre_run": [fresh.model_dump(mode="json")]})
+    )
+    # Priya's record changes, so her session must be written again.
+    save_actors(
+        tmp_path,
+        ActorList(actors=[priya.model_copy(update={"goal": "Hold the price"})]),
+    )
+    calls = []
+
+    async def failing(brief, actor):
+        calls.append(actor.id)
+        if len(calls) <= good_lines:
+            return '{"text": "new"}'
+        raise ActorModelFailed("model route answered 429")
+
+    with pytest.raises(ActorModelFailed):
+        asyncio.run(refresh_stale(tmp_path, failing))
+    kept = json.loads((folder / "scenario.json").read_text())["pre_run"][0]
+    assert [one["arguments"]["text"] for one in kept["thread"]] == ["old"]
+    assert kept["fingerprint"] == fresh.fingerprint
+
+    healthy = []
+
+    async def write(brief, actor):
+        healthy.append(actor.id)
+        return '{"text": "new"}' if len(healthy) == 1 else '{"text": null}'
+
+    assert asyncio.run(refresh_stale(tmp_path, write)) == ["acme"]
+    sealed = json.loads((folder / "scenario.json").read_text())["pre_run"][0]
+    assert [one["arguments"]["text"] for one in sealed["thread"]] == ["new"]
+    assert sealed["fingerprint"] != fresh.fingerprint
+
+
 def test_a_speaking_actor_s_decided_action_is_sent_through_the_door_by_the_run_never_by_the_voice_engine(
     tmp_path,
 ):
@@ -1068,7 +1239,7 @@ def test_a_per_trial_session_is_written_inside_each_trial_and_each_trial_keeps_i
     threads = []
     for trial, said in (("t1", "Twenty?"), ("t2", "Too much.")):
         sent: list = []
-        turns = iter([json.dumps({"text": said}), json.dumps({"text": None})])
+        turns = iter(json.dumps({"text": text}) for text in (said, "One more question.", None))
 
         async def write(brief, actor, turns=turns):
             return next(turns)
@@ -1083,6 +1254,7 @@ def test_a_per_trial_session_is_written_inside_each_trial_and_each_trial_keeps_i
             pre_run=[session],
             write_session=write,
             session_briefs={"priya": "You are Priya."},
+            limits={"max_messages": 1},
         )
         asyncio.run(dispatcher.replay())
         threads.append(
@@ -1511,6 +1683,65 @@ def test_a_conversation_actors_write_among_themselves_stops_at_twenty_messages_b
 
     written = asyncio.run(generate(session, actors, {}, write))
     assert len(written.thread) == 20
+
+
+@pytest.mark.parametrize(
+    "environment, override, session_cap, expected",
+    [
+        (2, {}, None, 2),
+        (2, {"max_messages": 4}, None, 4),
+        (2, {"max_messages": None}, None, 24),
+        (None, {}, None, 24),
+        (2, {"max_messages": 4}, 1, 1),
+    ],
+)
+def test_pre_run_uses_the_effective_message_cap(tmp_path, environment, override, session_cap, expected):
+    from fi.alk.harness.actors import save_actors
+    from fi.alk.harness.folder import document_for
+    from fi.alk.harness.pre_run import stale, written
+    from fi.alk.harness.scenario import Scenario
+
+    actor = Actor(id="clerk", name="Clerk", play="live", permitted_actions=["chat.post"])
+    save_actors(tmp_path, ActorList(actors=[actor], limits=Limits(max_messages=environment)))
+    session = PreRunSession(actors=[actor.id], where={"action": "chat.post"}, max_messages=session_cap)
+    case = Scenario(name="conversation", pre_run=[session], limits=Limits(**override))
+    lines = iter(f"Message {n}" for n in range(24))
+    doc = asyncio.run(written(document_for(case), tmp_path, lambda *_: next(lines, "")))
+
+    saved = PreRunSession.model_validate(doc["pre_run"][0])
+    assert len(saved.thread) == expected
+    listed = {actor.id: actor}
+    assert not stale(saved, listed, {"max_messages": environment, **override})
+    assert stale(saved, listed, {"max_messages": 3}) == (session_cap is None)
+
+
+@pytest.mark.parametrize("environment, expected", [({"max_messages": 2}, 2), ({}, 20)])
+def test_legacy_scenario_limits_inherit_the_pre_run_message_cap(tmp_path, environment, expected):
+    from fi.alk.harness.actors import save_actors
+    from fi.alk.harness.pre_run import refresh_stale
+
+    actor = Actor(id="clerk", name="Clerk", play="live", permitted_actions=["chat.post"])
+    save_actors(tmp_path, ActorList(actors=[actor], limits=Limits(**environment)))
+    document = {
+        "limits": {
+            "max_active": None,
+            "caller_takes_back_after_turns": None,
+            "actor_seconds_per_call": None,
+            "max_messages": None,
+            "live_turns_per_actor": None,
+            "live_turns_per_trial": None,
+            "model": None,
+        },
+        "pre_run": [{"actors": [actor.id], "where": {"action": "chat.post"}}],
+    }
+    path = tmp_path / "scenarios" / "conversation" / "scenario.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    lines = iter(f"Message {n}" for n in range(24))
+
+    assert asyncio.run(refresh_stale(tmp_path, lambda *_: next(lines, ""))) == ["conversation"]
+    [session] = json.loads(path.read_text(encoding="utf-8"))["pre_run"]
+    assert len(session["thread"]) == expected
 
 
 def test_an_actor_repeating_its_own_line_is_a_loop_and_ends_the_conversation():

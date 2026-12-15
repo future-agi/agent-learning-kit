@@ -146,6 +146,8 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     requests: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/phone-number":
+            return httpx.Response(403)
         requests.append(request)
         return httpx.Response(
             200,
@@ -198,6 +200,79 @@ def test_vapi_polling_window_matches_caller_and_callee_numbers(tmp_path: Path) -
     assert requests[0].url.path == "/call"
     assert "createdAtGt" in str(requests[0].url)
     assert "createdAtLt" in str(requests[0].url)
+
+
+@pytest.mark.parametrize(
+    ("callee", "expected_call_id"),
+    [("+14155550200", "call-1"), ("+14155550202", None)],
+    ids=["saved-number", "unlisted-number"],
+)
+def test_vapi_polling_window_requires_a_confirmed_callee(
+    tmp_path: Path, callee: str, expected_call_id: str | None
+) -> None:
+    caller = "+14155550100"
+    lookups = 0
+    calls = [
+        {
+            "id": f"call-{i}",
+            "customer": {"number": caller},
+            "phoneNumberId": f"number-{i}",
+            "createdAt": f"2026-07-30T10:00:0{i}Z",
+        }
+        for i in (1, 2)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path == "/phone-number":
+            lookups += 1
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": "number-2", "number": "+14155550201"},
+                    {"id": "number-1", "number": "+1 (415) 555-0200"},
+                ],
+            )
+        if request.url.path == "/call/call-1":
+            return httpx.Response(200, json={"status": "ended"})
+        assert request.url.path == "/call"
+        return httpx.Response(200, json=calls)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(
+            base_url="https://api.vapi.ai", transport=httpx.MockTransport(handler)
+        ) as client:
+            source = VapiEvidenceSource(
+                ProviderEvidenceConfig(
+                    provider="vapi",
+                    call_id_source="polling_window",
+                    polling_window_seconds=60,
+                    poll_deadline_seconds=0.01,
+                    poll_interval_seconds=0.01,
+                ),
+                api_key="test-key",
+                client=client,
+            )
+            await source.connect(
+                EvidenceContext(
+                    run_id="run-vapi",
+                    test_case_id="case-vapi",
+                    case_directory=tmp_path,
+                    started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+                    caller_phone=caller,
+                    callee_phone=callee,
+                )
+            )
+            result = await source.fetch_final()
+            if expected_call_id is None:
+                assert not result.summary.available
+                assert result.summary.metadata["reason"] == "vapi_call_not_matched"
+            else:
+                assert result.summary.available
+                assert result.summary.metadata["call_id"] == expected_call_id
+
+    asyncio.run(run())
+    assert lookups == 1
 
 
 def test_vapi_teardown_evidence_keeps_raw_reason_and_marks_sdk_source(
@@ -493,3 +568,134 @@ def test_project_root_discovers_source_tree_and_rejects_unrelated_path(
     assert project_root(module) == root
     with pytest.raises(RuntimeError, match="agent_learning_kit_project_root_not_found"):
         project_root(tmp_path / "unrelated")
+
+
+def test_adapter_discovery_without_getmembers_static_finds_what_python_311_finds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Python 3.10 has no inspect.getmembers_static. Its fallback starts from dir() as 3.11 does, so a custom
+    __dir__ hides the same methods and the 24-method cap keeps the same ones."""
+    import inspect
+
+    from fi.simulate.agent.frameworks import _adapter_public_callable_names
+
+    class Base:
+        def answer_question(self):
+            return "answer"
+
+    class Agent(Base):
+        def aaa_hidden(self):
+            return "hidden"
+
+        def __dir__(self):
+            return [name for name in object.__dir__(self) if name != "aaa_hidden"]
+
+    for index in range(25):
+        setattr(Agent, f"tool_{index:02d}", lambda self: None)
+    agent = Agent()
+    agent.review_answer = lambda: None  # type: ignore[attr-defined]
+
+    # Inherited and instance methods are found; the hidden one would sort first and push tool_21 past the cap.
+    expected = ["answer_question", "review_answer", *(f"tool_{index:02d}" for index in range(22))]
+    if hasattr(inspect, "getmembers_static"):
+        assert _adapter_public_callable_names(agent) == expected
+    monkeypatch.delattr(inspect, "getmembers_static", raising=False)
+    assert _adapter_public_callable_names(agent) == expected
+
+
+import json
+
+
+def _keyed_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict]:
+    """Keys set, collector reachable, and every emit observed as a success; returns the sent root attributes."""
+    from fi.alk.telemetry import _emit, _sync
+
+    sent: list[dict] = []
+
+    def _emit_stub(**kwargs: object) -> dict:
+        sent.append(dict(kwargs["root_attrs"]))
+        return {"status": "synced", "trace_id": "a" * 32, "reason": None}
+
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("AGENT_LEARNING_PROJECT_ID", "proj-1")
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    monkeypatch.setattr(_sync, "_collector_reachable", lambda base, timeout=3.0: (True, "ok"))
+    monkeypatch.setattr(_emit, "keyed_emit", _emit_stub)
+    return sent
+
+
+def test_content_sync_records_the_metadata_it_sent_and_forget_names_the_account_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk import telemetry
+    from fi.alk.cli import main
+    from fi.alk.telemetry import _sync
+
+    sent = _keyed_sync(monkeypatch, tmp_path)
+    ledger = telemetry.RunLedger()
+    row = ledger.append(
+        telemetry.build_ledger_row(
+            {
+                "status": "passed",
+                "summary": {"verdict": "pass"},
+                "manifest": {"name": "content-sync"},
+                "capture": {"redaction": {"API_TOKEN": "mask"}, "reviewed": True},
+            }
+        )
+    )
+    assert _sync.content_sync_admissible(row)
+
+    assert _sync.sync_run(row, ledger=ledger)["channel"] == "metadata"
+    content_ledger = telemetry.RunLedger(tmp_path / "content")
+    result = _sync.sync_run(row, content=True, ledger=content_ledger)
+
+    # --content sends the same metadata row, so the cursor says so.
+    assert sent[0] == sent[1]
+    assert result["status"] == "synced"
+    assert result["channel"] == "metadata"
+    assert content_ledger.read_cursor()["synced"][row["run_id"]] == "metadata"
+    # A content sync of a run already synced as metadata sends nothing again.
+    assert _sync.sync_run(row, content=True, ledger=ledger)["status"] == "noop"
+    assert len(sent) == 2
+
+    capsys.readouterr()
+    assert main(["runs", "forget", row["run_id"][:8], "--content", "--yes"]) == 0
+    assert "synced to your account" in capsys.readouterr().out
+
+
+def test_an_auto_mode_emit_is_recorded_and_forget_names_the_account_copy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from fi.alk import telemetry
+    from fi.alk.cli import main
+    from fi.alk.telemetry import _run, _sync
+
+    sent = _keyed_sync(monkeypatch, tmp_path)
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "auto")
+
+    first, second = (
+        _run.emit_run(kind="benchmark", name=name, metrics={"pass_rate": 1.0})
+        for name in ("auto-sync", "auto-queued")
+    )
+
+    assert [first.status, second.status] == ["synced", "synced"] and len(sent) == 2
+    assert all(_sync.LEDGER_ROW_ATTR not in attrs for attrs in sent)
+    synced = telemetry.RunLedger().read_cursor()["synced"]
+    assert [synced[first.run_id], synced[second.run_id]] == ["trace", "trace"]
+
+    # The auto emit sent the trace, not the ledger row: `runs sync` still sends it.
+    assert main(["runs", "sync", first.run_id]) == 0
+    assert main(["runs", "sync", "--queued"]) == 0
+    rows = [json.loads(attrs[_sync.LEDGER_ROW_ATTR]) for attrs in sent[2:]]
+    assert [row["run_id"] for row in rows] == [first.run_id, second.run_id]
+    synced = telemetry.RunLedger().read_cursor()["synced"]
+    assert [synced[first.run_id], synced[second.run_id]] == ["metadata", "metadata"]
+
+    # A run only emitted so far is an account copy too.
+    third = _run.emit_run(kind="benchmark", name="auto-forget")
+    assert telemetry.RunLedger().read_cursor()["synced"][third.run_id] == "trace"
+    capsys.readouterr()
+    assert main(["runs", "forget", third.run_id[:8], "--content", "--yes"]) == 0
+    assert "synced to your account" in capsys.readouterr().out

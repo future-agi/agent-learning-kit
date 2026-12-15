@@ -1,27 +1,33 @@
 import asyncio
 import json
+import random
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+import test_hosted_scheduler as scheduler_tests
+import test_observation_http_sessions as sessions
 from fi.alk.harness.hosted_scheduler import HostedScheduler, _run_phase
 from fi.alk.harness.local_certified_runtime import LocalCertifiedSink
 from fi.alk.harness.scenario_source import _compile_entry
-import test_observation_http_sessions as sessions
-import test_hosted_scheduler as scheduler_tests
-from test_process_observations import hosted
+from fi.alk.harness.world.observation import ObservationWorld
 
 application = sessions.application
 phase = sessions.phase
 
 
+@pytest.fixture
+def http_world(application):
+    address, _, _ = application
+    return ObservationWorld(0, random.Random(0), {"app": address})
+
+
 @pytest.mark.parametrize("sink_kind", ["local", "hosted_port"])
 @pytest.mark.parametrize("broken", [False, True])
 def test_real_scheduler_retains_each_phase_without_private_http_data(
-    application, phase, tmp_path, sink_kind, broken, capfd
+    application, http_world, phase, tmp_path, sink_kind, broken, capfd
 ):
-    address, secrets, _ = application
-    world = hosted(tmp_path, {"app": address})
+    _, secrets, _ = application
     sink = (
         LocalCertifiedSink(tmp_path / "retained")
         if sink_kind == "local"
@@ -43,7 +49,7 @@ def test_real_scheduler_retains_each_phase_without_private_http_data(
 
     class Factory:
         async def create(self, runtime, *, rng):
-            return world
+            return http_world
 
     async def run():
         pool, _ = scheduler_tests._pool(1, outbound=sink)
@@ -94,10 +100,7 @@ def test_real_scheduler_retains_each_phase_without_private_http_data(
     assert "/private/ready" not in public
 
 
-def test_evidence_sink_failure_preserves_checker_result(application, phase, tmp_path):
-    address, _, _ = application
-    world = hosted(tmp_path, {"app": address})
-
+def test_evidence_sink_failure_preserves_checker_result(http_world, phase):
     async def broken_sink(**kwargs):
         raise OSError("sink unavailable")
 
@@ -110,7 +113,7 @@ def test_evidence_sink_failure_preserves_checker_result(application, phase, tmp_
         result = asyncio.run(
             _run_phase(
                 fn,
-                world.read_only(),
+                http_world.read_only(),
                 phase="check",
                 timeout=15,
                 executor=executor,
@@ -121,11 +124,9 @@ def test_evidence_sink_failure_preserves_checker_result(application, phase, tmp_
     assert result.failure is None
 
 
-def test_metadata_sink_preserves_hosted_fence(application, phase, tmp_path):
+def test_metadata_sink_preserves_hosted_fence(http_world, phase):
     from fi.alk.harness.outbound import HostedFencedError, ChannelError, ChannelOutcome
 
-    address, _, _ = application
-    world = hosted(tmp_path, {"app": address})
     fence = HostedFencedError(
         ChannelError(ChannelOutcome.FENCED, None, "fence_mismatch", "expired")
     )
@@ -143,7 +144,7 @@ def test_metadata_sink_preserves_hosted_fence(application, phase, tmp_path):
             asyncio.run(
                 _run_phase(
                     fn,
-                    world.read_only(),
+                    http_world.read_only(),
                     phase="check",
                     timeout=15,
                     executor=executor,

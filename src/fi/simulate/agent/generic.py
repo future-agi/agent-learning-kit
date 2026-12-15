@@ -1,7 +1,7 @@
 import inspect
 import json
+import logging
 import time
-from dataclasses import asdict, is_dataclass
 from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Union
 
 from fi.simulate.environment import (
@@ -15,6 +15,33 @@ from fi.simulate.environment import (
     normalize_orchestration_trace_events,
     normalize_orchestration_trace_export,
 )
+from fi.simulate.agent.content import (
+    after_the_caller,
+    answer_text as _answer_text,
+    caller_text as _caller_text,
+    choices_content as _choices_content,
+    content_blocks_text as _content_blocks_text,
+    field as _field,
+    is_agent_event,
+    is_agent_turn,
+    is_empty_reply as _is_empty_reply,
+    is_history_item,
+    is_reply_item,
+    is_single_reply as _is_single_reply,
+    list_text as _list_text,
+    looks_like_parts as _looks_like_parts,
+    agents_message_content as _agents_message_content,
+    message_content as _message_content,
+    object_mapping as _object_mapping,
+    plain_value as _plain_value,
+    reply_text as _reply_text,
+    stream_choices_text as _stream_choices_text,
+    stream_event_text,
+    stream_message_text as _stream_message_text,
+    stringify as _stringify,
+    unreadable_record as _unreadable_record,
+    unreadable_stream_record as _unreadable_stream_record,
+)
 from fi.simulate.agent.wrapper import (
     AgentInput,
     AgentResponse,
@@ -22,6 +49,8 @@ from fi.simulate.agent.wrapper import (
     SimulationArtifact,
     SimulationEvent,
 )
+
+_LOG = logging.getLogger(__name__)
 
 InputMode = Literal["auto", "agent_input", "dict", "messages", "text"]
 
@@ -128,6 +157,16 @@ _METHOD_INPUT_MODES: dict[str, InputMode] = {
     "message_send": "dict",
     "send": "text",
 }
+
+
+def reply_content(raw: Any) -> str:
+    """The text of a reply an agent or a wrapper handed back: the one rule every route shares."""
+    if isinstance(raw, str):
+        return raw
+    try:
+        return GenericAgentWrapper(None)._extract_content(raw)
+    except RecursionError:
+        return ""  # nested past what the interpreter allows: no text, never a crash
 
 
 class GenericAgentWrapper(AgentWrapper):
@@ -255,7 +294,7 @@ class GenericAgentWrapper(AgentWrapper):
             return input
 
         messages = self._messages_with_system(input.messages)
-        latest_text = _message_content(input.new_message) if input.new_message else ""
+        latest_text = _caller_text(input.new_message) if input.new_message else ""
 
         if mode == "messages":
             return messages
@@ -304,7 +343,21 @@ class GenericAgentWrapper(AgentWrapper):
             return raw
         if isinstance(raw, bytes):
             return raw.decode("utf-8", errors="replace")
+        try:
+            return self._coerce_object(raw)
+        except RecursionError:
+            # Nested past what the interpreter allows: an empty turn that says so.
+            unreadable = _unreadable_record(raw)
+            _LOG.warning(
+                "reply_unreadable: the agent reply is nested too deep (type=%s)",
+                unreadable["type"],
+            )
+            return AgentResponse(
+                content="",
+                metadata={**self.metadata, "reply_unreadable": unreadable},
+            )
 
+    def _coerce_object(self, raw: Any) -> AgentResponse:
         content = self._extract_content(raw)
         tool_calls = self._extract_tool_calls(raw)
         tool_responses = self._extract_tool_responses(raw)
@@ -315,6 +368,16 @@ class GenericAgentWrapper(AgentWrapper):
         metadata = self._extract_metadata(raw)
         if self.metadata:
             metadata = {**metadata, **self.metadata}
+        if not content and not tool_calls and not _is_empty_reply(raw):
+            unreadable = _unreadable_record(raw)
+            metadata = {**metadata, "reply_unreadable": unreadable}
+            _LOG.warning(
+                "reply_unreadable: the agent reply held no answer text (type=%s, keys=%s, "
+                "other_keys=%s)",
+                unreadable["type"],
+                unreadable["keys"],
+                unreadable["other_keys"],
+            )
 
         return AgentResponse(
             content=content,
@@ -337,6 +400,18 @@ class GenericAgentWrapper(AgentWrapper):
         return self._coerce_stream_chunks(list(raw))
 
     def _coerce_stream_chunks(self, chunks: List[Any]) -> AgentResponse:
+        try:
+            return self._read_stream_chunks(chunks)
+        except RecursionError:
+            # A chunk nested past what the interpreter allows: an empty turn that says so.
+            unreadable = _unreadable_stream_record(chunks)
+            _LOG.warning("reply_unreadable: a stream chunk is nested too deep")
+            return AgentResponse(
+                content="",
+                metadata={**self.metadata, "reply_unreadable": unreadable},
+            )
+
+    def _read_stream_chunks(self, chunks: List[Any]) -> AgentResponse:
         content_parts: List[str] = []
         tool_calls: List[Dict[str, Any]] = []
         tool_responses: List[Dict[str, Any]] = []
@@ -379,6 +454,17 @@ class GenericAgentWrapper(AgentWrapper):
             },
             **self.metadata,
         }
+        if chunks and not content_parts and not tool_calls:
+            unreadable = _unreadable_stream_record(chunks)
+            metadata["reply_unreadable"] = unreadable
+            _LOG.warning(
+                "reply_unreadable: the agent stream held no answer text (chunk_types=%s, "
+                "keys=%s, other_chunk_types=%s, other_keys=%s)",
+                unreadable["chunk_types"],
+                unreadable["keys"],
+                unreadable["other_chunk_types"],
+                unreadable["other_keys"],
+            )
         return AgentResponse(
             content="".join(content_parts),
             tool_calls=tool_calls or None,
@@ -396,11 +482,29 @@ class GenericAgentWrapper(AgentWrapper):
             return raw
         if isinstance(raw, bytes):
             return raw.decode("utf-8", errors="replace")
+        if self.output_key:
+            # The customer named the field that holds the reply: nothing else is read first.
+            named = _object_mapping(raw)
+            if named is not None and self.output_key in named:
+                return _reply_text(named[self.output_key])
+        if is_agent_event(raw):
+            return ""  # a thought, a tool call, a tool's output: never an answer
+        parts = _field(raw, "parts")
+        if isinstance(parts, (list, tuple)) and _looks_like_parts(raw, parts):
+            if _field(raw, "candidates") is not None and _field(raw, "role") is None:
+                # A Gemini response: the SDK joins its text parts with nothing between.
+                return "".join(_answer_text([part]) for part in parts)
+            return _answer_text(parts)
+        if not isinstance(raw, (list, tuple)) and is_reply_item(raw):
+            # The reply is itself a message or a block: only its own text rules apply, never
+            # the reply keys of a record.
+            mapped = _object_mapping(raw)
+            return _agents_message_content(raw if mapped is None else mapped)
 
         raw_mapping = _object_mapping(raw)
         if raw_mapping is not None:
             if self.output_key and self.output_key in raw_mapping:
-                return _stringify(raw_mapping[self.output_key])
+                return _reply_text(raw_mapping[self.output_key])
             for key in (
                 "content",
                 "output",
@@ -416,13 +520,16 @@ class GenericAgentWrapper(AgentWrapper):
                         block_text = _content_blocks_text(raw_mapping[key])
                         if block_text:
                             return block_text
-                    return _stringify(raw_mapping[key])
+                    return _reply_text(raw_mapping[key])
             if "message" in raw_mapping:
-                return _message_content(raw_mapping["message"])
+                return _agents_message_content(raw_mapping["message"])
             if "messages" in raw_mapping:
                 return _last_message_content(raw_mapping["messages"])
             if "choices" in raw_mapping:
                 return _choices_content(raw_mapping["choices"])
+            # CrewAI's ``CrewOutput`` keeps its answer in ``raw``.
+            if isinstance(raw_mapping.get("raw"), str):
+                return raw_mapping["raw"]
             realtime_text = _realtime_last_text(raw_mapping)
             if realtime_text:
                 return realtime_text
@@ -431,19 +538,20 @@ class GenericAgentWrapper(AgentWrapper):
             if hasattr(raw, attr):
                 value = getattr(raw, attr)
                 if value is not None:
-                    return _stringify(value)
+                    return _reply_text(value)
 
         if hasattr(raw, "message"):
-            return _message_content(getattr(raw, "message"))
+            return _agents_message_content(getattr(raw, "message"))
         if hasattr(raw, "messages"):
             return _last_message_content(getattr(raw, "messages"))
         if isinstance(raw, (list, tuple)):
-            return _last_message_content(raw)
+            text = _list_text(raw)
+            return _stringify(raw) if text is None else text
         realtime_text = _realtime_last_text(raw)
         if realtime_text:
             return realtime_text
 
-        return str(raw)
+        return _stringify(raw)
 
     def _extract_tool_calls(self, raw: Any) -> Optional[List[Dict[str, Any]]]:
         tool_calls = _extract_list_field(
@@ -1242,27 +1350,6 @@ def _content_blocks(value: Any) -> List[Dict[str, Any]]:
     if not isinstance(value, (list, tuple)):
         return []
     return _list_of_mappings(value)
-
-
-def _content_blocks_text(value: Any) -> str:
-    parts: List[str] = []
-    if isinstance(value, str):
-        return value
-    if not isinstance(value, (list, tuple)):
-        return ""
-    for item in value:
-        if isinstance(item, str):
-            parts.append(item)
-            continue
-        block = _object_mapping(item)
-        if not block:
-            continue
-        for key in ("text", "content"):
-            text = block.get(key)
-            if text not in (None, "", [], {}):
-                parts.append(_stringify(text))
-                break
-    return " ".join(part for part in parts if part)
 
 
 def _list_of_mappings(value: Any) -> List[Dict[str, Any]]:
@@ -7688,6 +7775,23 @@ def _is_sync_stream(value: Any) -> bool:
     return inspect.isgenerator(value) or hasattr(value, "__next__")
 
 
+def _stream_value_text(name: str, value: Any) -> str:
+    """A chunk's field as text.
+
+    A string is its own text. A ``delta`` or ``text`` is read for its text only, never dumped; a
+    ``content`` of blocks gives its answer text, as in a whole reply.
+    """
+    if isinstance(value, str):
+        return value
+    if name in ("delta", "text"):
+        return _stream_message_text(value)
+    if name == "content":
+        block_text = _content_blocks_text(value)
+        if block_text:
+            return block_text
+    return _reply_text(value)
+
+
 def _stream_chunk_text(chunk: Any) -> str:
     if chunk is None:
         return ""
@@ -7695,6 +7799,14 @@ def _stream_chunk_text(chunk: Any) -> str:
         return chunk
     if isinstance(chunk, bytes):
         return chunk.decode("utf-8", errors="replace")
+    event_text = stream_event_text(chunk)
+    if event_text is not None:
+        return event_text
+    if _is_langchain_event(chunk):
+        return _langchain_event_text(chunk)
+    if _is_single_reply(chunk):
+        # A message or block gives its answer text, never its JSON.
+        return _agents_message_content(chunk)
     if isinstance(chunk, dict):
         for key in (
             "content",
@@ -7707,12 +7819,12 @@ def _stream_chunk_text(chunk: Any) -> str:
         ):
             value = chunk.get(key)
             if value is not None:
-                return _stringify(value)
+                return _stream_value_text(key, value)
         for key in ("message", "chunk"):
             if key in chunk:
-                return _message_content(chunk[key])
+                return _stream_message_text(chunk[key])
         if "choices" in chunk:
-            return _choices_content(chunk["choices"])
+            return _stream_choices_text(chunk["choices"])
         for key in ("data", "payload"):
             value = chunk.get(key)
             if isinstance(value, dict):
@@ -7723,12 +7835,29 @@ def _stream_chunk_text(chunk: Any) -> str:
         if hasattr(chunk, attr):
             value = getattr(chunk, attr)
             if value is not None:
-                return _stringify(value)
+                return _stream_value_text(attr, value)
     if hasattr(chunk, "message"):
-        return _message_content(getattr(chunk, "message"))
+        return _stream_message_text(getattr(chunk, "message"))
     if hasattr(chunk, "choices"):
-        return _choices_content(getattr(chunk, "choices"))
+        return _stream_choices_text(getattr(chunk, "choices"))
     return ""
+
+
+def _is_langchain_event(chunk: Any) -> bool:
+    """A LangChain ``astream_events`` item: an ``on_...`` event name and a ``data`` mapping."""
+    name = chunk.get("event") if isinstance(chunk, dict) else None
+    return (
+        isinstance(name, str)
+        and name.startswith("on_")
+        and isinstance(chunk.get("data"), dict)
+    )
+
+
+def _langchain_event_text(event: Dict[str, Any]) -> str:
+    """Only the model's streamed chunk is answer text; every start, end and tool event is not."""
+    if event["event"] != "on_chat_model_stream":
+        return ""
+    return _stream_chunk_text(event["data"].get("chunk"))
 
 
 def _stream_chunk_event(chunk: Any, *, index: int, text: str) -> SimulationEvent:
@@ -8172,56 +8301,22 @@ def _shape_summary(value: Any) -> Dict[str, Any]:
     return {"type": type(value).__name__}
 
 
-def _choices_content(choices: Any) -> str:
-    if not choices:
-        return ""
-    first = choices[0]
-    if isinstance(first, dict):
-        return _message_content(first.get("message") or first.get("delta") or first)
-    return _message_content(getattr(first, "message", None) or getattr(first, "delta", None) or first)
-
-
 def _last_message_content(messages: Any) -> str:
     if not messages:
         return ""
     try:
-        return _message_content(list(messages)[-1])
+        items = list(messages)
     except TypeError:
         return _message_content(messages)
-
-
-def _message_content(message: Any) -> str:
-    if message is None:
+    # A history gives the agent's last turn after the caller's last message; one with chat
+    # messages but no such turn has no reply, and never gives the caller's or a tool's words,
+    # or an earlier exchange's reply, back as one.
+    agent_turns = [item for item in after_the_caller(items) if is_agent_turn(item)]
+    if agent_turns:
+        return _message_content(agent_turns[-1])
+    if any(is_history_item(item) or is_agent_turn(item) for item in items):
         return ""
-    if isinstance(message, str):
-        return message
-    if isinstance(message, dict):
-        if "content" in message and message["content"] is not None:
-            block_text = _content_blocks_text(message["content"])
-            if block_text:
-                return block_text
-            return _stringify(message["content"])
-        if "text" in message and message["text"] is not None:
-            return _stringify(message["text"])
-        if "parts" in message:
-            return " ".join(_stringify(part) for part in message["parts"])
-    for attr in ("content", "text"):
-        if hasattr(message, attr):
-            value = getattr(message, attr)
-            if value is not None:
-                return _stringify(value)
-    return str(message)
-
-
-def _stringify(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    plain = _plain_value(value)
-    if isinstance(plain, (dict, list, tuple)):
-        return json.dumps(plain, default=str)
-    return str(value)
+    return _message_content(items[-1])
 
 
 def _model_to_dict(value: Any) -> Dict[str, Any]:
@@ -8229,54 +8324,6 @@ def _model_to_dict(value: Any) -> Dict[str, Any]:
     if mapping is not None:
         return dict(mapping)
     return dict(value)
-
-
-def _object_mapping(value: Any) -> Optional[Dict[str, Any]]:
-    if isinstance(value, Mapping):
-        return {
-            str(key): _plain_value(item)
-            for key, item in value.items()
-        }
-    if is_dataclass(value) and not isinstance(value, type):
-        return {
-            str(key): _plain_value(item)
-            for key, item in asdict(value).items()
-        }
-    for method_name in ("model_dump", "dict"):
-        method = getattr(value, method_name, None)
-        if not callable(method):
-            continue
-        try:
-            dumped = method()
-        except TypeError:
-            try:
-                dumped = method(mode="json")
-            except TypeError:
-                continue
-        if isinstance(dumped, Mapping):
-            return {
-                str(key): _plain_value(item)
-                for key, item in dumped.items()
-            }
-    return None
-
-
-def _plain_value(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    if isinstance(value, Mapping):
-        return {
-            str(key): _plain_value(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple, set)):
-        return [_plain_value(item) for item in value]
-    mapping = _object_mapping(value)
-    if mapping is not None:
-        return mapping
-    return value
 
 
 def _as_int_or_zero(value: Any) -> int:

@@ -25,10 +25,12 @@ in ``submission.json`` and returns cleanly — no HTTP is attempted.
 from __future__ import annotations
 
 import hashlib
-import math
 import json
 import logging
+import math
 import os
+import time
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -41,6 +43,7 @@ from fi.simulate.runtime import (
     SimulationReport,
     SimulationSpec,
 )
+from fi.simulate.runtime.report import CASE_INDEX_METADATA_KEY
 
 from .filesystem import LocalFilesystemResultSink
 
@@ -77,6 +80,14 @@ _TEST_EXECUTION_ID_ENV = (
 )
 _HTTP_TIMEOUT_SECONDS = 60.0
 _RECORDING_UPLOAD_TIMEOUT_SECONDS = 300.0
+_BATCH_PAGE_MAX_ATTEMPTS = 3
+_BATCH_PAGE_RETRY_BACKOFF_SECONDS = (0.25, 0.75)
+_UNCOMMITTED_BATCH_EXCEPTIONS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+)
+_UNCOMMITTED_BATCH_STATUS_CODES = frozenset({500, 503})
 _CONTENT_TYPE_BY_EXT = {
     ".wav": "audio/wav",
     ".mp3": "audio/mpeg",
@@ -173,11 +184,14 @@ class FutureAGIResultSink:
             run_test_id=self._run_test_id,
         ):
             return False
+        client: httpx.Client | None = None
         try:
             client = _open_client(self._api_url, api_key, secret_key, internal_secret)
             call_ids = _allocate_call_ids(client, self._test_execution_id)
-        except Exception:
-            if self._stream_client is not None:
+        except Exception:  # noqa: BLE001 - streaming setup must fall back cleanly
+            if client is not None:
+                client.close()
+            if self._stream_client is not None and self._stream_client is not client:
                 self._stream_client.close()
             self._stream_client = None
             return False
@@ -210,21 +224,7 @@ class FutureAGIResultSink:
             return
         call_id = self._stream_call_ids[index]
         try:
-            payload = _build_result_payload(case)
-            recording_url = _maybe_upload_recording(self._stream_client, call_id, case)
-            if recording_url:
-                payload["recording_url"] = recording_url
-            stereo_url = _maybe_upload_stereo_recording(
-                self._stream_client, call_id, case
-            )
-            if stereo_url:
-                payload["stereo_recording_url"] = stereo_url
-            _attach_channel_recordings(self._stream_client, call_id, case, payload)
-            _stamp_result_digest(payload)
-            resp = self._stream_client.patch(
-                f"/simulate/api/alk-simulate/call-executions/{call_id}/result/",
-                json=payload,
-            )
+            resp = _patch_case(self._stream_client, call_id, case)
             if resp.is_error:
                 self._stream_failures[index] = {
                     "index": index,
@@ -294,22 +294,32 @@ class FutureAGIResultSink:
         ``child_entrypoint`` gates job success on that field.
         """
         run_directory = self._local.run_directory
-        for index, case in enumerate(report.test_cases):
+        # A timed-out run keeps only the cases that finished, in the order they
+        # finished, so list position is not the row. Each kept case carries its
+        # dataset index; a complete report (already in dataset order) carries
+        # none and falls back to position.
+        mapping_error: str | None = None
+        try:
+            indices = _original_case_indices(report.test_cases)
+        except ValueError as exc:
+            mapping_error = str(exc)
+            indices = []
+        for index, case in zip(indices, report.test_cases):
             if index in self._streamed_indices:
                 continue
             self.submit_case(index, case)
 
         submitted = [self._stream_call_ids[i] for i in sorted(self._streamed_indices)]
         failed = [detail for _, detail in sorted(self._stream_failures.items())]
-        # Every allocated row failing to submit is a failed submission — not a
-        # green job with zero results landed (the batch path signalled this by
-        # letting the exception propagate to ``submit``). Partial failures stay
-        # "submitted": the cases that did land are real.
+        # Partial failures stay "submitted"; if no result landed the submission failed.
         all_failed = (
             bool(report.test_cases)
             and bool(self._stream_call_ids)
             and not self._streamed_indices
         )
+        # Without a trustworthy case-to-row mapping the unstreamed cases were not
+        # sent at all; guessing a row would write one caller's result onto another.
+        failed_status = all_failed or mapping_error is not None
         submission: dict[str, Any] = {
             "schema_version": "futureagi.submission.v1",
             "run_id": report.run_id,
@@ -320,13 +330,15 @@ class FutureAGIResultSink:
             "run_test_id": self._run_test_id,
             "test_execution_id": self._test_execution_id,
             "streamed": True,
-            "status": "failed" if all_failed else "submitted",
+            "status": "failed" if failed_status else "submitted",
             "allocated_call_executions": list(self._stream_call_ids),
             "submitted_call_executions": submitted,
             "failed_call_executions": failed,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
-        if all_failed:
+        if mapping_error is not None:
+            submission["reason"] = mapping_error
+        elif all_failed:
             submission["reason"] = "stream_all_cases_failed"
         if self._stream_client is not None:
             self._stream_client.close()
@@ -385,14 +397,18 @@ class FutureAGIResultSink:
                 test_execution_id=self._test_execution_id,
             )
             submission.update(outcome)
-            submission["status"] = "submitted"
-            logger.info(
-                "submission ok",
-                extra={
-                    "run_test_id": self._run_test_id,
-                    "test_execution_id": self._test_execution_id,
-                },
-            )
+            if outcome["failed_call_executions"] and not outcome["submitted_call_executions"]:
+                submission["status"] = "failed"
+                submission["reason"] = "batch_all_cases_failed"
+            else:
+                submission["status"] = "submitted"
+                logger.info(
+                    "submission ok",
+                    extra={
+                        "run_test_id": self._run_test_id,
+                        "test_execution_id": self._test_execution_id,
+                    },
+                )
         except Exception as exc:
             submission["status"] = "failed"
             submission["reason"] = f"submission_error: {exc.__class__.__name__}: {exc}"
@@ -481,6 +497,50 @@ def _ensure_test_execution(client: httpx.Client, run_test_id: str) -> str:
     return _unwrap(start.json())["test_execution_id"]
 
 
+def _post_batch_page(
+    client: httpx.Client,
+    url: str,
+    payload: dict[str, Any],
+) -> httpx.Response:
+    """POST one batch-allocation page, retrying only unambiguously uncommitted failures.
+
+    Stateless paging (without ``count``) commits a new slice of claimed rows on
+    the server per successful POST. Ambiguous failures (``ReadTimeout``,
+    ``RemoteProtocolError``, HTTP 502/504, etc.) may have already committed on
+    the server and only lost the response — retrying them in place would receive
+    the *next* page as if it were the failed page and shift results onto the
+    wrong scenario rows. Only pre-request / rolled-back failures
+    (``ConnectError``, ``ConnectTimeout``, ``PoolTimeout``, HTTP 500/503) are
+    retried; ambiguous failures raise so ``begin_stream`` falls back to
+    whole-run reclaim in ``_submit_via_http``.
+    """
+    for attempt in range(1, _BATCH_PAGE_MAX_ATTEMPTS + 1):
+        try:
+            resp = client.post(url, json=payload)
+        except _UNCOMMITTED_BATCH_EXCEPTIONS as exc:
+            if attempt >= _BATCH_PAGE_MAX_ATTEMPTS:
+                raise
+            reason = f"{type(exc).__name__}: {exc}"
+        else:
+            if resp.status_code not in _UNCOMMITTED_BATCH_STATUS_CODES:
+                resp.raise_for_status()
+                return resp
+            if attempt >= _BATCH_PAGE_MAX_ATTEMPTS:
+                resp.raise_for_status()
+            reason = f"HTTP {resp.status_code}"
+
+        delay = _BATCH_PAGE_RETRY_BACKOFF_SECONDS[
+            min(attempt - 1, len(_BATCH_PAGE_RETRY_BACKOFF_SECONDS) - 1)
+        ]
+        logger.warning(
+            "retrying uncommitted batch allocation page",
+            extra={"url": url, "attempt": attempt, "reason": reason},
+        )
+        if delay > 0:
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _allocate_call_ids(
     client: httpx.Client,
     test_execution_id: str,
@@ -490,14 +550,15 @@ def _allocate_call_ids(
     if count is not None and count <= 0:
         return []
 
+    url = f"/simulate/api/alk-simulate/test-executions/{test_execution_id}/batch/"
     call_execution_ids: list[str] = []
     for _ in range(64):  # hard cap to prevent runaway
         remaining = count - len(call_execution_ids) if count is not None else None
-        resp = client.post(
-            f"/simulate/api/alk-simulate/test-executions/{test_execution_id}/batch/",
-            json={"count": remaining} if remaining is not None else {},
+        resp = _post_batch_page(
+            client,
+            url,
+            {"count": remaining} if remaining is not None else {},
         )
-        resp.raise_for_status()
         body = _unwrap(resp.json())
         allocated = body["call_execution_ids"]
         if remaining is not None and len(allocated) > remaining:
@@ -529,34 +590,35 @@ def _submit_via_http(
     internal_secret: str | None = None,
     test_execution_id: str | None = None,
 ) -> dict[str, Any]:
+    # Resolve each case's dataset index before claiming any row, so an
+    # unmappable report fails the submission without touching the platform.
+    indices = _original_case_indices(report.test_cases)
     with _open_client(base_url, api_key, secret_key, internal_secret) as client:
         # Hosted runs submit into a TestExecution the platform pre-created; local
         # runs create one here from the run test.
         if not test_execution_id:
             test_execution_id = _ensure_test_execution(client, run_test_id)
 
+        # The platform hands out rows in dataset order, so claim every row up to
+        # the highest kept index and write each case to the row at its own index.
+        # A timed-out run leaves the rows of unfinished cases unsubmitted.
         call_execution_ids = _allocate_call_ids(
             client,
             test_execution_id,
-            len(report.test_cases),
+            max(indices) + 1 if indices else 0,
         )
 
         submitted_ids: list[str] = []
         failed: list[dict[str, Any]] = []
-        for call_id, case in zip(call_execution_ids, report.test_cases):
-            payload = _build_result_payload(case)
-            recording_url = _maybe_upload_recording(client, call_id, case)
-            if recording_url:
-                payload["recording_url"] = recording_url
-            stereo_url = _maybe_upload_stereo_recording(client, call_id, case)
-            if stereo_url:
-                payload["stereo_recording_url"] = stereo_url
-            _attach_channel_recordings(client, call_id, case, payload)
-            _stamp_result_digest(payload)
-            resp = client.patch(
-                f"/simulate/api/alk-simulate/call-executions/{call_id}/result/",
-                json=payload,
-            )
+        for index, case in zip(indices, report.test_cases):
+            call_id = call_execution_ids[index]
+            try:
+                resp = _patch_case(client, call_id, case)
+            except Exception as exc:
+                detail = {"call_execution_id": call_id, "error": type(exc).__name__}
+                failed.append(detail)
+                logger.warning("case submission failed", extra=detail)
+                continue
             if resp.is_error:
                 failed.append(
                     {
@@ -574,6 +636,58 @@ def _submit_via_http(
         "submitted_call_executions": submitted_ids,
         "failed_call_executions": failed,
     }
+
+
+def _patch_case(client: httpx.Client, call_id: str, case: Any) -> httpx.Response:
+    payload = _build_result_payload(case)
+    recording_url = _maybe_upload_recording(client, call_id, case)
+    if recording_url:
+        payload["recording_url"] = recording_url
+    stereo_url = _maybe_upload_stereo_recording(client, call_id, case)
+    if stereo_url:
+        payload["stereo_recording_url"] = stereo_url
+    _attach_channel_recordings(client, call_id, case, payload)
+    _stamp_result_digest(payload)
+    return client.patch(
+        f"/simulate/api/alk-simulate/call-executions/{call_id}/result/", json=payload
+    )
+
+
+def _saved_case_index(case: Any) -> int | None:
+    metadata = getattr(case, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return None
+    value = metadata.get(CASE_INDEX_METADATA_KEY)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(
+            f"case_index_mapping_unavailable: invalid saved case index {value!r}"
+        )
+    return value
+
+
+def _original_case_indices(cases: Sequence[Any]) -> list[int]:
+    """Return the dataset index of each case, in the order given.
+
+    Cases a timed-out run kept carry their index in metadata. A report with no
+    saved index is a complete one in dataset order, so list position is the
+    index. A mix, or a repeated index, cannot be mapped to rows safely; raise
+    rather than guess which row a case belongs to.
+    """
+    saved = [_saved_case_index(case) for case in cases]
+    if all(index is None for index in saved):
+        return list(range(len(cases)))
+    if any(index is None for index in saved):
+        raise ValueError(
+            "case_index_mapping_unavailable: only some cases carry a saved index"
+        )
+    indices = [index for index in saved if index is not None]
+    if len(set(indices)) != len(indices):
+        raise ValueError(
+            "case_index_mapping_unavailable: two cases claim the same index"
+        )
+    return indices
 
 
 def _unwrap(body: Any) -> dict[str, Any]:
@@ -918,27 +1032,9 @@ def _maybe_upload_recording(
     if audio_path is None:
         return None
 
-    filename = audio_path.name
-    content_type = _CONTENT_TYPE_BY_EXT.get(
-        audio_path.suffix.lower(), "application/octet-stream"
+    return _upload_audio_file(
+        client, call_execution_id, audio_path, kind=_recording_kind(case.result, audio_path)
     )
-    with audio_path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {
-            "filename": filename,
-            "sha256": _sha256_file(audio_path),
-            "kind": _recording_kind(case.result, audio_path),
-        }
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
-        )
-    if resp.is_error:
-        return None
-    body = _unwrap(resp.json())
-    return body.get("recording_url")
 
 
 def _maybe_upload_stereo_recording(
@@ -958,27 +1054,7 @@ def _maybe_upload_stereo_recording(
     if not (path.exists() and path.is_file() and path.stat().st_size > 0):
         return None
 
-    filename = path.name
-    content_type = _CONTENT_TYPE_BY_EXT.get(
-        path.suffix.lower(), "application/octet-stream"
-    )
-    with path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {
-            "filename": filename,
-            "sha256": _sha256_file(path),
-            "kind": "stereo",
-        }
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
-        )
-    if resp.is_error:
-        return None
-    body = _unwrap(resp.json())
-    return body.get("recording_url")
+    return _upload_audio_file(client, call_execution_id, path, kind="stereo")
 
 
 def _upload_audio_file(
@@ -989,18 +1065,24 @@ def _upload_audio_file(
     content_type = _CONTENT_TYPE_BY_EXT.get(
         path.suffix.lower(), "application/octet-stream"
     )
-    with path.open("rb") as fh:
-        files = {"file": (filename, fh, content_type)}
-        data = {"filename": filename, "sha256": _sha256_file(path), "kind": kind}
-        resp = client.post(
-            f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
-            files=files,
-            data=data,
-            timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
+    try:
+        with path.open("rb") as fh:
+            files = {"file": (filename, fh, content_type)}
+            data = {"filename": filename, "sha256": _sha256_file(path), "kind": kind}
+            resp = client.post(
+                f"/simulate/api/alk-simulate/call-executions/{call_execution_id}/recording/",
+                files=files,
+                data=data,
+                timeout=_RECORDING_UPLOAD_TIMEOUT_SECONDS,
+            )
+        resp.raise_for_status()
+        return _unwrap(resp.json()).get("recording_url")
+    except Exception as exc:
+        logger.warning(
+            "recording upload failed",
+            extra={"call_execution_id": call_execution_id, "kind": kind, "error": type(exc).__name__},
         )
-    if resp.is_error:
         return None
-    return _unwrap(resp.json()).get("recording_url")
 
 
 def _sha256_file(path: Path) -> str:

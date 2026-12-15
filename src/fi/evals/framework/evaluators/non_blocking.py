@@ -12,8 +12,12 @@ from datetime import datetime, timezone
 import threading
 import time
 
-from ..types import FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult
+from ..types import (
+    FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult,
+    _span_error_attributes, _span_result_attributes,
+)
 from ..context import EvalContext
+from ..enrichment import result_span_attributes
 from ..protocols import BaseEvaluation
 from ..registry import register_current_span
 from ..propagation import ContextCarrier
@@ -430,9 +434,15 @@ class NonBlockingEvaluator:
         }
 
         # Add eval-specific attributes
-        for key, value in eval_attrs.items():
+        safe_attrs = _span_result_attributes(eval_attrs)
+        if safe_attrs.get("status") == "failed":
+            attributes[f"{prefix}.status"] = "failed"
+        if "error" in safe_attrs:
+            attributes[f"{prefix}.error"] = safe_attrs["error"]
+        remaining = {k: v for k, v in safe_attrs.items() if k not in ("error", "status")}
+        for key, value in result_span_attributes(remaining).items():
             if isinstance(value, (str, int, float, bool)):
-                attributes[f"{prefix}.{key}"] = value
+                attributes.setdefault(f"{prefix}.{key}", value)
 
         return carrier.enrich_span(attributes)
 
@@ -449,8 +459,8 @@ class NonBlockingEvaluator:
         attributes = {
             f"{prefix}.status": result.status.value,
             f"{prefix}.latency_ms": result.latency_ms,
-            f"{prefix}.error": result.error or "Unknown error",
         }
+        attributes.update(_span_error_attributes(result.error or "Unknown error", f"{prefix}.error"))
 
         return carrier.enrich_span(attributes)
 

@@ -7,10 +7,13 @@ and optionally enriches the current OTEL span with results.
 
 import time
 from typing import List, Any, Dict, Optional
-from ..types import FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult
+from ..types import (
+    FrameworkEvalResult as EvalResult, EvalStatus, BatchEvalResult,
+    _span_error_attributes, _span_result_attributes,
+)
 from ..protocols import BaseEvaluation
 from ..context import EvalContext
-from ..enrichment import enrich_current_span
+from ..enrichment import _enrich_span, get_current_span
 
 
 class BlockingEvaluator:
@@ -294,19 +297,23 @@ class BlockingEvaluator:
             "version": result.eval_version,
         }
 
-        if result.error:
-            attributes["error"] = result.error
-
-        # Add evaluation-specific attributes
+        eval_attrs: Dict[str, Any] = {}
         if result.value is not None and hasattr(evaluation, 'get_span_attributes'):
             try:
-                eval_attrs = evaluation.get_span_attributes(result.value)
-                attributes.update(eval_attrs)
+                raw_attrs = _span_result_attributes(evaluation.get_span_attributes(result.value))
+                if raw_attrs.get("status") == "failed":
+                    attributes["status"] = "failed"
+                if "error" in raw_attrs:
+                    attributes["error"] = raw_attrs["error"]
+                eval_attrs.update({k: v for k, v in raw_attrs.items() if k not in ("error", "status")})
             except Exception:
                 # Don't fail enrichment if get_span_attributes fails
                 pass
 
-        enrich_current_span(eval_name, attributes)
+        if result.error is not None:
+            attributes.update(_span_error_attributes(result.error))
+
+        _enrich_span(get_current_span(), eval_name, eval_attrs, metadata=attributes)
 
     def __len__(self) -> int:
         """Return number of configured evaluations."""

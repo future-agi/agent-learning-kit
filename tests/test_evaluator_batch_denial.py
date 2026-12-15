@@ -33,16 +33,23 @@ import requests
 from requests import Response
 from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError
 
-from fi.api.auth import HttpClient, ResponseHandler, _declares_no_progress
-from fi.api.types import HttpMethod, RequestConfig
+from fi._alk_internal.api.auth import HttpClient, ResponseHandler, _declares_no_progress
+from fi._alk_internal.api.types import HttpMethod, RequestConfig
 from fi.evals.core.engines import _extract_result
 from fi.evals.evaluator import EvalResponseHandler, Evaluator
+from fi.evals.streaming import (
+    EarlyStopPolicy,
+    EarlyStopReason,
+    StreamingConfig,
+    StreamingEvaluator,
+)
 from fi.evals.types import BatchRunResult, EvalResult
-from fi.utils.errors import (
+from fi._alk_internal.utils.errors import (
     DatasetNotFoundError,
     EvaluationBatchDenied,
     InvalidAuthError,
     InvalidValueType,
+    MissingAuthError,
 )
 
 EVAL_NAME = "synthetic_eval"
@@ -259,6 +266,24 @@ def test_blocking_batch_denial_keeps_invalid_and_refused_slots(malformed):
     assert completed.poll_failure is None and completed.eval_id == "eval-1"
 
 
+@pytest.mark.parametrize("status", [429, 402])
+def test_non_object_completed_row_is_refused_in_place(status):
+    _, body = _denial(status, completed=3)
+    body["completed_results"][1] = None
+    with _FakeBackend([(status, body)]) as backend:
+        result = _evaluate(backend, ["a", "b", "c", "d"])
+
+    assert len(backend.posts) == 1
+    first, malformed, third, unrun = result.eval_results
+    assert (first.eval_id, first.output) == ("eval-0", "Passed")
+    assert (third.eval_id, third.output) == ("eval-2", "Passed")
+    for refused in (malformed, unrun):
+        assert refused.name == EVAL_NAME
+        assert refused.output is None
+        assert refused.status_code == status
+        assert body["message"] in refused.reason
+
+
 def test_batch_denied_at_first_item_marks_every_item_refused_without_resending():
     with _FakeBackend([_denial(429, completed=0)]) as backend:
         result = _evaluate(backend, ["a", "b", "c"])
@@ -282,11 +307,25 @@ def test_unparseable_post_reply_reaches_the_engine(is_async, sent):
     assert batch.eval_results[0].poll_failure == "invalid"
 
 
+
 def test_server_error_is_not_resent():
     # The server may have finished (and billed) the eval before answering 5xx,
     # so an answered eval POST is never sent again.
     with _FakeBackend([(500, {"status": False, "message": "boom"})]) as backend:
         result = _evaluate(backend, ["a"])
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 1
+    assert result.eval_results[0].output is None
+
+
+def test_rate_limit_without_batch_progress_is_a_refusal_sent_once():
+    # A 429 is the server refusing the request: it is final, so it is sent once and
+    # recorded with its status for callers that block on refusals.
+    reply = (429, {"status": False, "code": "rate_limited", "message": "slow down"})
+    with _FakeBackend([reply]) as backend:
+        result = _evaluate(backend, ["a"])
+
 
     assert len(backend.posts) == 1
     assert len(result.eval_results) == 1
@@ -312,18 +351,24 @@ def test_single_row_refusal_is_sent_once_and_reaches_the_engine(status, reason, 
     assert row.poll_failure == "request_error"
 
 
-@pytest.mark.parametrize("failed_index", [-1_000_000_000, 1_000_000_000])
-def test_an_out_of_range_failed_index_refuses_at_most_the_batch(failed_index):
-    # Aligned to len(completed_results) and capped to the batch, an out-of-range
-    # index can neither allocate extra rows nor drop unrun items.
-    status, body = _denial(429, 0)
+@pytest.mark.parametrize(
+    "completed, failed_index, trusted",
+    [(2, 1, 1), (1, 2, 1), (0, 1_000_000_000, 0), (3, 3, 3)],
+)
+def test_inconsistent_batch_progress_refuses_ambiguous_positions(completed, failed_index, trusted):
+    status, body = _denial(429, completed)
     body["failed_index"] = failed_index
     with _FakeBackend([(status, body)]) as backend:
-        result = _evaluate(backend, ["a", "b"])
+        result = _evaluate(backend, ["a", "b", "c"])
 
     assert len(backend.posts) == 1
-    assert len(result.eval_results) == 2
-    assert all(r.output is None and r.status_code == 429 for r in result.eval_results)
+    assert len(result.eval_results) == 3
+    for i, row in enumerate(result.eval_results):
+        if i < trusted:
+            assert (row.eval_id, row.output) == (f"eval-{i}", "Passed")
+        else:
+            assert row.output is None and row.status_code == status
+            assert body["message"] in row.reason
 
 
 def _closed_port() -> int:
@@ -1076,7 +1121,7 @@ class _ScriptedSession:
 
 @pytest.fixture
 def no_sleep(monkeypatch):
-    monkeypatch.setattr("fi.api.auth.time.sleep", lambda *_: None)
+    monkeypatch.setattr("fi._alk_internal.api.auth.time.sleep", lambda *_: None)
 
 
 def _ok() -> requests.Response:
@@ -1449,25 +1494,6 @@ def test_a_500_with_completed_results_keeps_them_and_is_sent_once():
     assert "Failed to run standalone eval" in refused.reason
 
 
-def test_a_500_with_an_empty_list_is_still_retried():
-    reply = (
-        500,
-        {
-            "status": False,
-            "code": "server_error",
-            "message": "Failed to run standalone eval",
-            "completed_results": [],
-            "failed_index": 0,
-        },
-    )
-    with _FakeBackend([reply]) as backend:
-        result = _evaluate(backend, ["a", "b"])
-
-    assert len(backend.posts) == 3
-    assert len(result.eval_results) == 1
-    assert result.eval_results[0].output is None
-
-
 _NO_PROGRESS = {"completed_results": [], "failed_index": 0}
 
 
@@ -1657,9 +1683,8 @@ def test_mismatched_failed_index_below_completed_count_matches_batch_size():
 
     assert len(backend.posts) == 1
     assert len(result.eval_results) == 3
-    assert [r.eval_id for r in result.eval_results[:2]] == ["eval-0", "eval-1"]
-    assert result.eval_results[2].output is None
-    assert "index 2" in result.eval_results[2].reason
+    assert all(r.output is None and r.status_code == 500 for r in result.eval_results)
+    assert "index 0" in result.eval_results[0].reason
 
 
 def test_mismatched_failed_index_above_completed_count_matches_batch_size():
@@ -1907,3 +1932,353 @@ def test_200_and_generic_failure_leave_stopped_status_code_none():
     assert err_result.eval_results[0].output is None
     assert err_result.eval_results[0].status_code == 400
     assert err_result.stopped_status_code is None
+
+def test_stream_without_evaluations_does_not_pass():
+    result = StreamingEvaluator().evaluate_stream(iter(["answer"]))
+
+    assert not result.passed
+    assert result.final_scores == {}
+
+
+@pytest.mark.parametrize("tokens", [[], [""]], ids=["no_tokens", "empty_token"])
+def test_empty_stream_does_not_pass(tokens):
+    evaluator = StreamingEvaluator(StreamingConfig(min_chunk_size=0, eval_interval_ms=0))
+    evaluator.add_eval("quality", lambda chunk, cumulative: 0.7, threshold=0.7)
+    # The same evaluator passes when it has text to score.
+    assert evaluator.evaluate_stream(iter(["answer"])).passed
+
+    result = evaluator.evaluate_stream(iter(tokens))
+
+    assert not result.passed
+    assert result.chunk_results == []
+    assert result.final_scores == {}
+
+
+@pytest.mark.parametrize("failure", ["exception", "nan"])
+def test_a_check_without_a_score_cannot_pass(failure):
+    def risk(chunk, cumulative):
+        if chunk == "first":
+            return 0.0
+        if failure == "exception":
+            raise RuntimeError("no result")
+        return float("nan")
+
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1))
+    evaluator.add_eval("risk", risk, threshold=0.0, pass_above=False)
+    evaluator.add_eval("quality", lambda chunk, cumulative: 1.0)
+    result = evaluator.evaluate_stream(iter(["first", "second"]))
+
+    first, second = result.chunk_results
+    assert first.all_passed
+    assert not second.flags["risk"]
+    assert not result.passed
+
+    # The next run starts clean and can pass on genuine scores.
+    assert evaluator.evaluate_stream(iter(["first"])).passed
+
+
+def test_a_raising_safety_check_still_stops_the_default_policy():
+    def safety(chunk, cumulative):
+        raise RuntimeError("no result")
+
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1))
+    evaluator.add_eval("safety", safety)
+    result = evaluator.evaluate_stream(iter(["first", "second"]))
+
+    assert result.early_stopped
+    assert result.stop_reason == EarlyStopReason.SAFETY
+    assert result.final_text == "first"
+    assert not result.passed
+
+
+@pytest.mark.parametrize("reason", [EarlyStopReason.THRESHOLD, EarlyStopReason.CUSTOM])
+@pytest.mark.parametrize("max_tokens", [None, 2], ids=["no_limit", "at_token_limit"])
+def test_stream_policy_stop_fails_despite_passing_average(reason, max_tokens):
+    config = StreamingConfig(
+        max_chunk_size=1,
+        max_tokens=max_tokens,
+        stop_on_first_failure=reason == EarlyStopReason.THRESHOLD,
+    )
+    policy = EarlyStopPolicy()
+    if reason == EarlyStopReason.CUSTOM:
+        policy.add_custom_check(lambda chunk: None if chunk.all_passed else EarlyStopReason.CUSTOM)
+    evaluator = StreamingEvaluator(config, policy)
+    evaluator.add_eval("quality", lambda chunk, _: 0.5 if chunk == "low" else 1.0, threshold=0.7)
+
+    result = evaluator.evaluate_stream(iter(["high", "low", "unread"]))
+
+    assert result.score_by_eval["quality"] == [1.0, 0.5]
+    assert result.final_scores["quality"] == 0.75
+    assert result.early_stopped
+    assert result.stop_reason == reason
+    assert result.passed is False
+
+
+def test_token_limit_without_a_policy_stop_can_still_pass():
+    evaluator = StreamingEvaluator(StreamingConfig(max_chunk_size=1, max_tokens=2))
+    evaluator.add_eval("quality", lambda chunk, _: 0.5 if chunk == "low" else 1.0, threshold=0.7)
+    result = evaluator.evaluate_stream(iter(["high", "low", "unread"]))
+
+    assert result.stop_reason == EarlyStopReason.MAX_TOKENS
+    assert result.final_scores["quality"] == 0.75
+    assert result.passed is True
+
+
+# A list of test cases is sent as one batch of per-input columns, with the same key
+# mapping and value conversion as a dict; a list that cannot be batched is refused
+# before anything is posted.
+
+
+def _success(count: int) -> tuple[int, dict]:
+    return 200, {
+        "status": True,
+        "result": [{"evaluations": [_completed(i) for i in range(count)]}],
+    }
+
+
+def _success_polls(count: int) -> dict[str, list[tuple]]:
+    return {
+        f"eval-{i}": [_row(f"eval-{i}", "completed", "Passed")]
+        for i in range(count)
+    }
+
+
+@pytest.mark.parametrize(
+    "cases, columns",
+    [
+        ([{"text": "a"}], {"text": ["a"]}),
+        (
+            [{"text": "a", "context": ["x", "y"]}, {"text": "b", "context": ["z"]}],
+            {"text": ["a", "b"], "context": [["x", "y"], ["z"]]},
+        ),
+    ],
+)
+def test_a_list_of_test_cases_is_posted_once_as_columns(cases, columns):
+    with _FakeBackend([_success(len(cases))], polls=_success_polls(len(cases))) as backend:
+        result = _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["inputs"] == columns
+    assert len(result.eval_results) == len(cases)
+
+
+def test_list_case_values_are_serialized_per_case():
+    messages = [{"role": "user", "content": "hi"}]
+    cases = [{"messages": messages}, {"messages": {"role": "user"}}]
+    with _FakeBackend([_success(2)], polls=_success_polls(2)) as backend:
+        _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert backend.posts[0]["inputs"] == {
+        "messages": [json.dumps(messages), json.dumps({"role": "user"})]
+    }
+
+
+def test_a_list_of_test_cases_gets_registry_key_mapping(monkeypatch):
+    import fi.evals.core.cloud_registry as cloud_registry
+
+    seen = []
+
+    def fake_map(name, user_inputs, **_kwargs):
+        seen.append((name, user_inputs))
+        return {"response": user_inputs["output"]}
+
+    monkeypatch.setattr(cloud_registry, "map_inputs_to_backend", fake_map)
+    cases = [{"output": "a", "extra": "x"}, {"output": "b", "extra": "y"}]
+    with _FakeBackend([_success(2)], polls=_success_polls(2)) as backend:
+        _evaluator(backend).evaluate(eval_templates=EVAL_NAME, inputs=cases)
+
+    assert seen == [(EVAL_NAME, {"output": ["a", "b"], "extra": ["x", "y"]})]
+    assert backend.posts[0]["inputs"] == {"response": ["a", "b"]}
+
+
+@pytest.mark.parametrize(
+    "cases, error",
+    [
+        ([], ValueError),
+        ([{}], ValueError),
+        ([{"text": "a"}, "b"], TypeError),
+        ([{"text": "a"}, {"output": "b"}], ValueError),
+        ([{"text": "a"}, {"text": ["b"]}], TypeError),
+        ([{"text": "a"}, {"text": None}], TypeError),
+    ],
+)
+def test_a_list_that_cannot_be_batched_is_refused_before_posting(cases, error):
+    with _FakeBackend([_success(1)]) as backend:
+        with pytest.raises(error):
+            _evaluator(backend).evaluate(
+                eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+            )
+
+    assert backend.posts == []
+
+
+def test_a_partial_denial_of_a_list_keeps_one_row_per_case():
+    cases = [{"text": "a"}, {"text": "b"}, {"text": "c"}]
+    with _FakeBackend([_denial(429, completed=2)]) as backend:
+        result = _evaluator(backend).evaluate(
+            eval_templates=EVAL_NAME, inputs=cases, skip_input_mapping=True
+        )
+
+    assert len(backend.posts) == 1
+    assert len(result.eval_results) == 3
+    assert [r.output for r in result.eval_results[:2]] == ["Passed", "Passed"]
+    assert result.eval_results[2].output is None
+    assert result.eval_results[2].status_code == 429
+
+
+# `fi run` sends a data file's test cases as one list. A case set the evaluator
+# refuses to batch produced no rows, so the run must fail rather than exit 0.
+
+CASE_SENTINEL = "case-value-sentinel-7f3a"
+
+
+def _run_cli(monkeypatch, tmp_path, backend: _FakeBackend, cases: list, *flags: str, runner=None):
+    import fi.evals.core.cloud_registry as cloud_registry
+    import typer
+    from typer.testing import CliRunner
+
+    from fi.cli.commands.run import run
+
+    monkeypatch.setenv("FI_API_KEY", "synthetic-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "synthetic-secret-key")
+    monkeypatch.setenv("FI_BASE_URL", backend.url)
+    monkeypatch.setattr(
+        cloud_registry, "map_inputs_to_backend", lambda name, user_inputs, **_: user_inputs
+    )
+    data = tmp_path / "cases.json"
+    data.write_text(json.dumps(cases))
+    app = typer.Typer()
+    app.command()(run)
+    return (runner or CliRunner()).invoke(
+        app,
+        ["-e", EVAL_NAME, "-d", str(data), "--no-save", *flags],
+        catch_exceptions=False,
+    )
+
+
+@pytest.mark.parametrize("flags", [()], ids=["default"])
+@pytest.mark.parametrize(
+    "cases",
+    [
+        [{"text": CASE_SENTINEL}, {"output": "b"}],
+        [{"text": CASE_SENTINEL}, {"text": ["b"]}],
+        [{"text": CASE_SENTINEL}, "b"],
+    ],
+    ids=["different_inputs", "mixed_value_types", "not_a_dict"],
+)
+def test_cli_run_fails_on_a_case_set_that_cannot_be_batched(monkeypatch, tmp_path, cases, flags):
+    from fi.cli.assertions import ExitCode
+
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(monkeypatch, tmp_path, backend, cases, *flags)
+
+    assert backend.posts == []
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    assert EVAL_NAME in result.output
+    assert "batch" in result.output
+    assert CASE_SENTINEL not in result.output
+    assert "synthetic-api-key" not in result.output
+    assert "synthetic-secret-key" not in result.output
+
+
+def test_cli_run_posts_a_batchable_case_set_once_and_exits_zero(monkeypatch, tmp_path):
+    # Control: the same CLI path with a case set that can be batched.
+    monkeypatch.setattr("fi.evals.evaluator.time.sleep", lambda *_: None)
+    cases = [{"text": "a"}, {"text": "b"}]
+    with _FakeBackend([_success(len(cases))], polls=_success_polls(len(cases))) as backend:
+        result = _run_cli(monkeypatch, tmp_path, backend, cases, "-q")
+
+    assert result.exit_code == 0
+    assert len(backend.posts) == 1
+    assert backend.posts[0]["inputs"] == {"text": ["a", "b"]}
+
+
+def _separate_stderr_runner():
+    """A CliRunner that keeps stderr apart from stdout on every Click version."""
+    from typer.testing import CliRunner
+
+    try:
+        return CliRunner(mix_stderr=False)  # Click < 8.2 mixes by default.
+    except TypeError:
+        return CliRunner()  # Click >= 8.2 always keeps them apart.
+
+
+def test_cli_run_quiet_reports_an_evaluation_error_on_stderr_and_fails(monkeypatch, tmp_path):
+    from fi.cli.assertions import ExitCode
+
+    failure = "synthetic-evaluation-failure-5c1e"  # One token: Rich wraps on spaces.
+
+    def raising_evaluate(self, *args, **kwargs):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(Evaluator, "evaluate", raising_evaluate)
+    cases = [{"text": "a"}, {"text": "b"}]
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(
+            monkeypatch, tmp_path, backend, cases, "-q", runner=_separate_stderr_runner()
+        )
+
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    assert failure in result.stderr
+    assert EVAL_NAME in result.stderr
+    assert failure not in result.stdout
+    assert "Traceback" not in result.stdout
+    assert "Traceback" not in result.stderr
+    assert backend.posts == []
+
+
+def test_cli_run_quiet_json_reports_an_unbatchable_case_set_once_on_stderr(monkeypatch, tmp_path):
+    from fi.cli.assertions import ExitCode
+
+    cases = [{"text": CASE_SENTINEL}, {"output": "b"}]
+    with _FakeBackend([_success(len(cases))]) as backend:
+        result = _run_cli(
+            monkeypatch, tmp_path, backend, cases, "-q", "-o", "json",
+            runner=_separate_stderr_runner(),
+        )
+
+    assert backend.posts == []
+    assert result.exit_code == ExitCode.EVALUATION_ERROR
+    # stdout carries only the (empty) report; the error panel is on stderr, once.
+    assert json.loads(result.stdout) == []
+    assert "Evaluation" in result.stderr
+    assert "batch" in result.stderr
+    assert result.stderr.count(EVAL_NAME) == 1
+    assert CASE_SENTINEL not in result.stdout + result.stderr
+
+
+def test_agent_learn_eval_cli_run_quiet_exits_one_when_an_evaluation_raises(
+    monkeypatch, tmp_path, capsys
+):
+    # Through the agent-learn console script's main(), not only the Typer command.
+    import fi.evals.core.cloud_registry as cloud_registry
+    from fi.alk.cli import main
+
+    failure = "synthetic-evaluation-failure-9d2b"  # One token: Rich wraps on spaces.
+
+    def raising_evaluate(self, *args, **kwargs):
+        raise RuntimeError(failure)
+
+    monkeypatch.setattr(Evaluator, "evaluate", raising_evaluate)
+    monkeypatch.setattr(
+        cloud_registry, "map_inputs_to_backend", lambda name, user_inputs, **_: user_inputs
+    )
+    monkeypatch.setenv("FI_API_KEY", "synthetic-api-key")
+    monkeypatch.setenv("FI_SECRET_KEY", "synthetic-secret-key")
+    data = tmp_path / "cases.json"
+    data.write_text(json.dumps([{"text": "a"}, {"text": "b"}]))
+    with _FakeBackend([_success(2)]) as backend:
+        monkeypatch.setenv("FI_BASE_URL", backend.url)
+        exit_code = main(
+            ["eval-cli", "run", "-e", EVAL_NAME, "-d", str(data), "--no-save", "--quiet"]
+        )
+
+    assert exit_code == 1
+    streams = capsys.readouterr()
+    assert failure in streams.err
+    assert failure not in streams.out
+    assert backend.posts == []

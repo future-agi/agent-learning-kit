@@ -30,7 +30,7 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -66,7 +66,7 @@ def spoken_to(contract: AgentContract) -> bool:
 
 
 def new_run_id() -> str:
-    return datetime.now(UTC).strftime("run-%Y%m%d-%H%M%S")
+    return datetime.now(timezone.utc).strftime("run-%Y%m%d-%H%M%S")
 
 
 def run_root(destination: Path, run_id: str) -> Path:
@@ -214,6 +214,13 @@ async def simulate(
             concurrency,
         )
         concurrency = 1
+    elif spoken_to(contract) and concurrency != 1:
+        logger.warning(
+            "voice scenarios share process environment and remote assistant routing; "
+            "forcing concurrency from %s to 1",
+            concurrency,
+        )
+        concurrency = 1
     run_id = run_id or new_run_id()
     root = run_root(destination, run_id)
     root.mkdir(parents=True, exist_ok=True)
@@ -221,7 +228,7 @@ async def simulate(
 
     # Durations must not jump when the host clock is corrected (common on laptops/VMs). Keep the
     # human timestamp separately and measure elapsed time with the monotonic clock.
-    started_at = datetime.now(UTC).isoformat(timespec="seconds")
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     started = time.monotonic()
     room = asyncio.Semaphore(max(1, concurrency))
     ordered: list[Result | None] = [None] * len(scenarios)
@@ -751,6 +758,7 @@ async def _spoken_to(
     # caller hydration uses record=False, and every remaining call arrived through this call's
     # private webhook. Do not erase that evidence merely because the optional trace is absent.
     if semantic:
+        _carry_refusal_codes(semantic, world.calls)
         world.calls = semantic
     spoken = str(case.get("transcript") or "")
     # Every track that exists, copied in beside the result so a run is self-contained and the
@@ -907,6 +915,7 @@ def _voice_infrastructure_failure(
         "target_disconnected",
         "target_not_found",
         "provider_disconnected",
+        "provider_media_lost",
         "room_connection_failed",
         "room_not_ready",
     }
@@ -954,6 +963,18 @@ def _voice_attempt_should_retry(
         and str(failure.get("code") or "") == "conversation_silence_timeout"
         and len(lines) < 6
     )
+
+
+def _carry_refusal_codes(semantic: list[Call], recorded: list[Call]) -> None:
+    """Pair repeated invocations in order, using only this attempt's world evidence."""
+    remaining = list(recorded)
+    for call in semantic:
+        for index, entry in enumerate(remaining):
+            if entry.name == call.name and entry.arguments == call.arguments:
+                remaining.pop(index)
+                if call.refused and entry.refused:
+                    call.refusal_code = entry.refusal_code
+                break
 
 
 def _semantic_calls(path: Path, *, contract: AgentContract | None = None) -> list[Call]:
@@ -1167,7 +1188,7 @@ def _log_timestamp(line: str) -> float:
         value = matched.group(1).replace(",", ".")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()
+        return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).timestamp()
     except ValueError:
         return 0.0
 

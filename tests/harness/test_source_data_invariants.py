@@ -1,6 +1,7 @@
 import asyncio
 import json
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -200,6 +201,46 @@ def declaration():
     }
 
 
+def test_in_process_seeded_world_needs_build_review_before_certify_only(tmp_path, monkeypatch):
+    """TH-13854: in-process agent storage does not make a seeded SQL world data-free."""
+    from fi.alk.harness.authoring_runtime_validation import RuntimeValidationError
+    from fi.alk.harness.world.runtime import GeneratedWorld
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "lookup.py").write_text("return records[alias.target]\n")
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(json.dumps({
+        "agent": "in-memory-agent", "data_store": {"kind": "in_process"},
+        "tools": [{"name": "lookup"}],
+    }))
+    world = GeneratedWorld(":memory:")
+    world.store.execute("CREATE TABLE aliases (target TEXT)")
+    world.store.execute("CREATE TABLE records (id TEXT)")
+    world.store.execute("INSERT INTO aliases VALUES ('record-1')")
+    world.store.execute("INSERT INTO records VALUES ('record-1')")
+    read_world = SimpleNamespace(state=world.state, query=world.store.query)
+    reviews = []
+
+    async def review(files, scenarios, world, services, **kwargs):
+        reviews.append(True)
+        check = subject.validate_evidence(declaration(), files)
+        return [{"session": "test", "scenarios": {}, "checks": [check], "probes": []}]
+
+    monkeypatch.setattr(subject, "review_missing", review)
+    try:
+        with pytest.raises(RuntimeValidationError, match="live world has business tables"):
+            asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True))
+        checks = asyncio.run(subject.author_invariants(source, authoring, read_world))
+        assert checks
+        asyncio.run(subject.check_invariants(read_world, checks))
+        assert asyncio.run(subject.author_invariants(source, authoring, read_world, reuse_only=True)) == checks
+        assert reviews == [True], "Readiness must reuse the build review, not ask a model again"
+    finally:
+        world.close()
+
+
 def test_source_evidence_is_exact_and_contained(tmp_path):
     (tmp_path / "lookup.py").write_text("return records[alias.target]\n")
     (tmp_path / ".env").write_text("SECRET=do-not-read")
@@ -233,6 +274,21 @@ def test_all_failing_relationships_are_reported_in_one_repair_set():
         asyncio.run(subject.check_invariants(world, [declaration(), second]))
     assert "aliases resolve to source records" in str(failed.value)
     assert "every alias has a corresponding label" in str(failed.value)
+
+
+def test_invariant_timeout_reports_the_check_name_and_sql(monkeypatch):
+    def slow_query(sql):
+        time.sleep(0.05)
+        return []
+
+    monkeypatch.setattr(subject, "_CHECK_TIMEOUT_SECONDS", 0.001)
+    check = {**declaration(), "name": "slow"}
+    with pytest.raises(ValueError) as failed:
+        asyncio.run(subject.check_invariants(SimpleNamespace(query=slow_query), [check]))
+
+    message = str(failed.value)
+    assert "'slow' timed out" in message
+    assert check["violations_sql"] in message
 
 
 def test_validation_queries_cannot_change_the_database():
@@ -600,6 +656,31 @@ def test_postgres_invariant_sql_runs_on_a_sqlite_world_with_json_arrays():
         connection.execute(
             subject.sqlite_dialect("SELECT a FROM unnest(ARRAY[1]) AS a")
         )
+
+
+@pytest.mark.parametrize("pg_type", ["numeric", "decimal", "float", "real", "DOUBLE PRECISION"])
+def test_sqlite_numeric_cast_preserves_fractional_division(pg_type):
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            "CREATE TABLE orders (id INTEGER, paid_cents INTEGER, total_cents INTEGER);"
+            "INSERT INTO orders VALUES (1, 60, 100);"
+        )
+        sql = f"SELECT id FROM orders WHERE paid_cents::{pg_type} / total_cents < 0.5"
+        assert connection.execute(subject.sqlite_dialect(sql)).fetchall() == []
+    finally:
+        connection.close()
+
+
+def test_sqlite_leaves_unsupported_casts_for_the_database_to_refuse():
+    connection = sqlite3.connect(":memory:")
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            connection.execute(subject.sqlite_dialect("SELECT 1::interval"))
+        sql = '''SELECT 'x::numeric' AS "value::numeric"'''
+        assert subject.sqlite_dialect(sql) == sql
+    finally:
+        connection.close()
 
 
 SEED = """INSERT INTO market_config (market, cash_supported, currency, surge_multiplier, available_products) VALUES

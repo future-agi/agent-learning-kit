@@ -175,17 +175,44 @@ def test_retiring_in_the_suite_refuses_while_the_catalogue_holds_it(tmp_path):
     assert load_scenarios(root)[0].sub_goals == ["item-added", "right-item"]
 
 
-def test_retiring_in_the_suite_drops_the_name_from_scenarios(tmp_path):
-    root = _suite(tmp_path, "adds-a-big-mac")
+@pytest.mark.parametrize("remaining", [[], ["item-added"]])
+def test_retiring_in_the_suite_drops_the_name_from_scenarios(tmp_path, remaining):
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    key = "adds-a-big-mac"
+    root = _suite(tmp_path, key)
+    [scenario] = load_scenarios(root)
+    scenario.negative_controls[0].must_fail = ["right-item", *remaining]
+    write_scenarios([scenario], root)
     nudge.retire_sub_goal(root, "right-item", "gone", stage="environment")
+    server = nudge.nudge_server(root, {"nudge_id": "n1", "stage": "suite"})
 
     said = nudge.retire_sub_goal(root, "right-item", "gone", stage="suite")
 
     assert "dropped from 1 scenario" in said
-    assert load_scenarios(root)[0].sub_goals == ["item-added"]
-    assert not (
-        root / "scenarios" / "adds-a-big-mac" / "checks" / "right-item.py"
-    ).exists()
+    [kept] = load_scenarios(root)
+    assert kept.scenario_key == key and kept.sub_goals == ["item-added"]
+    assert [one.must_fail for one in kept.negative_controls] == ([remaining] if remaining else [])
+    assert not (root / "scenarios" / key / "checks" / "right-item.py").exists()
+    _call(server, "report_update", {"changed": True, "notes": "retired a goal"})
+    result = json.loads((root / nudge.NUDGE_RESULT).read_text(encoding="utf-8"))
+    assert result["checks"]["passed"] and not result["left_out"]
+    assert not (root / "dropped.json").exists()
+
+
+def test_an_unreadable_scenario_is_a_gate_problem_not_a_capability_drop(tmp_path):
+    key = "adds-a-big-mac"
+    root = _suite(tmp_path, key)
+    nudge.retire_sub_goal(root, "right-item", "gone", stage="environment")
+    server = nudge.nudge_server(root, {"nudge_id": "n1", "stage": "suite"})
+    (root / "scenarios" / key / "scenario.json").write_text("{", encoding="utf-8")
+
+    _call(server, "report_update", {"changed": True, "notes": "check the suite"})
+
+    result = json.loads((root / nudge.NUDGE_RESULT).read_text(encoding="utf-8"))
+    assert not result["checks"]["passed"]
+    assert [one["item"] for one in result["checks"]["problems"]] == [key]
+    assert not result["left_out"] and not (root / "dropped.json").exists()
 
 
 def test_a_sub_goal_added_after_an_environment_retire_does_not_bring_it_back(
@@ -258,6 +285,156 @@ def test_a_drop_or_submit_after_a_suite_retire_does_not_bring_it_back(tmp_path):
         "adds-a-big-mac": ["item-added"],
         "adds-two-big-macs": ["item-added"],
     }
+
+
+# Both tool sets on one folder, as a chat build runs them
+
+
+def _builder_tools(root: Path):
+    """The scenario and world tools of one chat build, sharing one catalogue."""
+    from fi.alk.harness.world.tools import world_tools
+
+    contract = AgentContract.model_validate_json(
+        (root / "contract.json").read_text(encoding="utf-8")
+    )
+    catalogue = load_catalogue(root)
+    scenarios, kept = scenario_tools(
+        contract, root, root, wanted=10, catalogue=catalogue
+    )
+    world, _ = world_tools(contract, root, catalogue=catalogue)
+    return scenarios, world, catalogue, kept
+
+
+_ALL_FOUR = {"item-added", "right-item", "cart-not-empty", "one-row"}
+
+
+def test_a_partial_save_keeps_the_sub_goals_a_later_scenario_names(tmp_path):
+    root = _cart(tmp_path)
+    scenarios, world, catalogue, kept = _builder_tools(root)
+
+    def submit(name: str, *sub_goals: str) -> dict:
+        return accept_scenario(
+            _scenario(name, sub_goals=list(sub_goals)),
+            world_root=root,
+            catalogue=catalogue,
+            kept=kept,
+        )
+
+    first = submit("adds-a-big-mac", "item-added")
+    assert not first.get("is_error"), first
+
+    saved = _call(scenarios, "save_scenarios", {})
+
+    assert saved["content"][0]["text"].startswith("Saved 1 scenarios"), saved
+    assert "no scenario names yet" in saved["content"][0]["text"]
+    assert catalogue.names() == {"item-added", "right-item"}
+    assert load_catalogue(root).names() == {"item-added", "right-item"}
+
+    named_later = submit("adds-one-big-mac", "item-added", "right-item")
+    assert not named_later.get("is_error"), named_later
+
+    from_the_world = _call(
+        world,
+        "add_sub_goal",
+        {
+            "name": "cart-not-empty",
+            "what": "something reached the cart",
+            "check": (
+                "def check(world, calls):\n"
+                "    return None if world.state()['cart'] else 'the cart is empty'\n"
+            ),
+        },
+    )
+    assert not from_the_world.get("is_error"), from_the_world
+    names_it = accept_scenario(
+        _scenario(
+            "fills-the-cart",
+            sub_goals=["item-added", "cart-not-empty"],
+            negative_controls=[
+                {
+                    "name": "skips_add",
+                    "why": "lists the menu without adding to the cart",
+                    "steps": [{"tool": "lst", "arguments": {}}],
+                }
+            ],
+        ),
+        world_root=root,
+        catalogue=catalogue,
+        kept=kept,
+    )
+    assert not names_it.get("is_error"), names_it
+
+    from_the_scenarios = _call(
+        scenarios,
+        "add_sub_goal",
+        {
+            "name": "one-row",
+            "what": "the cart holds at most one row",
+            "check": (
+                "def check(world, calls):\n"
+                "    rows = world.state()['cart']\n"
+                "    return None if len(rows) <= 1 else 'more than one row'\n"
+            ),
+        },
+    )
+    assert not from_the_scenarios.get("is_error"), from_the_scenarios
+    assert load_catalogue(root).names() == _ALL_FOUR
+
+    again = _call(scenarios, "save_scenarios", {})
+
+    assert again["content"][0]["text"].startswith("Saved 3 scenarios"), again
+    assert catalogue.names() == _ALL_FOUR
+    assert load_catalogue(root).names() == _ALL_FOUR
+
+
+def test_a_save_held_as_a_checkpoint_leaves_the_catalogue_whole(tmp_path, monkeypatch):
+    from fi.alk.harness import scenario_tools as tools_module
+
+    root = _cart(tmp_path)
+    scenarios, _world, catalogue, kept = _builder_tools(root)
+    said = accept_scenario(
+        _scenario(sub_goals=["item-added"]), world_root=root, catalogue=catalogue, kept=kept
+    )
+    assert not said.get("is_error"), said
+    monkeypatch.setattr(
+        tools_module,
+        "controls_off_their_case",
+        lambda written, kept, world_root: [f"{kept[0].name}: shared control"],
+    )
+
+    saved = _call(scenarios, "save_scenarios", {})
+
+    assert saved.get("is_error"), saved
+    assert "Saved as a checkpoint" in saved["content"][0]["text"], saved
+    assert catalogue.names() == {"item-added", "right-item"}
+    assert load_catalogue(root).names() == {"item-added", "right-item"}
+
+
+def test_the_scenario_stage_save_keeps_a_sub_goal_no_scenario_names_yet(
+    tmp_path, monkeypatch
+):
+    from fi.alk.harness import scenarios as stage
+
+    root = _cart(tmp_path)
+    said = accept_scenario(
+        _scenario(sub_goals=["item-added"]),
+        world_root=root,
+        catalogue=load_catalogue(root),
+        kept=[],
+    )
+    assert not said.get("is_error"), said
+    monkeypatch.setattr(stage, "world_summary", lambda _root: "a world")
+    monkeypatch.setattr(stage, "load_skill", lambda *_args, **_kwargs: "a skill")
+    monkeypatch.setattr(stage, "discovered_skills", lambda **_kwargs: "")
+    contract = AgentContract.model_validate_json(
+        (root / "contract.json").read_text(encoding="utf-8")
+    )
+
+    opened, _ = stage.open_stage(contract, out=root, wanted=10)
+    saved = _call(opened.spec.servers[stage.SCENARIO_SERVER], "save_scenarios", {})
+
+    assert saved["content"][0]["text"].startswith("Saved 1 scenarios"), saved
+    assert load_catalogue(root).names() == {"item-added", "right-item"}
 
 
 def test_retiring_needs_a_reason(tmp_path):
@@ -1469,6 +1646,44 @@ def test_a_scoped_invariant_runs_after_its_scenarios_setup(tmp_path):
     (root / ARTIFACT).write_text(json.dumps(review), encoding="utf-8")
     _, not_checked = nudge.invariant_problems(root, source)
     assert not_checked == ["source-data invariants SQLite cannot run: menu_has_items"]
+
+
+def test_suite_reports_an_unscoped_invariant_broken_by_setup(tmp_path):
+    root, source = _pinned_review(tmp_path, "adds-a-big-mac")
+    review_path = root / ARTIFACT
+    review = json.loads(review_path.read_text(encoding="utf-8"))
+    review["checks"][0]["scenarios"] = []
+    review_path.write_text(json.dumps(review), encoding="utf-8")
+    assert nudge.invariant_problems(root, source) == ([], [])
+
+    (root / "scenarios" / "adds-a-big-mac" / "setup.py").write_text(
+        "def setup(world):\n    world.put('cart', {'item_id': 'big_mac'})\n",
+        encoding="utf-8",
+    )
+    problems, not_checked = nudge.invariant_problems(root, source)
+    assert not not_checked
+    assert [one["item"] for one in problems] == ["cart_starts_empty"]
+    assert "after adds-a-big-mac's setup" in problems[0]["message"]
+
+    result = nudge.report_update(
+        root, nudge={"stage": "suite"}, changed=True, notes="", source=source
+    )
+    assert not result["passed"]
+    assert problems[0] in result["problems"]
+    assert "Change adds-a-big-mac's setup" in problems[0]["message"]
+    assert "environment update with revise_invariant" in problems[0]["message"]
+
+
+def test_suite_refers_a_base_world_invariant_to_an_environment_update(tmp_path):
+    root, source = _pinned_review(tmp_path)
+    _seed_new_row(root)
+
+    result = nudge.report_update(
+        root, nudge={"stage": "suite"}, changed=False, notes="", source=source
+    )
+    messages = [one["message"] for one in result["problems"] if one["kind"] == "invariant"]
+    assert len(messages) == 1
+    assert "saved world needs an environment update" in messages[0]
 
 
 def test_a_scoped_postgres_invariant_the_new_seed_breaks_is_caught(tmp_path):

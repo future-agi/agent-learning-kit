@@ -14,14 +14,77 @@ from pathlib import Path
 from typing import Any
 
 SQL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_DEFAULT_DDL_SEARCH_ROOTS = (
+DEFAULT_CONTAINER_SEARCH_ROOTS = (
     "/docker-entrypoint-initdb.d",
     "/app",
     "/data",
     "/srv",
+    "/usr/src/app",
+    "/opt/app",
+    "/code",
+    "/workspace",
     "/migrations",
     "/db",
 )
+_DEFAULT_DDL_SEARCH_ROOTS = DEFAULT_CONTAINER_SEARCH_ROOTS
+VENDOR_DIR_NAMES = frozenset(
+    {
+        "node_modules",
+        "site-packages",
+        "dist-packages",
+        "vendor",
+        ".git",
+        "__pycache__",
+    }
+)
+_FLYWAY_UNDO_RE = re.compile(r"^U[0-9][^/]*__.*\.sql$", re.IGNORECASE)
+_INLINE_DOWN_MARKER_RE = re.compile(
+    r"^\s*--\s*(?:\+goose\s+Down\b|migrate:down\b)", re.IGNORECASE
+)
+_INLINE_UP_MARKER_RE = re.compile(
+    r"^\s*--\s*(?:\+goose\s+Up\b|migrate:up\b)", re.IGNORECASE
+)
+
+
+def strip_inline_down_migrations(sql_text: str) -> str:
+    """Drop inline rollback sections (Goose ``-- +goose Down``, dbmate ``-- migrate:down``)."""
+    kept: list[str] = []
+    in_down = False
+    for line in sql_text.splitlines():
+        if _INLINE_DOWN_MARKER_RE.match(line):
+            in_down = True
+            continue
+        if _INLINE_UP_MARKER_RE.match(line):
+            in_down = False
+            continue
+        if not in_down:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def is_down_migration_file(path: Path) -> bool:
+    """Return True for down/rollback/undo SQL migration files that must not be applied."""
+    name = path.name
+    lowered = name.lower()
+    if (
+        lowered == "down.sql"
+        or lowered.endswith(".down.sql")
+        or lowered.endswith("_down.sql")
+    ):
+        return True
+    return _FLYWAY_UNDO_RE.match(name) is not None
+
+
+def has_vendor_segment(path: Path, root: Path | None = None) -> bool:
+    """Return True if ``path`` (relative to ``root`` when given) traverses a vendor directory."""
+    if root is not None:
+        try:
+            parts = path.relative_to(root).parts
+        except ValueError:
+            parts = path.parts
+    else:
+        parts = path.parts
+    return any(part in VENDOR_DIR_NAMES for part in parts)
 
 _CREATE_TYPE_ENUM_RE = re.compile(
     r"^\s*CREATE\s+TYPE\s+(?:(?:\"[A-Za-z_][A-Za-z0-9_]*\"|`[A-Za-z_][A-Za-z0-9_]*`|[A-Za-z_][A-Za-z0-9_]*)\s*\.\s*)?"
@@ -744,7 +807,8 @@ def introspect_ddl_sql(
     if not isinstance(sql_text, str):
         raise ValueError("DDL SQL text must be a string")
 
-    cleaned_copy, copy_counts = _extract_copy_counts_and_strip_stdin(sql_text)
+    up_only = strip_inline_down_migrations(sql_text)
+    cleaned_copy, copy_counts = _extract_copy_counts_and_strip_stdin(up_only)
     stripped = _strip_sql_comments(cleaned_copy)
     statements = _split_sql_statements(stripped)
 
@@ -1028,7 +1092,13 @@ def discover_ddl_files(roots: Iterable[Path]) -> list[Path]:
             continue
         if not root.is_dir():
             continue
-        matches = sorted(p for p in root.rglob("*.sql") if p.is_file())
+        matches = sorted(
+            p
+            for p in root.rglob("*.sql")
+            if p.is_file()
+            and not has_vendor_segment(p, root)
+            and not is_down_migration_file(p)
+        )
         # Put base schema/init files ahead of numbered migrations within each root.
         matches.sort(
             key=lambda p: (
@@ -1064,7 +1134,10 @@ def introspect_ddl_files(
     if not sql_files:
         raise FileNotFoundError("no .sql DDL or migration files found")
 
-    chunks = [file.read_text(encoding="utf-8") for file in sql_files]
+    chunks = [
+        strip_inline_down_migrations(file.read_text(encoding="utf-8"))
+        for file in sql_files
+    ]
     return introspect_ddl_sql(
         "\n\n".join(chunks),
         explicit_row_counts=explicit_row_counts,

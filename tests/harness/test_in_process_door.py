@@ -566,6 +566,56 @@ def test_the_sealed_contract_says_which_bound_tools_the_door_cannot_reach(comman
     assert door_unreached_tools([agent], "agent", entries, "python") == {}
 
 
+def test_two_tools_on_one_callable_are_not_bound_and_no_call_of_theirs_reads_as_unrecorded():
+    """A reading named one factory as the callable of two tools it builds. The door holds a callable under one tool's
+    name, so it logged the factory's own call as one of them and never recorded the other, and every trial read as
+    missing a call. Neither is bound, the sealed contract says why, and a trial whose calls of them the door never
+    held is not short of evidence. A tool with a callable of its own is bound as before."""
+    from fi.alk.harness.bundle_author_v2 import (
+        DOOR_UNREACHED_SHARED,
+        WORLD_DOOR_PROCESS,
+        door_unreached_tools,
+        in_process_door_bindings,
+        with_door_unreached,
+    )
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+    from fi.alk.harness.call_runner import evidence_notices, in_process_tools
+    from fi.alk.harness.world.runtime import Call
+
+    entries = [
+        {"tool": "describe_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[0]"},
+        {"tool": "query_records", "mode": "construct", "module": "app.graph", "callable": "make_tools",
+         "factory": "from app.graph import make_tools; return make_tools('', 200)[1]"},
+        {"tool": "send_note", "mode": "import", "module": "app.notes", "callable": "send_note"},
+    ]
+    assert in_process_door_bindings(entries) == [{"name": "send_note", "module": "app.notes", "callable": "send_note"}]
+    # Asking for module-level tools only still leaves out a shared callable, and keeps the mode filter.
+    assert in_process_door_bindings(entries, modes=("import",)) == [
+        {"name": "send_note", "module": "app.notes", "callable": "send_note"}
+    ]
+    assert in_process_door_bindings(entries, modes=("construct",)) == []
+
+    agent = SourceProcess(
+        name="agent", working_directory="source", run_command=["python", "-m", "app.server"], user=ProcessUser.SVC_AGENT
+    )
+    door = SourceProcess(
+        name=WORLD_DOOR_PROCESS, working_directory="d", run_command=["python", "server.py"], user=ProcessUser.SVC_TOOLS
+    )
+    found = door_unreached_tools([agent, door], "agent", entries, "python")
+    assert found == {"describe_records": DOOR_UNREACHED_SHARED, "query_records": DOOR_UNREACHED_SHARED}
+    contract = with_door_unreached({"tool_entrypoints": entries}, found)
+    held = in_process_tools(contract, {"world_door": object()})
+    assert held == {"send_note": {"action": "send_note"}}
+    # The trial as it ran: the agent called both tools (its spans say so) and the door has a row for the note only.
+    calls = [Call(name=name, arguments={}, ok=True) for name in ("describe_records", "query_records", "send_note")]
+    log = [{"name": "send_note", "ok": True, "outcome": "committed", "arguments": {}}]
+    assert evidence_notices(log, calls, held) == []
+    # Before, both were held, and the one the door never recorded left the trial's evidence incomplete.
+    held_before = in_process_tools({"tool_entrypoints": entries}, {"world_door": object()})
+    assert [one["code"] for one in evidence_notices(log, calls, held_before)] == ["evidence_incomplete"]
+
+
 def test_a_mark_from_an_earlier_seal_is_cleared_when_the_door_reaches_the_tool():
     from fi.alk.harness.bundle_author_v2 import with_door_unreached
 
@@ -1276,6 +1326,30 @@ def test_a_timeout_fault_on_a_call_the_world_refused_still_reaches_the_agent_as_
         bootstrap.door("issue_refund")(lambda order: order)(7)
 
 
+def test_a_timeout_fault_on_a_write_the_world_refused_is_never_said_to_have_run_outside_the_door():
+    """The door logged the refused call with the fault on it, so the notice says the world refused it, never that
+    the agent made it in its own process."""
+    from fi.alk.harness.call_runner import fault_notices
+    from fi.alk.harness.world.runtime import Call
+    from fi.alk.harness.world_door import Executed
+
+    class _Refuses:
+        def run(self, call):
+            return Executed(422, None, error="unknown order")
+
+    fault = {"action": "refunds.create", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}
+    log = MemoryLog()
+    door = WorldDoor(_Refuses(), log, DictRoster({}), faults=lambda: [fault])
+    door.enter(ToolCall(action="refunds.create", name="create", arguments={"order_id": "nope"}))
+    [row] = log.rows()
+    assert row["outcome"] == "refused" and row["fault"]
+
+    [notice] = fault_notices([fault], log.rows(), [Call(name="create", arguments={}, ok=False)])
+
+    assert "outside the world's door" not in notice["message"]
+    assert "world refused that call" in notice["message"]
+
+
 @pytest.mark.parametrize(
     ("raised", "faults"),
     [("UndefinedTable", []), ("OperationalError", None)],
@@ -1387,3 +1461,511 @@ def test_adk_describes_a_tool_behind_the_door_whose_context_is_a_postponed_annot
 
     built = build_function_declaration(func=held, ignore_params=["tool_context"])
     assert built.name == "memorize" and "tool_context" not in str(built)
+
+
+def _minimal_in_process_plan():
+    from fi.alk.harness.bundle_author_v2 import (
+        EnvironmentPlanV2,
+        ManagedProcess,
+        SourceProcess,
+        StartedCheck,
+    )
+    from fi.alk.harness.bundle_v2 import ManagedEngine, ProcessUser
+
+    return EnvironmentPlanV2(
+        packaging="source",
+        processes=(
+            ManagedProcess(
+                name="world-db",
+                engine=ManagedEngine.POSTGRES,
+                version="16",
+                user=ProcessUser.SVC_DATA,
+            ),
+            SourceProcess(
+                name="agent",
+                working_directory=".",
+                run_command=["python3", "agent.py"],
+                environment={
+                    "ALK_TOOL_TRACE_BINDINGS": json.dumps(
+                        [{"module": "aci", "symbol": "click", "tool": "click"}]
+                    )
+                },
+                started_check=StartedCheck(port=True, timeout_seconds=60),
+                user=ProcessUser.SVC_AGENT,
+                depends_on=["world-db"],
+            ),
+        ),
+        control_service="agent",
+        capabilities={},
+        readiness=(),
+    )
+
+
+def test_desktop_plan_skips_world_door_and_keeps_trace_bindings() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(
+        plan,
+        entrypoints,
+        "python",
+        environment_needs=["desktop"],
+    )
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS not in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" not in agent.environment
+    assert "ALK_WORLD_DOOR_URL" not in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_plan_without_desktop_need_still_gets_world_door() -> None:
+    from fi.alk.harness.bundle_author_v2 import WORLD_DOOR_PROCESS, with_in_process_door
+
+    plan = _minimal_in_process_plan()
+    entrypoints = [
+        {"tool": "click", "mode": "import", "module": "aci", "callable": "click"}
+    ]
+    out = with_in_process_door(plan, entrypoints, "python")
+    names = {p.name for p in out.processes}
+    assert WORLD_DOOR_PROCESS in names
+    agent = next(p for p in out.processes if p.name == "agent")
+    assert "ALK_WORLD_DOOR_BINDINGS" in agent.environment
+    assert "ALK_TOOL_TRACE_BINDINGS" in agent.environment
+
+
+def test_a_class_bound_as_a_tool_is_left_as_it_is_so_its_classmethods_still_bind(
+    tmp_path, monkeypatch
+) -> None:
+    """Live OpenHands regression: binding a class (FinishTool) must never wrap the class in a function,
+    which copies raw classmethod descriptors onto the function and breaks FinishTool.create(state)."""
+    import importlib
+    import inspect
+
+    module_name = "openhands_like_finish_tool"
+    (tmp_path / f"{module_name}.py").write_text(
+        "class FinishTool:\n"
+        "    @classmethod\n"
+        "    def create(cls, state):\n"
+        "        return cls(state)\n"
+        "    def __init__(self, state):\n"
+        "        self.state = state\n"
+        "\n"
+        "def helper(value):\n"
+        "    return value\n",
+        encoding="utf-8",
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps(
+            [
+                {"name": "finish", "module": module_name, "callable": "FinishTool"},
+                {"name": "helper", "module": module_name, "callable": "helper"},
+            ]
+        ),
+    )
+    before_meta = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        mod = importlib.import_module(module_name)
+        assert inspect.isclass(mod.FinishTool)
+        instance = mod.FinishTool.create("ready")
+        assert isinstance(instance, mod.FinishTool)
+        assert instance.state == "ready"
+
+        class SubFinish(mod.FinishTool):
+            pass
+
+        assert isinstance(SubFinish.create("sub"), SubFinish)
+        assert bootstrap.door("finish")(mod.FinishTool) is mod.FinishTool
+        assert getattr(mod.helper, "__alk_world_door__", False) is True
+    finally:
+        sys.meta_path[:] = before_meta
+        sys.modules.pop(module_name, None)
+
+
+def test_a_classmethod_or_staticmethod_wrapped_by_attribute_keeps_its_kind(monkeypatch) -> None:
+    import types
+
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        bootstrap,
+        "_post",
+        lambda path, body: seen.append((path, body)) or {"run": True, "id": "c1"},
+    )
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+
+    class Tools:
+        @staticmethod
+        def s(x):
+            return x + 1
+
+        @classmethod
+        def c(cls, x):
+            return (cls, x)
+
+        def i(self, x):
+            return (type(self), x)
+
+    class Sub(Tools):
+        pass
+
+    mod = types.ModuleType("attr_descriptor_tools")
+    mod.Tools = Tools
+    reached = bootstrap._patch_attributes(
+        mod,
+        {"Tools.s": "static_tool", "Tools.c": "class_tool", "Tools.i": "inst_tool"},
+    )
+    assert reached == {"Tools.s", "Tools.c", "Tools.i"}
+    assert isinstance(Tools.__dict__["s"], staticmethod)
+    assert isinstance(Tools.__dict__["c"], classmethod)
+    assert Tools.s(1) == 2
+    assert Tools().s(2) == 3
+    assert Tools().c(3) == (Tools, 3)
+    assert Sub.c(4) == (Sub, 4)
+    assert Tools().i(5) == (Tools, 5)
+    begins = [body for path, body in seen if path == "/begin"]
+    assert [b["name"] for b in begins] == [
+        "static_tool",
+        "static_tool",
+        "class_tool",
+        "class_tool",
+        "inst_tool",
+    ]
+    assert all("self" not in b["arguments"] and "cls" not in b["arguments"] for b in begins)
+
+
+def test_a_module_attribute_given_by_its_getattr_is_still_wrapped(monkeypatch) -> None:
+    import types
+
+    monkeypatch.setattr(bootstrap, "ROUTE", "")
+    mod = types.ModuleType("lazy_attr_tools")
+
+    def real_tool(x):
+        return x * 2
+
+    mod.__getattr__ = lambda name: real_tool if name == "lazy_tool" else (_ for _ in ()).throw(AttributeError(name))
+    reached = bootstrap._patch_attributes(mod, {"lazy_tool": "lazy_tool"})
+    assert reached == {"lazy_tool"}
+    assert getattr(mod.lazy_tool, "__alk_world_door__", False) is True
+
+
+def _fake_door_post(monkeypatch):
+    sent = []
+
+    def post(path, body):
+        sent.append((path, body))
+        if path == "/begin":
+            return {"run": True, "id": "c1"}
+        return {"lost": False}
+
+    monkeypatch.setattr(bootstrap, "_post", post)
+    return sent
+
+
+def test_pydantic_model_method_tool_wraps_through_real_import(tmp_path, monkeypatch):
+    (tmp_path / "pydantic_agent_tools.py").write_text(
+        "from pydantic import BaseModel\n\n"
+        "class Search(BaseModel):\n"
+        "    name: str = 'web_search'\n"
+        "    def invoke(self, query: str) -> str:\n"
+        "        return f'results:{query}'\n\n"
+        "web_search = Search()\n"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(bootstrap, "URL", "http://127.0.0.1:1")
+    monkeypatch.setenv(
+        "ALK_WORLD_DOOR_BINDINGS",
+        json.dumps([{"name": "web_search", "module": "pydantic_agent_tools", "callable": "web_search.invoke"}]),
+    )
+    before = list(sys.meta_path)
+    try:
+        assert bootstrap.install() is True
+        import pydantic_agent_tools
+
+        assert getattr(pydantic_agent_tools.web_search.invoke, "__alk_world_door__", False)
+    finally:
+        sys.meta_path[:] = before
+        sys.modules.pop("pydantic_agent_tools", None)
+
+
+def test_patch_attributes_wraps_pydantic_model_method_without_mutating_schema(monkeypatch):
+    import types
+    from pydantic import BaseModel
+
+    class Search(BaseModel):
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"results:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = Search()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "results:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert mod.web_search.model_dump() == {"name": "web_search"}
+    assert json.loads(mod.web_search.model_dump_json()) == {"name": "web_search"}
+    assert "invoke" not in repr(mod.web_search)
+    assert mod.web_search == Search()
+    assert not getattr(Search().invoke, "__alk_world_door__", False)
+
+    # Re-patching is idempotent: one /begin per call, never double-wrapped.
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+    sent.clear()
+    assert mod.web_search.invoke("q2") == "results:q2"
+    assert [path for path, _ in sent] == ["/begin", "/end"]
+
+
+def test_patch_attributes_wraps_frozen_pydantic_model_and_preserves_hash(monkeypatch):
+    import types
+    from pydantic import BaseModel, ConfigDict
+
+    class FrozenSearch(BaseModel):
+        model_config = ConfigDict(frozen=True)
+        name: str = "web_search"
+
+        def invoke(self, query: str) -> str:
+            return f"frozen:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = FrozenSearch()
+    bootstrap._patch_attributes(mod, {"web_search.invoke": "web_search"})
+
+    assert mod.web_search.invoke("q") == "frozen:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+    assert hash(mod.web_search) == hash(FrozenSearch())
+
+
+def test_patch_attributes_wraps_async_method_on_pydantic_model(monkeypatch):
+    import asyncio
+    import inspect
+    import types
+    from pydantic import BaseModel
+
+    class AsyncSearch(BaseModel):
+        name: str = "web_search"
+
+        async def ainvoke(self, query: str) -> str:
+            return f"async:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.web_search = AsyncSearch()
+    bootstrap._patch_attributes(mod, {"web_search.ainvoke": "web_search"})
+
+    assert inspect.iscoroutinefunction(mod.web_search.ainvoke)
+    assert asyncio.run(mod.web_search.ainvoke("q")) == "async:q"
+    assert sent[0] == ("/begin", {"name": "web_search", "arguments": {"query": "q"}})
+
+
+def test_patch_attributes_wraps_frozen_dataclass_method(monkeypatch):
+    import types
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class FrozenTool:
+        name: str = "calc"
+
+        def invoke(self, expr: str) -> str:
+            return f"val:{expr}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.calc = FrozenTool()
+    bootstrap._patch_attributes(mod, {"calc.invoke": "calc"})
+
+    assert mod.calc.invoke("1+1") == "val:1+1"
+    assert sent[0] == ("/begin", {"name": "calc", "arguments": {"expr": "1+1"}})
+
+
+def test_patch_attributes_handles_refusing_and_custom_setattr_objects(monkeypatch):
+    import types
+
+    class SlottedRefuser:
+        __slots__ = ()
+
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"slot:{x}"
+
+    class DictCustomSetattr:
+        def __setattr__(self, name, value):
+            raise ValueError(f"cannot set {name}")
+
+        def run(self, x: str) -> str:
+            return f"dict:{x}"
+
+    class Plain:
+        def run(self, x: str) -> str:
+            return f"plain:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.slotted = SlottedRefuser()
+    mod.custom = DictCustomSetattr()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "slotted.run": "slotted_tool",
+            "custom.run": "custom_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.slotted.run, "__alk_world_door__", False)
+    assert mod.slotted.run("a") == "slot:a"
+    assert getattr(mod.custom.run, "__alk_world_door__", False)
+    assert mod.custom.run("b") == "dict:b"
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("c") == "plain:c"
+    begin_names = [body["name"] for path, body in sent if path == "/begin"]
+    assert begin_names == ["custom_tool", "plain_tool"]
+
+
+def test_patch_attributes_skips_wrapping_typeerror_without_breaking_later_targets(monkeypatch):
+    import types
+
+    class BadQualnameCallable:
+        def __init__(self) -> None:
+            self.__name__ = "bad"
+            self.__qualname__ = 123  # type: ignore[assignment]
+
+        def __call__(self, x: str) -> str:
+            return f"bad:{x}"
+
+    def good(x: str) -> str:
+        return f"good:{x}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.bad = BadQualnameCallable()
+    mod.good = good
+    bootstrap._patch_attributes(mod, {"bad": "bad_tool", "good": "good_tool"})
+
+    assert not getattr(mod.bad, "__alk_world_door__", False)
+    assert getattr(mod.good, "__alk_world_door__", False)
+    assert mod.good("ok") == "good:ok"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["good_tool"]
+
+
+def test_patch_attributes_wraps_langchain_basetool_invoke_and_run(monkeypatch):
+    import asyncio
+    import types
+
+    lc_tools = pytest.importorskip("langchain_core.tools")
+
+    class DemoSearch(lc_tools.BaseTool):
+        name: str = "web_search"
+        description: str = "Demo search"
+
+        def _run(self, query: str) -> str:
+            return f"found:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.search_invoke = DemoSearch()
+    mod.search_run = DemoSearch()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "search_invoke.invoke": "web_search_invoke",
+            "search_run._run": "web_search_run",
+        },
+    )
+
+    assert mod.search_invoke.invoke({"query": "q"}) == "found:q"
+    assert any(
+        path == "/begin" and body["name"] == "web_search_invoke" for path, body in sent
+    )
+
+    sent.clear()
+    assert mod.search_run.invoke({"query": "sync"}) == "found:sync"
+    assert asyncio.run(mod.search_run.ainvoke({"query": "async"})) == "found:async"
+    run_begins = [
+        body["name"] for path, body in sent if path == "/begin"
+    ]
+    assert run_begins == ["web_search_run", "web_search_run"]
+
+
+def test_patch_attributes_skips_pydantic_v1_model_without_leaking_into_fields(monkeypatch):
+    import types
+
+    pydantic_v1 = pytest.importorskip("pydantic.v1")
+
+    class LegacySearch(pydantic_v1.BaseModel):
+        name: str = "web_search"
+
+        def run(self, query: str) -> str:
+            return f"v1:{query}"
+
+    class Plain:
+        def run(self, query: str) -> str:
+            return f"plain:{query}"
+
+    sent = _fake_door_post(monkeypatch)
+    mod = types.ModuleType("agent")
+    mod.legacy = LegacySearch()
+    mod.plain = Plain()
+    bootstrap._patch_attributes(
+        mod,
+        {
+            "legacy.run": "legacy_tool",
+            "plain.run": "plain_tool",
+        },
+    )
+
+    assert not getattr(mod.legacy.run, "__alk_world_door__", False)
+    assert mod.legacy.run("q") == "v1:q"
+    assert mod.legacy.dict() == {"name": "web_search"}
+    assert json.loads(mod.legacy.json()) == {"name": "web_search"}
+    assert "run" not in repr(mod.legacy)
+    assert mod.legacy == LegacySearch()
+
+    assert getattr(mod.plain.run, "__alk_world_door__", False)
+    assert mod.plain.run("q") == "plain:q"
+    assert [body["name"] for path, body in sent if path == "/begin"] == ["plain_tool"]
+
+
+def test_tools_left_off_the_door_for_sharing_a_callable_are_not_planned_onto_a_stdio_server(tmp_path):
+    """Two tools one factory builds are left off the door, but they are still the agent's own. The stdio planner
+    must not also hand them to the agent's only `.mcp.json` server, or the agent sees each name twice and the
+    model API refuses its tool list ("Tool names must be unique")."""
+    from fi.alk.harness.bundle_author_v2 import in_process_door_bindings, unstartable_stdio_servers
+
+    folder = tmp_path / "agent"
+    folder.mkdir()
+    (folder / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"slack": {"command": "npx", "args": ["-y", "some-slack-server"]}}}),
+        encoding="utf-8",
+    )
+    contract = {
+        "tools": [{"name": "describe_schema"}, {"name": "run_sql"}, {"name": "slack_post_message"}],
+        "tool_entrypoints": [
+            {"tool": "describe_schema", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[0]"},
+            {"tool": "run_sql", "mode": "construct", "module": "agent.graph", "callable": "invoke",
+             "factory": "from agent.graph import make_db_tools; return make_db_tools()[1]"},
+        ],
+        "dependencies": [{"engine": "mcp", "used_by": ["slack_post_message"]}],
+    }
+    assert in_process_door_bindings(contract["tool_entrypoints"]) == []
+
+    plan, servers, _bound = unstartable_stdio_servers(folder, ["python", "-m", "agent.server"], ".", contract, "python")
+
+    assert plan is not None
+    offered = {tool for mapped in servers.values() for tool in mapped.values()}
+    assert "slack_post_message" in offered
+    assert not offered & {"describe_schema", "run_sql"}

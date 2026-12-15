@@ -736,6 +736,14 @@ def _execute_self_contained_seal(
             and not isinstance(raw_selected_ids, (str, bytes))
             else []
         )
+        raw_subset_size = job.get("subset_size")
+        parsed_subset_size: int | None = None
+        if raw_subset_size is not None and not isinstance(raw_subset_size, bool):
+            try:
+                parsed_subset_size = int(raw_subset_size)
+            except (TypeError, ValueError):
+                parsed_subset_size = None
+
         if requested_selected_ids:
             unresolved = [t for t in requested_selected_ids if t not in available_set]
             if unresolved:
@@ -743,6 +751,60 @@ def _execute_self_contained_seal(
                     # Platform's zero-ALK catalog sends synthetic placeholder IDs for
                     # task_selection_mode="all"; resolve all authoritative runner tasks.
                     selected_task_ids = available_ids
+                elif task_selection_mode == "subset":
+                    # Platform's zero-ALK catalog generates synthetic placeholder IDs
+                    # (e.g. gsm8k-1, bfcl-simple-1, humaneval-1) when a user selects a
+                    # subset size/preset. Recognize catalog placeholder IDs cleanly while
+                    # still failing closed on genuine unknown explicit task IDs.
+                    raw_sample_attr = getattr(spec, "sample_tasks", ())
+                    sample_tasks_vals = (
+                        tuple(raw_sample_attr())
+                        if callable(raw_sample_attr)
+                        else tuple(raw_sample_attr or ())
+                    )
+                    ref_tasks_vals = tuple(getattr(spec, "reference_tasks", ()) or ())
+                    synthetic_prefixes = {
+                        re.sub(r"-(?:train-|dev-)?(?:\d+|kf)$", "", str(s))
+                        for s in (
+                            *sample_tasks_vals,
+                            *ref_tasks_vals,
+                            getattr(spec, "known_failure_task", "") or "",
+                        )
+                        if s
+                    }
+                    synthetic_set = {str(s) for s in sample_tasks_vals} | {
+                        str(s) for s in ref_tasks_vals
+                    }
+
+                    def _is_catalog_placeholder(tid: str) -> bool:
+                        if tid in synthetic_set:
+                            return True
+                        m = re.match(r"^(.+?)-(?:train-|dev-)?\d+$", tid)
+                        return bool(m and m.group(1) in synthetic_prefixes)
+
+                    if all(_is_catalog_placeholder(t) for t in unresolved):
+                        kf_id = getattr(spec, "known_failure_task", None)
+                        non_kf = [t for t in available_ids if t != kf_id]
+                        pool_ids = non_kf if non_kf else available_ids
+                        target_count = (
+                            parsed_subset_size
+                            if parsed_subset_size and parsed_subset_size > 0
+                            else len(requested_selected_ids)
+                        )
+                        selected_task_ids = pool_ids[: max(1, target_count)]
+                    else:
+                        raise BenchmarkEntrypointError(
+                            "unresolved_benchmark_tasks",
+                            (
+                                f"Selected task IDs could not be resolved against {spec.id}: "
+                                f"{unresolved[:10]}"
+                                + (
+                                    f" (+{len(unresolved) - 10} more)"
+                                    if len(unresolved) > 10
+                                    else ""
+                                )
+                            ),
+                        )
                 else:
                     raise BenchmarkEntrypointError(
                         "unresolved_benchmark_tasks",
@@ -758,6 +820,15 @@ def _execute_self_contained_seal(
                     )
             else:
                 selected_task_ids = list(dict.fromkeys(requested_selected_ids))
+        elif (
+            task_selection_mode == "subset"
+            and parsed_subset_size
+            and parsed_subset_size > 0
+        ):
+            kf_id = getattr(spec, "known_failure_task", None)
+            non_kf = [t for t in available_ids if t != kf_id]
+            pool_ids = non_kf if non_kf else available_ids
+            selected_task_ids = pool_ids[:parsed_subset_size]
         else:
             selected_task_ids = available_ids
 

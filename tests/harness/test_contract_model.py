@@ -211,11 +211,28 @@ def test_a_contract_without_a_model_saves_and_builds_as_before(tmp_path):
     document = build_authored_agent(
         AgentContract.model_validate(json.loads(raw)).model_dump(mode="json")
     )
-    # The agent document hashed over that contract: dev's value at 57b4d14a.
+    # The agent document hashed over that contract (with `required: []` when `arg_required` is
+    # omitted, since TH-15060).
     assert document["setup_hash"] == (
-        "sh1:7b702f078fbe5bfb91677c29b38f6f63428c6f92acb21ba65a895b2764a20023"
+        "sh1:fcbcbf63843d861f5be5ae48161d3386c7e44d5f4562f88c23224b2cad6a8d07"
     )
     assert document["model"] is None
+
+
+def test_submit_refuses_a_native_runtime_that_names_a_dockerfile(tmp_path):
+    contract = json.loads((FIXTURES / "chat_source.json").read_text(encoding="utf-8"))["contract"]
+    contract["runtime"] = {
+        **contract["runtime"],
+        "execution": "native",
+        "compose_file": "",
+        "service": "",
+        "command": ["python", "agent.py"],
+        "dockerfile": "Dockerfile",
+    }
+    result = accept_contract(contract, tmp_path / "out")
+    assert result.get("is_error")
+    assert "native cannot select a Dockerfile" in json.dumps(result)
+    assert not (tmp_path / "out" / "contract.json").exists()
 
 
 # No source: nothing to check the model against
@@ -607,7 +624,10 @@ def test_model_line_numbering_matches_the_prompt_copy(tmp_path, root, written, l
 
     assert not result.get("is_error"), result
     contract = saved(destination)
-    assert contract["system_prompt_excerpt"] == 'MODEL = "gpt-4o"'
+    # One plain string is saved as its text. The form feed joins two statements on one line, so
+    # that file doesn't parse and its lines stay as written.
+    kept = 'MODEL = "gpt-4o"' if b"\x0c" in written else "gpt-4o"
+    assert contract["system_prompt_excerpt"] == kept
     assert contract["model"]["line"] == line
 
 
@@ -933,7 +953,7 @@ def not_the_quote(named: str) -> str:
             "You are pair,\n   a helpful   assistant who books",
             (3, 3),
             False,
-            'PROMPT = """You are pair, a helpful assistant who books tables."""',
+            "You are pair, a helpful assistant who books tables.",
             id="same-text-other-spacing",
         ),
         pytest.param(
@@ -1387,26 +1407,30 @@ def test_mismatched_quotes_are_not_a_value(root):
 
 
 @pytest.mark.parametrize(
-    "file, written",
+    "file, written, kept",
     [
+        # A Python prompt that is one plain string is saved as its text.
         pytest.param(
             "prompt.py",
             'PROMPT = ("You are pair, "\n    "a helpful assistant who books tables.")',
+            "You are pair, a helpful assistant who books tables.",
             id="string-pieces",
         ),
         pytest.param(
             "prompt.py",
             'PROMPT = "You are pair,\\na helpful assistant who books tables."',
+            "You are pair,\na helpful assistant who books tables.",
             id="escaped-newline",
         ),
         pytest.param(
             "prompt.json",
             '{"prompt": "You are pair,\\na helpful assistant who books tables."}',
+            '{"prompt": "You are pair,\\na helpful assistant who books tables."}',
             id="json",
         ),
     ],
 )
-def test_honest_prompt_forms_hold_the_quote(tmp_path, root, file, written):
+def test_honest_prompt_forms_hold_the_quote(tmp_path, root, file, written, kept):
     (root / file).write_text(written + "\n", encoding="utf-8")
     count = len(written.splitlines())
     destination = tmp_path / "out"
@@ -1422,7 +1446,7 @@ def test_honest_prompt_forms_hold_the_quote(tmp_path, root, file, written):
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == written
+    assert saved(destination)["system_prompt_excerpt"] == kept
 
 
 _LONG_PROMPT = "You are pair, a helpful assistant who books tables for guests. " * 4
@@ -1546,12 +1570,15 @@ def test_a_range_that_stops_short_is_refused(tmp_path, root, quote, lines, refus
     else:
         assert not result.get("is_error"), result
         copied = "\n".join(_BOOKING.splitlines()[lines[0] - 1 : lines[1]])
-        assert saved(destination)["system_prompt_excerpt"] == copied
+        # The prompt's own lines are one plain string, saved as its text.
+        kept = _BOOKING_QUOTE if lines == (6, 12) else copied
+        assert saved(destination)["system_prompt_excerpt"] == kept
 
 
 @pytest.mark.parametrize(
     "written, quote",
     [
+        # Each is one plain string: saved as its text, the value after PROMPT =.
         pytest.param('PROMPT = "Book at Tom &amp; Jerry\'s diner tonight"', "Book at Tom & Jerry's diner tonight", id="entity-in-the-source"),
         pytest.param('PROMPT = "Book at Tom & Jerry\'s diner tonight"', "Book at Tom &amp; Jerry's diner tonight", id="entity-in-the-quote"),
         pytest.param('PROMPT = "Order a caf\u00e9 and wait for the bill"', "Order a cafe\u0301 and wait for the bill", id="decomposed-accent"),
@@ -1572,7 +1599,9 @@ def test_an_honest_quote_in_another_form_fits(tmp_path, root, written, quote):
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == written
+    assert (
+        saved(destination)["system_prompt_excerpt"] == written.split(" = ", 1)[1][1:-1]
+    )
 
 
 def test_lines_sent_without_the_refused_quote_are_still_checked(tmp_path, root):
@@ -1624,7 +1653,7 @@ def test_the_right_lines_after_a_refusal_are_copied(tmp_path, root):
         )
     )
     assert not second.get("is_error"), second
-    assert saved(destination)["system_prompt_excerpt"] == "\n".join(_BOOKING.splitlines()[5:12])
+    assert saved(destination)["system_prompt_excerpt"] == _BOOKING_QUOTE
 
 
 def test_a_new_quote_replaces_the_refused_one(tmp_path, root):
@@ -1649,7 +1678,7 @@ def test_a_new_quote_replaces_the_refused_one(tmp_path, root):
         )
     )
     assert not second.get("is_error"), second
-    assert saved(destination)["system_prompt_excerpt"] == "\n".join(_BOOKING.splitlines()[5:12])
+    assert saved(destination)["system_prompt_excerpt"] == _BOOKING_QUOTE
 
 
 def test_a_quote_of_many_pieces_does_not_hold_up_the_check(root):
@@ -1693,7 +1722,12 @@ def test_a_prompt_with_string_prefixes_holds_the_quote(tmp_path, root, written):
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == written
+    # A plain string with any prefix but bytes is saved as its text; bytes beside text doesn't
+    # parse, so it stays as written.
+    as_text = "You are pair, a helpful assistant who books tables."
+    assert saved(destination)["system_prompt_excerpt"] == (
+        written if "rb'" in written else as_text
+    )
 
 
 @pytest.mark.parametrize(
@@ -1803,7 +1837,7 @@ def test_leaving_the_quote_out_is_not_asked_about(tmp_path, root):
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == 'PROMPT = "You are pair."'
+    assert saved(destination)["system_prompt_excerpt"] == "You are pair."
 
 
 def test_a_prompt_path_through_a_link_outside_is_refused(tmp_path, root):
@@ -2276,7 +2310,9 @@ _LONG_OPENING = (
         ),
     ],
 )
-def test_code_between_string_pieces_is_passed_over(tmp_path, root, written, quote):
+def test_code_between_string_pieces_is_passed_over(
+    request, tmp_path, root, written, quote
+):
     (root / "prompt.py").write_text(written + "\n", encoding="utf-8")
     count = len(written.splitlines())
     destination = tmp_path / "out"
@@ -2292,7 +2328,16 @@ def test_code_between_string_pieces_is_passed_over(tmp_path, root, written, quot
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == written
+    # A prompt only known when the agent runs stays as written; one plain string is its text.
+    plain = {
+        "comment-between-pieces": _LONG_OPENING + "Be warm and brief.",
+        "raw-piece-late": _LONG_OPENING + "Never share \\d+ ids. Be warm and brief.",
+        "markup-left-out": _LONG_OPENING + "<rules>Be warm and brief.</rules>",
+        "a-placeholder-left-out": _LONG_OPENING
+        + "{{ guest_name }}, be warm and brief.",
+    }
+    kept = plain.get(request.node.callspec.id, written)
+    assert saved(destination)["system_prompt_excerpt"] == kept
 
 
 def test_a_long_gap_between_words_is_not_passed_over(tmp_path, root):
@@ -2342,7 +2387,7 @@ def test_a_quote_that_passed_replaces_the_held_one(tmp_path, root):
     third = submit(payload(hard_constraints=["Be polite."], system_prompt_from=prompt))
 
     assert not third.get("is_error"), third
-    assert saved(destination)["system_prompt_excerpt"] == "\n".join(_BOOKING.splitlines()[5:12])
+    assert saved(destination)["system_prompt_excerpt"] == _BOOKING_QUOTE
     assert saved(destination)["system_prompt_from"] == prompt
 
 
@@ -2532,7 +2577,7 @@ def test_right_lines_sent_alone_after_a_refused_paraphrase_are_kept(tmp_path, ro
 
     assert not third.get("is_error"), third
     contract = saved(destination)
-    assert contract["system_prompt_excerpt"] == "\n".join(_BOOKING.splitlines()[5:12])
+    assert contract["system_prompt_excerpt"] == _BOOKING_QUOTE
     assert contract["system_prompt_from"] == prompt
     assert "unconfirmed_prompt_from" not in contract
 
@@ -3436,7 +3481,14 @@ def test_lines_are_numbered_at_each_newline(tmp_path, root, written, prompt_line
     )
 
     assert not result.get("is_error"), result
-    assert saved(destination)["system_prompt_excerpt"] == 'PROMPT = "You are Acme\'s booking agent."'
+    # One plain string is saved as its text; with a lone carriage return, which Python counts as
+    # a line end and the copy does not, the lines stay as written.
+    kept = (
+        'PROMPT = "You are Acme\'s booking agent."'
+        if b"\r" in written.replace(b"\r\n", b"")
+        else "You are Acme's booking agent."
+    )
+    assert saved(destination)["system_prompt_excerpt"] == kept
     assert saved(destination)["model"]["line"] == model_line
 
 
@@ -6341,7 +6393,7 @@ def test_a_name_with_no_setting_saves_the_same_bytes_as_before(tmp_path, root):
     document = build_authored_agent(dumped)
     assert "model_source" not in document["extension"]
     assert document["setup_hash"] == (
-        "sh1:33bc380f296679cff54d1f5dd8bc8c67380ea234318cf6f3e368a622224d49eb"
+        "sh1:ee1dbc1d68a917312a7c9f0db7c67ba51e8e7ca09b73bbe50b7b15e32b20f136"
     )
 
 
@@ -9349,3 +9401,61 @@ def test_the_definition_the_reading_is_shown_leaves_out_the_prompt_check(
     monkeypatch.setenv(PROVIDER_IMPORT_PROFILE_PATH_ENV, str(named))
     briefed = _provider_import_briefing()
     assert "Take bookings." in briefed and PROMPT_CHECK not in briefed
+
+
+@pytest.mark.parametrize("url_path", ["", "/mcp", "/api/v1/mcp/"])
+def test_runtime_tool_service_accepts_valid_url_path(url_path):
+    from fi.alk.harness.contract import RuntimeToolService
+
+    svc = RuntimeToolService(
+        command=["python", "-m", "mcp_server.server"],
+        port=8001,
+        url_environment="MCP_SERVER_URL",
+        url_path=url_path,
+    )
+    assert svc.url_path == url_path
+    dumped = svc.model_dump(mode="json")
+    if url_path == "":
+        assert "url_path" not in dumped
+    else:
+        assert dumped["url_path"] == url_path
+
+
+def test_runtime_tool_service_url_path_schema_exposes_pattern_and_max_length():
+    from fi.alk.harness.contract import RuntimeToolService
+
+    schema = RuntimeToolService.model_json_schema()["properties"]["url_path"]
+    assert schema["maxLength"] == 256
+    assert schema["pattern"] == r"^((/[A-Za-z0-9._~-]+)+/?)?$"
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "expected_match"),
+    [
+        ("mcp", None),
+        ("/", None),
+        ("//mcp", None),
+        ("/a/../b", "runtime_tool_service_url_path_invalid"),
+        ("/./mcp", "runtime_tool_service_url_path_invalid"),
+        ("/mcp?x=1", None),
+        ("/mcp#f", None),
+        ("/m cp", None),
+        ("/%2e%2e", None),
+        ("/{{WORLD_DATABASE_URL}}", None),
+        ("/w/tok", "runtime_tool_service_url_path_invalid"),
+        ("/w", "runtime_tool_service_url_path_invalid"),
+        ("/" + "a" * 256, None),
+    ],
+)
+def test_runtime_tool_service_rejects_invalid_url_path(bad_path, expected_match):
+    from pydantic import ValidationError
+
+    from fi.alk.harness.contract import RuntimeToolService
+
+    with pytest.raises(ValidationError, match=expected_match):
+        RuntimeToolService(
+            command=["python", "-m", "mcp_server.server"],
+            port=8001,
+            url_environment="MCP_SERVER_URL",
+            url_path=bad_path,
+        )

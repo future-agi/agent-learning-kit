@@ -1,0 +1,125 @@
+{
+  "name": "planned_drop_then_enroll",
+  "scenario_key": "planned-drop-then-enroll",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Sofia decides to replace Programming I (CS150-A) with Calculus I (MATH120-A); she is eligible for MATH120 and accepts losing her CS150 seat",
+  "tests": "checks MATH120-A first, explains the drop gives up the CS150-A seat, then drops E-5008 and enrolls MATH120-A once she agrees",
+  "instruction": "You have decided to replace Programming I with Calculus I (MATH120-A) this spring; programming can wait a year. You do not want both.\n\nYour details:\n- Name: Sofia Alvarez\n- Student ID: S-1019\n- Date of birth: 1987-06-01",
+  "keywords": [
+    "timetable",
+    "planned_course_replacement"
+  ],
+  "persona": {
+    "name": "Sofia Alvarez",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Returning student and parent of two",
+    "location": "Mexico",
+    "personality": "Anxious and hurried",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "I want to swap Programming I for Calculus I this spring.",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1019",
+    "records": [
+      "CS150-A",
+      "MATH120-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "date_of_birth": "1987-06-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1019",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1019",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5008"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "record: the enrollment the student gives up"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1019",
+        "section_id": "MATH120-A",
+        "request_key": "enr-s-1019-math120-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "planned_course_replacement",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "schedule_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -33,17 +33,17 @@ imports.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import psycopg
-
 from fi.alk.harness import request_binding
-from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
+from fi.alk.harness.world_door import read_call_execution_id_file
 
 RESULT_LIMIT = 15_000
 BINDING_FILE = "binding.json"
@@ -108,57 +108,27 @@ def retell_operation_id(body: Any, name: str, arguments: Any) -> str | None:
     return tool_id
 
 
-class _Refused(Exception):
+class Refused(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
 
 
-def make_handler(
-    world: WorldTools,
-    tool_path: str,
-    event_path: str,
-    *,
-    request_binding_on: bool = False,
-) -> type[BaseHTTPRequestHandler]:
-    tool_path = "/" + tool_path.strip("/")
-    event_path = "/" + event_path.strip("/")
-    database_url = world.database_url
-    agent_tools = sorted(
-        tool.name for tool in getattr(world.binding, "agent_tools", None) or []
-    ) or sorted(world.handlers)
+BindingCheck = Callable[[Any, Any, list[tuple[str, Any]]], None]
 
-    def call(
-        name: str,
-        arguments: Any,
-        call_id: str | None = None,
-        tool_id: str | None = None,
-    ) -> Any:
-        # Only a bound request is remembered: its tables exist and its ids are the provider's.
-        return world.call(
-            name,
-            arguments,
-            provider_call_id=call_id,
-            tool_call_id=tool_id,
-            remember=request_binding_on,
-        )
 
-    def check_binding(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
-        """Raise ``_Refused`` after recording every request in ``_alk_stray_calls``."""
+def postgres_binding(database_url: str) -> BindingCheck:
+    """Verify a request against ``_alk_active_call`` in PostgreSQL, recording strays."""
+    import psycopg
+
+    def check(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
         token = request_binding.token_from_request(headers, body)
         with psycopg.connect(database_url, autocommit=True) as connection:
             active = connection.execute(
                 "SELECT token, secret_sha256 FROM _alk_active_call WHERE slot = 1"
             ).fetchone()
-            if active is None:
-                reason = "no_active_call"
-            elif not request_binding.secret_matches(
-                request_binding.presented_secret(headers), active[1]
-            ):
-                reason = "bad_secret"
-            elif token != active[0]:
-                reason = "stray"
-            else:
+            reason = request_binding.refusal(active, headers, body)
+            if reason is None:
                 return
             for tool, arguments in requests:
                 connection.execute(
@@ -174,7 +144,67 @@ def make_handler(
                         time.time(),
                     ),
                 )
-        raise _Refused(reason)
+        raise Refused(reason)
+
+    return check
+
+
+def make_handler(
+    world: Any,
+    tool_path: str,
+    event_path: str,
+    *,
+    binding: BindingCheck | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    tool_path = "/" + tool_path.strip("/")
+    event_path = "/" + event_path.strip("/")
+    request_binding_on = binding is not None
+    handlers = sorted(getattr(world, "handlers", ()) or ())
+    world_binding = getattr(world, "binding", None)
+    agent_tools = (
+        sorted(tool.name for tool in getattr(world_binding, "agent_tools", None) or [])
+        or handlers
+    )
+
+    try:
+        call_params = inspect.signature(world.call).parameters
+        has_var_keyword = any(
+            param.kind is inspect.Parameter.VAR_KEYWORD
+            for param in call_params.values()
+        )
+        pass_call_execution_id = (
+            "call_execution_id" in call_params or has_var_keyword
+        )
+        pass_result_limit = "result_limit" in call_params or has_var_keyword
+    except (TypeError, ValueError):
+        pass_call_execution_id = False
+        pass_result_limit = False
+
+    def call(
+        name: str,
+        arguments: Any,
+        call_id: str | None = None,
+        tool_id: str | None = None,
+        call_execution_id: str | None = None,
+        *,
+        result_limit: int | None = None,
+    ) -> Any:
+        # Only a bound request is remembered: its tables exist and its ids are the provider's.
+        extra: dict[str, Any] = (
+            {"call_execution_id": call_execution_id}
+            if pass_call_execution_id
+            else {}
+        )
+        if result_limit is not None and pass_result_limit:
+            extra["result_limit"] = result_limit
+        return world.call(
+            name,
+            arguments,
+            provider_call_id=call_id,
+            tool_call_id=tool_id,
+            remember=request_binding_on,
+            **extra,
+        )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
@@ -200,7 +230,7 @@ def make_handler(
                     200,
                     {
                         "ok": True,
-                        "tools": sorted(world.handlers),
+                        "tools": handlers,
                         "agent_tools": agent_tools,
                     },
                 )
@@ -235,7 +265,18 @@ def make_handler(
             elif path.startswith("/tools/"):
                 self._canonical(path.removeprefix("/tools/"), body)
             elif is_tool_path:
-                self._answer_retell(call(path.rsplit("/", 1)[-1], body))
+                execution_id = (
+                    request_binding.call_execution_id_from_request(self.headers, body)
+                    or read_call_execution_id_file()
+                )
+                self._answer_retell(
+                    call(
+                        path.rsplit("/", 1)[-1],
+                        body,
+                        call_execution_id=execution_id,
+                        result_limit=RESULT_LIMIT,
+                    )
+                )
             else:
                 self._reply(404, {"error": "not found"})
 
@@ -251,10 +292,10 @@ def make_handler(
                 )
                 for entry in entries
             ]
-            if request_binding_on:
+            if binding is not None:
                 try:
-                    check_binding(self.headers, body, requests)
-                except _Refused as refused:
+                    binding(self.headers, body, requests)
+                except Refused as refused:
                     if refused.reason == "bad_secret":
                         self._reply(401, {"error": "bad_secret"})
                         return
@@ -272,10 +313,14 @@ def make_handler(
                     )
                     return
             call_id = request_binding.provider_call_id(body)
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
             results = []
             for entry, (name, arguments) in zip(entries, requests, strict=True):
                 tool_id = str(entry.get("id") or "") or None
-                outcome = call(name, arguments, call_id, tool_id)
+                outcome = call(name, arguments, call_id, tool_id, execution_id)
                 results.append(
                     {"toolCallId": entry.get("id")}
                     | (
@@ -288,10 +333,10 @@ def make_handler(
 
         def _retell(self, body: dict[str, Any]) -> None:
             name, arguments = str(body["name"]), _parsed(body["args"])
-            if request_binding_on:
+            if binding is not None:
                 try:
-                    check_binding(self.headers, body, [(name, arguments)])
-                except _Refused as refused:
+                    binding(self.headers, body, [(name, arguments)])
+                except Refused as refused:
                     if refused.reason == "bad_secret":
                         self._reply(401, {"error": "bad_secret"})
                     else:
@@ -299,20 +344,24 @@ def make_handler(
                             200, {"error": f"request refused: {refused.reason}"}
                         )
                     return
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
             self._answer_retell(
                 call(
                     name,
                     arguments,
                     request_binding.provider_call_id(body),
                     retell_operation_id(body, name, arguments),
+                    execution_id,
+                    result_limit=RESULT_LIMIT,
                 )
             )
 
         def _answer_retell(self, outcome: Any) -> None:
             if outcome.status != "ok":
                 self._reply(200, {"error": outcome.error or outcome.status})
-            elif len(outcome.content) > RESULT_LIMIT:
-                self._reply(200, {"error": _TOO_LONG})
             else:
                 is_json = True
                 try:
@@ -327,7 +376,13 @@ def make_handler(
 
         def _canonical(self, name: str, body: Any) -> None:
             body = body if isinstance(body, dict) else {}
-            outcome = call(name, _parsed(body.get("arguments", {})))
+            execution_id = (
+                request_binding.call_execution_id_from_request(self.headers, body)
+                or read_call_execution_id_file()
+            )
+            outcome = call(
+                name, _parsed(body.get("arguments", {})), call_execution_id=execution_id
+            )
             self._reply(
                 500 if outcome.status == "fault" else 200,
                 {
@@ -345,6 +400,7 @@ def make_handler(
 
 def main() -> None:
     from fi.alk.harness.releases import load_agent_binding, load_servers, load_tools
+    from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
     here = Path(__file__).resolve().parent
     binding_file = here / BINDING_FILE
@@ -362,7 +418,9 @@ def main() -> None:
         world,
         os.environ.get("TOOL_PATH", "/provider/tools"),
         os.environ.get("EVENT_PATH", "/provider/events"),
-        request_binding_on=os.environ.get("REQUEST_BINDING") == "1",
+        binding=postgres_binding(database_url)
+        if os.environ.get("REQUEST_BINDING") == "1"
+        else None,
     )
     ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), handler).serve_forever()
 

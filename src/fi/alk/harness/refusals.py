@@ -59,6 +59,34 @@ SUBMISSION: frozenset[str] = frozenset(
         # Secrets the caller referenced.
         "hosted_secret_manager_unsupported",
         "hosted_secret_purpose_invalid",
+        "hosted_browser_provider_platform_key_forbidden",
+        "hosted_browser_provider_custom_endpoint_forbidden",
+        "hosted_browser_provider_platform_key_mismatch",
+        "hosted_browser_proxy_platform_key_forbidden",
+        # Website source (URL-to-Gym) validation.
+        "website_requires_website_source",
+        "website_max_states_invalid",
+        "website_url_invalid",
+        "website_url_must_be_https",
+        "website_url_userinfo_forbidden",
+        "website_url_port_invalid",
+        "website_url_host_missing",
+        "website_url_host_invalid",
+        "website_url_host_not_public",
+        "website_extra_origins_too_many",
+        "website_extra_origin_invalid",
+        "website_extra_origin_userinfo_forbidden",
+        "website_extra_origin_must_be_https",
+        "website_extra_origin_port_invalid",
+        "website_extra_origin_host_missing",
+        "website_extra_origin_host_invalid",
+        "website_extra_origin_host_not_public",
+        "website_openapi_spec_too_large",
+        "website_auth_secret_alias_invalid",
+        "website_authorization_not_attested",
+        "website_sandbox_tenant_requires_auth_and_attestation",
+        "website_auth_secret_ref_missing",
+        "website_auth_secret_ref_purpose_invalid",
         # The actors switch the caller sent in metadata.
         "actors_share_invalid",
         # The scenario plan the caller sent in metadata.
@@ -121,6 +149,7 @@ SOURCE_FIELDS = {
     "subfolder": "github_subfolder",
     "archive_artifact_id": "source_id",
     "local_path": "source_path",
+    "website": "website",
 }
 AGENT_FIELDS = {
     "connector": "connector",

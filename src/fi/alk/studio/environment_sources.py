@@ -370,7 +370,10 @@ def _same_inherited_scenario(
 
 
 def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
-    from fi.alk.harness.bundle_author_v2 import reseal_scenarios
+    from fi.alk.harness.bundle_author_v2 import (
+        SealedScenarioRefused,
+        reseal_scenarios,
+    )
     from fi.alk.harness.bundle_v2 import load_bundle_v2, seal_bundle_v2
     from fi.alk.harness.folder import (
         document_for,
@@ -675,6 +678,9 @@ def _reseal_scenarios(request: ResealScenariosRequest) -> dict[str, Any]:
             sealed = _workspace_archive(authoring)
         except EnvironmentInputError:
             raise
+        except SealedScenarioRefused as exc:
+            # Names the scenario and field, never the value, so that one case can be edited.
+            raise EnvironmentInputError("source_bundle_invalid", str(exc)) from None
         except ReleaseError as exc:
             # Only an undecided source judge keeps its own (retryable) code; the caller runs the reseal again.
             if not exc.retryable:

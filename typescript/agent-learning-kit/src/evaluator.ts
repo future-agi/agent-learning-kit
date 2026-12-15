@@ -123,6 +123,10 @@ function completedBatch(raw: any, warnings: NonNullable<BatchRunResult['warnings
             reason: rowFailed ? 'EVALUATION_FAILED' : 'EVALUATION_COMPLETED', runtime: row.runtime ?? 0,
             output_type: row.output_type, eval_id: row.eval_id, model: row.model,
             error_localizer_enabled: row.error_localizer_enabled, failure: rowFailed,
+            ...(typeof (row.error_code ?? row.refusal_code) === "string"
+                ? { refusal_code: row.error_code ?? row.refusal_code }
+                : {}),
+            ...(typeof row.skipped_step === "string" ? { skipped_step: row.skipped_step } : {}),
             metadata: row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
                 ? { usage: row.metadata.usage ?? {}, cost: row.metadata.cost ?? {}, explanation: {} } : undefined,
             metrics: row.metrics,

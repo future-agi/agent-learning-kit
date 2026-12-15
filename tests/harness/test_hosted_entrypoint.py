@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import pytest
 import contextlib
 import hashlib
 import json
@@ -19,6 +18,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from unittest import mock
 
+import pytest
 from platform_failure_rules import assert_platform_reads
 
 from fi.alk.harness import hosted_entrypoint as he
@@ -805,7 +805,9 @@ def _build_harness(
         build_transport=lambda: transport,
         build_provider=lambda _capabilities, _transport: provisioner,
         build_call_runner=build_call_runner,
-        build_world_factory=lambda work_directory, bundle_dir: FakeWorldFactory(),
+        build_world_factory=lambda work_directory, bundle_dir, **_kwargs: (
+            FakeWorldFactory()
+        ),
         cancel_path=cancel_path,
         secrets_path=tmp / "secrets.json",
         install_sigterm_handler=lambda cancel_state: lambda: None,
@@ -969,6 +971,330 @@ def test_load_simulator_secret_values_is_allowlisted_and_destructive(
         "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER": "1",
     }
     assert not path.exists()
+
+
+_VALUES_A_HOSTED_RUN_DOES_NOT_USE = {
+    "FI_API_KEY": "unused-api-key-value",
+    "FI_BASE_URL": "https://unused.example.test",
+    "FI_HARNESS_PROJECT": "unused-project-name",
+    "FI_SECRET_KEY": "unused-secret-key-value",
+}
+_NAMES_A_HOSTED_RUN_DOES_NOT_USE = tuple(_VALUES_A_HOSTED_RUN_DOES_NOT_USE)
+
+# Every name a hosted run reads from the simulator values document, listed by hand so that
+# dropping one from the loader is caught here.
+_EVERY_VALUE_A_HOSTED_RUN_USES = {
+    "AGENTCC_API_KEY": "gateway-key-placeholder",
+    "AGENTCC_BASE_URL": "https://gateway.example.test",
+    "ALK_BACKGROUND_NOISE": "1",
+    "ALK_BACKGROUND_NOISE_CATALOG": "[]",
+    "ALK_GOOGLE_ADK_EXPLICITLY_APPROVED_BY_USER": "1",
+    "ALK_HARNESS": "harness-backend-name",
+    "ALK_HARNESS_MODEL": "gemini-3.7-flash",
+    "ALK_HARNESS_THINKING": "disabled",
+    "ALK_JUDGE_MODE": "separate",
+    "ALK_VERTEX_LOCATION": "global",
+    "ALK_VOICEMAIL_SCENARIOS": "1",
+    "CARTESIA_API_KEY": "speech-out-placeholder",
+    "DEEPGRAM_API_KEY": "speech-in-placeholder",
+    "GEMINI_API_KEY": "model-placeholder",
+    "GOOGLE_API_KEY": "google-placeholder",
+    "GOOGLE_APPLICATION_CREDENTIALS": "/run/placeholder/google.json",
+    "GOOGLE_CLOUD_LOCATION": "us-central1",
+    "GOOGLE_CLOUD_PROJECT": "platform-project",
+    "GOOGLE_GENAI_USE_VERTEXAI": "false",
+    "HARNESS_BACKGROUND_NOISE_VOLUME": "0.3",
+    "HARNESS_CALLER_BARGE_IN_RATE": "0.2",
+    "HARNESS_OBSERVABILITY": "off",
+    "HARNESS_OBSERVABILITY_API_KEY": "observability-api-key-placeholder",
+    "HARNESS_OBSERVABILITY_PROJECT": "observability-project",
+    "HARNESS_OBSERVABILITY_SECRET_KEY": "observability-secret-key-placeholder",
+    "HARNESS_OBSERVABILITY_URL": "https://observability.example.test",
+    "LIVEKIT_API_KEY": "livekit-placeholder",
+    "LIVEKIT_API_SECRET": "livekit-secret-placeholder",
+    "LIVEKIT_URL": "wss://livekit.example.test",
+    "OPENAI_API_KEY": "openai-placeholder",
+    "SIMULATOR_LLM_FALLBACK_MODELS": "gemini-3.6-flash",
+    "SIMULATOR_LLM_MODEL": "gemini-3.7-flash",
+    "SIMULATOR_LLM_PROVIDER": "vertex",
+    "SIMULATOR_LLM_THINKING": "disabled",
+    "SIMULATOR_STT_MODEL": "speech-in-model",
+    "SIMULATOR_STT_PROVIDER": "deepgram",
+    "SIMULATOR_TTS_MODEL": "speech-out-model",
+    "SIMULATOR_TTS_PROVIDER": "cartesia",
+    "SIP_OUTBOUND_FROM_NUMBER": "+15550000000",
+    "SIP_OUTBOUND_TRUNK_ID": "trunk-placeholder",
+}
+
+_GATEWAY_VALUES = {
+    "AGENTCC_API_KEY": "gateway-key-placeholder",
+    "AGENTCC_BASE_URL": "https://gateway.example.test",
+}
+
+
+@contextlib.contextmanager
+def _process_environment_without(*names: str):
+    """The process environment with `names` removed, restored afterwards.
+
+    `run_job` writes the loaded simulator values into the process environment, so every run here
+    happens inside this block and leaves nothing behind for later tests.
+    """
+    with mock.patch.dict(os.environ):
+        for name in names:
+            os.environ.pop(name, None)
+        yield
+
+
+def _with_simulator_values(harness: Harness, values: dict[str, str]) -> None:
+    harness.deps.simulator_secrets_path = harness.tmp / "simulator-secrets.json"
+    harness.deps.simulator_secrets_path.write_text(json.dumps(values), encoding="utf-8")
+
+
+def _record_tracing_registrations(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Stand in for the tracing package and record every attempt to start tracing.
+
+    The stand-in offers everything the tracing module imports, so an attempt reaches `register`
+    rather than stopping at an import error, and `register` refuses so nothing is exported.
+    """
+    import sys
+    import types
+
+    registered: list[dict[str, Any]] = []
+
+    def register(**kwargs: Any) -> Any:
+        registered.append(kwargs)
+        raise RuntimeError("tracing is not available in this test")
+
+    package = types.ModuleType("fi_instrumentation")
+    package.register = register
+    for name in ("FITracer", "using_metadata", "using_session", "using_tags", "using_user"):
+        setattr(package, name, lambda *args, **kwargs: None)
+    kinds = types.ModuleType("fi_instrumentation.fi_types")
+    kinds.ProjectType = SimpleNamespace(OBSERVE="observe")
+    package.fi_types = kinds
+    monkeypatch.setitem(sys.modules, "fi_instrumentation", package)
+    monkeypatch.setitem(sys.modules, "fi_instrumentation.fi_types", kinds)
+    return registered
+
+
+def test_load_simulator_secret_values_keeps_only_the_names_a_hosted_run_uses(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "simulator-secrets.json"
+    path.write_text(
+        json.dumps(
+            {
+                **_EVERY_VALUE_A_HOSTED_RUN_USES,
+                **_VALUES_A_HOSTED_RUN_DOES_NOT_USE,
+                "UNRELATED": "must-not-load",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    values = he.load_simulator_secret_values(path)
+
+    assert values == _EVERY_VALUE_A_HOSTED_RUN_USES
+    assert not set(_NAMES_A_HOSTED_RUN_DOES_NOT_USE) & set(values)
+    assert not path.exists()
+
+
+def test_load_simulator_secret_values_still_loads_every_name_a_hosted_run_uses(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "simulator-secrets.json"
+    path.write_text(json.dumps(_EVERY_VALUE_A_HOSTED_RUN_USES), encoding="utf-8")
+
+    assert he.load_simulator_secret_values(path) == _EVERY_VALUE_A_HOSTED_RUN_USES
+    assert not path.exists()
+
+
+def test_hosted_run_environment_leaves_out_names_the_run_does_not_use() -> None:
+    """Loading the simulator values document adds none of the names a hosted run does not use to
+    the process environment, and still adds the ones it does use."""
+    harness = _build_harness(scenarios=[], instances=1)
+    _with_simulator_values(
+        harness,
+        {
+            **_GATEWAY_VALUES,
+            "HARNESS_OBSERVABILITY": "off",
+            **_VALUES_A_HOSTED_RUN_DOES_NOT_USE,
+        },
+    )
+
+    with _process_environment_without(
+        *_NAMES_A_HOSTED_RUN_DOES_NOT_USE, *_GATEWAY_VALUES, "HARNESS_OBSERVABILITY"
+    ):
+        code = _run(harness)
+        left_in_environment = sorted(
+            name for name in _NAMES_A_HOSTED_RUN_DOES_NOT_USE if name in os.environ
+        )
+        gateway = {name: os.environ.get(name) for name in _GATEWAY_VALUES}
+        tracing_switch = os.environ.get("HARNESS_OBSERVABILITY")
+
+    assert code == he.EXIT_OK
+    assert left_in_environment == []
+    assert gateway == _GATEWAY_VALUES
+    assert tracing_switch == "off"
+    assert not harness.deps.simulator_secrets_path.exists()
+
+
+def test_hosted_guest_stays_untraced_when_the_values_document_names_values_it_does_not_use(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fi.alk.harness import observability
+
+    registered = _record_tracing_registrations(monkeypatch)
+    harness = _build_harness(scenarios=[], instances=1)
+    # No tracing switch at all: leaving these names out has to be enough on its own.
+    _with_simulator_values(
+        harness, {**_GATEWAY_VALUES, **_VALUES_A_HOSTED_RUN_DOES_NOT_USE}
+    )
+    observability.end()
+    try:
+        with _process_environment_without(
+            *_NAMES_A_HOSTED_RUN_DOES_NOT_USE, *_GATEWAY_VALUES, "HARNESS_OBSERVABILITY"
+        ):
+            code = _run(harness)
+            tracing_enabled = observability.enabled()
+    finally:
+        observability.end()
+
+    assert code == he.EXIT_OK
+    assert registered == []
+    assert tracing_enabled is False
+
+
+@pytest.mark.parametrize(
+    "document_names_them",
+    [True, False],
+    ids=["values-document-names-them", "values-document-omits-them"],
+)
+def test_hosted_run_judges_and_reports_without_the_names_it_does_not_use(
+    monkeypatch: pytest.MonkeyPatch, document_names_them: bool
+) -> None:
+    """A hosted run decides a judged sub-goal through the gateway and reports it, with none of the
+    names it does not use in its environment, whether or not the values document carries them."""
+    from fi.alk.harness import judge as judge_module
+
+    explanation = "The agent noted what the caller asked for and confirmed it back."
+    document = {
+        **_GATEWAY_VALUES,
+        "ALK_HARNESS_MODEL": "gemini-3.7-flash",
+        # One sub-goal, judged on its own, so a single gateway reply decides it.
+        "ALK_JUDGE_MODE": "separate",
+        "HARNESS_OBSERVABILITY": "off",
+    }
+    if document_names_them:
+        document.update(_VALUES_A_HOSTED_RUN_DOES_NOT_USE)
+    scenario = FakeScenario(
+        "judged",
+        "platform-judged",
+        [
+            FakeSubGoal(
+                "request_noted",
+                True,
+                judged="The agent notes what the caller asks for.",
+            )
+        ],
+    )
+    harness = _build_harness(scenarios=[scenario], instances=1)
+    _with_simulator_values(harness, document)
+    gateway_calls: list[dict[str, Any]] = []
+
+    class _GatewayReply:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            decide = {
+                "verdict": "pass",
+                "explanation": explanation,
+                "evidence": "the action the agent took",
+            }
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "decide-1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "decide",
+                                        "arguments": json.dumps(decide),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }
+
+    def _post(url: str, **kwargs: Any) -> _GatewayReply:
+        gateway_calls.append(
+            {
+                "url": url,
+                "authorization": kwargs["headers"].get("Authorization"),
+                "model": kwargs["json"]["model"],
+                "names_in_environment": sorted(
+                    name for name in _NAMES_A_HOSTED_RUN_DOES_NOT_USE if name in os.environ
+                ),
+            }
+        )
+        return _GatewayReply()
+
+    monkeypatch.setattr(judge_module.requests, "post", _post)
+
+    with _process_environment_without(
+        *_NAMES_A_HOSTED_RUN_DOES_NOT_USE,
+        *document,
+        # These would route the judge somewhere other than the gateway values above.
+        "ALK_CLAUDE_GATEWAY_URL",
+        "ALK_CLAUDE_GATEWAY_API_KEY",
+        "AGENTCC_CLAUDE_MODEL_ALIAS",
+        judge_module.JUDGE_MODEL_ALIAS,
+    ):
+        code = _run(harness)
+        left_in_environment = sorted(
+            name for name in _NAMES_A_HOSTED_RUN_DOES_NOT_USE if name in os.environ
+        )
+
+    assert code == he.EXIT_OK
+    assert left_in_environment == []
+    assert gateway_calls == [
+        {
+            "url": "https://gateway.example.test/v1/chat/completions",
+            "authorization": "Bearer gateway-key-placeholder",
+            "model": "gemini-3.7-flash",
+            "names_in_environment": [],
+        }
+    ]
+
+    terminals = harness.transport.terminal_events()
+    assert len(terminals) == 1
+    assert terminals[0]["payload"]["stage"] == "completed"
+    assert terminals[0]["payload"]["scenario_counts"] == {
+        "passed": 1,
+        "failed": 0,
+        "errored": 0,
+        "skipped": 0,
+    }
+    receipt = harness.transport.receipts[("job-1", "judged")]
+    assert receipt["status"] == "passed"
+    assert receipt["sub_goals"] == [
+        {
+            "name": "request_noted",
+            "held": True,
+            "reason": explanation,
+            "judged": True,
+            "verdict": "pass",
+            "evidence": ["transcript"],
+        }
+    ]
+    assert not harness.deps.simulator_secrets_path.exists()
 
 
 def test_peek_target_provider_secret_values_filters_by_purpose_and_keeps_the_alias() -> (
@@ -2174,7 +2500,9 @@ def test_bprov_written_ledger_round_trips_through_the_cprime_emitter() -> None:
     provider = ProcessRuntimeProvider()
     provider._append_degrade("resource_limited", 4, 3)
     provider._append_degrade("world_start_failed", 3, 2)
-    provider._append_degrade("world_start_failed", 3, 1)  # dedup: lowers this entry's to_w to 1.
+    provider._append_degrade(
+        "world_start_failed", 3, 1
+    )  # dedup: lowers this entry's to_w to 1.
 
     build_output = BuildOutput(
         bundle_digest="digest",
@@ -2222,9 +2550,7 @@ def test_bprov_reason_vocabulary_is_lockstep_with_the_cprime_enum() -> None:
     for reason in writer_reasons:
         provider = ProcessRuntimeProvider()
         provider._append_degrade(reason, 4, 1)
-        pairs = he.degrade_events_to_emit(
-            list(provider._degrade_ledger), requested=4
-        )
+        pairs = he.degrade_events_to_emit(list(provider._degrade_ledger), requested=4)
         assert pairs == [(1, reason)]
 
 
@@ -2288,7 +2614,9 @@ def test_e2e_two_scenarios_one_pass_one_fail_reaches_completed_and_exits_0() -> 
     asyncio.run(scenario())
 
 
-def test_certification_chat_two_scenarios_emit_bound_transcripts_and_provenance() -> None:
+def test_certification_chat_two_scenarios_emit_bound_transcripts_and_provenance() -> (
+    None
+):
     async def scenario() -> None:
         certification = {
             "campaign_id": "campaign-1",
@@ -2500,7 +2828,9 @@ def test_run_job_arms_dispatch_ack_on_the_guest_process_env() -> None:
             os.environ.pop("FI_HOSTED_DISPATCH_ACK", None)
 
 
-def test_port_not_consumable_crosses_the_terminal_seam_with_its_code_preserved() -> None:
+def test_port_not_consumable_crosses_the_terminal_seam_with_its_code_preserved() -> (
+    None
+):
     # FINDING 2 (D28): B-prov raises `ProcessRuntimeError(code="port_not_consumable", domain=AGENT)`
     # as the actionable terminal. `_section_2f_code` clamps any code absent from `SECTION_2F_DOMAIN`
     # to `spawn_failed`, so unless `port_not_consumable` is in that table the actionable terminal
@@ -2527,7 +2857,9 @@ def test_port_not_consumable_crosses_the_terminal_seam_with_its_code_preserved()
                 )
 
         harness = _build_harness(scenarios=[], instances=1)
-        harness.deps.build_provider = lambda _capabilities, _transport: RaisingProvisioner(instances=1)
+        harness.deps.build_provider = lambda _capabilities, _transport: (
+            RaisingProvisioner(instances=1)
+        )
         result = await he.run_job(
             harness.job_path, harness.source, harness.output, deps=harness.deps
         )
@@ -2657,7 +2989,9 @@ def test_finish_emits_the_terminal_before_closing_the_pool() -> None:
             scenario_source=FakeScenarioSource([]),
             build_transport=lambda: transport,
             build_provider=lambda _capabilities, _transport: provisioner,
-            build_world_factory=lambda work_directory, bundle_dir: FakeWorldFactory(),
+            build_world_factory=lambda work_directory, bundle_dir, **_kwargs: (
+                FakeWorldFactory()
+            ),
             cancel_path=tmp / "cancel.json",
             secrets_path=tmp / "secrets.json",
             install_sigterm_handler=lambda cancel_state: lambda: None,
@@ -2925,16 +3259,46 @@ def test_call_aborted_with_no_ended_at_still_produces_a_receipt() -> None:
 # =================================================================================================
 
 
-def test_outbound_delivery_is_mirrored_for_control_plane_recovery() -> None:
+def test_outbound_delivery_is_mirrored_for_control_plane_recovery_when_offline() -> (
+    None
+):
+    from types import SimpleNamespace
+
     async def scenario() -> None:
         scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
         harness = _build_harness(scenarios=scenarios, instances=1)
+        default_builder = harness.deps.build_call_runner
 
-        code = await he.run_job(
+        class AlwaysDownArtifacts:
+            def __init__(self, real: Any) -> None:
+                self._real = real
+
+            def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.CHANNEL_FAILED,
+                        None,
+                        "channel_failed",
+                        "offline",
+                    )
+                )
+
+            def push_manifest(self, *args: Any, **kwargs: Any) -> Any:
+                return self._real.push_manifest(*args, **kwargs)
+
+        def build_offline_runner(
+            adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> Any:
+            adapter._artifacts = AlwaysDownArtifacts(adapter._artifacts)
+            adapter._upload_retry_backoff = ()
+            return default_builder(adapter, context)
+
+        harness.deps.build_call_runner = build_offline_runner
+
+        await he.run_job(
             harness.job_path, harness.source, harness.output, deps=harness.deps
         )
 
-        assert code == he.EXIT_OK
         mirror = harness.work / he.EVENTS_SPOOL_DIR_NAME
         manifest = json.loads((mirror / "manifest.json").read_text(encoding="utf-8"))
         receipt_paths = list((mirror / "receipts").glob("*.json"))
@@ -2958,6 +3322,39 @@ def test_outbound_delivery_is_mirrored_for_control_plane_recovery() -> None:
             assert (
                 mirror / "artifacts" / f"{metadata['digest']}.bin"
             ).stat().st_size == metadata["size"]
+
+    asyncio.run(scenario())
+
+
+def test_outbound_delivery_removes_acked_artifact_mirrors_while_keeping_manifest_and_receipts() -> (
+    None
+):
+    async def scenario() -> None:
+        scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+        harness = _build_harness(scenarios=scenarios, instances=1)
+
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+
+        assert code == he.EXIT_OK
+        mirror = harness.work / he.EVENTS_SPOOL_DIR_NAME
+        manifest = json.loads((mirror / "manifest.json").read_text(encoding="utf-8"))
+        receipt_paths = list((mirror / "receipts").glob("*.json"))
+        assert manifest["complete"] is True
+        assert {entry["kind"] for entry in manifest["entries"]} >= {
+            "build",
+            "result",
+            "log",
+        }
+        assert len(receipt_paths) == 1
+        assert (
+            json.loads(receipt_paths[0].read_text(encoding="utf-8"))["scenario_key"]
+            == "s1"
+        )
+        artifacts_dir = mirror / "artifacts"
+        assert list(artifacts_dir.glob("*.json")) == []
+        assert list(artifacts_dir.glob("*.bin")) == []
 
     asyncio.run(scenario())
 
@@ -3333,7 +3730,9 @@ def test_receipt_failure_message_is_capped_like_the_terminal_message() -> None:
     asyncio.run(scenario())
 
 
-def _receipt_reason_sent(reason: str, *, extra_secret_values: tuple[str, ...] = ()) -> str:
+def _receipt_reason_sent(
+    reason: str, *, extra_secret_values: tuple[str, ...] = ()
+) -> str:
     async def scenario() -> str:
         transport = FakeTransport()
         adapter = _build_adapter(transport, extra_secret_values=extra_secret_values)
@@ -3356,9 +3755,13 @@ def _receipt_reason_sent(reason: str, *, extra_secret_values: tuple[str, ...] = 
     return asyncio.run(scenario())
 
 
-def test_a_receipt_note_with_a_secret_across_the_platform_s_limit_never_sends_part_of_it() -> None:
+def test_a_receipt_note_with_a_secret_across_the_platform_s_limit_never_sends_part_of_it() -> (
+    None
+):
     secret = "sk-live-" + "q" * 40
-    sent = _receipt_reason_sent("did not reach the agent: " + "r" * 455 + secret, extra_secret_values=(secret,))
+    sent = _receipt_reason_sent(
+        "did not reach the agent: " + "r" * 455 + secret, extra_secret_values=(secret,)
+    )
 
     assert len(sent) <= he._RECEIPT_REASON_MAX_CHARS
     assert "sk-live-" not in sent and "qqqq" not in sent
@@ -3820,7 +4223,9 @@ def test_post_terminal_wire_block_is_bounded_by_the_remaining_flush_window() -> 
                         timeout=30.0,
                     )
             except asyncio.TimeoutError:
-                pytest.fail("the post-terminal wire block was not bounded by the flush window")
+                pytest.fail(
+                    "the post-terminal wire block was not bounded by the flush window"
+                )
         finally:
             HostedScheduler.emit_skipped_receipts = original_emit
 
@@ -4120,8 +4525,6 @@ def test_mutation_adapter_off_makes_the_e2e_test_fail() -> None:
 
     # Restored: the real test passes again.
     test_default_scenario_source_authors_and_stops_before_execution()
-
-
 
 
 def test_unregistered_scenario_with_empty_scenario_id_receipt_still_drops_safely() -> (
@@ -4478,13 +4881,19 @@ def test_cancel_deletes_provider_targets_before_the_canceled_terminal() -> None:
         terminals = harness.transport.terminal_events()
         assert len(terminals) == 1
         assert terminals[0]["payload"]["stage"] == "canceled"
-        assert order == ["provider_targets_destroyed", "terminal_emitted", "pool_closed"]
+        assert order == [
+            "provider_targets_destroyed",
+            "terminal_emitted",
+            "pool_closed",
+        ]
         assert provisioner.overlaps == []
 
     asyncio.run(scenario())
 
 
-def test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal() -> None:
+def test_cancel_reports_provider_resources_it_could_not_delete_before_the_terminal() -> (
+    None
+):
     async def scenario() -> None:
         order: list[str] = []
         scenarios = [
@@ -4508,7 +4917,9 @@ def test_cancel_reports_provider_resources_it_could_not_delete_before_the_termin
             and "provider_cleanup_incomplete" in record["payload"]["message"]
         )
         terminal_index = next(
-            index for index, record in enumerate(records) if record.get("type") == "terminal"
+            index
+            for index, record in enumerate(records)
+            if record.get("type") == "terminal"
         )
         assert log_index < terminal_index
         assert "w0 assistant cloned-1" in records[log_index]["payload"]["message"]
@@ -4574,7 +4985,9 @@ def test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait() -> 
                     timeout=30.0,
                 )
             except asyncio.TimeoutError:
-                pytest.fail("the canceled terminal waited for the provider cleanup to end")
+                pytest.fail(
+                    "the canceled terminal waited for the provider cleanup to end"
+                )
 
         assert code == he.EXIT_OK
         terminals = harness.transport.terminal_events()
@@ -4588,7 +5001,8 @@ def test_cancel_sends_the_terminal_when_provider_cleanup_outlasts_its_wait() -> 
         ]
         assert provisioner.overlaps == []
         assert any(
-            "provider target cleanup did not finish" in message for message in _logged(warned)
+            "provider target cleanup did not finish" in message
+            for message in _logged(warned)
         )
 
     asyncio.run(scenario())
@@ -4698,7 +5112,9 @@ def test_world_pool_provider_cleanup_waits_out_a_running_reconcile_and_closes_th
         )
         await pool.start()
         world_index, _ = await pool.lease()
-        await pool.mark_unhealthy(world_index, cause="boom")  # a reconcile starts provisioning
+        await pool.mark_unhealthy(
+            world_index, cause="boom"
+        )  # a reconcile starts provisioning
         await asyncio.sleep(0.05)
         assert pool._reconcile_task is not None and not pool._reconcile_task.done()
 
@@ -4932,6 +5348,7 @@ def test_the_persona_s_pace_reaches_the_speech_provider(monkeypatch):
     from types import SimpleNamespace
 
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
@@ -4965,6 +5382,7 @@ def test_a_provider_with_no_speed_setting_is_left_alone(monkeypatch):
     from types import SimpleNamespace
 
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
@@ -5001,6 +5419,7 @@ def test_the_delivery_a_persona_was_rendered_with_is_recoverable_from_the_log(
     from types import SimpleNamespace
 
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
@@ -5059,26 +5478,59 @@ def test_an_angry_caller_is_voiced_angry_and_an_impatient_one_agitated():
     assert persona_emotion({"personality": "Furious"}) == ["outraged"]
     assert persona_emotion({"personality": "Impatient and direct"}) == ["outraged"]
     assert persona_emotion({"personality": "Emotional"}) == ["outraged"]
-    assert persona_speech_rate({"name": "Priya Sundaram", "personality": "Frustrated"}) >= 1.12
-    assert persona_speech_rate({"name": "Priya Sundaram", "personality": "Emotional"}) >= 1.12
+    assert (
+        persona_speech_rate({"name": "Priya Sundaram", "personality": "Frustrated"})
+        >= 1.12
+    )
+    assert (
+        persona_speech_rate({"name": "Priya Sundaram", "personality": "Emotional"})
+        >= 1.12
+    )
 
 
 def test_a_callers_voice_follows_their_age_group_and_gender():
     from fi.alk.harness.simulator_voice import _CARTESIA_AGE_VOICES, cartesia_voice_for
 
-    for age_group, band in (("13-17", "young"), ("18-25", "young"), ("50-60", "mature"), ("60+", "elderly")):
+    for age_group, band in (
+        ("13-17", "young"),
+        ("18-25", "young"),
+        ("50-60", "mature"),
+        ("60+", "elderly"),
+    ):
         for gender in ("female", "male"):
-            persona = {"name": "Alex Morgan", "gender": gender, "age_group": age_group, "accent": "American"}
-            assert cartesia_voice_for(persona) in _CARTESIA_AGE_VOICES[band][gender], (age_group, gender)
+            persona = {
+                "name": "Alex Morgan",
+                "gender": gender,
+                "age_group": age_group,
+                "accent": "American",
+            }
+            assert cartesia_voice_for(persona) in _CARTESIA_AGE_VOICES[band][gender], (
+                age_group,
+                gender,
+            )
 
-    middle = {"name": "Alex Morgan", "gender": "male", "age_group": "40-50", "accent": "American"}
-    assert all(cartesia_voice_for(middle) not in voices["male"] for voices in _CARTESIA_AGE_VOICES.values())
+    middle = {
+        "name": "Alex Morgan",
+        "gender": "male",
+        "age_group": "40-50",
+        "accent": "American",
+    }
+    assert all(
+        cartesia_voice_for(middle) not in voices["male"]
+        for voices in _CARTESIA_AGE_VOICES.values()
+    )
 
 
 def test_an_angry_caller_gets_a_voice_recorded_angry_unless_elderly():
     from fi.alk.harness.simulator_voice import _CARTESIA_AGE_VOICES, cartesia_voice_for
 
-    angry = {"name": "Alex Morgan", "gender": "female", "age_group": "32-40", "accent": "Canadian", "personality": "Frustrated"}
+    angry = {
+        "name": "Alex Morgan",
+        "gender": "female",
+        "age_group": "32-40",
+        "accent": "Canadian",
+        "personality": "Frustrated",
+    }
     assert cartesia_voice_for(angry) in _CARTESIA_AGE_VOICES["angry"]["female"]
     older = {**angry, "gender": "male", "age_group": "60+"}
     assert cartesia_voice_for(older) in _CARTESIA_AGE_VOICES["elderly"]["male"]
@@ -5092,33 +5544,59 @@ def test_a_voice_cartesia_no_longer_serves_falls_back_to_the_next(monkeypatch):
         served_cartesia_voice,
     )
 
-    persona = {"name": "Alex Morgan", "gender": "male", "age_group": "60+", "accent": "American"}
+    persona = {
+        "name": "Alex Morgan",
+        "gender": "male",
+        "age_group": "60+",
+        "accent": "American",
+    }
     first, second = _cartesia_voice_candidates(persona)[:2]
 
-    monkeypatch.setattr(simulator_voice, "_cartesia_voice_served", lambda voice, key: voice != first)
+    monkeypatch.setattr(
+        simulator_voice, "_cartesia_voice_served", lambda voice, key: voice != first
+    )
     assert served_cartesia_voice(persona) == second
 
-    monkeypatch.setattr(simulator_voice, "_cartesia_voice_served", lambda voice, key: False)
+    monkeypatch.setattr(
+        simulator_voice, "_cartesia_voice_served", lambda voice, key: False
+    )
     assert served_cartesia_voice(persona) == _CARTESIA_DEFAULT_VOICES["male"]
-    assert served_cartesia_voice({**persona, "gender": "female"}) == _CARTESIA_DEFAULT_VOICES["female"]
+    assert (
+        served_cartesia_voice({**persona, "gender": "female"})
+        == _CARTESIA_DEFAULT_VOICES["female"]
+    )
 
     # A check that cannot reach Cartesia keeps the caller's own voice.
-    monkeypatch.setattr(simulator_voice, "_cartesia_voice_served", lambda voice, key: None)
+    monkeypatch.setattr(
+        simulator_voice, "_cartesia_voice_served", lambda voice, key: None
+    )
     assert served_cartesia_voice(persona) == first
 
 
 def test_the_voice_check_uses_the_calls_own_key_and_retries_without_one(monkeypatch):
     from fi.alk.harness import simulator_voice
-    from fi.alk.harness.simulator_voice import _cartesia_voice_candidates, served_cartesia_voice
+    from fi.alk.harness.simulator_voice import (
+        _cartesia_voice_candidates,
+        served_cartesia_voice,
+    )
 
-    persona = {"name": "Priya Nair", "gender": "female", "age_group": "40-50", "accent": "Indian"}
+    persona = {
+        "name": "Priya Nair",
+        "gender": "female",
+        "age_group": "40-50",
+        "accent": "Indian",
+    }
     first, second = _cartesia_voice_candidates(persona)[:2]
     asked = []
 
     def urlopen(request, timeout):
-        asked.append((request.full_url.rsplit("/", 1)[-1], request.get_header("X-api-key")))
+        asked.append(
+            (request.full_url.rsplit("/", 1)[-1], request.get_header("X-api-key"))
+        )
         if request.full_url.endswith(first):
-            raise simulator_voice.urllib.error.HTTPError(request.full_url, 404, "gone", {}, None)
+            raise simulator_voice.urllib.error.HTTPError(
+                request.full_url, 404, "gone", {}, None
+            )
         return contextlib.nullcontext(SimpleNamespace(status=200))
 
     monkeypatch.delenv("CARTESIA_API_KEY", raising=False)
@@ -5136,14 +5614,24 @@ def test_the_voice_check_uses_the_calls_own_key_and_retries_without_one(monkeypa
 
 def test_a_refusal_other_than_not_found_keeps_the_voice_and_is_asked_again(monkeypatch):
     from fi.alk.harness import simulator_voice
-    from fi.alk.harness.simulator_voice import _cartesia_voice_candidates, served_cartesia_voice
+    from fi.alk.harness.simulator_voice import (
+        _cartesia_voice_candidates,
+        served_cartesia_voice,
+    )
 
-    persona = {"name": "Priya Nair", "gender": "female", "age_group": "40-50", "accent": "Indian"}
+    persona = {
+        "name": "Priya Nair",
+        "gender": "female",
+        "age_group": "40-50",
+        "accent": "Indian",
+    }
     first = _cartesia_voice_candidates(persona)[0]
     codes = iter([400, 401, 404])
 
     def urlopen(request, timeout):
-        raise simulator_voice.urllib.error.HTTPError(request.full_url, next(codes), "no", {}, None)
+        raise simulator_voice.urllib.error.HTTPError(
+            request.full_url, next(codes), "no", {}, None
+        )
 
     monkeypatch.setattr(simulator_voice, "_SERVED", {})
     monkeypatch.setattr(simulator_voice.urllib.request, "urlopen", urlopen)
@@ -5158,7 +5646,9 @@ def test_an_unreadable_voice_age_table_is_logged_and_skipped(monkeypatch, caplog
     from fi.alk.harness import simulator_voice
 
     simulator_voice._cartesia_voice_ages.cache_clear()
-    monkeypatch.setattr(simulator_voice.Path, "read_text", lambda self, encoding=None: "{not json")
+    monkeypatch.setattr(
+        simulator_voice.Path, "read_text", lambda self, encoding=None: "{not json"
+    )
     try:
         with caplog.at_level("ERROR", logger=simulator_voice.logger.name):
             assert simulator_voice._cartesia_voice_ages() == {}
@@ -5172,29 +5662,54 @@ def test_an_unreadable_voice_age_table_is_logged_and_skipped(monkeypatch, caplog
 def test_every_fallback_voice_is_the_callers_gender():
 
     from fi.alk.harness import simulator_voice
-    from fi.alk.harness.simulator_voice import _cartesia_catalog, _cartesia_voice_candidates
+    from fi.alk.harness.simulator_voice import (
+        _cartesia_catalog,
+        _cartesia_voice_candidates,
+    )
 
     catalog = _cartesia_catalog()
-    by_gender = {g: {one for lang in catalog.values() for one in lang.get(g, [])} for g in ("female", "male")}
+    by_gender = {
+        g: {one for lang in catalog.values() for one in lang.get(g, [])}
+        for g in ("female", "male")
+    }
     for gender in ("female", "male"):
         by_gender[gender] |= {simulator_voice._CARTESIA_DEFAULT_VOICES[gender]}
         for band in simulator_voice._CARTESIA_AGE_VOICES.values():
             by_gender[gender] |= set(band[gender])
-        by_gender[gender] |= set(simulator_voice._CARTESIA_EMOTION_VOICES.get(gender, ()))
+        by_gender[gender] |= set(
+            simulator_voice._CARTESIA_EMOTION_VOICES.get(gender, ())
+        )
         for persona in (
-            {"name": "Alex Morgan", "gender": gender, "age_group": "60+", "accent": "American"},
-            {"name": "Alex Morgan", "gender": gender, "personality": "Frustrated", "accent": "Neutral"},
+            {
+                "name": "Alex Morgan",
+                "gender": gender,
+                "age_group": "60+",
+                "accent": "American",
+            },
+            {
+                "name": "Alex Morgan",
+                "gender": gender,
+                "personality": "Frustrated",
+                "accent": "Neutral",
+            },
             {"name": "Lucia Gomez", "gender": gender, "languages": ["Spanish"]},
         ):
-            assert set(_cartesia_voice_candidates(persona)) <= by_gender[gender], persona
+            assert set(_cartesia_voice_candidates(persona)) <= by_gender[gender], (
+                persona
+            )
 
 
 def test_an_angry_caller_is_louder_and_a_calm_one_keeps_the_default(monkeypatch):
     from fi.alk.harness.simulator_voice import simulator_definition
 
     monkeypatch.setenv("CARTESIA_API_KEY", "not-a-real-key")
-    angry = simulator_definition(lambda name: "", {"name": "Dana Price", "personality": "Emotional"})
-    calm = simulator_definition(lambda name: "", {"name": "Dana Price", "personality": "Friendly and cooperative"})
+    angry = simulator_definition(
+        lambda name: "", {"name": "Dana Price", "personality": "Emotional"}
+    )
+    calm = simulator_definition(
+        lambda name: "",
+        {"name": "Dana Price", "personality": "Friendly and cooperative"},
+    )
     assert angry.tts.volume == 1.4
     assert calm.tts.volume is None
 
@@ -5211,8 +5726,20 @@ def test_anger_voices_apply_only_to_american_english():
 
     angry = {one for voices in _CARTESIA_AGE_VOICES["angry"].values() for one in voices}
     for persona in (
-        {"name": "Alex Morgan", "gender": "male", "age_group": "32-40", "accent": "British", "personality": "Frustrated"},
-        {"name": "Lucia Gomez", "gender": "female", "age_group": "40-50", "languages": ["Spanish"], "personality": "Frustrated"},
+        {
+            "name": "Alex Morgan",
+            "gender": "male",
+            "age_group": "32-40",
+            "accent": "British",
+            "personality": "Frustrated",
+        },
+        {
+            "name": "Lucia Gomez",
+            "gender": "female",
+            "age_group": "40-50",
+            "languages": ["Spanish"],
+            "personality": "Frustrated",
+        },
     ):
         assert cartesia_voice_for(persona) not in angry, persona
 
@@ -5221,31 +5748,67 @@ def _callers_in_every_language_and_accent(age_group):
     from fi.alk.harness.simulator_voice import _cartesia_catalog
 
     for gender in ("female", "male"):
-        for name in ("Alex Morgan", "Priya Nair", "Lucia Gomez", "Hans Weber", "Mei Lin"):
+        for name in (
+            "Alex Morgan",
+            "Priya Nair",
+            "Lucia Gomez",
+            "Hans Weber",
+            "Mei Lin",
+        ):
             for language in _cartesia_catalog():
                 for personality in ("Friendly and cooperative", "Frustrated"):
-                    yield {"name": name, "gender": gender, "age_group": age_group, "languages": [language], "personality": personality}
-            for accent in ("American", "British", "Australian", "Indian English", "Indian", "Southern", "Irish"):
-                yield {"name": name, "gender": gender, "age_group": age_group, "accent": accent}
+                    yield {
+                        "name": name,
+                        "gender": gender,
+                        "age_group": age_group,
+                        "languages": [language],
+                        "personality": personality,
+                    }
+            for accent in (
+                "American",
+                "British",
+                "Australian",
+                "Indian English",
+                "Indian",
+                "Southern",
+                "Irish",
+            ):
+                yield {
+                    "name": name,
+                    "gender": gender,
+                    "age_group": age_group,
+                    "accent": accent,
+                }
 
 
 def test_an_older_caller_never_gets_a_young_voice_in_any_language():
-    from fi.alk.harness.simulator_voice import _cartesia_voice_ages, _cartesia_voice_candidates
+    from fi.alk.harness.simulator_voice import (
+        _cartesia_voice_ages,
+        _cartesia_voice_candidates,
+    )
 
     ages = _cartesia_voice_ages()
     for age_group in ("50-60", "60+"):
         for persona in _callers_in_every_language_and_accent(age_group):
             # Only the last resort, served when Cartesia reports every other voice gone, is exempt.
-            assert all(ages.get(one) != "young" for one in _cartesia_voice_candidates(persona)[:-1]), persona
+            assert all(
+                ages.get(one) != "young"
+                for one in _cartesia_voice_candidates(persona)[:-1]
+            ), persona
 
 
 def test_a_young_caller_never_gets_an_older_voice_in_any_language():
-    from fi.alk.harness.simulator_voice import _cartesia_voice_ages, _cartesia_voice_candidates
+    from fi.alk.harness.simulator_voice import (
+        _cartesia_voice_ages,
+        _cartesia_voice_candidates,
+    )
 
     ages = _cartesia_voice_ages()
     for age_group in ("13-17", "18-25", "25-32"):
         for persona in _callers_in_every_language_and_accent(age_group):
-            assert all(ages.get(one) != "older" for one in _cartesia_voice_candidates(persona)), persona
+            assert all(
+                ages.get(one) != "older" for one in _cartesia_voice_candidates(persona)
+            ), persona
 
 
 def test_an_older_caller_hears_their_own_language_first_then_an_english_voice_of_their_age():
@@ -5256,28 +5819,59 @@ def test_an_older_caller_hears_their_own_language_first_then_an_english_voice_of
     )
 
     def voice(**persona):
-        return cartesia_voice_for({"name": "Alex Morgan", "age_group": "60+", **persona})
+        return cartesia_voice_for(
+            {"name": "Alex Morgan", "age_group": "60+", **persona}
+        )
 
     local = _CARTESIA_LOCAL_AGE_VOICES
-    assert voice(gender="female", languages=["Spanish"]) in local["es"]["elderly"]["female"]
-    assert voice(gender="female", languages=["Hindi"]) in local["hi"]["mature"]["female"]
+    assert (
+        voice(gender="female", languages=["Spanish"])
+        in local["es"]["elderly"]["female"]
+    )
+    assert (
+        voice(gender="female", languages=["Hindi"]) in local["hi"]["mature"]["female"]
+    )
     assert voice(gender="male", accent="British") in local["british"]["elderly"]["male"]
-    assert voice(gender="male", languages=["Hindi"]) in _CARTESIA_AGE_VOICES["elderly"]["male"]
-    assert voice(gender="female", languages=["Japanese"]) in _CARTESIA_AGE_VOICES["elderly"]["female"]
-    assert voice(gender="female", languages=["Tamil"]) not in _CARTESIA_AGE_VOICES["elderly"]["female"]
-    assert voice(gender="female", accent="British") in _CARTESIA_AGE_VOICES["elderly"]["female"]
-    assert voice(gender="female", languages=["Spanish"], age_group="18-25") in local["es"]["young"]["female"]
+    assert (
+        voice(gender="male", languages=["Hindi"])
+        in _CARTESIA_AGE_VOICES["elderly"]["male"]
+    )
+    assert (
+        voice(gender="female", languages=["Japanese"])
+        in _CARTESIA_AGE_VOICES["elderly"]["female"]
+    )
+    assert (
+        voice(gender="female", languages=["Tamil"])
+        not in _CARTESIA_AGE_VOICES["elderly"]["female"]
+    )
+    assert (
+        voice(gender="female", accent="British")
+        in _CARTESIA_AGE_VOICES["elderly"]["female"]
+    )
+    assert (
+        voice(gender="female", languages=["Spanish"], age_group="18-25")
+        in local["es"]["young"]["female"]
+    )
 
 
 def test_the_american_age_pools_pick_as_before():
     from fi.alk.harness.simulator_voice import _CARTESIA_AGE_VOICES, cartesia_voice_for
 
-    for age_group, band in (("18-25", "young"), ("50-60", "mature"), ("60+", "elderly")):
+    for age_group, band in (
+        ("18-25", "young"),
+        ("50-60", "mature"),
+        ("60+", "elderly"),
+    ):
         for gender in ("female", "male"):
             for name in ("Alex Morgan", "Priya Nair", "Lucia Gomez", "Hans Weber"):
                 pool = _CARTESIA_AGE_VOICES[band][gender]
                 expected = pool[sum(map(ord, name)) % len(pool)]
-                persona = {"name": name, "gender": gender, "age_group": age_group, "accent": "American"}
+                persona = {
+                    "name": name,
+                    "gender": gender,
+                    "age_group": age_group,
+                    "accent": "American",
+                }
                 assert cartesia_voice_for(persona) == expected, persona
 
 
@@ -5286,22 +5880,46 @@ def test_the_callers_voice_speaks_their_language(monkeypatch):
 
     from fi.alk.harness.simulator_voice import simulator_definition
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
     monkeypatch.setenv("CARTESIA_API_KEY", "not-a-real-key")
     language = {
-        str(languages): simulator_definition(lambda name: "", {"name": "Dana Price", "languages": languages}).tts.language
-        for languages in (["Hindi"], ["Spanish", "English"], ["English"], ["Klingon"], [])
+        str(languages): simulator_definition(
+            lambda name: "", {"name": "Dana Price", "languages": languages}
+        ).tts.language
+        for languages in (
+            ["Hindi"],
+            ["Spanish", "English"],
+            ["English"],
+            ["Klingon"],
+            [],
+        )
     }
-    assert language == {"['Hindi']": "hi", "['Spanish', 'English']": "es", "['English']": "en", "['Klingon']": None, "[]": None}
+    assert language == {
+        "['Hindi']": "hi",
+        "['Spanish', 'English']": "es",
+        "['English']": "en",
+        "['Klingon']": None,
+        "[]": None,
+    }
 
     captured = {}
-    monkeypatch.setattr(livekit_models, "_import_plugin", lambda name: SimpleNamespace(TTS=lambda **kw: captured.update(kw)))
-    livekit_models._cartesia_tts(TTSConfig(provider="cartesia", model="sonic-3", voice="abc", language="ta"), None)
+    monkeypatch.setattr(
+        livekit_models,
+        "_import_plugin",
+        lambda name: SimpleNamespace(TTS=lambda **kw: captured.update(kw)),
+    )
+    livekit_models._cartesia_tts(
+        TTSConfig(provider="cartesia", model="sonic-3", voice="abc", language="ta"),
+        None,
+    )
     assert captured["language"] == "ta"
     captured.clear()
-    livekit_models._cartesia_tts(TTSConfig(provider="cartesia", model="sonic-3", voice="abc"), None)
+    livekit_models._cartesia_tts(
+        TTSConfig(provider="cartesia", model="sonic-3", voice="abc"), None
+    )
     assert "language" not in captured
 
 
@@ -5328,7 +5946,9 @@ def test_emotion_voices_extend_the_english_pool_only_for_matching_accents():
     )
 
     catalog = _cartesia_catalog()["en"]["female"]
-    extra = [voice for voice in _CARTESIA_EMOTION_VOICES["female"] if voice not in catalog]
+    extra = [
+        voice for voice in _CARTESIA_EMOTION_VOICES["female"] if voice not in catalog
+    ]
     picked = {
         cartesia_voice_for({"name": "a" * n, "gender": "female", "accent": "American"})
         for n in range(1, 600)
@@ -5336,11 +5956,15 @@ def test_emotion_voices_extend_the_english_pool_only_for_matching_accents():
     assert set(extra) <= picked, "every added voice is reachable"
     assert set(catalog) <= picked, "no catalog voice is dropped"
     australian = {
-        cartesia_voice_for({"name": "a" * n, "gender": "female", "accent": "Australian"})
+        cartesia_voice_for(
+            {"name": "a" * n, "gender": "female", "accent": "Australian"}
+        )
         for n in range(1, 600)
     }
     assert not australian & set(extra)
-    indian = cartesia_voice_for({"name": "Caller 1", "gender": "female", "accent": "Indian"})
+    indian = cartesia_voice_for(
+        {"name": "Caller 1", "gender": "female", "accent": "Indian"}
+    )
     assert indian in _cartesia_catalog()["hi"]["female"]
 
 
@@ -5372,6 +5996,7 @@ def test_the_persona_s_emotion_reaches_the_speech_provider(monkeypatch):
     from types import SimpleNamespace
 
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
@@ -5403,6 +6028,7 @@ def test_a_persona_with_no_recognised_emotion_sends_no_emotion_key(monkeypatch):
     from types import SimpleNamespace
 
     from fi.simulate.agent.definition import TTSConfig
+
     pytest.importorskip("livekit.agents")
     from fi.simulate.simulation import livekit_models
 
@@ -5456,9 +6082,33 @@ def test_a_caller_reacts_differently_across_trials_but_the_same_within_one():
     assert built("run-a").behavior_policy == built("run-a").behavior_policy
     trials = [built(f"run-{index}") for index in range(6)]
     assert len({persona.situation for persona in trials}) > 1
-    assert len({persona.behavior_policy.interruption_propensity for persona in trials}) > 1
+    assert (
+        len({persona.behavior_policy.interruption_propensity for persona in trials}) > 1
+    )
 
 
+@pytest.mark.parametrize("has_build", [True, False])
+def test_terminal_build_upload_uses_provisioned_bytes_when_present(tmp_path, has_build):
+    build = b'{ "stores": [], "degrade_events": [] }\n'
+    if has_build:
+        artifacts = tmp_path / "artifacts"
+        artifacts.mkdir()
+        (artifacts / "build.json").write_bytes(build)
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+
+    asyncio.run(
+        adapter.ensure_terminal_artifacts(
+            work_directory=tmp_path, stage=HarnessStage.COMPLETED, failure=None
+        )
+    )
+
+    uploaded = [
+        transport.artifacts[call["url"].rstrip("/").rsplit("/", 1)[-1]]
+        for call in transport.calls
+        if call["headers"].get("X-Artifact-Kind") == "build"
+    ]
+    assert uploaded == [build if has_build else b'{"status":"build metadata unavailable"}\n']
 
 
 def test_process_logs_from_close_are_uploaded_before_final_manifest():
@@ -5690,7 +6340,7 @@ def test_hosted_job_passes_sealed_bundle_to_world_factory() -> None:
             bundle_writer=bundle_writer,
         )
 
-        def build_factory(work_directory, bundle_dir):
+        def build_factory(work_directory, bundle_dir, **_kwargs):
             factory = he.HostedEntrypointDeps().build_world_factory(
                 work_directory, bundle_dir
             )
@@ -5745,14 +6395,22 @@ def test_unverified_compose_environment_does_not_enable_hosted_execution(monkeyp
 def test_hosted_compose_uses_broker_and_observation_world(monkeypatch):
     harness = _build_harness(scenarios=[])
     broker_path = Path("/run/alk-compose/broker.sock")
-    monkeypatch.setattr(he, "initialize_hosted_compose", lambda job, source: broker_path)
+    monkeypatch.setattr(
+        he, "initialize_hosted_compose", lambda job, source: broker_path
+    )
     monkeypatch.setenv("ALK_COMPOSE_BROKER_SOCKET", str(broker_path))
     manifest, directory = harness.deps.bundle_source.load(
-        he.load_job(harness.job_path), source=harness.source, work_directory=harness.work
+        he.load_job(harness.job_path),
+        source=harness.source,
+        work_directory=harness.work,
     )
-    manifest = manifest.model_copy(update={"runtime": manifest.runtime.model_copy(
-        update={"kind": he.RuntimeKindV2.COMPOSE, "document": "compose.json"}
-    )})
+    manifest = manifest.model_copy(
+        update={
+            "runtime": manifest.runtime.model_copy(
+                update={"kind": he.RuntimeKindV2.COMPOSE, "document": "compose.json"}
+            )
+        }
+    )
 
     class BundleSource:
         def load(self, *args, **kwargs):
@@ -5784,8 +6442,12 @@ def test_a_scenario_start_reaches_the_platform_as_the_call_starts() -> None:
     """Not held for the receipt: a call the person stops mid-way is known to be in flight while its seal is waited on."""
     transport = FakeTransport()
     adapter = _build_adapter(transport)
-    asyncio.run(adapter.scenario_started(scenario_key="s1", world_index=0, scenario_attempt=1))
-    assert [record["type"] for record in transport.event_records] == ["scenario_started"]
+    asyncio.run(
+        adapter.scenario_started(scenario_key="s1", world_index=0, scenario_attempt=1)
+    )
+    assert [record["type"] for record in transport.event_records] == [
+        "scenario_started"
+    ]
 
 
 def test_a_placed_call_reaches_the_platform_with_its_provider_id_while_live() -> None:
@@ -5793,24 +6455,32 @@ def test_a_placed_call_reaches_the_platform_with_its_provider_id_while_live() ->
     transport = FakeTransport()
     adapter = _build_adapter(transport)
     asyncio.run(adapter.call_connected(scenario_key="s1", provider_call_id="call-1"))
-    assert [(record["type"], record["payload"]) for record in transport.event_records] == [
-        ("call_connected", {"scenario_key": "s1", "provider_call_id": "call-1"})
-    ]
+    assert [
+        (record["type"], record["payload"]) for record in transport.event_records
+    ] == [("call_connected", {"scenario_key": "s1", "provider_call_id": "call-1"})]
 
 
-def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scenario() -> None:
+def test_the_call_runner_s_hook_tells_the_platform_a_placed_call_under_its_scenario() -> (
+    None
+):
     class ConnectingCallRunner(FakeCallRunner):
-        def __init__(self, adapter: he.OutboundAdapter, context: he.CallRunnerContext) -> None:
+        def __init__(
+            self, adapter: he.OutboundAdapter, context: he.CallRunnerContext
+        ) -> None:
             super().__init__(adapter)
             self._context = context
 
-        async def run(self, scenario: FakeScenario, runtime: EnvironmentRuntime) -> CallOutcome:
+        async def run(
+            self, scenario: FakeScenario, runtime: EnvironmentRuntime
+        ) -> CallOutcome:
             assert self._context.call_connected is not None
             await self._context.call_connected(scenario.scenario_key, "call-1")
             return await super().run(scenario, runtime)
 
     harness = _build_harness(
-        scenarios=[FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])]
+        scenarios=[
+            FakeScenario("voice-0", "platform-voice-0", [FakeSubGoal("holds", True)])
+        ]
     )
     harness.deps.build_call_runner = ConnectingCallRunner
     assert _run(harness) == he.EXIT_OK
@@ -5862,7 +6532,11 @@ def test_bad_subfolder_fails_terminal_before_compose(monkeypatch):
 def test_subfolder_on_a_non_github_source_fails_terminal_not_crashed(monkeypatch):
     harness = _build_harness(scenarios=[])
     body = json.loads(_job().model_dump_json())
-    body["source"] = {"kind": "archive", "archive_artifact_id": "art-1", "subfolder": "agents/a"}
+    body["source"] = {
+        "kind": "archive",
+        "archive_artifact_id": "art-1",
+        "subfolder": "agents/a",
+    }
     harness.job_path.write_text(json.dumps(body), encoding="utf-8")
     started: list[str] = []
     monkeypatch.setattr(
@@ -5898,7 +6572,11 @@ def test_a_job_malformed_otherwise_too_still_exits_crashed():
     # The folder on a non-GitHub source is reported only when it's the job's one fault.
     harness = _build_harness(scenarios=[])
     body = json.loads(_job().model_dump_json())
-    body["source"] = {"kind": "archive", "archive_artifact_id": "art-1", "subfolder": "agents/a"}
+    body["source"] = {
+        "kind": "archive",
+        "archive_artifact_id": "art-1",
+        "subfolder": "agents/a",
+    }
     body.pop("job_id")
     harness.job_path.write_text(json.dumps(body), encoding="utf-8")
 
@@ -5911,7 +6589,11 @@ def test_a_local_job_with_a_folder_on_another_source_still_exits_crashed():
     # is malformed otherwise too, so the folder isn't reported.
     harness = _build_harness(scenarios=[])
     body = json.loads(_job().model_dump_json())
-    body["source"] = {"kind": "archive", "archive_artifact_id": "art-1", "subfolder": "agents/a"}
+    body["source"] = {
+        "kind": "archive",
+        "archive_artifact_id": "art-1",
+        "subfolder": "agents/a",
+    }
     body["execution"] = "local"
     harness.job_path.write_text(json.dumps(body), encoding="utf-8")
 
@@ -5964,7 +6646,9 @@ def _folder_build(harness: Harness, subfolder: str = "agents/a") -> None:
 
 def _failed_document_terminal(harness: Harness) -> dict[str, Any]:
     assert _run(harness) == he.EXIT_OK
-    assert [body for _, body in harness.transport.scenarios_calls if "agent" in body] == []
+    assert [
+        body for _, body in harness.transport.scenarios_calls if "agent" in body
+    ] == []
     [terminal] = harness.transport.terminal_events()
     return terminal["payload"]["failure"]
 
@@ -5982,12 +6666,16 @@ def test_a_folder_build_whose_document_fails_fails_with_the_builds_own_code() ->
     assert_platform_reads(failure)
 
 
-def test_a_folder_build_whose_document_raises_otherwise_fails_agent_document_failed() -> None:
+def test_a_folder_build_whose_document_raises_otherwise_fails_agent_document_failed() -> (
+    None
+):
     harness = _harness_with_a_packaged_agent()
     _folder_build(harness)
 
     with mock.patch.object(
-        scenario_source_module, "authored_agent_document", side_effect=RuntimeError("boom /secret")
+        scenario_source_module,
+        "authored_agent_document",
+        side_effect=RuntimeError("boom /secret"),
     ):
         failure = _failed_document_terminal(harness)
 
@@ -6000,11 +6688,15 @@ def test_a_folder_build_whose_document_raises_otherwise_fails_agent_document_fai
 def test_a_build_without_a_folder_keeps_going_without_the_document() -> None:
     harness = _harness_with_a_packaged_agent()
     with mock.patch.object(
-        scenario_source_module, "authored_agent_document", side_effect=RuntimeError("boom")
+        scenario_source_module,
+        "authored_agent_document",
+        side_effect=RuntimeError("boom"),
     ):
         assert _run(harness) == he.EXIT_OK
 
-    assert [body for _, body in harness.transport.scenarios_calls if "agent" in body] == []
+    assert [
+        body for _, body in harness.transport.scenarios_calls if "agent" in body
+    ] == []
     assert harness.transport.scenarios_calls
     assert not any(
         event["payload"].get("failure") for event in harness.transport.terminal_events()
@@ -6147,7 +6839,9 @@ def test_the_judge_text_loses_url_credentials_wherever_the_url_is(
     assert "hunter2" not in text and "sk-1" not in text
 
 
-def test_activity_events_in_the_job_response_lose_url_credentials(tmp_path, monkeypatch):
+def test_activity_events_in_the_job_response_lose_url_credentials(
+    tmp_path, monkeypatch
+):
     """B16 (plan v5.1 §W8a): harness.activity events, which /v1/jobs/{id} returns."""
     from fi.alk.harness import cli
     from fi.alk.harness.session import Event
@@ -6162,7 +6856,11 @@ def test_activity_events_in_the_job_response_lose_url_credentials(tmp_path, monk
                 kind="tool",
                 text=f"grep found: hook = '{_TH9491_URL}'",
                 tool="grep",
-                detail={"stage": "understand", "target": _TH9491_URL, "path": "agent.py"},
+                detail={
+                    "stage": "understand",
+                    "target": _TH9491_URL,
+                    "path": "agent.py",
+                },
             )
         )
         return 78
@@ -6200,7 +6898,10 @@ def test_activity_events_in_the_job_response_lose_url_credentials(tmp_path, monk
     ]
     payload = activity["payload"]
     assert payload["text"] == "grep found: hook = 'https://hooks.example/v1"
-    assert payload["detail"] == {"target": "https://hooks.example/v1", "path": "agent.py"}
+    assert payload["detail"] == {
+        "target": "https://hooks.example/v1",
+        "path": "agent.py",
+    }
     assert "hunter2" not in events and "sk-1" not in events
 
 
@@ -6231,18 +6932,26 @@ def test_the_activity_printed_to_stdout_loses_url_credentials(capsys, monkeypatc
 
     monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
     cli._render_observable(
-        Event(kind="tool", tool="grep", detail={"stage": "understand", "target": _TH9491_URL})
+        Event(
+            kind="tool",
+            tool="grep",
+            detail={"stage": "understand", "target": _TH9491_URL},
+        )
     )
     cli._render_observable(
         Event(kind="result", text=f"agent.py:3: hook = {_TH9491_URL}\nagent.py:4: ok")
     )
-    cli._render_observable(Event(kind="text", text=f"The agent posts to {_TH9491_URL} after."))
+    cli._render_observable(
+        Event(kind="text", text=f"The agent posts to {_TH9491_URL} after.")
+    )
 
     printed = capsys.readouterr().out
     assert "hunter2" not in printed and "bot:" not in printed
     assert "sk-1" not in printed and "key=" not in printed and "frag" not in printed
     assert "  [grep https://hooks.example/v1" in printed
-    assert "  > agent.py:3: hook = https://hooks.example/v1\n  > agent.py:4: ok" in printed
+    assert (
+        "  > agent.py:3: hook = https://hooks.example/v1\n  > agent.py:4: ok" in printed
+    )
     assert "The agent posts to https://hooks.example/v1 after." in printed
 
 
@@ -6327,7 +7036,9 @@ def test_the_job_masks_every_value_in_spans_but_the_platform_settings(
     assert copy.attributes["input.value"] == "a *** b *** c *** d *** e *** f ***"
 
 
-def test_a_transcript_upload_the_platform_did_not_take_is_tried_again_before_the_receipt_drops_it() -> None:
+def test_a_transcript_upload_the_platform_did_not_take_is_tried_again_before_the_receipt_drops_it() -> (
+    None
+):
     # A backend restarted mid-run refused a transcript upload; the receipt used to drop the transcript at once.
     from types import SimpleNamespace
 
@@ -6338,7 +7049,12 @@ def test_a_transcript_upload_the_platform_did_not_take_is_tried_again_before_the
         def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
             if self.fails > 0:
                 self.fails -= 1
-                down = ob.ChannelError(ob.ChannelOutcome.CHANNEL_FAILED, None, "channel_failed", "backend restarting")
+                down = ob.ChannelError(
+                    ob.ChannelOutcome.CHANNEL_FAILED,
+                    None,
+                    "channel_failed",
+                    "backend restarting",
+                )
                 return SimpleNamespace(error=down)
             return self.real.upload(digest, data, **kwargs)
 
@@ -6387,20 +7103,31 @@ def test_a_transcript_upload_the_platform_did_not_take_is_tried_again_before_the
 
         class Refusing:
             def upload(self, *_args: Any, **_kwargs: Any) -> Any:
-                final = ob.ChannelError(ob.ChannelOutcome.PERMANENT_ITEM, None, "artifact_budget_exceeded", "too big")
+                final = ob.ChannelError(
+                    ob.ChannelOutcome.PERMANENT_ITEM,
+                    None,
+                    "artifact_budget_exceeded",
+                    "too big",
+                )
                 return SimpleNamespace(error=final)
 
         adapter._artifacts = Refusing()
-        said = await adapter.upload_artifact(b"x", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+        said = await adapter.upload_artifact(
+            b"x", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
         return said, len(adapter._failed_uploads)
 
     assert asyncio.run(refused_for_good()) == (None, 0)
 
 
-def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_upload_another_retry_took() -> None:
+def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_upload_another_retry_took() -> (
+    None
+):
     from types import SimpleNamespace
 
-    down = ob.ChannelError(ob.ChannelOutcome.CHANNEL_FAILED, None, "channel_failed", "backend restarting")
+    down = ob.ChannelError(
+        ob.ChannelOutcome.CHANNEL_FAILED, None, "channel_failed", "backend restarting"
+    )
 
     class Down:
         def __init__(self) -> None:
@@ -6416,7 +7143,9 @@ def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_uploa
         adapter._artifacts = Down()
         adapter._upload_retry_backoff = (600.0,)
         adapter.best_effort_deadline = lambda: time.monotonic() - 1
-        transcript = await adapter.upload_artifact(b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+        transcript = await adapter.upload_artifact(
+            b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
 
         class Call:
             started_at = "2026-01-01T00:00:00.000Z"
@@ -6427,8 +7156,15 @@ def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_uploa
             recording_artifacts = ()
 
         receipt = ResultReceipt(
-            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
-            sub_goals=(), evaluations=(), call=Call(), failure=None,
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="passed",
+            sub_goals=(),
+            evaluations=(),
+            call=Call(),
+            failure=None,
         )
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")], len(adapter._failed_uploads)
@@ -6445,7 +7181,9 @@ def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_uploa
         adapter._artifacts = down_now
         adapter._upload_retry_backoff = (0.05, 600.0)
         assert adapter.best_effort_deadline() is None
-        transcript = await adapter.upload_artifact(b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1")
+        transcript = await adapter.upload_artifact(
+            b"{}", kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
 
         class Call:
             started_at = "2026-01-01T00:00:00.000Z"
@@ -6456,8 +7194,15 @@ def test_a_receipt_retries_only_within_the_best_effort_window_and_skips_an_uploa
             recording_artifacts = ()
 
         receipt = ResultReceipt(
-            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
-            sub_goals=(), evaluations=(), call=Call(), failure=None,
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="passed",
+            sub_goals=(),
+            evaluations=(),
+            call=Call(),
+            failure=None,
         )
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")], down_now.calls
@@ -6500,8 +7245,15 @@ def test_a_receipt_s_duplicate_commits_reach_the_platform_as_a_field() -> None:
             duplicate_commits=duplicates,
         )
         receipt = ResultReceipt(
-            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="failed",
-            sub_goals=(), evaluations=(), call=call, failure=None,
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="failed",
+            sub_goals=(),
+            evaluations=(),
+            call=call,
+            failure=None,
         )
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")]
@@ -6580,10 +7332,8 @@ def test_an_uploaded_tool_trace_is_masked_and_named_by_its_masked_bytes() -> Non
         "arguments": {"password": "[redacted]"},
         "result": "***",
     }
-    spooled = list((adapter._spool.root / "artifacts").rglob(f"{digest}*"))
-    assert spooled and all(
-        b"plainpass1" not in path.read_bytes() for path in spooled if path.is_file()
-    )
+    # Acked upload removes its offline mirror; raw secret never remains in the spool.
+    assert list((adapter._spool.root / "artifacts").rglob(f"{digest}*")) == []
     assert [entry["artifact_id"] for entry in adapter._manifest_entries] == [
         artifact_id
     ]
@@ -6637,6 +7387,34 @@ def test_an_upload_whose_masking_fails_is_refused_and_never_sent_raw(
     assert _MASKED_KEY not in "".join(said)
 
 
+def test_an_upload_holding_json_nested_deep_is_masked_and_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    said = _uploads(adapter, monkeypatch)
+    # Deep, and shallow enough for the json module on every supported Python (before 3.12 it
+    # stops near the recursion limit, 1,000 levels).
+    deep = "[" * 500 + "]" * 500
+    raw = json.dumps(
+        {
+            "name": "search",
+            "arguments": {"filter": deep, "password": "plainpass1"},
+            "result": "ok",
+            "ok": True,
+        }
+    ).encode()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
+    )
+
+    assert artifact_id is not None and artifact_id.startswith("sha256:")
+    sent = json.loads(transport.artifacts[artifact_id.removeprefix("sha256:")])
+    assert sent["arguments"] == {"filter": deep, "password": "[redacted]"}
+    assert not [message for message in said if "masking failed" in message]
+
+
 @pytest.mark.parametrize(
     "kind", [ob.ArtifactKind.TOOL_TRACE, ob.ArtifactKind.TRANSCRIPT]
 )
@@ -6682,13 +7460,18 @@ def test_an_upload_queued_to_try_again_holds_the_masked_bytes() -> None:
         adapter.upload_artifact(raw, kind=ob.ArtifactKind.TOOL_TRACE, scenario_key="s1")
     )
 
-    (queued, kind, _) = adapter._failed_uploads[artifact_id.removeprefix("sha256:")]
+    digest = artifact_id.removeprefix("sha256:")
+    (queued, kind, _) = adapter._failed_uploads[digest]
     assert kind is ob.ArtifactKind.TOOL_TRACE
-    assert b"plainpass1" not in queued and b"[redacted]" in queued
-    assert hashlib.sha256(queued).hexdigest() == artifact_id.removeprefix("sha256:")
+    assert queued is None
+    mirrored = (adapter._spool.root / "artifacts" / f"{digest}.bin").read_bytes()
+    assert b"plainpass1" not in mirrored and b"[redacted]" in mirrored
+    assert hashlib.sha256(mirrored).hexdigest() == digest
 
 
-def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> None:
+def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included() -> (
+    None
+):
     from fi.alk.harness.hosted_scheduler import CallSummary
 
     async def sent(policy_calls: int | None) -> dict[str, Any]:
@@ -6702,16 +7485,787 @@ def test_a_path_b_receipt_s_policy_call_count_reaches_the_platform_zero_included
             policy_calls=policy_calls,
         )
         receipt = ResultReceipt(
-            scenario_key="s1", scenario_id="platform-s1", scenario_attempt=1, world_index=0, status="passed",
-            sub_goals=(), evaluations=(), call=call, failure=None,
+            scenario_key="s1",
+            scenario_id="platform-s1",
+            scenario_attempt=1,
+            world_index=0,
+            status="passed",
+            sub_goals=(),
+            evaluations=(),
+            call=call,
+            failure=None,
         )
         await asyncio.wait_for(adapter.receipt(receipt), timeout=5)
         return transport.receipts[("job-1", "s1")]
 
     path_b = asyncio.run(sent(3))["call"]
     # The rules the reward was scored by travel with it, so Platform can refuse rules it does not know.
-    assert (path_b["policy_calls"], path_b["reward_definition"]) == (3, "futureagi.reward.v1")
+    assert (path_b["policy_calls"], path_b["reward_definition"]) == (
+        3,
+        "futureagi.reward.v2",
+    )
     # Zero is the answer that the agent never called the trainer's model, so it is sent.
     assert asyncio.run(sent(0))["call"]["policy_calls"] == 0
     other = asyncio.run(sent(None))["call"]
     assert "policy_calls" not in other and "reward_definition" not in other
+
+
+def test_load_simulator_secret_values_normalizes_legacy_fi_and_loads_harness_observability(
+    tmp_path: Path,
+) -> None:
+    legacy_path = tmp_path / "legacy-simulator-secrets.json"
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "FI_BASE_URL": "https://collector.example.test",
+                "FI_HARNESS_PROJECT": "hosted-harness-prod",
+                "FI_API_KEY": "legacy-obs-key",
+                "FI_SECRET_KEY": "legacy-obs-secret",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    legacy_values = he.load_simulator_secret_values(legacy_path)
+    assert legacy_values == {
+        "HARNESS_OBSERVABILITY_URL": "https://collector.example.test",
+        "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-prod",
+        "HARNESS_OBSERVABILITY_API_KEY": "legacy-obs-key",
+        "HARNESS_OBSERVABILITY_SECRET_KEY": "legacy-obs-secret",
+        "HARNESS_OBSERVABILITY": "off",
+    }
+    assert not any(k.startswith("FI_") for k in legacy_values)
+
+    canonical_path = tmp_path / "canonical-simulator-secrets.json"
+    canonical_path.write_text(
+        json.dumps(
+            {
+                "HARNESS_OBSERVABILITY_URL": "https://obs.example.test",
+                "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-v2",
+                "HARNESS_OBSERVABILITY": "off",
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert he.load_simulator_secret_values(canonical_path) == {
+        "HARNESS_OBSERVABILITY_URL": "https://obs.example.test",
+        "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-v2",
+        "HARNESS_OBSERVABILITY": "off",
+    }
+
+
+def test_run_job_marks_controller_process_so_ambient_fi_cannot_enable_observability(
+    monkeypatch,
+) -> None:
+    from fi.alk.harness import observability
+
+    monkeypatch.setenv("FI_API_KEY", "ambient-fi-key-value")
+    monkeypatch.setenv("FI_SECRET_KEY", "ambient-fi-secret-value")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    for name in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+        "ALK_REPOSITORY_ENV_NAMES",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert observability.enabled() is True
+
+    observed_states: list[tuple[bool, bool]] = []
+
+    def begin(job_id, run_id, context=None, secret_values=()):
+        observed_states.append(
+            ("ALK_RUNTIME_CONFIGURATION_NAMES" in os.environ, observability.enabled())
+        )
+
+    monkeypatch.setattr(observability, "begin", begin)
+
+    harness = _build_harness(scenarios=[], instances=1)
+    with mock.patch.dict(os.environ):
+        assert _run(harness) == he.EXIT_OK
+
+    assert observed_states == [(True, False)]
+
+
+def test_job_json_without_protected_evidence_bytes_parses_with_zero() -> None:
+    payload = _job().model_dump(mode="json")
+    payload["artifacts"].pop("protected_evidence_bytes", None)
+    assert "protected_evidence_bytes" not in payload["artifacts"]
+
+    parsed_old = HarnessJob.model_validate_json(json.dumps(payload))
+    assert parsed_old.artifacts.protected_evidence_bytes == 0
+
+    payload_with_share = {
+        **payload,
+        "artifacts": {**payload["artifacts"], "protected_evidence_bytes": 1024},
+    }
+    parsed_new = HarnessJob.model_validate_json(json.dumps(payload_with_share))
+    assert parsed_new.artifacts.protected_evidence_bytes == 1024
+
+    payload_larger_than_budget = {
+        **payload,
+        "artifacts": {
+            **payload["artifacts"],
+            "max_artifact_bytes": 500,
+            "protected_evidence_bytes": 1000,
+        },
+    }
+    parsed_clamped = HarnessJob.model_validate_json(
+        json.dumps(payload_larger_than_budget)
+    )
+    assert parsed_clamped.artifacts.protected_evidence_bytes == 1000
+
+
+def test_recording_past_the_protected_share_is_refused_locally_and_result_log_still_upload() -> (
+    None
+):
+    async def scenario() -> None:
+        recording_payload = b"R" * 5_001
+        recording_digest = hashlib.sha256(recording_payload).hexdigest()
+
+        class BudgetRecordingCallRunner:
+            def __init__(self, adapter: he.OutboundAdapter) -> None:
+                self._adapter = adapter
+
+            async def run(
+                self, scenario: FakeScenario, runtime: EnvironmentRuntime
+            ) -> CallOutcome:
+                del runtime
+                transcript_id = await self._adapter.upload_artifact(
+                    b"transcript-bytes",
+                    kind=ob.ArtifactKind.TRANSCRIPT,
+                    scenario_key=scenario.scenario_key,
+                )
+                recording_id = await self._adapter.upload_artifact(
+                    recording_payload,
+                    kind=ob.ArtifactKind.RECORDING_COMBINED,
+                    scenario_key=scenario.scenario_key,
+                )
+                now = _rfc3339(datetime.now(timezone.utc))
+                return CallOutcome(
+                    calls=(
+                        Call(
+                            name="tool",
+                            arguments={},
+                            result="ok",
+                            ok=True,
+                            error="",
+                            refused=False,
+                            at=0.0,
+                        ),
+                    ),
+                    turns=1,
+                    started_at=now,
+                    ended_at=now,
+                    duration_ms=10,
+                    transcript_artifact=transcript_id,
+                    recording_artifacts=(recording_id,) if recording_id else (),
+                )
+
+        scenarios = [FakeScenario("s1", "platform-s1", [FakeSubGoal("holds", True)])]
+        # B=10_000, P=5_000 -> media cap is 5_000. The 5_001-byte recording fits inside B
+        # but exceeds B - P, so the guest refuses it locally while tier-0 evidence still uploads.
+        harness = _build_harness(
+            scenarios=scenarios,
+            instances=1,
+            artifacts=HarnessArtifactPolicy(
+                level=ArtifactLevel.TRACES_AND_RECORDINGS,
+                max_artifact_bytes=10_000,
+                protected_evidence_bytes=5_000,
+            ),
+        )
+        harness.deps.build_call_runner = lambda adapter, context: (
+            BudgetRecordingCallRunner(adapter)
+        )
+        code = await he.run_job(
+            harness.job_path, harness.source, harness.output, deps=harness.deps
+        )
+        assert code == he.EXIT_OK
+
+        receipt_body = harness.transport.receipts[("job-1", "s1")]
+        assert receipt_body["status"] == "passed"
+        assert receipt_body["call"]["transcript_artifact"] is not None
+        assert receipt_body["call"]["recording_artifacts"] == []
+
+        assert recording_digest not in harness.transport.artifacts
+        assert harness.transport.manifests
+        manifest = harness.transport.manifests[-1]
+        assert manifest["complete"] is True
+        kinds = {entry["kind"] for entry in manifest["entries"]}
+        assert "recording_combined" not in kinds
+        assert {"build", "result", "log", "transcript"} <= kinds
+        for entry in manifest["entries"]:
+            assert (
+                entry["artifact_id"].removeprefix("sha256:")
+                in harness.transport.artifacts
+            )
+
+        log_events = [
+            r for r in harness.transport.event_records if r.get("type") == "log"
+        ]
+        assert any(
+            r["payload"]["level"] == "error"
+            and "kind=recording_combined" in r["payload"]["message"]
+            and "budget exhausted" in r["payload"]["message"]
+            for r in log_events
+        )
+
+    asyncio.run(scenario())
+
+
+def test_default_max_artifact_bytes_is_5_gib() -> None:
+    import inspect
+
+    from fi.alk.harness.artifacts import seal_artifacts
+
+    assert HarnessArtifactPolicy().max_artifact_bytes == 5_368_709_120
+    assert (
+        inspect.signature(seal_artifacts).parameters["max_bytes"].default
+        == 5_368_709_120
+    )
+
+
+def test_acked_upload_removes_offline_mirror() -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            b"acked-bytes", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    digest = artifact_id.removeprefix("sha256:")
+    assert adapter.acknowledged(artifact_id) is True
+    assert adapter._failed_uploads == {}
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert not (artifacts_dir / f"{digest}.json").exists()
+    assert not (artifacts_dir / f"{digest}.bin").exists()
+
+
+def test_queued_upload_keeps_mirror_until_retry_acks() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+    adapter._upload_retry_backoff = ()
+
+    class Flaky:
+        def __init__(self, real: Any, fails: int) -> None:
+            self.real, self.fails = real, fails
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if self.fails > 0:
+                self.fails -= 1
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    adapter._artifacts = Flaky(adapter._artifacts, fails=1)
+    payload = b"queued-then-acked"
+
+    async def exercise() -> None:
+        artifact_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert artifact_id is not None
+        digest = artifact_id.removeprefix("sha256:")
+        artifacts_dir = adapter._spool.root / "artifacts"
+        assert adapter.acknowledged(artifact_id) is False
+        assert digest in adapter._failed_uploads
+        assert (artifacts_dir / f"{digest}.json").is_file()
+        assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+        await adapter.retry_failed_uploads()
+        assert adapter.acknowledged(artifact_id) is True
+        assert adapter._failed_uploads == {}
+        assert transport.artifacts[digest] == payload
+        assert not (artifacts_dir / f"{digest}.json").exists()
+        assert not (artifacts_dir / f"{digest}.bin").exists()
+
+    asyncio.run(exercise())
+
+
+def test_final_refusal_keeps_mirror() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    class PermanentRefusal:
+        def upload(self, *_args: Any, **_kwargs: Any) -> Any:
+            return SimpleNamespace(
+                error=ob.ChannelError(
+                    ob.ChannelOutcome.PERMANENT_ITEM,
+                    422,
+                    "invalid_artifact",
+                    "rejected permanently",
+                )
+            )
+
+    adapter._artifacts = PermanentRefusal()
+    payload = b"permanently-refused"
+    digest = hashlib.sha256(payload).hexdigest()
+
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is None
+    assert adapter.acknowledged(f"sha256:{digest}") is False
+    assert adapter._failed_uploads == {}
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert (artifacts_dir / f"{digest}.json").is_file()
+    assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+
+def test_receipt_dropped_digest_stays_mirrored_after_late_ack() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+    adapter._upload_retry_backoff = ()
+
+    class FlakyThenUp:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.online = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.online:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.CHANNEL_FAILED,
+                        None,
+                        "channel_failed",
+                        "temporarily down",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    flaky = FlakyThenUp(adapter._artifacts)
+    adapter._artifacts = flaky
+
+    async def exercise() -> None:
+        transcript_id = await adapter.upload_artifact(
+            b'{"messages": []}', kind=ob.ArtifactKind.TRANSCRIPT, scenario_key="s1"
+        )
+        recording_id = await adapter.upload_artifact(
+            b"RIFF-audio", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert transcript_id is not None and recording_id is not None
+
+        class Call:
+            started_at = "2026-01-01T00:00:00.000Z"
+            ended_at = "2026-01-01T00:00:01.000Z"
+            duration_ms = 1000
+            turns = 1
+            transcript_artifact = transcript_id
+            recording_artifacts = (recording_id,)
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s1",
+                scenario_id="platform-s1",
+                scenario_attempt=1,
+                world_index=0,
+                status="passed",
+                sub_goals=(),
+                evaluations=(),
+                call=Call(),
+                failure=None,
+            )
+        )
+        receipt_body = transport.receipts[("job-1", "s1")]
+        assert receipt_body["call"]["transcript_artifact"] is None
+        assert receipt_body["call"]["recording_artifacts"] == []
+
+        flaky.online = True
+        await adapter.retry_failed_uploads()
+
+        artifacts_dir = adapter._spool.root / "artifacts"
+        for artifact_id in (transcript_id, recording_id):
+            digest = artifact_id.removeprefix("sha256:")
+            assert adapter.acknowledged(artifact_id) is True
+            assert (artifacts_dir / f"{digest}.json").is_file()
+            assert (artifacts_dir / f"{digest}.bin").is_file()
+        assert adapter._failed_uploads == {}
+
+    asyncio.run(exercise())
+
+
+def test_same_digest_acked_by_another_upload_leaves_retry_queue() -> None:
+    from types import SimpleNamespace
+
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    class FailOnce:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.failed = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.failed:
+                self.failed = True
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    adapter._artifacts = FailOnce(adapter._artifacts)
+    payload = b"shared-payload"
+
+    async def exercise() -> None:
+        first_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert first_id is not None
+        digest = first_id.removeprefix("sha256:")
+        assert digest in adapter._failed_uploads
+        assert adapter.acknowledged(first_id) is False
+
+        second_id = await adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s2"
+        )
+        assert second_id == first_id
+        assert adapter.acknowledged(first_id) is True
+        assert adapter._failed_uploads == {}
+        artifacts_dir = adapter._spool.root / "artifacts"
+        assert not (artifacts_dir / f"{digest}.json").exists()
+        assert not (artifacts_dir / f"{digest}.bin").exists()
+
+    asyncio.run(exercise())
+
+
+def test_mirror_unlink_error_does_not_fail_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        if self.parent.name == "artifacts":
+            raise OSError("permission denied")
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            b"unlink-fails", kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    assert adapter.acknowledged(artifact_id) is True
+
+
+def test_mirror_json_unlink_error_preserves_bin_file(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transport = FakeTransport()
+    adapter = _build_adapter(transport)
+    adapter.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+
+    real_unlink = Path.unlink
+    bin_unlink_attempted = False
+
+    def fail_json_unlink(self: Path, *args: Any, **kwargs: Any) -> None:
+        nonlocal bin_unlink_attempted
+        if self.parent.name == "artifacts" and self.suffix == ".json":
+            raise OSError("json locked")
+        if self.parent.name == "artifacts" and self.suffix == ".bin":
+            bin_unlink_attempted = True
+        real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_json_unlink)
+    payload = b"keep-bin-if-json-stays"
+    artifact_id = asyncio.run(
+        adapter.upload_artifact(
+            payload, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+    )
+    assert artifact_id is not None
+    digest = artifact_id.removeprefix("sha256:")
+    assert adapter.acknowledged(artifact_id) is True
+    assert bin_unlink_attempted is False
+    artifacts_dir = adapter._spool.root / "artifacts"
+    assert (artifacts_dir / f"{digest}.json").is_file()
+    assert (artifacts_dir / f"{digest}.bin").read_bytes() == payload
+
+
+def test_queued_upload_holds_no_bytes_when_mirrored_and_keeps_bytes_when_mirror_write_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    class Flaky:
+        def __init__(self, real: Any) -> None:
+            self.real = real
+            self.online = False
+
+        def upload(self, digest: str, data: bytes, **kwargs: Any) -> Any:
+            if not self.online:
+                return SimpleNamespace(
+                    error=ob.ChannelError(
+                        ob.ChannelOutcome.RETRYABLE,
+                        None,
+                        "unavailable",
+                        "try later",
+                    )
+                )
+            return self.real.upload(digest, data, **kwargs)
+
+    async def exercise() -> None:
+        # Case 1: mirror write succeeds -> no bytes pinned in _failed_uploads, retry reads .bin.
+        transport1 = FakeTransport()
+        adapter1 = _build_adapter(transport1)
+        adapter1.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter1._upload_retry_backoff = ()
+        flaky1 = Flaky(adapter1._artifacts)
+        adapter1._artifacts = flaky1
+
+        payload1 = b"mirrored-bytes"
+        id1 = await adapter1.upload_artifact(
+            payload1, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s1"
+        )
+        assert id1 is not None
+        digest1 = id1.removeprefix("sha256:")
+        assert adapter1._failed_uploads[digest1] == (
+            None,
+            ob.ArtifactKind.RECORDING_COMBINED,
+            "s1",
+        )
+        flaky1.online = True
+        await adapter1.retry_failed_uploads()
+        assert transport1.artifacts[digest1] == payload1
+        assert adapter1._failed_uploads == {}
+
+        # Case 2: mirror write fails -> bytes kept in memory, retry still succeeds.
+        transport2 = FakeTransport()
+        adapter2 = _build_adapter(transport2)
+        adapter2.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter2._upload_retry_backoff = ()
+        flaky2 = Flaky(adapter2._artifacts)
+        adapter2._artifacts = flaky2
+        monkeypatch.setattr(adapter2, "_persist_offline_artifact", lambda **_kw: False)
+
+        payload2 = b"in-memory-fallback-bytes"
+        id2 = await adapter2.upload_artifact(
+            payload2, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s2"
+        )
+        assert id2 is not None
+        digest2 = id2.removeprefix("sha256:")
+        assert adapter2._failed_uploads[digest2] == (
+            payload2,
+            ob.ArtifactKind.RECORDING_COMBINED,
+            "s2",
+        )
+        flaky2.online = True
+        await adapter2.retry_failed_uploads()
+        assert transport2.artifacts[digest2] == payload2
+        assert adapter2._failed_uploads == {}
+
+        # Case 3: mirrored .bin disappears before retry -> logged and dropped without crashing.
+        transport3 = FakeTransport()
+        adapter3 = _build_adapter(transport3)
+        adapter3.configure_artifacts(HarnessArtifactPolicy(level=ArtifactLevel.FULL))
+        adapter3._upload_retry_backoff = ()
+        flaky3 = Flaky(adapter3._artifacts)
+        adapter3._artifacts = flaky3
+
+        payload3 = b"missing-bin-bytes"
+        id3 = await adapter3.upload_artifact(
+            payload3, kind=ob.ArtifactKind.RECORDING_COMBINED, scenario_key="s3"
+        )
+        assert id3 is not None
+        digest3 = id3.removeprefix("sha256:")
+        (adapter3._spool.root / "artifacts" / f"{digest3}.bin").unlink()
+        flaky3.online = True
+        await adapter3.retry_failed_uploads()
+        assert digest3 not in adapter3._failed_uploads
+        assert digest3 not in transport3.artifacts
+
+    asyncio.run(exercise())
+
+
+def test_terminal_result_artifact_masks_failure_message_and_details() -> None:
+    async def scenario() -> None:
+        secret = "sk-live-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+        cred_url = "https://svcuser:supersecretpass99@db.example/app"
+        nested_api_key = "api-key-nested-value-99887766"
+        capabilities = _capabilities()
+        transport = FakeTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        tmp = Path(tempfile.mkdtemp(prefix="p10-result-mask-"))
+        events_spool = ob.OutboundSpool(tmp / "spool", "events", sequenced=True)
+        events_client = ob.EventsClient(
+            capabilities,
+            events_spool,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        results_client = ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        artifacts_client = ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        adapter = he.OutboundAdapter(
+            capabilities,
+            events_spool=events_spool,
+            events_client=events_client,
+            results_client=results_client,
+            artifacts_client=artifacts_client,
+            channel_state=channel_state,
+            extra_secret_values=(secret,),
+        )
+
+        failure = {
+            "domain": "infrastructure",
+            "stage": "building_environment",
+            "code": "provision_failed",
+            "message": f"provision_failed: dial {cred_url} token={secret}",
+            "details": {
+                "api_key": nested_api_key,
+                "nested": [f"upstream {cred_url} {secret}"],
+            },
+        }
+        original_snapshot = json.loads(json.dumps(failure))
+
+        await adapter.ensure_terminal_artifacts(
+            work_directory=tmp,
+            stage=HarnessStage.FAILED,
+            failure=failure,
+        )
+        await adapter.emit_terminal(
+            stage=HarnessStage.FAILED,
+            failure=failure,
+        )
+        await adapter.drain(complete=True)
+
+        assert failure == original_snapshot
+
+        result_uploads = [
+            data
+            for data in transport.artifacts.values()
+            if b'"scenario_counts"' in data and b'"failure"' in data
+        ]
+        assert len(result_uploads) == 1
+        result_text = result_uploads[0].decode("utf-8")
+        for sensitive in (secret, "supersecretpass99", nested_api_key):
+            assert sensitive not in result_text
+        result_payload = json.loads(result_text)
+        assert "***" in result_payload["failure"]["message"]
+        assert result_payload["failure"]["details"]["api_key"] == "[redacted]"
+
+        terminal = transport.terminal_events()[0]
+        terminal_text = json.dumps(terminal)
+        for sensitive in (secret, "supersecretpass99", nested_api_key):
+            assert sensitive not in terminal_text
+        assert terminal["payload"]["failure"]["details"]["api_key"] == "[redacted]"
+
+    asyncio.run(scenario())
+
+
+def test_receipt_failure_details_are_masked_before_sending() -> None:
+    async def scenario() -> None:
+        secret = "sk-live-yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+        capabilities = _capabilities()
+        transport = FakeTransport()
+        channel_state = ob.ChannelState()
+        retry_policy = ob.RetryPolicy()
+        tmp = Path(tempfile.mkdtemp(prefix="p10-receipt-details-"))
+        events_spool = ob.OutboundSpool(tmp / "spool", "events", sequenced=True)
+        events_client = ob.EventsClient(
+            capabilities,
+            events_spool,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        results_client = ob.ResultsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        artifacts_client = ob.ArtifactsClient(
+            capabilities,
+            transport,
+            retry_policy=retry_policy,
+            channel_state=channel_state,
+        )
+        adapter = he.OutboundAdapter(
+            capabilities,
+            events_spool=events_spool,
+            events_client=events_client,
+            results_client=results_client,
+            artifacts_client=artifacts_client,
+            channel_state=channel_state,
+            extra_secret_values=(secret,),
+        )
+
+        await adapter.receipt(
+            ResultReceipt(
+                scenario_key="s-details",
+                scenario_id="platform-s-details",
+                scenario_attempt=1,
+                world_index=0,
+                status="errored",
+                sub_goals=(),
+                evaluations=(),
+                call=None,
+                failure=ReceiptFailure(
+                    domain="agent",
+                    stage="running",
+                    code="call_failed",
+                    message=f"failed with {secret}",
+                    details={
+                        "password": "plain-db-password-42",
+                        "trace": f"auth https://u:pw99@host.example/x {secret}",
+                    },
+                ),
+            )
+        )
+        body = transport.receipts[("job-1", "s-details")]
+        body_text = json.dumps(body)
+        for sensitive in (secret, "plain-db-password-42", "pw99"):
+            assert sensitive not in body_text
+        assert body["failure"]["details"]["password"] == "[redacted]"
+
+    asyncio.run(scenario())

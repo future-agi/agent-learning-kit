@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -49,6 +50,42 @@ def test_workspace_is_created_before_real_source_build(tmp_path):
     built = build_process_tree(process, source_root=source, build_root=tmp_path / "build")
     assert (built / "workspace/project/built.txt").read_text() == "built"
     assert not (source / "workspace").exists()
+
+
+@pytest.mark.parametrize("entry", ["link", "big.bin", "node_modules", ".venv", "venv", "fifo"])
+def test_workspace_build_names_unsnapshotable_entry(tmp_path, entry):
+    from fi.alk.harness.bundle_v2 import SourceProcess
+    from fi.alk.harness.process_runtime import ProcessRuntimeError, build_process_tree
+
+    source = tmp_path / "source"
+    workspace = source / "ws"
+    workspace.mkdir(parents=True)
+    if entry == "link":
+        (workspace / "a.txt").write_text("source")
+        (workspace / entry).symlink_to("a.txt")
+    elif entry == "big.bin":
+        with (workspace / entry).open("wb") as stream:
+            stream.truncate(1536 * 1024)
+
+    def build_step(argv, *, cwd, **kwargs):
+        path = cwd / "ws" / entry
+        if entry == "fifo":
+            os.mkfifo(path)
+        elif entry in {"node_modules", ".venv", "venv"}:
+            path.mkdir()
+        return subprocess.CompletedProcess(argv, 0)
+
+    process = SourceProcess(
+        name="agent", working_directory=".", user="svc-agent", workspaces={"w": "ws"},
+        build_commands=[["build"]], run_command=["agent"],
+    )
+    with pytest.raises(ProcessRuntimeError) as error:
+        build_process_tree(
+            process, source_root=source, build_root=tmp_path / "build",
+            run=build_step, user_resolver=lambda _: None,
+        )
+    assert error.value.stage == "build"
+    assert f"workspace 'w': ws/{entry}:" in str(error.value)
 
 
 def world(root):
@@ -134,19 +171,72 @@ def test_setup_ready_and_check_reach_the_workspace_through_the_harness(tmp_path,
     assert phase(check, w.read_only(), "check") == "from child"
 
 
+# Authored phase code may not import the harness, so a hostile worker that skips the
+# handle frames its own requests with the standard library, as below. The framing is checked
+# against isolated_process's in test_the_hand_written_framing_is_the_channel_s_own, so these tests
+# keep speaking the real protocol if it changes.
+_FRAMING = """
+import json, os, socket, struct
+
+
+def _channel():
+    return socket.socket(fileno=os.dup(int(os.environ[{fd_env!r}])))
+
+
+def _send(channel, body):
+    channel.sendall(struct.pack('>I', len(body)) + body)
+
+
+def _encode(message):
+    return json.dumps(message).encode('utf-8')
+
+
+def _receive(channel):
+    def exactly(size):
+        chunks = b''
+        while len(chunks) < size:
+            chunk = channel.recv(size - len(chunks))
+            if not chunk:
+                raise EOFError('the channel closed')
+            chunks += chunk
+        return chunks
+
+    (size,) = struct.unpack('>I', exactly(4))
+    return json.loads(exactly(size))
+""".format(fd_env=isolated_process.CHANNEL_FD_ENV)
+
 # Scenario code that skips the handle and writes its own requests on the channel.
-_RAW_REQUESTS = """def {entry}(world):
-    import json, os, socket
-    from fi.alk.harness.isolated_process import (
-        CHANNEL_FD_ENV, encode_message, receive_message, send_message,
-    )
-    channel = socket.socket(fileno=os.dup(int(os.environ[CHANNEL_FD_ENV])))
+_RAW_REQUESTS = _FRAMING + """
+def {entry}(world):
+    channel = _channel()
     replies = []
     for request in {requests!r}:
-        send_message(channel, encode_message(request))
-        replies.append(receive_message(channel, limit=1 << 23))
+        _send(channel, _encode(request))
+        replies.append(_receive(channel))
     return json.dumps(replies)
 """
+
+
+def test_the_hand_written_framing_is_the_channel_s_own():
+    framing: dict = {}
+    exec(_FRAMING, framing)  # noqa: S102 - the test's own source
+    message = {"op": "read_file", "workspace": "project", "path": "caf\u00e9.txt"}
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        framing["_send"](ours, framing["_encode"](message))
+        assert isolated_process.receive_message(theirs, limit=1 << 20) == message
+        isolated_process.send_message(theirs, isolated_process.encode_message(message))
+        assert framing["_receive"](ours) == message
+
+
+def test_a_phase_cannot_import_the_harness_channel_helpers(tmp_path, phase):
+    from fi.alk.harness.hosted_scheduler import _PhaseCrashed
+
+    w = world(tmp_path / "workspace")
+    source = "def setup(world):\n    from fi.alk.harness.isolated_process import send_message\n"
+
+    with pytest.raises(_PhaseCrashed, match="setup worker raised ImportError"):
+        phase(source, w)
 
 
 def test_a_worker_cannot_make_the_harness_reach_outside_its_world(tmp_path, phase):
@@ -221,11 +311,9 @@ def test_text_no_file_can_hold_is_the_scenario_s_mistake_not_the_world_s(tmp_pat
 
 
 # Scenario code that breaks the channel, then finishes its phase.
-_BREAKS_THE_CHANNEL = """def setup(world):
-    import os, socket
-    from fi.alk.harness.isolated_process import CHANNEL_FD_ENV, encode_message, send_message
-    channel = socket.socket(fileno=os.dup(int(os.environ[CHANNEL_FD_ENV])))
-    send_message(channel, {body})
+_BREAKS_THE_CHANNEL = _FRAMING + """
+def setup(world):
+    _send(_channel(), {body})
     return 'finished'
 """
 
@@ -235,7 +323,7 @@ _BREAKS_THE_CHANNEL = """def setup(world):
     [
         "b'[' * 200000",  # nested past the parser's recursion limit
         "b'not json'",
-        "encode_message({'op': 'read_file', 'workspace': 'project', 'path': 'a.txt'})",
+        "_encode({'op': 'read_file', 'workspace': 'project', 'path': 'a.txt'})",
     ],
     ids=["deep-nesting", "not-json", "unread-reply"],
 )
@@ -538,3 +626,8 @@ def test_symlinked_workspace_ancestor_is_rejected(tmp_path):
     with pytest.raises(WorldUsageError):
         prepare_root(tmp_path / "alias/new")
     assert not (real / "new").exists()
+
+
+def test_ci_runs_this_file() -> None:
+    workflows = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "sdk-smoke.yml"
+    assert "tests/harness/test_native_workspace.py" in workflows.read_text(encoding="utf-8")

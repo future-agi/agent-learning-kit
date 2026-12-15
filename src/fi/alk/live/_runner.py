@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .._paths import project_root
+from .._paths import try_project_root
 from ..config import API_KEY_ENV_NAMES, SECRET_KEY_ENV_NAMES
 from ._transcript import TranscriptRecorder, redact_env_values
 
@@ -58,10 +58,16 @@ def scrubbed_lane_env(required_env: Sequence[str]) -> dict[str, str]:
 
 
 def kit_pythonpath() -> str:
-    """The src/ directory that makes ``fi.alk`` importable in a
-    worker subprocess (injected at spawn time, ARCH §2b Execution)."""
+    """The directory that makes ``fi.alk`` importable in a worker subprocess.
 
-    return str(project_root(__file__) / "src")
+    In a source checkout this is ``<repo>/src``. In an installed wheel/package
+    outside any checkout, return the package root (e.g. ``site-packages``)
+    instead of failing with ``agent_learning_kit_project_root_not_found``."""
+
+    root = try_project_root(__file__)
+    if root is not None:
+        return str(root / "src")
+    return str(Path(__file__).resolve().parents[3])
 
 
 @dataclasses.dataclass
@@ -92,7 +98,9 @@ def spawn_lane_subprocess(
 
     env = scrubbed_lane_env(required_env)
     if inject_kit_pythonpath:
-        env["PYTHONPATH"] = kit_pythonpath()
+        kp = kit_pythonpath()
+        if kp:
+            env["PYTHONPATH"] = kp
     argv = [str(arg) for arg in args]
     transcript.record(
         "lane",
@@ -376,11 +384,11 @@ def run_worker_once(
         row.update(passed=True, score=1.0, failure_layer=None, detail="")
         return row
     row.update(
-        passed=None if attribution.layer == "lane_infra" else False,
-        score=None if attribution.layer == "lane_infra" else 0.0,
+        passed=False if attribution.scored else None,
+        score=0.0 if attribution.scored else None,
         failure_layer=attribution.layer,
         detail=attribution.detail,
     )
-    if attribution.layer == "lane_infra":
+    if not attribution.scored:
         row["void_reason"] = attribution.detail
     return row

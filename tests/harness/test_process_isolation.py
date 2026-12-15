@@ -229,6 +229,52 @@ def test_a_declared_user_runs_with_no_groups_and_the_usual_umask(per_user, monke
     assert (seen["user"], seen["group"]) == (2001, 2001)
 
 
+def test_as_declared_user_grants_base_group_only_to_per_world_accounts(per_user, monkeypatch):
+    def _pw(name: str, uid: int) -> pwd.struct_passwd:
+        return pwd.struct_passwd((name, "x", uid, uid, "", f"/home/{name}", "/usr/sbin/nologin"))
+
+    by_name = {
+        "svc-control": _pw("svc-control", 2000),
+        "svc-agent": _pw("svc-agent", 2001),
+        "svc-tools": _pw("svc-tools", 2002),
+        "svc-data": _pw("svc-data", 2003),
+        "svc-door": _pw("svc-door", 2004),
+        "svc-agent-0": _pw("svc-agent-0", 2100),
+        "svc-tools-3": _pw("svc-tools-3", 2203),
+        "svc-data-1": _pw("svc-data-1", 2301),
+        "svc-door-7": _pw("svc-door-7", 2407),
+        "svc-control-0": _pw("svc-control-0", 2500),
+    }
+    by_uid = {entry.pw_uid: entry for entry in by_name.values()}
+
+    def _getpwuid(uid: int) -> pwd.struct_passwd:
+        if uid in by_uid:
+            return by_uid[uid]
+        raise KeyError(uid)
+
+    monkeypatch.setattr(pr.pwd, "getpwuid", _getpwuid)
+    monkeypatch.setattr(pr, "default_user_resolver", lambda name: by_name.get(name))
+
+    for world_uid, expected_base_gid in (
+        (2100, 2001),
+        (2203, 2002),
+        (2301, 2003),
+        (2407, 2004),
+    ):
+        kwargs = pr._as_declared_user({"user": world_uid, "group": world_uid})
+        assert kwargs["extra_groups"] == [expected_base_gid]
+        assert kwargs["group"] == world_uid
+        assert kwargs["umask"] == 0o022
+
+    # String username form works identically.
+    assert pr._as_declared_user({"user": "svc-agent-0", "group": 2100})["extra_groups"] == [2001]
+
+    # Base accounts, non-role accounts, and unknown UIDs get no supplementary groups.
+    for uid in (2001, 2002, 2003, 2004, 2500, 99999):
+        assert pr._as_declared_user({"user": uid, "group": uid})["extra_groups"] == []
+    assert pr._as_declared_user({"user": "unknown-0", "group": 99999})["extra_groups"] == []
+
+
 def test_without_isolation_the_seam_passes_its_arguments_through(monkeypatch):
     seen = {}
     monkeypatch.setattr(pr.containment, "run", lambda args, **kwargs: seen.update(kwargs))
@@ -357,6 +403,7 @@ def test_a_digest_rebuild_opens_the_directories_it_just_recreated(tmp_path, monk
     provider._manifest = object()
     provider._bundle_digest = "old"
     provider._secrets_loaded = True
+    provider._build_inputs_path = None
 
     def teardown(work_directory):
         for name in ("build", "worlds", "managed", "provider"):
@@ -677,3 +724,803 @@ def test_a_proposer_s_candidate_in_the_certify_sandbox_gets_no_author_credential
         os.umask(before)
     for name in (PROOFS, live_proof.LIVE_PROOFS, "scenario-proofs.json"):
         assert (tmp_path / name).stat().st_mode & 0o077 == 0, name
+
+
+def _user_exists(name: str) -> bool:
+    try:
+        pwd.getpwnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+@pytest.mark.skipif(
+    os.geteuid() != 0 or not _user_exists("svc-agent"),
+    reason="needs root and svc-agent user (isolation container)",
+)
+def test_agent_user_cannot_read_suite(per_user):
+    import json
+    import subprocess
+    import tempfile
+    from fi.alk.harness.bundle_v2 import ProcessUser
+
+    with tempfile.TemporaryDirectory() as raw_tmp:
+        root = Path(raw_tmp)
+        os.chmod(root, 0o755)
+        control_file = root / "readable.txt"
+        control_file.write_text("ok", encoding="utf-8")
+        os.chmod(control_file, 0o644)
+        bundle = root / "bundle"
+        files = [
+            bundle / "suite" / "scenarios" / "x" / "scenario.json",
+            bundle / "suite" / "scenarios" / "x" / "checks" / "c.py",
+            bundle / "suite" / "scenarios" / "x" / "solution" / "s.json",
+            bundle / "secrets.json",
+        ]
+        for path in files:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("secret", encoding="utf-8")
+
+        control = pwd.getpwnam("svc-control") if _user_exists("svc-control") else pwd.getpwuid(os.getuid())
+        for root_dir, _dirnames, filenames in os.walk(bundle):
+            os.chown(root_dir, control.pw_uid, control.pw_gid)
+            os.chmod(root_dir, 0o700)
+            for name in filenames:
+                p = Path(root_dir) / name
+                os.chown(p, control.pw_uid, control.pw_gid)
+                os.chmod(p, 0o600)
+
+        agent = pwd.getpwnam(ProcessUser.SVC_AGENT.value)
+        script = (
+            "import json, os, sys\n"
+            "control_file, bundle, parent_pid, *targets = sys.argv[1:]\n"
+            "results = {'control': open(control_file).read()}\n"
+            "for t in targets:\n"
+            "    try:\n"
+            "        open(t).read()\n"
+            "        results[t] = 'read'\n"
+            "    except PermissionError:\n"
+            "        results[t] = 'PermissionError'\n"
+            "try:\n"
+            "    os.listdir(bundle)\n"
+            "    results['listdir'] = 'read'\n"
+            "except PermissionError:\n"
+            "    results['listdir'] = 'PermissionError'\n"
+            "try:\n"
+            "    open(f'/proc/{parent_pid}/environ').read()\n"
+            "    results['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    results['environ'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "results['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
+            "print(json.dumps(results))\n"
+        )
+        kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
+        done = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                str(control_file),
+                str(bundle),
+                str(os.getpid()),
+                *(str(f) for f in files),
+            ],
+            capture_output=True,
+            text=True,
+            **kwargs,
+        )
+        assert done.returncode == 0, done.stderr
+        results = json.loads(done.stdout.strip())
+        assert results["control"] == "ok"
+        assert results["no_new_privs"] == "1"
+        for f in files:
+            assert results[str(f)] == "PermissionError"
+        assert results["listdir"] == "PermissionError"
+        assert results["environ"] == "PermissionError"
+
+
+def test_as_declared_user_sets_no_new_privs_only_for_svc_agent(per_user, monkeypatch):
+    called = []
+    monkeypatch.setattr(privilege, "set_no_new_privs", lambda: called.append("no_new_privs"))
+    agent_result = pr._as_declared_user(
+        {"user": 2001, "group": 2001, "preexec_fn": lambda: called.append("existing")}
+    )
+    agent_result["preexec_fn"]()
+    assert called == ["no_new_privs", "existing"]
+
+    called.clear()
+    tools_result = pr._as_declared_user({"user": 2002, "group": 2002})
+    assert "preexec_fn" not in tools_result
+
+    tools_with_preexec = pr._as_declared_user(
+        {"user": 2002, "group": 2002, "preexec_fn": lambda: called.append("tools_existing")}
+    )
+    tools_with_preexec["preexec_fn"]()
+    assert called == ["tools_existing"]
+
+
+def test_desktop_and_browser_launchers_set_no_new_privs(monkeypatch):
+    from fi.alk.harness import browser_door, desktop_door
+
+    assert "prctl(38, 1, 0, 0, 0)" in browser_door._PIPE_EXEC_HELPER
+    monkeypatch.setattr(desktop_door, "can_drop_privileges", lambda: True)
+    session = desktop_door.DesktopSession.__new__(desktop_door.DesktopSession)
+    session._uid = 2001
+    session._gid = 2001
+    assert session._popen_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
+    assert session._run_as_agent_kwargs({})["preexec_fn"] is privilege.set_no_new_privs
+
+
+def test_a_sandbox_that_cannot_isolate_clears_ambient_capabilities_before_serving(monkeypatch):
+    import uvicorn
+
+    from fi.alk.harness import privilege, sandbox_server
+
+    order: list[str] = []
+
+    def unavailable():
+        raise IsolationUnavailable("process_isolation_unavailable: no capabilities")
+
+    monkeypatch.setattr(privilege, "establish_isolation", unavailable)
+    monkeypatch.setattr(privilege, "drop_ambient_capabilities", lambda: order.append("drop") or True)
+    monkeypatch.setattr(uvicorn, "run", lambda *args, **kwargs: order.append("serve"))
+    monkeypatch.setenv("ALK_SANDBOX_TOKEN", "t" * 32)
+    monkeypatch.setenv("ALK_SANDBOX_HOST", "127.0.0.1")
+
+    sandbox_server.main()
+
+    assert order == ["drop", "serve"]
+
+
+def test_dropping_ambient_capabilities_never_raises(monkeypatch):
+    from fi.alk.harness import privilege
+
+    def fails():
+        raise IsolationUnavailable("process_isolation_unavailable: errno 1")
+
+    monkeypatch.setattr(privilege, "_clear_ambient_capabilities", fails)
+    monkeypatch.setattr(privilege.sys, "platform", "linux")
+    assert privilege.drop_ambient_capabilities() is False
+
+
+_REQUIRES_ISOLATION_CONTAINER = pytest.mark.skipif(
+    os.geteuid() != 0 or not _user_exists("svc-agent") or not _user_exists("svc-control"),
+    reason="requires root and svc-control/svc-agent users (hosted isolation container)",
+)
+
+
+def _run_as_svc_agent(script: str, *args: str) -> dict[str, object]:
+    import json
+    import subprocess
+
+    agent = pwd.getpwnam("svc-agent")
+    kwargs = pr._as_declared_user({"user": agent.pw_uid, "group": agent.pw_gid})
+    done = subprocess.run(
+        [sys.executable, "-c", script, *args],
+        capture_output=True,
+        text=True,
+        **kwargs,
+    )
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout.strip())
+
+
+def _chown_tree(root: Path, uid: int, gid: int) -> None:
+    os.chown(root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames:
+            os.chown(os.path.join(dirpath, name), uid, gid)
+        for name in filenames:
+            os.chown(os.path.join(dirpath, name), uid, gid)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_agent_user_cannot_read_svc_control_environ(per_user):
+    import subprocess
+
+    control = pwd.getpwnam("svc-control")
+    control_proc = subprocess.Popen(
+        [sys.executable, "-c", "import sys, time; sys.stdout.write('ready\\n'); sys.stdout.flush(); time.sleep(30)"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        user=control.pw_uid,
+        group=control.pw_gid,
+        env={"PATH": os.environ.get("PATH", "/usr/bin"), "ALK_CONTROL_SECRET": "control-only-secret"},
+    )
+    try:
+        assert control_proc.stdout is not None
+        assert control_proc.stdout.readline() == "ready\n"
+        probe = (
+            "import json, os, sys\n"
+            "pid = int(sys.argv[1])\n"
+            "out = {}\n"
+            "try:\n"
+            "    open(f'/proc/{pid}/environ').read()\n"
+            "    out['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['environ'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.kill(pid, 0)\n"
+            "    out['kill'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    out['kill'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "out['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
+            "out['cap_eff'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('CapEff:')), '')\n"
+            "print(json.dumps(out))\n"
+        )
+        results = _run_as_svc_agent(probe, str(control_proc.pid))
+        assert results["environ"] == "PermissionError"
+        assert results["kill"] == "PermissionError"
+        assert results["no_new_privs"] == "1"
+        assert results["cap_eff"] == "0000000000000000"
+    finally:
+        control_proc.terminate()
+        control_proc.wait(timeout=5)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_real_staging_layout_ownership_and_permissions(per_user):
+    import uuid
+    from fi.alk.harness import releases
+    from fi.alk.harness.actors import ACTOR_RULES_FILE, ACTORS_FILE
+
+    work_root = Path("/work")
+    assert work_root.is_dir()
+    control = pwd.getpwnam("svc-control")
+    work_stat = work_root.stat()
+    assert work_stat.st_uid == control.pw_uid
+    assert (work_stat.st_mode & 0o777) == 0o755
+
+    run_dir = work_root / f"iso-staging-{uuid.uuid4().hex[:8]}"
+    try:
+        source_dir = run_dir / "source"
+        source_dir.mkdir(parents=True)
+        agent_py = source_dir / "agent.py"
+        agent_py.write_text("print('agent')\n", encoding="utf-8")
+
+        bundle_dir = run_dir / "environment-bundle"
+        checks_dir = bundle_dir / "suite" / "scenarios" / "s1" / "checks"
+        verifier_dir = bundle_dir / "verifier"
+        checks_dir.mkdir(parents=True)
+        verifier_dir.mkdir(parents=True)
+        check_file = checks_dir / "c.py"
+        check_file.write_text("def check(): return 1.0\n", encoding="utf-8")
+        verifier_file = verifier_dir / "v.py"
+        verifier_file.write_text("SECRET = 'grader'\n", encoding="utf-8")
+        actors = bundle_dir / ACTORS_FILE
+        actors.write_text('{"actors": []}\n', encoding="utf-8")
+        actor_rules = bundle_dir / ACTOR_RULES_FILE
+        actor_rules.write_text('{"rules": []}\n', encoding="utf-8")
+
+        os.chmod(run_dir, 0o755)
+        os.chmod(source_dir, 0o755)
+        os.chmod(agent_py, 0o644)
+        os.chmod(bundle_dir, 0o755)
+        hosted_entrypoint.close_actor_files(bundle_dir, chown=lambda p, u, g: os.chown(p, control.pw_uid, control.pw_gid))
+        releases._restrict_tree_permissions(bundle_dir / "suite")
+        releases._restrict_tree_permissions(verifier_dir)
+        _chown_tree(run_dir, control.pw_uid, control.pw_gid)
+
+        probe = (
+            "import json, pathlib, sys\n"
+            "work_root, agent_py, checks_dir, *blocked = sys.argv[1:]\n"
+            "out = {'agent_py': pathlib.Path(agent_py).read_text(encoding='utf-8').strip()}\n"
+            "for target in [str(pathlib.Path(work_root) / 'probe.txt'), str(pathlib.Path(checks_dir) / 'tamper.py')]:\n"
+            "    try:\n"
+            "        pathlib.Path(target).write_text('x', encoding='utf-8')\n"
+            "        out[target] = 'wrote'\n"
+            "    except PermissionError:\n"
+            "        out[target] = 'PermissionError'\n"
+            "for path in blocked:\n"
+            "    try:\n"
+            "        pathlib.Path(path).read_text(encoding='utf-8')\n"
+            "        out[path] = 'read'\n"
+            "    except PermissionError:\n"
+            "        out[path] = 'PermissionError'\n"
+            "print(json.dumps(out))\n"
+        )
+        blocked_paths = [str(actors), str(actor_rules), str(check_file), str(verifier_file)]
+        results = _run_as_svc_agent(probe, str(work_root), str(agent_py), str(checks_dir), *blocked_paths)
+        assert results["agent_py"] == "print('agent')"
+        assert results[str(work_root / "probe.txt")] == "PermissionError"
+        assert results[str(checks_dir / "tamper.py")] == "PermissionError"
+        for path in blocked_paths:
+            assert results[path] == "PermissionError"
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+def test_rl_serve_loop_under_per_user_isolation(monkeypatch, per_user):
+    import json
+    import socket
+    import subprocess
+    import time
+    import urllib.request
+    import uuid
+    from fi.alk.environments import designed, retail
+    from fi.alk.harness import releases
+    from fi.alk.harness.suite_splits import split_suite
+
+    control = pwd.getpwnam("svc-control")
+    run_dir = Path("/work") / f"iso-rl-{uuid.uuid4().hex[:8]}"
+    server = None
+    try:
+        staged = run_dir / "staged"
+        here = Path(retail.__file__).parent
+        with monkeypatch.context() as m:
+            m.setenv("ALK_HANDLER_ISOLATION", "in-process")
+            designed.build_environment(here, staged / "environment")
+            designed.build_suite(here, staged / "suite", staged / "environment")
+        roster = dict(split_suite(staged / "suite"))
+        os.chmod(run_dir, 0o755)
+        os.chmod(staged, 0o755)
+        releases._restrict_tree_permissions(staged / "suite")
+        _chown_tree(run_dir, control.pw_uid, control.pw_gid)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+
+        token = f"iso-rl-token-{uuid.uuid4().hex}"
+        src_root = str(Path(__file__).resolve().parents[2] / "src")
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin"),
+            "HOME": control.pw_dir,
+            "PYTHONPATH": src_root,
+            "ALK_SANDBOX_HOST": "127.0.0.1",
+            "ALK_SANDBOX_PORT": str(port),
+            "ALK_SANDBOX_TOKEN": token,
+            "ALK_SANDBOX_ROOT": str(run_dir),
+            "ALK_SANDBOX_RL_SERVE": "1",
+            privilege.ISOLATION_ENV: "required",
+        }
+        cmd = [
+            "setpriv",
+            f"--reuid={control.pw_uid}",
+            f"--regid={control.pw_gid}",
+            "--clear-groups",
+            "--inh-caps=+chown,+dac_override,+fowner,+kill,+setgid,+setuid",
+            "--ambient-caps=+chown,+dac_override,+fowner,+kill,+setgid,+setuid",
+            sys.executable,
+            "-m",
+            "fi.alk.harness.sandbox_server",
+        ]
+        server = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        base_url = f"http://127.0.0.1:{port}"
+        auth_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        health = None
+        for _ in range(50):
+            if server.poll() is not None:
+                out, err = server.communicate(timeout=2)
+                pytest.fail(f"sandbox_server exited early ({server.returncode}):\n{out}\n{err}")
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=1) as resp:
+                    health = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception:
+                time.sleep(0.1)
+        assert health is not None, "sandbox_server /health did not become ready"
+        assert health["isolation"] == "per_user", health
+
+        serve_req = urllib.request.Request(
+            f"{base_url}/rl/serve",
+            data=json.dumps({"environment": "retail", "bundle_root": str(staged), "roster": roster}).encode("utf-8"),
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(serve_req, timeout=10) as resp:
+            served = json.loads(resp.read().decode("utf-8"))
+        assert resp.status == 200
+        assert served["environment"] == "retail"
+        assert served["tasks"] > 0
+
+        list_req = urllib.request.Request(f"{base_url}/list_environments", headers={"Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(list_req, timeout=5) as resp:
+            envs = json.loads(resp.read().decode("utf-8"))
+        assert "retail" in envs
+
+        sess_req = urllib.request.Request(
+            f"{base_url}/create_session",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(sess_req, timeout=5) as resp:
+            sess_body = resp.read().decode("utf-8")
+        assert resp.status == 200
+        assert "data:" in sess_body
+
+        probe = (
+            "import json, os, sys\n"
+            "pid, suite_dir = int(sys.argv[1]), sys.argv[2]\n"
+            "out = {}\n"
+            "try:\n"
+            "    open(f'/proc/{pid}/environ').read()\n"
+            "    out['environ'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['environ'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.kill(pid, 0)\n"
+            "    out['kill'] = 'allowed'\n"
+            "except PermissionError:\n"
+            "    out['kill'] = 'PermissionError'\n"
+            "try:\n"
+            "    os.listdir(suite_dir)\n"
+            "    out['suite'] = 'read'\n"
+            "except PermissionError:\n"
+            "    out['suite'] = 'PermissionError'\n"
+            "status = open('/proc/self/status').read()\n"
+            "out['no_new_privs'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('NoNewPrivs:')), '')\n"
+            "out['cap_eff'] = next((l.split(':', 1)[1].strip() for l in status.splitlines() if l.startswith('CapEff:')), '')\n"
+            "print(json.dumps(out))\n"
+        )
+        results = _run_as_svc_agent(probe, str(server.pid), str(staged / "suite"))
+        assert results["environ"] == "PermissionError"
+        assert results["kill"] == "PermissionError"
+        assert results["suite"] == "PermissionError"
+        assert results["no_new_privs"] == "1"
+        assert results["cap_eff"] == "0000000000000000"
+    finally:
+        if server is not None and server.poll() is None:
+            server.terminate()
+            server.wait(timeout=5)
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+@_REQUIRES_ISOLATION_CONTAINER
+@pytest.mark.skipif(
+    not all(
+        _user_exists(name)
+        for name in ("svc-agent-0", "svc-agent-1", "svc-tools-0", "svc-door-0")
+    ),
+    reason="requires per-world pool users (svc-agent-0/1, svc-tools-0, svc-door-0)",
+)
+def test_per_world_accounts_read_shared_build_trees_and_stay_isolated(per_user):
+    import json
+    import subprocess
+    import uuid
+
+    from fi.alk.harness import user_files
+    from fi.alk.harness.bundle_v2 import ProcessUser, SourceProcess
+
+    control = pwd.getpwnam("svc-control")
+    run_dir = Path("/work") / f"iso-pool-share-{uuid.uuid4().hex[:8]}"
+    previous_umask = os.umask(0o077)
+    try:
+        pr._open_for_declared_users(run_dir, worlds=2)
+
+        # Go-rwx source trees mimicking Platform's `chmod -R go-rwx /work` under umask 077.
+        source_root = run_dir / "source"
+        (source_root / "py_agent").mkdir(parents=True, mode=0o700)
+        (source_root / "py_agent" / "app.py").write_text("import sample_pkg\n", encoding="utf-8")
+        (source_root / "node_agent").mkdir(parents=True, mode=0o700)
+        (source_root / "node_agent" / "index.js").write_text(
+            "require('demo-pkg');\n", encoding="utf-8"
+        )
+        (source_root / "world_door").mkdir(parents=True, mode=0o700)
+        (source_root / "world_door" / "server.py").write_text(
+            "DOOR_READY = True\n", encoding="utf-8"
+        )
+        for root_dir, dirnames, filenames in os.walk(source_root):
+            os.chmod(root_dir, 0o700)
+            for name in filenames:
+                os.chmod(Path(root_dir) / name, 0o600)
+
+        # Private svc-control files that no per-world account may ever read.
+        secrets_file = run_dir / "secrets.json"
+        secrets_file.write_text('{"API_KEY": "top-secret"}\n', encoding="utf-8")
+        os.chmod(secrets_file, 0o600)
+        os.chown(secrets_file, control.pw_uid, control.pw_gid)
+        suite_dir = run_dir / "suite"
+        suite_dir.mkdir(mode=0o700)
+        (suite_dir / "case.json").write_text('{"secret": true}\n', encoding="utf-8")
+        os.chmod(suite_dir / "case.json", 0o600)
+        _chown_tree(suite_dir, control.pw_uid, control.pw_gid)
+
+        build_root = run_dir / "build"
+
+        # 1. Build Python agent (.venv created under umask 077 inside build tree, including a
+        #    hard-linked uv-style package file and a hard-linked setuid binary).
+        py_proc = SourceProcess(
+            name="agent",
+            user=ProcessUser.SVC_AGENT,
+            working_directory="py_agent",
+            build_commands=[
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, pathlib; os.umask(0o077); "
+                        "site = pathlib.Path('.venv/lib/site-packages/sample_pkg'); "
+                        "site.mkdir(parents=True, mode=0o700); "
+                        "(site / '__init__.py').write_text('from .linked import LINKED\\nVALUE = 42\\n'); "
+                        "os.chmod(site / '__init__.py', 0o600); "
+                        "uv_cache = pathlib.Path('.alk-runtime/cache/uv'); "
+                        "uv_cache.mkdir(parents=True, mode=0o700); "
+                        "cached = uv_cache / 'linked.py'; "
+                        "cached.write_text('LINKED = 99\\n'); "
+                        "os.chmod(cached, 0o600); "
+                        "os.link(cached, site / 'linked.py'); "
+                        "suid = pathlib.Path('.venv/suid_tool'); "
+                        "suid.write_text('#!/bin/sh\\n'); "
+                        "os.chmod(suid, 0o4770); "
+                        "os.link(suid, uv_cache / 'suid_tool')"
+                    ),
+                ]
+            ],
+            run_command=[sys.executable, "app.py"],
+            environment={},
+        )
+        py_build = pr.build_process_tree(
+            py_proc,
+            source_root=source_root,
+            build_root=build_root,
+            user_resolver=pr.default_user_resolver,
+            require_declared_user=True,
+        )
+        # Hard-linked setuid binary must have setuid and group-write stripped.
+        assert (py_build / ".venv" / "suid_tool").stat().st_mode & 0o6022 == 0
+
+        # 2. Build Node agent (node_modules created owner-only inside build tree).
+        node_proc = SourceProcess(
+            name="node-agent",
+            user=ProcessUser.SVC_AGENT,
+            working_directory="node_agent",
+            build_commands=[
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, pathlib; os.umask(0o077); "
+                        "mod = pathlib.Path('node_modules/demo-pkg'); "
+                        "mod.mkdir(parents=True, mode=0o700); "
+                        "(mod / 'index.js').write_text('module.exports = 7;\\n'); "
+                        "os.chmod(mod / 'index.js', 0o600)"
+                    ),
+                ]
+            ],
+            run_command=["node", "index.js"],
+            environment={},
+        )
+        node_build = pr.build_process_tree(
+            node_proc,
+            source_root=source_root,
+            build_root=build_root,
+            user_resolver=pr.default_user_resolver,
+            require_declared_user=True,
+        )
+
+        # 3. Build world-door (no build commands; base-owned build tree).
+        door_proc = SourceProcess(
+            name="world-door",
+            user=ProcessUser.SVC_DOOR,
+            source_origin="bundle",
+            working_directory="world_door",
+            run_command=[sys.executable, "server.py"],
+            environment={},
+        )
+        door_build = pr.build_process_tree(
+            door_proc,
+            source_root=source_root,
+            build_root=build_root,
+            user_resolver=pr.default_user_resolver,
+            require_declared_user=True,
+        )
+
+        # 4. Build single-world svc-tools process and spawn via spawn_source_process to prove
+        #    svc-tools-0 can write to its runtime XDG_CACHE_HOME and fallback HOME.
+        (source_root / "tools_svc").mkdir(parents=True, mode=0o700)
+        (source_root / "tools_svc" / "server.py").write_text("OK = True\n", encoding="utf-8")
+        os.chmod(source_root / "tools_svc" / "server.py", 0o600)
+        tools_proc = SourceProcess(
+            name="tools-svc",
+            user=ProcessUser.SVC_TOOLS,
+            working_directory="tools_svc",
+            build_commands=[
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import os, pathlib; os.umask(0o077); "
+                        "venv = pathlib.Path('.venv'); venv.mkdir(mode=0o700); "
+                        "(venv / 'marker.txt').write_text('tools-venv'); "
+                        "os.chmod(venv / 'marker.txt', 0o600)"
+                    ),
+                ]
+            ],
+            run_command=[sys.executable, "server.py"],
+            environment={},
+        )
+        tools_build = pr.build_process_tree(
+            tools_proc,
+            source_root=source_root,
+            build_root=build_root,
+            user_resolver=pr.default_user_resolver,
+            require_declared_user=True,
+        )
+        tools_spawn_captured: dict[str, object] = {}
+
+        class _NoopHandle:
+            pid = 1
+
+            def is_running(self) -> bool:
+                return True
+
+            def captured_output(self) -> str:
+                return ""
+
+            def terminate(self) -> None:
+                pass
+
+            def interrupt(self) -> None:
+                pass
+
+            def wait(self, timeout: float) -> bool:
+                return True
+
+            def kill(self) -> None:
+                pass
+
+        def _capture_tools_runner(argv, *, cwd, env, log_path, user=None, group=None):
+            tools_spawn_captured.update({"cwd": cwd, "env": dict(env), "user": user, "group": group})
+            return _NoopHandle()
+
+        pr.spawn_source_process(
+            tools_proc,
+            build_dir=tools_build,
+            world_dir=run_dir / "worlds" / "w0" / "tools-svc",
+            world_index=0,
+            port_plan=pr.PortPlan(
+                ordinals={"tools-svc": 0},
+                job_shared=frozenset(),
+                fixed_ports={},
+                effective_instances=1,
+                degraded_reason=None,
+            ),
+            configuration_addresses={},
+            secret_values={},
+            secret_purposes={},
+            runner=_capture_tools_runner,
+            user_resolver=pr.default_user_resolver,
+            require_declared_user=True,
+        )
+
+        # Prepare per-world private runtime copies with linked shared build outputs.
+        world_runtimes: dict[tuple[str, int], Path] = {}
+        for world_idx in (0, 1):
+            pw = pwd.getpwnam(f"svc-agent-{world_idx}")
+            for label, bdir in (("py", py_build), ("node", node_build)):
+                wdir = run_dir / "worlds" / f"w{world_idx}" / label
+                wdir.mkdir(parents=True, exist_ok=True)
+                os.chown(wdir, pw.pw_uid, pw.pw_gid)
+                os.chmod(wdir, 0o700)
+                rdir = wdir / "runtime"
+                user_files.copy_tree(
+                    bdir, rdir, ignore=pr._IGNORED_GENERATED_SOURCE_DIRECTORIES
+                )
+                user_files.own_tree(rdir, uid=pw.pw_uid, gid=pw.pw_gid)
+                pr._link_shared_build_outputs(bdir, rdir)
+                world_runtimes[(label, world_idx)] = rdir
+            marker = run_dir / "worlds" / f"w{world_idx}" / "py" / "private.txt"
+            marker.write_text(f"world-{world_idx}-only\n", encoding="utf-8")
+            os.chmod(marker, 0o600)
+            os.chown(marker, pw.pw_uid, pw.pw_gid)
+
+        def _run_as(username: str, script: str, *args: str) -> dict[str, object]:
+            entry = pwd.getpwnam(username)
+            kwargs = pr._as_declared_user({"user": entry.pw_uid, "group": entry.pw_gid})
+            done = subprocess.run(
+                [sys.executable, "-c", script, *args],
+                capture_output=True,
+                text=True,
+                check=False,
+                **kwargs,
+            )
+            assert done.returncode == 0, done.stderr
+            return json.loads(done.stdout.strip())
+
+        # Positive checks: svc-agent-0 and svc-agent-1 read through .venv (including hard-linked
+        # uv-style files) & node_modules links.
+        agent_probe = (
+            "import json, pathlib, sys\n"
+            "py_rt, node_rt = map(pathlib.Path, sys.argv[1:3])\n"
+            "sys.path.insert(0, str(py_rt / '.venv' / 'lib' / 'site-packages'))\n"
+            "import sample_pkg\n"
+            "node_text = (node_rt / 'node_modules' / 'demo-pkg' / 'index.js').read_text().strip()\n"
+            "print(json.dumps({'py_val': sample_pkg.VALUE, 'linked': sample_pkg.LINKED, 'node_text': node_text}))\n"
+        )
+        for world_idx in (0, 1):
+            res = _run_as(
+                f"svc-agent-{world_idx}",
+                agent_probe,
+                str(world_runtimes[("py", world_idx)]),
+                str(world_runtimes[("node", world_idx)]),
+            )
+            assert res == {"py_val": 42, "linked": 99, "node_text": "module.exports = 7;"}
+
+        # Positive check: svc-door-0 reads build/world-door/server.py directly.
+        door_res = _run_as(
+            "svc-door-0",
+            "import json, pathlib, sys; print(json.dumps({'text': pathlib.Path(sys.argv[1]).read_text().strip()}))",
+            str(door_build / "server.py"),
+        )
+        assert door_res == {"text": "DOOR_READY = True"}
+
+        # Positive check: single-world svc-tools-0 can write to XDG_CACHE_HOME & HOME and read
+        # its linked .venv via the base svc-tools group.
+        tools_env = tools_spawn_captured["env"]
+        assert isinstance(tools_env, dict)
+        tools_cwd = tools_spawn_captured["cwd"]
+        assert isinstance(tools_cwd, Path)
+        tools_ok = _run_as(
+            "svc-tools-0",
+            (
+                "import json, pathlib, sys\n"
+                "cache_dir, home_dir, rt_dir = map(pathlib.Path, sys.argv[1:4])\n"
+                "(cache_dir / 'uv-lock').write_text('ok')\n"
+                "(home_dir / '.npmrc').write_text('ok')\n"
+                "marker = (rt_dir / '.venv' / 'marker.txt').read_text().strip()\n"
+                "print(json.dumps({'marker': marker, 'cache': True, 'home': True}))\n"
+            ),
+            tools_env["XDG_CACHE_HOME"],
+            tools_env["HOME"],
+            str(tools_cwd),
+        )
+        assert tools_ok == {"marker": "tools-venv", "cache": True, "home": True}
+
+        # Negative checks: cross-role, write-to-shared, cross-world, and svc-control secrets/suite.
+        neg_probe = (
+            "import json, pathlib, sys\n"
+            "read_targets = sys.argv[1:4]\n"
+            "write_target = pathlib.Path(sys.argv[4])\n"
+            "out = {}\n"
+            "for target in read_targets:\n"
+            "    try:\n"
+            "        pathlib.Path(target).read_text()\n"
+            "        out[target] = 'read'\n"
+            "    except PermissionError:\n"
+            "        out[target] = 'PermissionError'\n"
+            "try:\n"
+            "    write_target.write_text('tamper')\n"
+            "    out['write_venv'] = 'wrote'\n"
+            "except PermissionError:\n"
+            "    out['write_venv'] = 'PermissionError'\n"
+            "print(json.dumps(out))\n"
+        )
+        w1_private = run_dir / "worlds" / "w1" / "py" / "private.txt"
+        agent0_neg = _run_as(
+            "svc-agent-0",
+            neg_probe,
+            str(w1_private),
+            str(secrets_file),
+            str(suite_dir / "case.json"),
+            str(world_runtimes[("py", 0)] / ".venv" / "tamper.txt"),
+        )
+        assert agent0_neg[str(w1_private)] == "PermissionError"
+        assert agent0_neg[str(secrets_file)] == "PermissionError"
+        assert agent0_neg[str(suite_dir / "case.json")] == "PermissionError"
+        assert agent0_neg["write_venv"] == "PermissionError"
+
+        tools0_neg = _run_as(
+            "svc-tools-0",
+            (
+                "import json, pathlib, sys\n"
+                "try:\n"
+                "    pathlib.Path(sys.argv[1]).read_text()\n"
+                "    out = 'read'\n"
+                "except PermissionError:\n"
+                "    out = 'PermissionError'\n"
+                "print(json.dumps({'agent_build': out}))\n"
+            ),
+            str(py_build / "app.py"),
+        )
+        assert tools0_neg == {"agent_build": "PermissionError"}
+    finally:
+        os.umask(previous_umask)
+        shutil.rmtree(run_dir, ignore_errors=True)
+
