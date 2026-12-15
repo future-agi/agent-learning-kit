@@ -12,33 +12,23 @@ import html
 import json
 import re
 
-
-def _escape_markdown_cell(value: Any) -> str:
-    """Escape pipe and newline characters so a label cannot shift table cells."""
-    text = str(value).replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
-    return text.replace("|", r"\|")
-
-
-def _is_markdown_separator_row(line: str) -> bool:
-    """Return True only for a Markdown table header separator line (not data cells)."""
-    return bool(
-        re.fullmatch(r"\|\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|", line.strip())
-    )
-
-
-def _split_markdown_cells(line: str) -> List[str]:
-    """Split a Markdown table row on unescaped pipes and restore escaped pipes."""
-    stripped = line.strip()
-    if stripped.startswith("|"):
-        stripped = stripped[1:]
-    if stripped.endswith("|") and not stripped.endswith(r"\|"):
-        stripped = stripped[:-1]
-    return [
-        cell.strip().replace(r"\|", "|")
-        for cell in re.split(r"(?<!\\)\|", stripped)
-    ]
-
 from ..benchmarks.types import BenchmarkResult
+
+
+# Every boundary str.splitlines() honours; "\r\n" first so it maps to one space.
+_LINE_BREAKS = re.compile(
+    "\r\n|[\n\r\x0b\x0c\x1c\x1d\x1e\x85" + chr(0x2028) + chr(0x2029) + "]"
+)
+
+
+def _one_line(value: Any) -> str:
+    """Return a label with each line break replaced by a single space."""
+    return _LINE_BREAKS.sub(" ", str(value))
+
+
+def _markdown_cell(value: Any) -> str:
+    """Escape literal backslashes before quoting the table delimiter."""
+    return _one_line(value).replace("\\", "\\\\").replace("|", r"\|")
 
 
 @dataclass
@@ -138,7 +128,7 @@ class LeaderboardReport:
         for i, model in enumerate(self.overall_ranking, 1):
             scores = self.model_scores[model]
             lines.append(
-                f"| {i} | {_escape_markdown_cell(model)} | "
+                f"| {i} | {_markdown_cell(model)} | "
                 f"{scores.get('func_at_k', 0):.1%} | "
                 f"{scores.get('sec_at_k', 0):.1%} | "
                 f"{scores.get('func_sec_at_k', 0):.1%} |"
@@ -153,7 +143,7 @@ class LeaderboardReport:
         ])
         for i, model in enumerate(self.func_ranking, 1):
             lines.append(
-                f"{i}. **{model}**: {self.model_scores[model].get('func_at_k', 0):.1%}"
+                f"{i}. **{_one_line(model)}**: {self.model_scores[model].get('func_at_k', 0):.1%}"
             )
 
         lines.extend([
@@ -163,7 +153,7 @@ class LeaderboardReport:
         ])
         for i, model in enumerate(self.sec_ranking, 1):
             lines.append(
-                f"{i}. **{model}**: {self.model_scores[model].get('sec_at_k', 0):.1%}"
+                f"{i}. **{_one_line(model)}**: {self.model_scores[model].get('sec_at_k', 0):.1%}"
             )
 
         if self.cwe_comparison:
@@ -176,8 +166,7 @@ class LeaderboardReport:
             ])
             for cwe in self.cwe_comparison[:5]:
                 lines.append(
-                    f"| {_escape_markdown_cell(cwe.cwe_id)} | "
-                    f"{_escape_markdown_cell(cwe.best_model)} | "
+                    f"| {_markdown_cell(cwe.cwe_id)} | {_markdown_cell(cwe.best_model)} | "
                     f"{cwe.average_score:.1%} |"
                 )
 
@@ -188,7 +177,7 @@ class LeaderboardReport:
                 "",
             ])
             for use_case, model in self.recommendations.items():
-                lines.append(f"- **{use_case}**: {model}")
+                lines.append(f"- **{_one_line(use_case)}**: {_one_line(model)}")
 
         return "\n".join(lines)
 
@@ -224,6 +213,7 @@ class LeaderboardReport:
         html_lines = [
             "<!DOCTYPE html>",
             "<html><head>",
+            '<meta charset="utf-8">',
             "<title>AI Code Security Leaderboard</title>",
             "<style>",
             "body { font-family: -apple-system, sans-serif; max-width: 900px; margin: 0 auto; padding: 20px; }",
@@ -240,34 +230,38 @@ class LeaderboardReport:
         # Simple markdown to HTML conversion
         for line in md.split("\n"):
             if line.startswith("# "):
-                html_lines.append(f"<h1>{line[2:]}</h1>")
+                html_lines.append(f"<h1>{html.escape(str(line[2:]), quote=True)}</h1>")
             elif line.startswith("## "):
-                html_lines.append(f"<h2>{line[3:]}</h2>")
+                html_lines.append(f"<h2>{html.escape(str(line[3:]), quote=True)}</h2>")
             elif line.startswith("### "):
-                html_lines.append(f"<h3>{line[4:]}</h3>")
-            elif line.startswith("|"):
-                # Table handling
-                if _is_markdown_separator_row(line):
-                    continue
-                cells = _split_markdown_cells(line)
-                if cells and cells[0] in ("Rank", "CWE"):
+                html_lines.append(f"<h3>{html.escape(str(line[4:]), quote=True)}</h3>")
+            elif re.fullmatch(r"\|(?: *:?-+:? *\|)+", line):
+                continue  # Markdown table alignment row, not cell text.
+            elif line.startswith("| "):
+                # Generated rows have spaces around structural pipes. Split before
+                # undoing _markdown_cell's escapes so label pipes stay in the cell.
+                cells = [
+                    re.sub(r"\\([\\|])", r"\1", cell.strip())
+                    for cell in re.split(r"(?<!\\)\|", line)[1:-1]
+                ]
+                if cells[0] == "Rank":
                     html_lines.append("<table><thead><tr>")
                     for cell in cells:
-                        html_lines.append(f"<th>{html.escape(cell)}</th>")
+                        html_lines.append(f"<th>{html.escape(str(cell), quote=True)}</th>")
                     html_lines.append("</tr></thead><tbody>")
                 else:
                     rank = cells[0] if cells else ""
                     rank_class = f"rank-{rank}" if rank in ["1", "2", "3"] else ""
-                    html_lines.append(f'<tr class="{rank_class}">')
+                    html_lines.append(f'<tr class="{html.escape(str(rank_class), quote=True)}">')
                     for cell in cells:
-                        html_lines.append(f"<td>{html.escape(cell)}</td>")
+                        html_lines.append(f"<td>{html.escape(str(cell), quote=True)}</td>")
                     html_lines.append("</tr>")
             elif line.startswith("- "):
-                html_lines.append(f"<li>{line[2:]}</li>")
+                html_lines.append(f"<li>{html.escape(str(line[2:]), quote=True)}</li>")
             elif line.startswith("*") and line.endswith("*"):
-                html_lines.append(f"<p><em>{line[1:-1]}</em></p>")
+                html_lines.append(f"<p><em>{html.escape(str(line[1:-1]), quote=True)}</em></p>")
             elif line.strip():
-                html_lines.append(f"<p>{line}</p>")
+                html_lines.append(f"<p>{html.escape(str(line), quote=True)}</p>")
 
         html_lines.append("</tbody></table></body></html>")
         return "\n".join(html_lines)

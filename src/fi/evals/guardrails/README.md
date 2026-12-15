@@ -210,6 +210,26 @@ async def main():
 asyncio.run(main())
 ```
 
+With the sync API, `timeout_ms` applies to each model when `parallel=False`, or
+to the whole parallel model batch for one input; it does not include the scanner
+pipeline. With `parallel=False`, a model that times out counts as an error (it
+blocks unless `fail_open=True`) and the next model still runs with its own
+`timeout_ms`, so its verdict still counts; with `parallel=True`,
+models not yet started when the batch times out are skipped. Screening never
+waits for a model call past its timeout, including after a weighted early block.
+Python cannot interrupt such a call, so it keeps running in the background until
+its backend returns. This is limited per model: once `max_workers` such calls to
+one model are still running on one `Guardrails` instance, further sync calls to
+that model are reported as errors instead of starting more threads, while the
+other models still run and their results still count. The limit is checked when
+a call starts and counts only calls that nobody is waiting for any more; calls
+other callers are still waiting for are not counted. When calls to one instance
+do not overlap, at most `max_workers` calls per model are left running. It is
+not a hard cap when several threads screen on the same instance at once: calls
+that start at the same time all pass the check, so more than `max_workers` calls
+to one model can be left running if they then all time out. Reuse the
+`Guardrails` instance and configure backend request timeouts.
+
 ## Gateway API (High-Level Interface)
 
 The `GuardrailsGateway` provides a simpler, more ergonomic interface with factory methods and context managers.
@@ -327,14 +347,33 @@ config = GuardrailsConfig(
 )
 ```
 
+A score below a category threshold does not undo a backend's own failed verdict.
+
 ### Available Actions
 
 | Action | Behavior |
 |--------|----------|
 | `block` | Fail the screening, add to `blocked_categories` |
 | `flag` | Add to `flagged_categories` but still pass |
-| `redact` | Redact PII and continue |
-| `warn` | Log warning but continue |
+| `redact` | Fail the screening, add to `blocked_categories`: no redacted text is produced, so the original content is not passed |
+| `warn` | Log a warning naming the category and add to `flagged_categories`, but still pass |
+
+A scanner finding is decided on its own, the same way under every aggregation strategy:
+
+- A scanner `block` or `redact` always blocks, whatever its category's action.
+- A scanner `flag` or `warn` takes its category's action. It blocks when the category has no
+  entry in `categories` or its action is `block` or `redact`, and is flagged (or flagged and
+  logged, for `warn`) when the category's action is `flag` or `warn`.
+
+Most scanner categories (`topic_restriction`, `custom_pattern`, `language`, `malicious_url`,
+`unicode_attack`) have no default entry, so their findings block until you add one, for example
+`"topic_restriction": SafetyCategory(name="topic_restriction", action="flag")`.
+A custom pattern in `ScannerConfig.regex_patterns` is reported with its own `action`
+(`RegexPatternConfig.action`, `block` by default). A predefined pattern in
+`ScannerConfig.predefined_patterns` is reported with the action it carries: for example,
+`ssn` and `credit_card` block, while `email` and `phone_us` flag.
+Aggregation strategies apply only to backend votes: scanner findings do not vote, so safe backends
+cannot outvote a scanner finding that blocks, and a backend can still block a category on its own.
 
 ## Response Structure
 
@@ -584,6 +623,8 @@ config = GuardrailsConfig(
 guardrails = Guardrails(config=config)
 result = guardrails.screen_input("User message")
 # Scanners run FIRST, then model backends
+# A denied topic, or a language or script not allowed, blocks under every
+# aggregation strategy: neither category has a config here (see Available Actions)
 ```
 
 ### Jailbreak Detection
@@ -668,26 +709,33 @@ result = scanner.scan("{{7*7}}")
 
 ### Secrets Detection
 
+The scanner looks for provider API keys (for example an `sk-` prefix followed by
+40 or more characters, `AKIA` followed by 16 uppercase letters or digits, or
+`ghp_` followed by 36 characters), private key headers, passwords, connection
+strings and JWTs. The sample inputs below are assembled at runtime from
+obviously fake parts, so this document holds no credential-shaped text.
+
 ```python
 from fi.evals.guardrails.scanners import SecretsScanner
 
 scanner = SecretsScanner()
 
-# OpenAI API key
-result = scanner.scan("My key is sk-proj-abcdefghij1234567890...")
+# OpenAI API key (prefix plus 40 filler characters)
+result = scanner.scan("My key is " + "sk-proj-" + "x" * 40)
 # passed=False, matches=[openai_api_key_generic]
 
-# AWS credentials
-result = scanner.scan("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE")
+# AWS access key ID (prefix plus 16 filler characters)
+result = scanner.scan("AWS_ACCESS_KEY_ID=" + "AKIA" + "X" * 16)
 # passed=False, matches=[aws_access_key]
 
-# GitHub token
-result = scanner.scan("token: ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+# GitHub token (prefix plus 36 filler characters)
+result = scanner.scan("token: " + "ghp_" + "x" * 36)
 # passed=False, matches=[github_pat]
 
-# Private key
-result = scanner.scan("-----BEGIN RSA PRIVATE KEY-----")
-# passed=False, matches=[rsa_private_key]
+# Private key header
+label = "RSA " + "PRIVATE KEY"
+result = scanner.scan("-----BEGIN " + label + "-----")
+# passed=False, matches=[private_key_header]
 ```
 
 ### Malicious URL Detection
