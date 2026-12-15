@@ -57,8 +57,6 @@ SCANNER_MAPPINGS: Dict[str, str] = {
     "LanguageScanner": "LanguageScanner",
     "topic_restriction": "TopicRestrictionScanner",
     "TopicRestrictionScanner": "TopicRestrictionScanner",
-    "regex": "RegexScanner",
-    "RegexScanner": "RegexScanner",
 }
 
 # Risk-based thresholds
@@ -143,17 +141,11 @@ class EvalRecommender:
                 if mapped_name and mapped_name not in added_scanners:
                     action = SCANNER_ACTIONS.get(req.importance, "flag")
 
-                    scanner_params: Dict[str, Any] = {}
-                    if mapped_name == "RegexScanner":
-                        scanner_params = {
-                            "patterns": ["credit_card", "ssn", "email", "phone_us"]
-                        }
                     scanners.append(
                         ScannerConfig(
                             name=mapped_name,
                             threshold=base_threshold,
                             action=action,
-                            params=scanner_params,
                         )
                     )
                     added_scanners.add(mapped_name)
