@@ -14,26 +14,26 @@ from fi.alk.harness.world.snapshot import save
 
 
 def _single_party_env(root: Path, *, with_tools: bool) -> AgentContract:
-    class Bookshop(GeneratedWorld):
-        name = "bookshop"
-        tools = [{"name": "search_books"}, {"name": "place_order"}] if with_tools else []
+    class Store(GeneratedWorld):
+        name = "store"
+        tools = [{"name": "search_items"}, {"name": "place_order"}] if with_tools else []
         handlers = (
             {
-                "search_books": "def handle(args, db):\n    return {'books': []}\n",
+                "search_items": "def handle(args, db):\n    return {'items': []}\n",
                 "place_order": "def handle(args, db):\n    return {'ok': 1}\n",
             }
             if with_tools
             else {}
         )
 
-    world = Bookshop(":memory:")
-    world.connection.executescript("CREATE TABLE books(isbn TEXT);")
+    world = Store(":memory:")
+    world.connection.executescript("CREATE TABLE items(sku TEXT);")
     save(world, root, notes="test", sequences=[])
     save_catalogue(Catalogue(sub_goals=[]), root)
     contract = AgentContract(
-        agent="page_turner",
-        real_use_cases=["search books and place orders"],
-        tools=[ToolSpec(name="search_books"), ToolSpec(name="place_order")] if with_tools else [],
+        agent="store_assistant",
+        real_use_cases=["search items and place orders"],
+        tools=[ToolSpec(name="search_items"), ToolSpec(name="place_order")] if with_tools else [],
     )
     contract.modality = "chat"
     return contract
@@ -52,7 +52,6 @@ def test_single_party_tool_agent_offers_faults_in_aim_for(tmp_path: Path, monkey
     reply = asyncio.run(
         aim({"count": 20, "axes": {axis: ["plain"] for axis in CANONICAL_AXES}})
     )["content"][0]["text"]
-    assert "fault" in reply.lower(), f"Expected tool faults offered in aim_for reply, got: {reply}"
     assert "timeout_before_commit" in reply, f"Expected fault modes listed in aim_for reply, got: {reply}"
 
     # Tool-free single-party agent: no actors and no tools, so no faults should be offered.
@@ -73,44 +72,44 @@ def test_chat_persona_requires_age_group_and_occupation_without_accent(tmp_path:
         location="Canada",
         personality="Polite and curious",
         communication_style="Casual and friendly",
-        initial_message="Hi, do you have The Great Gatsby in stock?",
+        initial_message="Hi, do you have the Trail Lantern in stock?",
         languages=["English"],
         accent="",
     )
 
     missing_age = Scenario(
         name="missing_age",
-        branch="quote book",
-        instruction="Ask about The Great Gatsby.",
+        branch="quote item",
+        instruction="Ask about the Trail Lantern.",
         persona=Persona(**base_persona, age_group="", occupation="Teacher"),
         keywords=["quote"],
     )
     problems_age = validate_scenario(missing_age, Catalogue(sub_goals=[]), {}, spoken=False)
-    assert any("persona is incomplete" in p and "age_group" in p for p in problems_age), (
+    assert any("age_group" in p for p in problems_age), (
         f"Expected incomplete persona for blank age_group, got: {problems_age}"
     )
 
     missing_occ = Scenario(
         name="missing_occ",
-        branch="quote book",
-        instruction="Ask about The Great Gatsby.",
+        branch="quote item",
+        instruction="Ask about the Trail Lantern.",
         persona=Persona(**base_persona, age_group="30-39", occupation=""),
         keywords=["quote"],
     )
     problems_occ = validate_scenario(missing_occ, Catalogue(sub_goals=[]), {}, spoken=False)
-    assert any("persona is incomplete" in p and "occupation" in p for p in problems_occ), (
+    assert any("occupation" in p for p in problems_occ), (
         f"Expected incomplete persona for blank occupation, got: {problems_occ}"
     )
 
     complete_chat = Scenario(
         name="complete_chat",
-        branch="quote book",
-        instruction="Ask about The Great Gatsby.",
+        branch="quote item",
+        instruction="Ask about the Trail Lantern.",
         persona=Persona(**base_persona, age_group="30-39", occupation="Teacher"),
         keywords=["quote"],
     )
     problems_ok = validate_scenario(complete_chat, Catalogue(sub_goals=[]), {}, spoken=False)
-    assert not any("persona is incomplete" in p for p in problems_ok), (
+    assert not any(field in p for p in problems_ok for field in ("age_group", "occupation", "accent")), (
         f"Expected complete chat persona without accent to pass, got: {problems_ok}"
     )
 

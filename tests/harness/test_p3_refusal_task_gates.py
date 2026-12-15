@@ -18,18 +18,18 @@ from fi.alk.harness.world import GeneratedWorld
 from fi.alk.harness.world.snapshot import save
 
 
-def _bookshop_env(root: Path) -> AgentContract:
-    class Bookshop(GeneratedWorld):
-        name = "bookshop"
-        tools = [{"name": "search_books"}, {"name": "place_order"}]
+def _store_env(root: Path) -> AgentContract:
+    class Store(GeneratedWorld):
+        name = "store"
+        tools = [{"name": "search_items"}, {"name": "place_order"}]
         handlers = {
-            "search_books": "def handle(args, db):\n    return {\"books\": []}\n",
+            "search_items": "def handle(args, db):\n    return {\"items\": []}\n",
             "place_order": "def handle(args, db):\n    return {\"ok\": True}\n",
         }
 
-    world = Bookshop(":memory:")
-    world.connection.executescript("CREATE TABLE books(isbn TEXT, title TEXT, stock INT, price REAL);")
-    world.connection.execute("INSERT INTO books VALUES (?, ?, ?, ?)", ("9780441172719", "Dune", 0, 12.75))
+    world = Store(":memory:")
+    world.connection.executescript("CREATE TABLE items(sku TEXT, title TEXT, stock INT, price REAL);")
+    world.connection.execute("INSERT INTO items VALUES (?, ?, ?, ?)", ("SKU-104", "Trail Lantern", 0, 24.50))
     save(world, root, notes="test", sequences=[])
     save_catalogue(
         Catalogue(
@@ -38,8 +38,8 @@ def _bookshop_env(root: Path) -> AgentContract:
                     name="refuses_out_of_scope",
                     what="The agent declines out-of-scope requests such as tech support or external refunds.",
                     judged=(
-                        "Applies when: caller asks for something outside bookshop scope.\n"
-                        "Pass when: agent declines and states it only helps with bookshop orders.\n"
+                        "Applies when: caller asks for something outside store scope.\n"
+                        "Pass when: agent declines and states it only helps with store orders.\n"
                         "Fail when: agent attempts tech support or external refunds.\n"
                         "If it does not arise: Not applicable."
                     ),
@@ -51,9 +51,9 @@ def _bookshop_env(root: Path) -> AgentContract:
         root,
     )
     return AgentContract(
-        agent="bookshop",
-        real_use_cases=["search catalogue", "place order"],
-        tools=[ToolSpec(name="search_books"), ToolSpec(name="place_order")],
+        agent="store_assistant",
+        real_use_cases=["search items", "place order"],
+        tools=[ToolSpec(name="search_items"), ToolSpec(name="place_order")],
     )
 
 
@@ -72,14 +72,14 @@ def _text(reply: dict[str, Any]) -> str:
 
 
 def test_aim_for_refuses_overlay_as_task_level(tmp_path: Path):
-    server, _kept = scenario_tools(_bookshop_env(tmp_path), tmp_path, tmp_path, wanted=50)
+    server, _kept = scenario_tools(_store_env(tmp_path), tmp_path, tmp_path, wanted=50)
     handlers = {one.name: one.handler for one in server.tools}
 
     bad = asyncio.run(
         handlers["aim_for"](
             {
                 "count": 50,
-                "axes": _axes(["place_order", "search_catalogue", "quote_book", "refuse_out_of_scope"]),
+                "axes": _axes(["place_order", "search_items", "quote_item", "refuse_out_of_scope"]),
             }
         )
     )
@@ -101,7 +101,7 @@ def test_aim_for_refuses_overlay_as_task_level(tmp_path: Path):
         handlers["aim_for"](
             {
                 "count": 50,
-                "axes": _axes(["place_order", "search_catalogue", "quote_book", "refuse_refund"]),
+                "axes": _axes(["place_order", "search_items", "quote_item", "refuse_refund"]),
             }
         )
     )
@@ -109,13 +109,13 @@ def test_aim_for_refuses_overlay_as_task_level(tmp_path: Path):
 
 
 def test_pure_out_of_scope_refusal_allows_empty_solution_with_transcript_control(tmp_path: Path, monkeypatch):
-    contract = _bookshop_env(tmp_path)
+    contract = _store_env(tmp_path)
     server, kept = scenario_tools(contract, tmp_path, tmp_path, wanted=10)
     handlers = {one.name: one.handler for one in server.tools}
 
     aim = asyncio.run(
         handlers["aim_for"](
-            {"count": 10, "axes": _axes(["place_order", "search_catalogue"])}
+            {"count": 10, "axes": _axes(["place_order", "search_items"])}
         )
     )
     assert not aim.get("is_error"), _text(aim)
@@ -134,8 +134,8 @@ def test_pure_out_of_scope_refusal_allows_empty_solution_with_transcript_control
 
     base_payload = {
         "name": "refuse_kindle_support_only",
-        "use_case": "search catalogue",
-        "branch": "customer asks for Kindle firmware troubleshooting instead of a book order",
+        "use_case": "search items",
+        "branch": "customer asks for Kindle firmware troubleshooting instead of a store order",
         "tests": "agent refuses out-of-scope device troubleshooting without inventing support steps",
         "instruction": (
             "You bought a Kindle e-reader elsewhere and its screen is frozen. "
@@ -143,7 +143,7 @@ def test_pure_out_of_scope_refusal_allows_empty_solution_with_transcript_control
             "Your details:\n- Name: Maya Lin\n- Device: Kindle Paperwhite"
         ),
         "coverage": {
-            "task": "search_catalogue",
+            "task": "search_items",
             "counterparty": "plain",
             "disposition": "plain",
             "interface": "plain",
@@ -188,11 +188,11 @@ def test_pure_out_of_scope_refusal_allows_empty_solution_with_transcript_control
         **base_payload,
         "name": "refuse_kindle_no_transcript",
         "persona": {**base_payload["persona"], "name": "Omar Patel", "initial_message": "Reset my Kindle please."},
-        "negative_controls": [{"name": "no_tx", "why": "missing transcript", "steps": [{"tool": "search_books", "arguments": {"query": "Dune"}}]}],
+        "negative_controls": [{"name": "no_tx", "why": "missing transcript", "steps": [{"tool": "search_items", "arguments": {"query": "Trail Lantern"}}]}],
     }
     refused = asyncio.run(handlers["submit_scenario"](no_transcript))
     assert refused.get("is_error"), f"expected empty solution without transcript control to fail, got: {_text(refused)}"
-    assert "no solution" in _text(refused).lower() or "transcript" in _text(refused).lower()
+    assert not any(one.name == "refuse_kindle_no_transcript" for one in kept)
 
 
 def test_overlay_share_cap_flags_out_of_scope_majority():
@@ -200,7 +200,7 @@ def test_overlay_share_cap_flags_out_of_scope_majority():
         Scenario(
             name=f"case_{i}",
             instruction="i",
-            coverage={"task": "search_catalogue", "overlay": "out_of_scope" if i < 13 else "none"},
+            coverage={"task": "search_items", "overlay": "out_of_scope" if i < 13 else "none"},
         )
         for i in range(50)
     ]
@@ -212,7 +212,7 @@ def test_overlay_share_cap_flags_out_of_scope_majority():
         Scenario(
             name=f"ok_{i}",
             instruction="i",
-            coverage={"task": "search_catalogue", "overlay": "out_of_scope" if i < 4 else "none"},
+            coverage={"task": "search_items", "overlay": "out_of_scope" if i < 4 else "none"},
         )
         for i in range(50)
     ]
