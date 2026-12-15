@@ -90,6 +90,7 @@ from .job import (
     CUA_ENDPOINT,
     ArtifactLevel,
     ExecutionMode,
+    FailureCause,
     FailureDomain,
     HarnessArtifactPolicy,
     HarnessFailure,
@@ -2919,6 +2920,7 @@ async def run_job(
         message: str,
         retryable: bool | None = None,
         details: dict | None = None,
+        cause: FailureCause | None = None,
     ) -> int:
         # routed through `_finish` -- terminal event first, pool close (bounded) after, for
         # every pre-run failure branch too, not just the post-run ones `_finish` already covered.
@@ -2932,6 +2934,8 @@ async def run_job(
             failure["retryable"] = retryable
         if details is not None:
             failure["details"] = details
+        if cause is not None:
+            failure["cause"] = cause.value
         return await _finish(HarnessStage.FAILED, failure=failure, complete=True)
 
     try:
@@ -3201,6 +3205,7 @@ async def run_job(
                 code=_section_2f_code(exc.code),
                 message=message,
                 details=details,
+                cause=exc.cause,
             )
         except Exception as exc:  # noqa: BLE001 - genuinely untyped -> infrastructure is the honest default
             if adapter.is_fenced:

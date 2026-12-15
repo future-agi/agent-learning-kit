@@ -462,3 +462,35 @@ def test_desktop_packages_and_marker_precede_hardening_and_readonly_locks():
 
     assert desktop_apt_pos < root_lock_pos < utempter_strip_pos
     assert marker_pos < readonly_match.start()
+def test_build_id_falls_back_to_image_file_when_env_is_unset_or_empty(monkeypatch, tmp_path):
+    build_id_file = tmp_path / "build-id"
+    build_id_file.write_text(f"{CLEAN.upper()}\n", encoding="utf-8")
+    monkeypatch.setattr(seed_contract, "_BUILD_ID_PATH", build_id_file)
+
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    assert seed_contract._build_id() == CLEAN
+
+    monkeypatch.setenv("ALK_BUILD_ID", "")
+    assert seed_contract._build_id() == CLEAN
+
+    # Explicit non-empty env takes precedence over the image file (and invalid env stays empty).
+    monkeypatch.setenv("ALK_BUILD_ID", "abc1234")
+    assert seed_contract._build_id() == "abc1234"
+
+    monkeypatch.setenv("ALK_BUILD_ID", f"{CLEAN}-dirty")
+    assert seed_contract._build_id() == ""
+
+    # Invalid file content is rejected when env is unset.
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    build_id_file.write_text(f"{CLEAN}-dirty\n", encoding="utf-8")
+    assert seed_contract._build_id() == ""
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_build_id_file(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["build-id-file"]
+    assert "test -f /opt/alk/build-id" in command
+    assert "444:root" in command
+    assert "/opt/alk/build-id" in (ROOT / "Dockerfile.hosted").read_text()

@@ -647,8 +647,9 @@ CANCEL_SEAL_ENV = "ALK_CANCEL_SEAL_SECONDS"
 _CANCEL_SEAL_DEFAULT_SECONDS = 15.0
 _CANCEL_POLL_SECONDS = 0.5
 # After a stop, a call that already sealed gets this long past the seal bound to deliver what it kept (uploads through a
-# platform that is busy with the stop itself), then it is cut like any other.
-_SEALED_DELIVERY_SECONDS = 60.0
+# platform that is busy with the stop itself), then it is cut like any other. Kept within the 45s platform cancel-seal
+# cap together with `_CANCEL_SEAL_DEFAULT_SECONDS` (15s + 30s = 45s).
+_SEALED_DELIVERY_SECONDS = 30.0
 # How often a call's watcher reads the trial's worker deadlines, for a worker the app serves as its own process.
 _WORKER_STOP_POLL_SECONDS = 0.5
 
@@ -4542,13 +4543,48 @@ class HostedScheduler:
                         "actions": list(call_outcome.world_actions),
                         "briefs": dict(call_outcome.actor_briefs),
                     }
-                joint_verdicts, off_script, caused = await self._judge_jointly(
-                    [goal for _, goal in judged_pending],
-                    check_handle,
-                    calls,
-                    call_outcome,
-                    offered,
-                )
+                # Batch only goals that see the same worker's actions. The empty subject
+                # is the whole trial. An omitted verdict falls back with the same calls.
+                from .call_runner import is_worker_call
+
+                judge_groups: dict[str, tuple[Sequence[Any], list[Any]]] = {}
+                for _, goal in judged_pending:
+                    subject = getattr(goal, "worker", "")
+                    if subject not in judge_groups:
+                        subject_calls: Sequence[Any] = (
+                            [
+                                one
+                                for one in calls
+                                if is_worker_call(
+                                    one, subject, self._worker_names.get(subject, "")
+                                )
+                            ]
+                            if subject
+                            else calls
+                        )
+                        judge_groups[subject] = (subject_calls, [])
+                    judge_groups[subject][1].append(goal)
+
+                verdicts: dict[tuple[str, str], Any] = {}
+                alone: list[tuple[str, Any, Sequence[Any]]] = []
+                for subject, (subject_calls, goals) in judge_groups.items():
+                    decided, note_off_script, note_caused = await self._judge_jointly(
+                        goals,
+                        check_handle,
+                        subject_calls,
+                        call_outcome,
+                        offered,
+                    )
+                    off_script = off_script or note_off_script
+                    caused = caused | note_caused
+                    verdicts.update(
+                        {(subject, name): value for name, value in decided.items()}
+                    )
+                    alone.extend(
+                        (subject, g, subject_calls)
+                        for g in goals
+                        if g.name not in decided
+                    )
                 try:
                     accepted = inspect.signature(self._judge).parameters
                 except (TypeError, ValueError):
@@ -4557,7 +4593,7 @@ class HostedScheduler:
                     name: value for name, value in offered.items() if name in accepted
                 }
 
-                async def _settle(goal: Any) -> Any:
+                async def _settle(goal: Any, subject_calls: Sequence[Any]) -> Any:
                     # Awaited, not called inline: calling an injected judge whose signature does
                     # not match raises while the coroutines are still being built, which is
                     # outside `gather`'s net and errors the scenario. Inside a coroutine it is
@@ -4565,25 +4601,23 @@ class HostedScheduler:
                     return await self._judge(
                         goal,
                         check_handle,
-                        calls,
+                        subject_calls,
                         messages=call_outcome.messages,
                         **context,
                     )
 
-                alone = [
-                    goal
-                    for _, goal in judged_pending
-                    if goal.name not in joint_verdicts
-                ]
                 settled = await asyncio.gather(
-                    *(_settle(goal) for goal in alone), return_exceptions=True
+                    *(_settle(g, selected) for _, g, selected in alone),
+                    return_exceptions=True,
                 )
-                verdicts = {
-                    **joint_verdicts,
-                    **{goal.name: outcome for goal, outcome in zip(alone, settled)},
-                }
+                verdicts.update(
+                    {
+                        (subject, g.name): value
+                        for (subject, g, _), value in zip(alone, settled)
+                    }
+                )
             for slot, goal in judged_pending:
-                outcome = verdicts[goal.name]
+                outcome = verdicts[getattr(goal, "worker", ""), goal.name]
                 if isinstance(outcome, BaseException):
                     logger.warning("judge could not run for %s: %r", goal.name, outcome)
                     held, why = None, ""

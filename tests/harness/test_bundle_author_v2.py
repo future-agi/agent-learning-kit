@@ -9218,12 +9218,26 @@ def test_plain_node_json_route_reports_completed_tool_rows(tmp_path: Path) -> No
     )
     base = f"http://127.0.0.1:{port}"
     try:
-        for _ in range(100):
+        startup_timeout_s = 15.0
+        deadline = time.monotonic() + startup_timeout_s
+        last_error: OSError | None = None
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                pytest.fail(
+                    f"local Node server exited early with code {server.returncode} "
+                    f"before {base}/health became ready"
+                )
             try:
                 urllib.request.urlopen(base + "/health", timeout=1).read()
                 break
-            except OSError:
+            except OSError as exc:
+                last_error = exc
                 time.sleep(0.05)
+        else:
+            pytest.fail(
+                f"local Node server did not answer {base}/health within "
+                f"{startup_timeout_s:.1f}s (returncode={server.poll()}, last_error={last_error!r})"
+            )
         wrapper = create_chat_wrapper(
             RuntimeInterface(**_NODE_JSON_INTERFACE), base, secret_values={}
         )
