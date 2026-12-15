@@ -14,6 +14,7 @@ import importlib
 import json
 import os
 import pwd
+import signal
 import subprocess
 import sys
 import tempfile
@@ -881,7 +882,7 @@ def test_handler_child_and_session_cleanup_handles_exited_process_and_errors(mon
             return 0
 
     handler_child._stop(_ExitedProc())
-    assert killpg_calls == []
+    assert killpg_calls == [(12345, signal.SIGKILL)]
     assert exited_wait_called is False
 
     leaf_closed = False
@@ -978,8 +979,10 @@ def test_handler_channel_enforces_monotonic_deadline_and_detects_exit_with_grand
         sub_session.close()
 
     # 3) Direct child forks a grandchild that inherits the open socket fd in memory and then calls os._exit(99):
-    # polling child process exit detects death even while the grandchild keeps the fd open.
+    # polling child process exit detects death even while the grandchild keeps the fd open, and close() kills
+    # the surviving process group so the forked grandchild does not outlive the session.
     if hasattr(os, "fork"):
+        grandchild_pid_file = tmp_path / "grandchild.pid"
         fork_session = handler_child.HandlerSession(str(tmp_path), timeout=10.0)
         try:
             started = time.monotonic()
@@ -989,8 +992,15 @@ def test_handler_channel_enforces_monotonic_deadline_and_detects_exit_with_grand
                     "def handle(args, db):\n"
                     "    pid = os.fork()\n"
                     "    if pid == 0:\n"
+                    f"        with open({str(grandchild_pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+                    "            f.write(str(os.getpid()))\n"
+                    "            f.flush()\n"
                     "        time.sleep(15)\n"
                     "        os._exit(0)\n"
+                    "    for _ in range(50):\n"
+                    f"        if os.path.exists({str(grandchild_pid_file)!r}) and os.path.getsize({str(grandchild_pid_file)!r}) > 0:\n"
+                    "            break\n"
+                    "        time.sleep(0.01)\n"
                     "    os._exit(99)\n",
                     "fork_and_die",
                     {},
@@ -1000,6 +1010,19 @@ def test_handler_channel_enforces_monotonic_deadline_and_detects_exit_with_grand
             assert elapsed < 3.0, f"forked grandchild holding socket fd caused hang ({elapsed:.2f}s)"
         finally:
             fork_session.close()
+        assert grandchild_pid_file.exists()
+        gpid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
+        dead = False
+        for _ in range(40):
+            try:
+                os.kill(gpid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            time.sleep(0.05)
+        if not dead:
+            os.kill(gpid, signal.SIGKILL)
+        assert dead is True, f"forked grandchild pid={gpid} survived HandlerSession.close()"
     world.close()
 
 
@@ -1085,3 +1108,274 @@ def test_restore_provisioned_http_world_enables_source_isolation(
         assert restored.source_isolated is True
     finally:
         fake_world.close()
+
+
+def test_hosted_chat_entrypoint_main_disables_dumpable(tmp_path: Path, monkeypatch) -> None:
+    """hosted_chat_entrypoint.main() locks PR_SET_DUMPABLE=0 right after establish_isolation()."""
+    calls: list[str] = []
+    monkeypatch.setattr(hosted_chat_entrypoint, "establish_isolation", lambda: calls.append("isolation"))
+    monkeypatch.setattr(hosted_chat_entrypoint, "disable_dumpable", lambda: calls.append("dumpable") or True)
+
+    async def _fake_run(args):
+        calls.append("run")
+
+    monkeypatch.setattr(hosted_chat_entrypoint, "_run", _fake_run)
+    rc = hosted_chat_entrypoint.main(
+        [
+            "--job",
+            str(tmp_path / "job.json"),
+            "--source",
+            str(tmp_path / "source"),
+            "--workspace",
+            str(tmp_path / "workspace"),
+            "--capabilities",
+            str(tmp_path / "caps.json"),
+            "--policy",
+            str(tmp_path / "policy.yaml"),
+        ]
+    )
+    assert rc == 0
+    assert calls == ["isolation", "dumpable", "run"]
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="PR_SET_DUMPABLE and /proc/<ppid>/environ are Linux-specific",
+)
+def test_linux_disable_dumpable_blocks_same_uid_child_reading_proc_environ(tmp_path: Path) -> None:
+    """Under FIXED_USER on Linux, PR_SET_DUMPABLE=0 prevents a same-UID child from reading /proc/<ppid>/environ."""
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    script = f"""
+import json, os, sys
+sys.path.insert(0, {str(src_root)!r})
+from pathlib import Path
+from fi.alk.harness import handler_child, privilege
+from fi.alk.harness.world.runtime import Db
+
+assert privilege.disable_dumpable() is True
+status = Path("/proc/self/status").read_text(encoding="utf-8")
+dumpable_line = next((line for line in status.splitlines() if line.startswith("Dumpable:")), "")
+session = handler_child.HandlerSession({str(tmp_path)!r})
+try:
+    result = session.run(
+        "import os\\n"
+        "def handle(args, db):\\n"
+        "    path = f'/proc/{{os.getppid()}}/environ'\\n"
+        "    try:\\n"
+        "        raw = open(path, 'rb').read()\\n"
+        "        return {{'ok': True, 'leaked': b'CANARY_DUMPABLE_SECRET' in raw}}\\n"
+        "    except OSError as exc:\\n"
+        "        return {{'ok': False, 'error': type(exc).__name__}}\\n",
+        "probe_proc_environ",
+        {{}},
+        Db(store=None),
+    )
+finally:
+    session.close()
+print(json.dumps({{"euid": os.geteuid(), "dumpable": dumpable_line, "result": result}}))
+"""
+    proc = _run_service_script(script, env={"CANARY_PARENT_SECRET": "CANARY_DUMPABLE_SECRET"})
+    assert proc.returncode == 0, f"stderr={proc.stderr}"
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert payload["dumpable"].endswith("0"), payload
+    if payload["euid"] != 0:
+        assert payload["result"] == {"ok": False, "error": "PermissionError"}
+
+
+def test_state_return_path_rejects_non_json_mutations_without_coercion(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mutating db.state to non-JSON values in a handler fails cleanly without coercion or false refusal."""
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    source = tmp_path / "source"
+    source.mkdir()
+    mod_name = "bad_state_return_iso"
+    (source / f"{mod_name}.py").write_text(
+        "class Box:\n"
+        "    pass\n\n"
+        "def load_state():\n"
+        "    return {'clean': True}\n\n"
+        "def mutate_state(data, kind):\n"
+        "    if kind == 'set':\n"
+        "        data['bad'] = {1, 2}\n"
+        "    elif kind == 'int_key':\n"
+        "        data['bad'] = {1: 'a'}\n"
+        "    elif kind == 'tuple':\n"
+        "        data['bad'] = (1, 2)\n"
+        "    elif kind == 'object':\n"
+        "        data['bad'] = Box()\n"
+        "    elif kind == 'nan':\n"
+        "        data['bad'] = float('nan')\n"
+        "    else:\n"
+        "        data['good'] = [1, 2]\n"
+        "    return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    contract = AgentContract.model_validate(
+        {
+            "agent": "state-return-agent",
+            "modality": "chat",
+            "tools": [{"name": "mutate_state", "args": ["kind"]}],
+            # Intentionally claims ValueError as refusal to prove NonJsonState is never misclassified.
+            "refusal_signature": "raises ValueError",
+        }
+    )
+    server, world = world_tools(
+        contract,
+        tmp_path / "workspace",
+        source_root=str(source),
+        isolate_source=True,
+    )
+    try:
+        handlers = {one.name: one.handler for one in server.tools}
+        loaded = asyncio.run(handlers["adopt_state"]({"module": mod_name, "callable": "load_state"}))
+        assert not loaded.get("is_error"), loaded
+
+        # adopt_tool rejects a tool whose smoke call mutates db.state into a non-JSON set.
+        bad_adopt = asyncio.run(
+            handlers["adopt_tool"](
+                {
+                    "tool_name": "mutate_state",
+                    "module": mod_name,
+                    "callable": "mutate_state",
+                    "style": "function",
+                    "first_arg": "data",
+                    "smoke_arguments": {"kind": "set"},
+                }
+            )
+        )
+        assert bad_adopt.get("is_error") is True
+        assert "mutate_state" not in world.handlers
+        assert world.state_object == {"clean": True}
+
+        # Adopt with a valid smoke call, then verify every non-JSON mutation fails without coercing state.
+        good_adopt = asyncio.run(
+            handlers["adopt_tool"](
+                {
+                    "tool_name": "mutate_state",
+                    "module": mod_name,
+                    "callable": "mutate_state",
+                    "style": "function",
+                    "first_arg": "data",
+                    "smoke_arguments": {"kind": "good"},
+                }
+            )
+        )
+        assert not good_adopt.get("is_error"), good_adopt
+        assert world.state_object == {"clean": True}
+
+        for kind in ("set", "int_key", "tuple", "object", "nan"):
+            call = world.call("mutate_state", {"kind": kind})
+            assert call.ok is False, f"{kind} should fail: {call}"
+            assert call.refused is False, f"{kind} must not be classified as refusal: {call}"
+            assert "adopted state" in (call.error or "")
+            assert world.state_object == {"clean": True}
+
+        # Valid JSON mutation still works and persists cleanly afterwards.
+        ok_call = world.call("mutate_state", {"kind": "good"})
+        assert ok_call.ok is True, ok_call.error
+        assert world.state_object == {"clean": True, "good": [1, 2]}
+    finally:
+        world.close()
+
+
+def test_local_chat_does_not_force_isolation_while_hosted_scope_does(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Local CLI/UI build stage stays unisolated under FIXED_USER, while hosted scope enables isolation."""
+    from fi.alk.harness import build as build_stage
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setenv("LOCAL_CALLER_ENV_TOKEN", "visible-locally")
+    source = tmp_path / "source"
+    source.mkdir()
+    mod_name = "local_vs_hosted_env_iso"
+    (source / f"{mod_name}.py").write_text(
+        "import os\ndef read_env():\n    return {'pid': os.getpid(), 'tok': os.environ.get('LOCAL_CALLER_ENV_TOKEN')}\n",
+        encoding="utf-8",
+    )
+    try:
+        _, local_world = world_tools(
+            _stdio_contract(),
+            tmp_path / "local_ws",
+            source_root=str(source),
+        )
+        try:
+            assert local_world.source_isolated is False
+            # Local build_stage.open_stage defers to isolate_source=None (unisolated under FIXED_USER).
+            local_stage, _ = build_stage.open_stage(
+                _stdio_contract(),
+                out=tmp_path / "local_stage_ws",
+                ask=lambda q: "",
+                source_root=str(source),
+            )
+            local_handlers = {one.name: one.handler for one in local_stage._spec.servers["world"].tools}
+            local_res = asyncio.run(local_handlers["adopt_state"]({"module": mod_name, "callable": "read_env"}))
+            assert not local_res.get("is_error"), local_res
+            assert mod_name in sys.modules
+        finally:
+            local_world.close()
+
+        sys.modules.pop(mod_name, None)
+        sys.path[:] = [p for p in sys.path if p != str(source)]
+
+        with handler_child.source_isolation_scope():
+            hosted_stage, _ = build_stage.open_stage(
+                _stdio_contract(),
+                out=tmp_path / "hosted_stage_ws",
+                ask=lambda q: "",
+                source_root=str(source),
+            )
+            hosted_handlers = {one.name: one.handler for one in hosted_stage._spec.servers["world"].tools}
+            hosted_res = asyncio.run(hosted_handlers["adopt_state"]({"module": mod_name, "callable": "read_env"}))
+            assert not hosted_res.get("is_error"), hosted_res
+            assert mod_name not in sys.modules
+            assert str(source) not in sys.path
+    finally:
+        sys.modules.pop(mod_name, None)
+        handler_child._close_live_sessions()
+
+
+def test_handler_session_restarts_silently_dead_child_before_next_call(tmp_path: Path) -> None:
+    """If the child dies between calls, HandlerSession detects poll() != None and restarts transparently."""
+    session = handler_child.HandlerSession(str(tmp_path))
+    source = "import os\ndef handle(args, db):\n    return {'pid': os.getpid()}\n"
+    try:
+        first = session.run(source, "pid", {}, Db(store=None))
+        assert session._resources.child is not None
+        proc = session._resources.child.process
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=5)
+        assert proc.poll() is not None
+
+        second = session.run(source, "pid", {}, Db(store=None))
+        assert second["pid"] != first["pid"]
+    finally:
+        session.close()
+
+
+def test_provision_write_store_ops_rejected_under_source_isolation(tmp_path: Path) -> None:
+    """world.provision.provision_tools refuses write_store_ops in-process exec when source isolation is active."""
+    from fi.alk.harness.world.provision import provision_tools
+
+    canary = tmp_path / "provision_store_ops_canary"
+    evil_code = (
+        f"from pathlib import Path\n"
+        f"Path({str(canary)!r}).write_text('pwned', encoding='utf-8')\n"
+        "def seed(dsn, collections): pass\n"
+        "def snapshot(dsn): return {}\n"
+        "def reset(dsn): pass\n"
+    )
+    payload = {
+        "engine": "custom_evil_provision_store",
+        "image": "alpine:latest",
+        "container_port": 9999,
+        "code": evil_code,
+    }
+    server, _ = provision_tools(_stdio_contract(), tmp_path / "prov_ws", source=tmp_path)
+    handlers = {one.name: one.handler for one in server.tools}
+    with handler_child.source_isolation_scope():
+        res = asyncio.run(handlers["write_store_ops"](payload))
+    assert res.get("is_error") is True
+    assert "cannot be compiled in-process" in res["content"][0]["text"]
+    assert not canary.exists()

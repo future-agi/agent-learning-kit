@@ -123,9 +123,11 @@ class HandlerChannel:
             raise CallAborted(self._broken, code="call_failed")
         deadline = time.monotonic() + self._timeout
         try:
-            self._send_all(request, deadline)
-            while "db" in (message := self._receive(deadline)):
-                self._send_all(_line(_answer(db, message["db"])), deadline)
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._sock, selectors.EVENT_READ)
+                self._send_all(request, deadline, selector)
+                while "db" in (message := self._receive(deadline, selector)):
+                    self._send_all(_line(_answer(db, message["db"])), deadline, selector)
             if "session" in message:
                 db.session.clear()
                 db.session.update(decode(message["session"]))
@@ -140,16 +142,19 @@ class HandlerChannel:
             raise CallAborted(self._broken, code="call_failed") from exc
         raise raised
 
-    def _send_all(self, data: bytes, deadline: float) -> None:
+    def _send_all(
+        self, data: bytes, deadline: float, selector: selectors.BaseSelector
+    ) -> None:
         pending = memoryview(data)
+        if not pending:
+            return
+        selector.modify(self._sock, selectors.EVENT_WRITE)
         while pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("handler child call timed out")
             wait = min(remaining, 0.25) if self._process is not None else remaining
-            with selectors.DefaultSelector() as selector:
-                selector.register(self._sock, selectors.EVENT_WRITE)
-                ready = selector.select(wait)
+            ready = selector.select(wait)
             if not ready:
                 if self._process is not None and self._process.poll() is not None:
                     raise BrokenPipeError("the handler child exited")
@@ -160,8 +165,11 @@ class HandlerChannel:
                 raise BrokenPipeError("the handler child closed its socket")
             pending = pending[written:]
 
-    def _receive(self, deadline: float) -> dict[str, Any]:
+    def _receive(
+        self, deadline: float, selector: selectors.BaseSelector
+    ) -> dict[str, Any]:
         searched = 0
+        selector.modify(self._sock, selectors.EVENT_READ)
         while (end := self._pending.find(b"\n", searched)) < 0:
             if len(self._pending) > MAX_MESSAGE_BYTES:
                 raise ValueError("the handler child sent an oversized message")
@@ -170,19 +178,15 @@ class HandlerChannel:
             if remaining <= 0:
                 raise TimeoutError("handler child call timed out")
             wait = min(remaining, 0.25) if self._process is not None else remaining
-            with selectors.DefaultSelector() as selector:
-                selector.register(self._sock, selectors.EVENT_READ)
-                ready = selector.select(wait)
+            ready = selector.select(wait)
             if not ready:
                 if self._process is not None and self._process.poll() is not None:
                     # Drain any reply buffered right before exit before failing as EOF.
-                    with selectors.DefaultSelector() as selector:
-                        selector.register(self._sock, selectors.EVENT_READ)
-                        if selector.select(0):
-                            chunk = self._sock.recv(65536)
-                            if chunk:
-                                self._pending += chunk
-                                continue
+                    if selector.select(0):
+                        chunk = self._sock.recv(65536)
+                        if chunk:
+                            self._pending += chunk
+                            continue
                     raise EOFError("the handler child exited")
                 continue
             self._sock.settimeout(max(0.001, deadline - time.monotonic()))
@@ -268,26 +272,40 @@ class HandlerChild:
                             try:
                                 self.process.wait(timeout=5)
                             except subprocess.TimeoutExpired:
-                                pass
+                                logger.warning(
+                                    "handler child pid=%s did not exit within 5s after leaf teardown",
+                                    getattr(self.process, "pid", None),
+                                )
 
 
 def _stop(process: subprocess.Popen) -> None:
-    # The handlers keep nothing worth a graceful exit, and a child that ignored SIGTERM would
-    # hold up the conversation's event loop.
-    if getattr(process, "returncode", None) is not None:
-        return
+    # Always signal the child's process group even if the leader already exited: a forked
+    # grandchild in the same session stays alive under PGID == process.pid until killed.
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    except PermissionError:
-        # On macOS, killpg on an already-exited zombie session leader raises EPERM instead of ESRCH.
-        if process.poll() is None:
-            raise
+    except PermissionError as exc:
+        # On macOS, killpg raises EPERM while the session leader is exiting (P_WEXIT) or zombie.
+        if getattr(process, "returncode", None) is None and process.poll() is None:
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                raise exc from None
+            # Leader just finished exiting; signal the group once more in case grandchildren remain.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    if getattr(process, "returncode", None) is not None:
+        return
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
-        pass
+        logger.warning(
+            "handler child pid=%s did not exit within 5s after SIGKILL",
+            getattr(process, "pid", None),
+        )
 
 
 def _open_source_to(source: Path, gid: int) -> None:
@@ -420,12 +438,29 @@ _STATE_LOADER_HANDLER = (
     "        raise ValueError(\n"
     "            f'adopted state must be plain JSON (got {type(value).__name__}): {exc}'\n"
     "        ) from None\n"
-    "    if json.loads(frozen) != value:\n"
+    "    stack = [value]\n"
+    "    while stack:\n"
+    "        node = stack.pop()\n"
+    "        kind = type(node)\n"
+    "        if kind in (type(None), bool, int, float, str):\n"
+    "            continue\n"
+    "        if kind is list:\n"
+    "            stack.extend(node)\n"
+    "            continue\n"
+    "        if kind is dict:\n"
+    "            for k, v in node.items():\n"
+    "                if type(k) is not str:\n"
+    "                    raise ValueError(\n"
+    "                        'adopted state does not survive a plain JSON round-trip '\n"
+    "                        '(for example sets, tuples, non-string dict keys, or custom objects)'\n"
+    "                    )\n"
+    "                stack.append(v)\n"
+    "            continue\n"
     "        raise ValueError(\n"
     "            'adopted state does not survive a plain JSON round-trip '\n"
-    "            '(for example tuples or non-string dict keys)'\n"
+    "            '(for example sets, tuples, non-string dict keys, or custom objects)'\n"
     "        )\n"
-    "    return value\n"
+    "    return json.loads(frozen)\n"
 )
 
 
@@ -468,7 +503,12 @@ class _SessionResources:
             work_dir = self.work_dir
             self.work_dir = None
             if work_dir is not None:
-                shutil.rmtree(work_dir, ignore_errors=True)
+                try:
+                    shutil.rmtree(work_dir)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    logger.warning("failed to remove handler scratch %s: %s", work_dir, exc)
 
 
 _LIVE_SESSIONS: weakref.WeakSet[HandlerSession] = weakref.WeakSet()
@@ -534,8 +574,15 @@ class HandlerSession:
 
     def _ensure_channel(self) -> HandlerChannel:
         target = (self._source_root, self._subfolder)
-        if self._resources.channel is not None and self._resources.started_for == target:
-            return self._resources.channel
+        if (
+            self._resources.channel is not None
+            and self._resources.started_for == target
+            and not self._resources.channel._broken
+        ):
+            child = self._resources.child
+            poll = getattr(child.process, "poll", None) if child is not None else None
+            if not callable(poll) or poll() is None:
+                return self._resources.channel
         self._resources.stop_child()
         try:
             work_dir = self._ensure_work_dir()

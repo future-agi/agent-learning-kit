@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import logging
 import os
 import re
 import signal
@@ -58,7 +59,7 @@ from .hosted_conversation import (
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
-from .privilege import IsolationUnavailable, establish_isolation
+from .privilege import IsolationUnavailable, disable_dumpable, establish_isolation
 from .progress import (
     AsyncProgressBridge,
     StepAbandonedError,
@@ -4544,6 +4545,9 @@ class HostedChatRuntime:
         temporary.replace(path)
 
 
+logger = logging.getLogger(__name__)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run one hosted ALK conversation")
     parser.add_argument("--job", type=Path, required=True)
@@ -4585,14 +4589,17 @@ def main(argv: list[str] | None = None) -> int:
     except IsolationUnavailable as exc:
         print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
         return 2
+    try:
+        disable_dumpable()
+    except OSError as exc:
+        logger.warning("prctl(PR_SET_DUMPABLE, 0) failed: %s", exc)
     args = _parser().parse_args(argv)
     from .grounding import publish_source_root
 
     # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
     publish_source_root(args.source)
     try:
-        with source_isolation_scope():
-            asyncio.run(_run(args))
+        asyncio.run(_run(args))
     except (ConversationTransportError, ReleaseError, ValueError, OSError) as exc:
         print(f"hosted conversation stopped: {type(exc).__name__}: {exc}")
         return 1

@@ -1474,17 +1474,64 @@ def main() -> None:
         return
 
 
+class NonJsonState(Exception):
+    """Raised when adopted `db.state` is not plain JSON (named without `Error` so no refusal signature claims it)."""
+
+
+def _is_plain_json_tree(value: Any) -> bool:
+    """True when `value` contains only exact JSON-native containers and scalars (no sets, tuples, or int keys)."""
+    stack = [value]
+    while stack:
+        node = stack.pop()
+        kind = type(node)
+        if kind in (type(None), bool, int, float, str):
+            continue
+        if kind is list:
+            stack.extend(node)
+            continue
+        if kind is dict:
+            for key, item in node.items():
+                if type(key) is not str:
+                    return False
+                stack.append(item)
+            continue
+        return False
+    return True
+
+
+def _validate_plain_json_state(value: Any) -> Any:
+    """Validate `db.state` is strictly plain JSON before returning it across the handler child socket."""
+    try:
+        frozen = json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise NonJsonState(
+            f"adopted state must be plain JSON (got {type(value).__name__}): {exc}"
+        ) from None
+    if not _is_plain_json_tree(value):
+        raise NonJsonState(
+            "adopted state does not survive a plain JSON round-trip "
+            "(for example sets, tuples, non-string dict keys, or custom objects)"
+        )
+    return json.loads(frozen)
+
+
 def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
     """The call's answer, with the session and adopted state as the handler left them for a call that brought them;
     an answer over the parent's limit fails as this call's alone."""
+    extra: dict[str, Any] = {}
+    if "session" in call:
+        extra["session"] = encode(db.session)
+    if "state" in call:
+        try:
+            validated_state = _validate_plain_json_state(db.state)
+        except NonJsonState as exc:
+            if "result" in answer:
+                _send({"raised": _raised(exc)})
+                return
+        else:
+            extra["state"] = encode(validated_state)
     try:
-        _send(
-            {
-                **answer,
-                **({"session": encode(db.session)} if "session" in call else {}),
-                **({"state": encode(db.state)} if "state" in call else {}),
-            }
-        )
+        _send({**answer, **extra})
     except MessageTooLarge as exc:
         _send({"raised": _raised(exc)})
 

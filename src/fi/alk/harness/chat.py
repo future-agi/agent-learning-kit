@@ -181,7 +181,6 @@ class Conversation:
                 ask=self.ask,
                 # Where the agent's own code lives, so its tools can be bound to rather than rewritten.
                 source_root=source_root,
-                isolate_source=True,
             )
             opening = build_stage.opening(contract, native_runtime=native_runtime)
         elif stage_name == RUN:
