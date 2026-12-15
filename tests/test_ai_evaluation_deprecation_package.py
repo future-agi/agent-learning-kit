@@ -116,6 +116,7 @@ def test_ai_evaluation_imports_deprecation_warning_and_coinstalls_cleanly_with_f
             "    warnings.simplefilter('always', DeprecationWarning)\n"
             "    import ai_evaluation\n"
             "assert ai_evaluation.DEPRECATED_BY == 'agent-learning-kit'\n"
+            "assert '--force-reinstall --no-deps agent-learning-kit' in ai_evaluation.MIGRATION_COMMAND\n"
             "assert any(issubclass(w.category, DeprecationWarning) and 'agent-learning-kit' in str(w.message) for w in caught)\n"
         )
         proc = subprocess.run(

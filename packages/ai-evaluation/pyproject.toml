@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "ai-evaluation"
 version = "1.2.0"
-description = "Deprecated: 'ai-evaluation' has merged into 'agent-learning-kit'. Install 'agent-learning-kit' (or 'futureagi[evals]') instead."
+description = "Deprecated: 'ai-evaluation' has merged into 'agent-learning-kit'. Install 'agent-learning-kit' instead."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }

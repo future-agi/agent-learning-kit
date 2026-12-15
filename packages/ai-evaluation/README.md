@@ -15,16 +15,20 @@ and delegates directly to namespace-isolated `agent-learning-kit (>=0.3.9)`.
 
 ## Migrate to `agent-learning-kit`
 
-If you previously installed `ai-evaluation` (or `fi-ai-evaluation`):
+`ai-evaluation <= 1.1.0` lists the same `fi/` files as `agent-learning-kit` (`fi/evals/`, `fi/cli/`, ...)
+and `futureagi` (`fi/__init__.py`, `fi/api/`, `fi/utils/`). Removing it with pip deletes those shared
+files even though another package now owns them. That happens on `pip uninstall ai-evaluation` and on an
+in-place `pip install -U ai-evaluation` (pip installs `agent-learning-kit` first, then removes the old
+`ai-evaluation`), and it leaves `from fi.evals import ...` failing. Reinstall the owners' files afterwards:
 
 ```bash
 pip uninstall -y ai-evaluation fi-ai-evaluation
 pip install -U agent-learning-kit
+pip install --force-reinstall --no-deps agent-learning-kit
 ```
 
-If you use both the Future AGI platform SDK and local evaluations:
+If the Future AGI platform SDK (`futureagi`) is installed in the same environment, restore its files too:
 
 ```bash
-pip uninstall -y ai-evaluation fi-ai-evaluation
-pip install -U "futureagi[evals]" agent-learning-kit
+pip install --force-reinstall --no-deps futureagi
 ```

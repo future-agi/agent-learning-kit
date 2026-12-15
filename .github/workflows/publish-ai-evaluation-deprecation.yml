@@ -66,18 +66,25 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import re
           import urllib.request
-          from packaging.version import Version
 
+          # Standard library only: the runner's system Python does not promise `packaging`.
           with urllib.request.urlopen("https://pypi.org/pypi/agent-learning-kit/json", timeout=30) as resp:
               data = json.load(resp)
-          versions = [Version(v) for v in data.get("releases", {}) if not Version(v).is_prerelease]
-          if not any(v >= Version("0.3.9") for v in versions):
+          final = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+          live = []
+          for version, files in data.get("releases", {}).items():
+              match = final.match(version)
+              if match and files and not all(f.get("yanked") for f in files):
+                  live.append(tuple(int(part) for part in match.groups()))
+          newest = ".".join(map(str, max(live))) if live else "none"
+          if not any(v >= (0, 3, 9) for v in live):
               raise SystemExit(
-                  f"Refusing to publish ai-evaluation deprecation shim: PyPI latest agent-learning-kit "
-                  f"versions ({sorted(str(v) for v in versions)[-5:]}) do not yet include >=0.3.9."
+                  "Refusing to publish ai-evaluation deprecation shim: no unyanked agent-learning-kit "
+                  f">=0.3.9 on PyPI (newest final release: {newest})."
               )
-          print("Verified PyPI agent-learning-kit >= 0.3.9:", max(versions))
+          print("Verified PyPI agent-learning-kit >= 0.3.9:", newest)
           PY
       - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
         with:
