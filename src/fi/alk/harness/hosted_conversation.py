@@ -4,9 +4,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import tarfile
 import tempfile
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -15,13 +17,21 @@ from urllib.parse import urlencode, urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .backends.files import PRIVATE_SOURCE_FILES
-from .outbound import RequestsTransport, Transport, TransportError
+from .outbound import (
+    RequestsTransport,
+    Transport,
+    TransportError,
+    _parse_retry_after,
+    compute_backoff_seconds,
+)
 
 CONVERSATION_SCHEMA_VERSION = "futureagi.harness-conversation.v1"
 EVENT_SCHEMA_VERSION = "futureagi.harness-conversation-event.v1"
 DEFAULT_CAPABILITIES_PATH = Path("/run/futureagi/conversation.json")
 # Finish retries before the platform's 90-second heartbeat expiry can replace this process.
 _UNAVAILABLE_BUDGET_SECONDS = 60.0
+_INITIAL_BACKOFF_SECONDS = 0.25
+_MAX_BACKOFF_SECONDS = 5.0
 logger = logging.getLogger(__name__)
 
 
@@ -180,9 +190,11 @@ class ConversationClient:
         capabilities: ConversationCapabilities,
         *,
         transport: Transport | None = None,
+        rng: Callable[[], float] = random.random,
     ) -> None:
         self.capabilities = capabilities
         self.transport = transport or RequestsTransport()
+        self._rng = rng
         self.command_watermark = int(
             capabilities.turn_context.get("command_watermark") or 0
         )
@@ -412,7 +424,7 @@ class ConversationClient:
     ) -> dict[str, Any]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _UNAVAILABLE_BUDGET_SECONDS
-        delay = 0.25
+        attempt = 0
         while True:
             # Checked on every pass: another call may have been refused while this one waited.
             self._refuse_if_lease_ended()
@@ -456,13 +468,27 @@ class ConversationClient:
                 if response.status_code == 401:
                     raise self._end_lease(message)
                 raise _RejectedRequest(message, status=response.status_code)
+            attempt += 1
+            retry_after = (
+                _parse_retry_after(getattr(response, "headers", None))
+                if response is not None and response.status_code in {429, 503}
+                else None
+            )
+            if retry_after is not None:
+                delay = min(retry_after, _MAX_BACKOFF_SECONDS)
+            else:
+                delay = compute_backoff_seconds(
+                    attempt,
+                    initial_backoff_seconds=_INITIAL_BACKOFF_SECONDS,
+                    max_backoff_seconds=_MAX_BACKOFF_SECONDS,
+                    rng=self._rng,
+                )
             if loop.time() + delay > deadline:
                 status = response.status_code if response is not None else "unreachable"
                 raise ConversationTransportError(
                     f"conversation endpoint remained unavailable ({status})"
                 )
             await asyncio.sleep(delay)
-            delay = min(delay * 2, 5.0)
 
 
 class PlatformSessionStore:
