@@ -95,7 +95,11 @@ class VapiEvidenceSource:
         try:
             if not call_id and self._config.call_id_source == "polling_window":
                 call_id = await self._locate_call_id()
-                if not call_id:
+                if (
+                    not call_id
+                    and context.direction != "inbound"
+                    and (context.caller_phone or context.callee_phone)
+                ):
                     return self._unavailable("vapi_call_not_matched")
             if not call_id:
                 return self._unavailable("vapi_call_id_missing")
@@ -132,7 +136,11 @@ class VapiEvidenceSource:
             asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
         )
         callee = self._context.callee_phone
-        callee_id = await self._resolve_phone_number_id(callee) if callee else None
+        callee_id = (
+            await self._resolve_phone_number_id(callee)
+            if callee and self._context.direction != "inbound"
+            else None
+        )
         while True:
             response = await self._client.get("/call", params=params)
             response.raise_for_status()
