@@ -1167,6 +1167,7 @@ class HarnessFailure(BaseModel):
     message: str
     retryable: bool = False
     details: dict[str, JsonValue] = Field(default_factory=dict)
+    cause: FailureCause | None = None
 
     @property
     def owner(self) -> FailureOwner:

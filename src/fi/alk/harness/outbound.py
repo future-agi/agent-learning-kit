@@ -71,7 +71,7 @@ from pydantic import (
 from fi.simulate.results.futureagi import MAX_TARGET_LATENCY_TURNS
 
 from ..providers.agent import _log_redacted, _redact_text
-from .job import FailureDomain, HarnessStage
+from .job import FailureCause, FailureDomain, HarnessStage
 
 logger = logging.getLogger(__name__)
 
@@ -927,6 +927,7 @@ class TerminalEventFailure(TerminalFailure):
 
     retryable: bool | None = None
     details: dict[str, Any] | None = None
+    cause: FailureCause | None = None
 
 
 class ScenarioCounts(BaseModel):

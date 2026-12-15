@@ -313,6 +313,7 @@ class EnvironmentRuntime(BaseModel):
     state: RuntimeState
     endpoints: dict[str, RuntimeEndpoint] = Field(default_factory=dict)
     metadata: dict[str, JsonValue] = Field(default_factory=dict)
+    unhealthy_cause: FailureCause | None = Field(default=None, exclude=True)
 
 
 # The interpreter a bundle's harness-owned servers run on, sealed as the hosted image's path so
@@ -7640,6 +7641,7 @@ def _poll_runtime_health(
     runtime: EnvironmentRuntime,
     *,
     prober: CapabilityProber,
+    control_handle: ProcessHandle | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -7665,9 +7667,14 @@ def _poll_runtime_health(
         (probe.interval_seconds for probe in manifest.readiness),
         default=_DEFAULT_STORE_READY_INTERVAL_SECONDS,
     )
+    runtime.unhealthy_cause = None
     deadline = clock() + timeout
     while True:
+        if control_handle is not None and not control_handle.is_running():
+            runtime.unhealthy_cause = FailureCause.AGENT_EXITED_BEFORE_READY
+            return False
         if probe_runtime_health(manifest, runtime, prober=prober):
+            runtime.unhealthy_cause = None
             return True
         if clock() >= deadline:
             return False
@@ -12090,7 +12097,10 @@ class ProcessRuntimeProvider:
                 # bearing process is terminal `UNHEALTHY` on every provision, regardless of how
                 # quickly it actually came up.
                 healthy_now = _poll_runtime_health(
-                    self._manifest, runtime, prober=context.prober
+                    self._manifest,
+                    runtime,
+                    prober=context.prober,
+                    control_handle=self._control_handle_for(world_index),
                 )
                 runtime.state = (
                     RuntimeState.READY if healthy_now else RuntimeState.UNHEALTHY
@@ -12102,6 +12112,14 @@ class ProcessRuntimeProvider:
                 self._ensure_provider_target(world_index, runtime)
 
         return [self._runtimes[index] for index in range(effective)]
+
+    def _control_handle_for(self, world_index: int) -> ProcessHandle | None:
+        if self._manifest is None or self._manifest.runtime.control_service is None:
+            return None
+        handles = self._world_handles.get(world_index)
+        if not handles:
+            return None
+        return handles.get(self._manifest.runtime.control_service)
 
     def _provider_spec(self) -> ProviderLifecycleSpec | None:
         if self._manifest is None:
@@ -13314,7 +13332,10 @@ class ProcessRuntimeProvider:
         # agent still mid-boot. N2, p6-review-r2: polls (`_poll_runtime_health`), the same helper
         # `provision()`'s own promotion uses, instead of sampling `probe_runtime_health` once.
         healthy_now = _poll_runtime_health(
-            self._manifest, current, prober=self._context.prober
+            self._manifest,
+            current,
+            prober=self._context.prober,
+            control_handle=self._control_handle_for(world_index),
         )
         # READY is set last, once the world names its provider clone (when the bundle
         # declares one): a raise on the way leaves it UNHEALTHY, never READY.
