@@ -153,7 +153,7 @@ def door_failure(result: Any) -> str | None:
 # The exceptions the in-process door raises in the agent's tool when it holds a call. `in_process_door_bootstrap.py`
 # defines them; it runs inside the agent and imports nothing of the kit's, so their names are kept here as well.
 HELD_CALL_ERRORS = ("ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped")
-_HELD_CALL_TEXT = re.compile(r"\b(?:" + "|".join(HELD_CALL_ERRORS) + r")(?:\(|: )")
+_HELD_CALL_TEXT = re.compile(r"^\s*(?:Error:\s*)?(?:" + "|".join(HELD_CALL_ERRORS) + r")(?:\(|: )")
 
 
 def door_held_error(result: Any) -> str | None:

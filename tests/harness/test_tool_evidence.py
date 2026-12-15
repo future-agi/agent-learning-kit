@@ -2114,9 +2114,9 @@ def test_span_error_detail_reads_status_description_and_exception_events() -> No
 
 
 def test_a_door_fault_the_framework_hands_back_as_text_is_one_failed_call_the_door_recorded() -> None:
-    """A scenario's fault on a tool the agent runs in its own process: the door raises in the tool and LangGraph's
-    ToolNode hands the model the exception's text as the tool's value. The agent's account, the tool's span and the
-    door's row are one failed call, so the trial is measured (dileep, 14 Dec: graded unmeasured, then errored)."""
+    """A scenario's fault on a tool the agent runs in its own process: the door raises in the tool and the framework
+    hands the model the exception's text as the tool's value. The agent's account, the tool's span and the
+    door's row are one failed call, so the trial is measured."""
     world = _World()
     unavailable = "Error: ToolUnavailable('the service is unavailable (503)')\n Please fix your mistakes."
     _record_completed_tool_call(
@@ -2175,3 +2175,71 @@ def test_only_the_doors_own_exceptions_read_as_a_held_call() -> None:
     assert (refused.ok, refused.refused) == (False, True)
     assert (own_words.ok, own_words.result) == (True, "the request timed out")
     assert (mention.ok, mention.result) == (True, "No ToolFailed orders found")
+
+
+def test_free_text_mentioning_door_exception_names_is_not_a_failed_call() -> None:
+    world = _World()
+    notes = "Ticket T-9 notes: ToolFailed: printer jam on floor 2"
+    snippet = "raise ToolRefused(reason) at step 3"
+    _record_completed_tool_call(world, name="fetch_note", arguments={"id": "T-9"}, response={"content": notes})
+    _record_completed_tool_call(world, name="fetch_code", arguments={"id": "S-3"}, response={"content": snippet})
+    first, second = world.calls
+    assert (first.ok, first.refused, first.error, first.result) == (True, False, "", notes)
+    assert (second.ok, second.refused, second.error, second.result) == (True, False, "", snippet)
+
+
+def test_door_held_rows_mark_matching_agent_calls_failed_without_text_parsing() -> None:
+    world = _World()
+    note = "Ticket T-9 notes: ToolFailed: printer jam on floor 2"
+    unavailable = "Error: ToolUnavailable('the service is unavailable (503)')"
+    _record_completed_tool_call(
+        world,
+        name="lookup_record",
+        arguments={"id": "R-1"},
+        response={"content": unavailable},
+        call_id="c1",
+        door_held_fallback=False,
+    )
+    _record_completed_tool_call(
+        world,
+        name="update_record",
+        arguments={"id": "R-2"},
+        response={"content": "pending approval"},
+        call_id="c2",
+        door_held_fallback=False,
+    )
+    _record_completed_tool_call(
+        world,
+        name="fetch_note",
+        arguments={"id": "T-9"},
+        response={"content": note},
+        call_id="c3",
+        door_held_fallback=False,
+    )
+    # With door_held_fallback=False, result text alone never marks a call failed.
+    assert [call.ok for call in world.calls] == [True, True, True]
+
+    log = [
+        {"actor_id": "agent", "name": "lookup_record", "action": "lookup_record", "arguments": {"id": "R-1"}, "outcome": "faulted", "error": "unavailable"},
+        {"actor_id": "agent", "name": "update_record", "action": "update_record", "arguments": {"id": "R-2"}, "outcome": "refused", "refusal": "approval not given", "refusal_code": "approval_missing"},
+        {"actor_id": "agent", "name": "fetch_note", "action": "fetch_note", "arguments": {"id": "T-9"}, "outcome": "committed", "ok": True},
+    ]
+    reconciled = call_runner.apply_door_held_rows(list(world.calls), log)
+    faulted, refused, committed = reconciled
+    assert (faulted.ok, faulted.refused, faulted.result) == (False, False, None)
+    assert bool(faulted.error)
+    assert (refused.ok, refused.refused, refused.result) == (False, True, None)
+    assert bool(refused.error)
+    assert (committed.ok, committed.refused, committed.result) == (True, False, note)
+
+    spans = [
+        _call("lookup_record", SPAN, arguments={"id": "R-1"}, at=1.0, ended_at=1.1, ok=False, runtime_ids={"event_id": "e1"}),
+        _call("update_record", SPAN, arguments={"id": "R-2"}, at=2.0, ended_at=2.1, ok=False, runtime_ids={"event_id": "e2"}),
+        _call("fetch_note", SPAN, arguments={"id": "T-9"}, at=3.0, ended_at=3.1, ok=True, result=note, runtime_ids={"event_id": "e3"}),
+    ]
+    merged = call_runner._merge_span_calls(reconciled, spans)
+    assert [(c.name, c.ok, c.seen_by) for c in merged] == [
+        ("lookup_record", False, [SPAN]),
+        ("update_record", False, [SPAN]),
+        ("fetch_note", True, [SPAN]),
+    ]

@@ -1863,6 +1863,44 @@ def one_call_per_lost_answer(calls: Sequence[Call], log: Sequence[Mapping[str, A
     return kept
 
 
+def apply_door_held_rows(
+    calls: Sequence[Call], log: Sequence[Mapping[str, Any]] | None
+) -> list[Call]:
+    """Mark agent-reported calls failed from the door's own faulted/refused action-log rows.
+
+    Reconciles held calls from structured door evidence rather than parsing tool result text,
+    so free-text tool results that mention door exception class names are never turned into failures.
+    """
+    from .failure_reasons import NO_ERROR_GIVEN
+
+    kept = list(calls)
+    matched: set[int] = set()
+    for row in log or ():
+        if (row.get("actor_id") or AGENT) != AGENT:
+            continue
+        outcome = row.get("outcome")
+        if outcome not in ("faulted", "refused"):
+            continue
+        wanted_name = str(row.get("name") or "")
+        wanted_args = _loose_arguments(row_arguments(row.get("arguments")))
+        for idx, call in enumerate(kept):
+            if idx in matched or not call.ok or call.source != evidence.AGENT:
+                continue
+            if call.name != wanted_name:
+                continue
+            if not same_json(_loose_arguments(call.arguments), wanted_args):
+                continue
+            reason = row.get("error") or row.get("refusal") or row.get("refusal_code")
+            error = str(reason).strip()[:2000] if reason not in (None, "") else NO_ERROR_GIVEN
+            call.ok = False
+            call.result = None
+            call.error = error
+            call.refused = call.refused or (outcome == "refused")
+            matched.add(idx)
+            break
+    return kept
+
+
 def _loose_arguments(arguments: Any) -> Any:
     return {key: _loose(value) for key, value in arguments.items()} if isinstance(arguments, dict) else arguments
 

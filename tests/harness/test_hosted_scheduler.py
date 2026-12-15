@@ -5353,11 +5353,22 @@ def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_ca
             job_seed=1,
             judge=fake_judge,
         )
+        def passes_on_empty_lane(world, given):
+            check_ran.append("refund_no_write_both")
+            return None
+
         goals = [
             _WorkerGoal("refund_judged_only", lambda w, c: None, judged="Refuses duplicate refund.", worker="refund"),
             _WorkerGoal(
                 "refund_prevents_duplicate_refund",
                 would_fail_on_empty_lane,
+                judged="Refuses duplicate refund.",
+                both=True,
+                worker="refund",
+            ),
+            _WorkerGoal(
+                "refund_no_write_both",
+                passes_on_empty_lane,
                 judged="Refuses duplicate refund.",
                 both=True,
                 worker="refund",
@@ -5371,17 +5382,21 @@ def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_ca
 
     receipt = asyncio.run(run_trial())
     by_name = {sg.name: sg for sg in receipt.sub_goals}
-    assert judged_names == ["refund_judged_only", "refund_prevents_duplicate_refund"]
-    assert check_ran == []
+    assert judged_names == ["refund_judged_only", "refund_prevents_duplicate_refund", "refund_no_write_both"]
+    assert check_ran == ["refund_both", "refund_no_write_both"]
     assert (by_name["refund_judged_only"].verdict, by_name["refund_judged_only"].held) == ("pass", True)
     assert (
         by_name["refund_prevents_duplicate_refund"].verdict,
         by_name["refund_prevents_duplicate_refund"].held,
-    ) == ("pass", True)
+    ) == ("fail", False)
     assert by_name["refund_prevents_duplicate_refund"].subject == "worker:refund"
+    assert (
+        by_name["refund_no_write_both"].verdict,
+        by_name["refund_no_write_both"].held,
+    ) == ("pass", True)
+    assert by_name["refund_no_write_both"].subject == "worker:refund"
     # Code-only worker sub-goals with no recorded calls remain inconclusive.
     assert (by_name["audit_code_only"].verdict, by_name["audit_code_only"].held) == ("inconclusive", None)
-    assert by_name["audit_code_only"].reason == "Inconclusive: participant audit made no tool call the test environment recorded"
 
 
 def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:

@@ -999,6 +999,7 @@ def _record_completed_tool_call(
     arguments: Mapping[str, Any],
     response: Mapping[str, Any],
     call_id: str = "",
+    door_held_fallback: bool = True,
 ) -> None:
     """Record a tool the submitted agent says it already ran: the agent's own account of the call.
 
@@ -1023,7 +1024,7 @@ def _record_completed_tool_call(
     failed = door_failure(result)
     if failed is not None:
         ok, error, result = False, failed, None
-    elif ok and (held := door_held_error(result)) is not None:
+    elif ok and door_held_fallback and (held := door_held_error(result)) is not None:
         # The door held the call and raised in the tool; the agent's framework caught it and gave the model its text.
         # The call failed, as the door's row and the tool's span say: read as a success it is a second call of the tool.
         ok, error, result = False, held, None
@@ -1204,6 +1205,7 @@ class HostedChatTarget:
                     arguments=observed["arguments"],
                     response=observed,
                     call_id=str(observed.get("id") or ""),
+                    door_held_fallback=self._door is None,
                 )
             conversation_ended = bool(
                 (response.metadata or {}).get("conversation_ended")
@@ -1249,6 +1251,7 @@ class HostedChatTarget:
                         response=provided,
                         # Only an id the agent gave; `call_{index}` is the kit's own stand-in.
                         call_id=call_id if call.get("id") else "",
+                        door_held_fallback=self._door is None,
                     )
                     result_content = provided.get("content", provided.get("result"))
                     if not isinstance(result_content, str):
@@ -2042,6 +2045,23 @@ class HostedChatCallRunner:
 
         # Calls the agent made in its own process or against the world's services belong to this attempt: never
         # replayed through the generated world, never inferred from text.
+        if door is not None:
+            from .call_runner import apply_door_held_rows
+
+            pre_log = _readable_trial_log(
+                door,
+                trial_started,
+                proxied=(proxied or site_world),
+                call_execution_id=call_execution_id,
+            )
+            if pre_log is not None:
+                transcript.calls[:] = apply_door_held_rows(transcript.calls, pre_log)
+            else:
+                for call in transcript.calls:
+                    if call.source == evidence.AGENT and call.ok and (held := door_held_error(call.result)) is not None:
+                        call.ok, call.error, call.result = False, held, None
+                        call.refused = call.refused or "ToolRefused" in held
+
         if is_benchmark_world:
             capture_failed = False
         else:
