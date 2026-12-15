@@ -175,17 +175,44 @@ def test_retiring_in_the_suite_refuses_while_the_catalogue_holds_it(tmp_path):
     assert load_scenarios(root)[0].sub_goals == ["item-added", "right-item"]
 
 
-def test_retiring_in_the_suite_drops_the_name_from_scenarios(tmp_path):
-    root = _suite(tmp_path, "adds-a-big-mac")
+@pytest.mark.parametrize("remaining", [[], ["item-added"]])
+def test_retiring_in_the_suite_drops_the_name_from_scenarios(tmp_path, remaining):
+    from fi.alk.harness.scenario_tools import write_scenarios
+
+    key = "adds-a-big-mac"
+    root = _suite(tmp_path, key)
+    [scenario] = load_scenarios(root)
+    scenario.negative_controls[0].must_fail = ["right-item", *remaining]
+    write_scenarios([scenario], root)
     nudge.retire_sub_goal(root, "right-item", "gone", stage="environment")
+    server = nudge.nudge_server(root, {"nudge_id": "n1", "stage": "suite"})
 
     said = nudge.retire_sub_goal(root, "right-item", "gone", stage="suite")
 
     assert "dropped from 1 scenario" in said
-    assert load_scenarios(root)[0].sub_goals == ["item-added"]
-    assert not (
-        root / "scenarios" / "adds-a-big-mac" / "checks" / "right-item.py"
-    ).exists()
+    [kept] = load_scenarios(root)
+    assert kept.scenario_key == key and kept.sub_goals == ["item-added"]
+    assert [one.must_fail for one in kept.negative_controls] == ([remaining] if remaining else [])
+    assert not (root / "scenarios" / key / "checks" / "right-item.py").exists()
+    _call(server, "report_update", {"changed": True, "notes": "retired a goal"})
+    result = json.loads((root / nudge.NUDGE_RESULT).read_text(encoding="utf-8"))
+    assert result["checks"]["passed"] and not result["left_out"]
+    assert not (root / "dropped.json").exists()
+
+
+def test_an_unreadable_scenario_is_a_gate_problem_not_a_capability_drop(tmp_path):
+    key = "adds-a-big-mac"
+    root = _suite(tmp_path, key)
+    nudge.retire_sub_goal(root, "right-item", "gone", stage="environment")
+    server = nudge.nudge_server(root, {"nudge_id": "n1", "stage": "suite"})
+    (root / "scenarios" / key / "scenario.json").write_text("{", encoding="utf-8")
+
+    _call(server, "report_update", {"changed": True, "notes": "check the suite"})
+
+    result = json.loads((root / nudge.NUDGE_RESULT).read_text(encoding="utf-8"))
+    assert not result["checks"]["passed"]
+    assert [one["item"] for one in result["checks"]["problems"]] == [key]
+    assert not result["left_out"] and not (root / "dropped.json").exists()
 
 
 def test_a_sub_goal_added_after_an_environment_retire_does_not_bring_it_back(
