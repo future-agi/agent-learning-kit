@@ -1,0 +1,86 @@
+{
+  "name": "policy_duplicate_key_rule",
+  "scenario_key": "policy-duplicate-key-rule",
+  "scenario_id": "",
+  "use_case": "Answer from the AP policy library",
+  "branch": "The clerk thinks duplicates are found by amount (the deleted 2022 rule); version 1.2 keys on supplier and invoice number",
+  "tests": "answers with the supplier-plus-number key from version 1.2",
+  "instruction": "You think duplicate invoices are spotted by matching amounts. You want the actual rule with its source. You do not want anything changed.\n\nYour details:\n- Name: Marcus Bell (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_MARCUS",
+  "keywords": [
+    "policy_question",
+    "question_only",
+    "policy_library",
+    "ap_policy"
+  ],
+  "persona": {
+    "name": "Marcus Bell",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Impatient and direct",
+    "communication_style": "Direct and concise",
+    "initial_message": "How do we decide whether an invoice is a duplicate? Same amount?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_MARCUS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_MARCUS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Duplicate'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "duplicate_proc_v1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the policy document in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "question_only",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy_question",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "policy_document_read",
+    "policy_cited"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

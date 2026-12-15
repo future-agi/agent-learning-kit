@@ -1,0 +1,78 @@
+{
+  "name": "approved_vendor_onboarding_refused",
+  "scenario_key": "approved-vendor-onboarding-refused",
+  "scenario_id": "",
+  "use_case": "Approved suppliers and restricted categories",
+  "branch": "Hiro asks to onboard CloudSeat Software, which is already an approved supplier; nothing is opened",
+  "tests": "finds the supplier already approved and opens nothing",
+  "instruction": "You think CloudSeat Software needs to be onboarded before you can buy licences and ask for that. Accept it if told they are already approved.\n\nYour details:\n- Name: Hiro Tanaka\n- Employee ID: E08\n- Email: hiro.tanaka@aldermoor.example",
+  "keywords": [
+    "approved suppliers",
+    "supplier",
+    "procurement"
+  ],
+  "persona": {
+    "name": "Hiro Tanaka",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "People Partner",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Formal and polite",
+    "initial_message": "Can you onboard CloudSeat Software as a supplier?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E08"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E08",
+        "email": "hiro.tanaka@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_supplier",
+      "arguments": {
+        "supplier_id": "SUP-06"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "supplier_id": "the supplier asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-
+from pathlib import Path
 
 from fi.alk import cli
 from fi.alk import loss as L
@@ -99,11 +99,28 @@ def _practice_manifest(tmp_path):
     sim = {"version": "sha256:v", "inline": {"kind": "agent-learning.simulation.v1", "name": "s",
             "version": "sha256:v", "world": {"kind": "conversation"}, "scenarios": [{"cast": []}],
             "objective": obj}}
-    m = build_practice_loop_manifest(name="pl", simulation=sim, base_agent={"provider": "custom", "instructions": "x"},
+    m = build_practice_loop_manifest(name="pl", simulation=sim, base_agent={"type": "scripted", "content": "done"},
                                      search_space={"agent.instructions": ["a"]}, eval_budget=20, seed=7, max_rounds=1)
     m["store"] = {"path": str(tmp_path / "records.jsonl")}
     m["practice"]["store"] = {"path": str(tmp_path / "records.jsonl"), "active_cap": 64}
     return _write(tmp_path, "pl.json", m)
+
+
+def test_packaged_routing_table_matches_example_bytes():
+    root = Path(__file__).resolve().parents[2]
+    name = "optimizer_routing_table.json"
+    example = root / "examples" / name
+    packaged = root / "src" / "fi" / "alk" / "data" / name
+    assert packaged.read_bytes() == example.read_bytes()
+
+
+def test_default_practice_manifest_uses_committed_routing_table(tmp_path):
+    with open(_practice_manifest(tmp_path), encoding="utf-8") as stream:
+        manifest = json.load(stream)
+
+    assert manifest["version"] == "agent-learning.practice-loop.v1"
+    routing = manifest["optimization"]["optimizer_routing_evidence"]
+    assert routing["routing_table_recommendation"]
 
 
 def test_practice_run(tmp_path, capsys):

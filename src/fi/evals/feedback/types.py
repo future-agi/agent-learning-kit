@@ -79,11 +79,24 @@ class CalibrationProfile:
     score_mean: float = 0.0
     score_std: float = 0.0
 
+    # Optimization objective metadata
+    optimize_for: str = "accuracy"
+    objective_score: float = 0.0
+    f1_at_threshold: float = 0.0
+
     # Confusion matrix at the optimal threshold
     true_positives: int = 0
     false_positives: int = 0
     true_negatives: int = 0
     false_negatives: int = 0
+
+    # Agreement and baseline statistics
+    cohens_kappa: float = 0.0
+    catch_rate: float = 0.0  # specificity on human-failed cases: TN / (TN + FP)
+    precision: float = 0.0
+    recall: float = 0.0
+    f1_score: float = 0.0
+    constant_baseline_accuracy: float = 0.0
 
     metadata: Dict[str, Any] = field(default_factory=dict)
 

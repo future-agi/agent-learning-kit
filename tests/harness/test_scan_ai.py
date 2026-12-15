@@ -767,6 +767,40 @@ def test_a_capped_search_says_it_stopped_early(tmp_path):
         assert len(said) <= 8_000, name
 
 
+def test_capped_search_walk_avoids_per_file_realpath_while_hiding_secrets(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "repo"
+    for index in range(2_100):
+        _write(source / f"many/f{index:04}.txt", "")
+    _write(source / "many/.env", "API_KEY=secret\n")
+    outside_secret = tmp_path / "outside.pem"
+    outside_secret.write_text("PRIVATE\n", encoding="utf-8")
+    (source / "many/link.txt").symlink_to(outside_secret)
+
+    realpath_calls = 0
+    real_secret_path = scan_ai.secret_path
+
+    def spy_secret_path(raw: str, cwd=None) -> bool:
+        nonlocal realpath_calls
+        realpath_calls += 1
+        return real_secret_path(raw, cwd)
+
+    monkeypatch.setattr(scan_ai, "secret_path", spy_secret_path)
+
+    tools = _tools(source)
+    said = _said(_call(tools["glob"], {"pattern": "*.nothing"}))
+    assert said == scan_ai.STOPPED_EARLY
+    # Only the initial _place(root, path) and any symlink entry should call secret_path,
+    # never all 2,000+ regular files in the walk.
+    assert realpath_calls <= 5, realpath_calls
+
+    # Secret files and symlinks to secrets remain hidden.
+    listed = _said(_call(tools["glob"], {"pattern": "*", "path": "many"}))
+    assert ".env" not in listed
+    assert "link.txt" not in listed
+
+
 def test_one_long_hit_does_not_hide_the_others(tmp_path):
     source = tmp_path / "repo"
     _write(source / "a.py", "needle" + "x" * 20_000 + "\n")

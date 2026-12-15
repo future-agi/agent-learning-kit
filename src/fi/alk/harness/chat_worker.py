@@ -44,6 +44,7 @@ _CHAT_ENV = frozenset(
         GOOGLE_ADK_APPROVAL_ENV,
         "ALK_HARNESS_MODEL",
         "ALK_HARNESS_THINKING",
+        "ALK_HARNESS_THINKING_LEVEL",
         "ALK_VERTEX_LOCATION",
         "ALK_CHAT_TARGET_TIMEOUT_SECONDS",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -68,18 +69,29 @@ class IsolatedChatCallRunner:
     stops_at_turn_boundary = True
 
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
-        from .call_runner import TrialRecords, sealed_seed
+        from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
         self._adapter = adapter
         self._context = context
+        self._is_site = is_site_bundle(
+            context.bundle_dir, metadata=getattr(context.job, "metadata", None)
+        )
         # Each trial runs in a worker of its own, so whether it started from the seed is read here, before its setup.
-        self._records = TrialRecords(sealed_seed(context.work_directory))
+        self._records = TrialRecords(
+            sealed_seed(context.work_directory),
+            require_sealed_seed=self._is_site,
+        )
+        self._reset_ms: dict[int, int] = {}
 
-    async def before_setup(self, runtime: EnvironmentRuntime) -> None:
+    async def before_setup(
+        self, runtime: EnvironmentRuntime, *, reset_ms: int | None = None
+    ) -> dict[str, Any] | None:
         """Read the trial's start on its reset world, before the scenario's setup writes."""
-        world_db = runtime.endpoints.get("world_db")
-        dsn = world_db.address if world_db is not None and world_db.protocol == "postgres" else None
-        await asyncio.to_thread(self._records.before_setup, id(runtime), dsn)
+        from .call_runner import record_before_setup
+
+        return await record_before_setup(
+            self._records, self._reset_ms, runtime, reset_ms=reset_ms
+        )
 
     async def run(
         self,
@@ -125,6 +137,14 @@ class IsolatedChatCallRunner:
             raise
         try:
             handler_fd = handlers.sock.fileno() if handlers is not None else None
+            start_state = self._records.start_of(id(runtime))
+            reset_ms = self._reset_ms.pop(id(runtime), None)
+            if (
+                isinstance(start_state, dict)
+                and reset_ms is not None
+                and "reset_ms" not in start_state
+            ):
+                start_state = {**start_state, "reset_ms": reset_ms}
             result = await run_json_worker(
                 "fi.alk.harness.chat_worker",
                 {
@@ -146,7 +166,7 @@ class IsolatedChatCallRunner:
                         scenario, "source_scenario_key", None
                     ),
                     "scenario_id": scenario.scenario_id,
-                    "start": self._records.start_of(id(runtime)),
+                    "start": start_state,
                 },
                 environ=environ,
                 work_directory=context.work_directory / "chat-workers",
@@ -284,6 +304,7 @@ async def main() -> None:
     from .chat_call_runner import HostedChatCallRunner
     from .hosted_agent import CONNECTOR as HOSTED_AGENT
     from .hosted_agent import HostedAgentCallRunner
+    from .http_chat_call_runner import HttpChatCallRunner
     from .job import HarnessJob
     from .retell_chat_call_runner import RetellChatCallRunner
 
@@ -292,12 +313,14 @@ async def main() -> None:
     usage = _UsageCollector()
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
-        native = (
-            payload["runtime"].get("metadata", {}).get("observation_mode") == "native"
-        )
+        runtime_meta = payload["runtime"].get("metadata", {})
+        native = runtime_meta.get("observation_mode") == "native"
+        # Public benchmark worlds execute all world tools in TauWorldToolServer /
+        # benchmark_mcp_proxy (never inside this worker process), so no handler child exists.
+        benchmark_world = isinstance(runtime_meta.get("benchmark_observation"), dict)
         if isolated and (
             payload.get("source_directory")
-            or (payload.get("handler_fd") is None and not native)
+            or (payload.get("handler_fd") is None and not native and not benchmark_world)
         ):
             # The tool handlers, and the agent's code they import, run only in their handler
             # child; this process never runs them as the harness.
@@ -326,12 +349,14 @@ async def main() -> None:
         runner_type = {
             "retell_chat": RetellChatCallRunner,
             HOSTED_AGENT: HostedAgentCallRunner,
-        }.get(job.agent.connector, HostedChatCallRunner)
+            "http": HttpChatCallRunner,
+            "chat_endpoint": HttpChatCallRunner,
+        }.get(job.agent.connector.lower(), HostedChatCallRunner)
         runtime = EnvironmentRuntime.model_validate(payload["runtime"])
         runtime._local_auth_values = dict(payload.get("local_auth_values", {}))
         runner = runner_type(collector, context)
         started = payload.get("start")
-        if isinstance(started, dict) and isinstance(runner, HostedChatCallRunner):
+        if isinstance(started, dict) and hasattr(runner, "started_before_setup"):
             runner.started_before_setup(runtime, started)
         outcome = await runner.run(
             SimpleNamespace(

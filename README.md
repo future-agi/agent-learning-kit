@@ -65,11 +65,15 @@ OpenEnv/Gymnasium-shaped traces remain compatibility evidence inside that bar.
 
 ## Install
 
-Install from PyPI:
+Use a dedicated virtual environment for Agent Learning Kit — especially when working alongside legacy `futureagi<=0.9.0` or retired `ai-evaluation` releases, whose older wheels overlapped on `fi/` modules:
 
 ```bash
+python3 -m venv .venv-alk
+source .venv-alk/bin/activate
 pip install agent-learning-kit
 ```
+
+> **Upgrading an existing shared environment:** Current development releases ship `fi` as a PEP 420 namespace package with zero file overlap between `agent-learning-kit` and `futureagi`. If you upgrade `agent-learning-kit` inside an existing environment that also had legacy `futureagi` installed, run `pip install --force-reinstall --no-deps futureagi` once so `futureagi` restores its `fi/` files cleanly.
 
 The kit works with openai 2 and 3. openai 3 checks TLS certificates against the operating
 system's store, not a bundled one, so a minimal image needs its system CA certificates (or

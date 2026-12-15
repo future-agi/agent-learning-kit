@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import ssl
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -404,6 +405,23 @@ def test_closing_status_on_control_ends_the_audio_stream(monkeypatch, state) -> 
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("state", ["ended", "replaced"])
+def test_closing_status_records_provider_ended_cause(monkeypatch, state) -> None:
+    _, pc, connector = _ready(monkeypatch)
+
+    async def run():
+        await connector.connect()
+        receiver = asyncio.create_task(_drain(connector))
+        await asyncio.sleep(0)
+        pc.channel.handlers["message"](json.dumps({"type": "status", "state": state}))
+        await asyncio.wait_for(receiver, timeout=1)
+        assert connector.end_cause == f"provider_ended:{state}"
+        await connector.disconnect()
+        assert connector.end_cause == f"provider_ended:{state}"
+
+    asyncio.run(run())
+
+
 def test_connected_status_and_other_messages_keep_the_call_open(monkeypatch) -> None:
     _, pc, connector = _ready(monkeypatch)
 
@@ -433,6 +451,36 @@ def test_failed_peer_connection_ends_the_audio_stream(monkeypatch) -> None:
         pc.handlers["connectionstatechange"]()
         await asyncio.wait_for(receiver, timeout=1)
         await connector.disconnect()
+
+    asyncio.run(run())
+
+
+def test_failed_peer_connection_records_media_failed_cause(monkeypatch) -> None:
+    _, pc, connector = _ready(monkeypatch)
+
+    async def run():
+        await connector.connect()
+        receiver = asyncio.create_task(_drain(connector))
+        await asyncio.sleep(0)
+        pc.set_state("failed")
+        await asyncio.wait_for(receiver, timeout=1)
+        assert connector.end_cause == "media_failed"
+        await connector.disconnect()
+
+    asyncio.run(run())
+
+
+def test_first_cause_wins(monkeypatch) -> None:
+    _, pc, connector = _ready(monkeypatch)
+
+    async def run():
+        await connector.connect()
+        receiver = asyncio.create_task(_drain(connector))
+        await asyncio.sleep(0)
+        pc.set_state("failed")
+        await asyncio.wait_for(receiver, timeout=1)
+        await connector.disconnect()
+        assert connector.end_cause == "media_failed"
 
     asyncio.run(run())
 
@@ -846,6 +894,22 @@ def test_closed_peer_connection_ends_the_audio_stream(monkeypatch) -> None:
     asyncio.run(run())
 
 
+def test_closed_peer_connection_records_media_closed_cause(monkeypatch) -> None:
+    _, pc, connector = _ready(monkeypatch)
+
+    async def run():
+        await connector.connect()
+        receiver = asyncio.create_task(_drain(connector))
+        await asyncio.sleep(0)
+        pc.set_state("closed")
+        await asyncio.wait_for(receiver, timeout=1)
+        assert connector.end_cause == "media_closed"
+        await connector.disconnect()
+        assert connector.end_cause == "media_closed"
+
+    asyncio.run(run())
+
+
 def test_media_stream_error_ends_the_audio_stream_cleanly(monkeypatch) -> None:
     class _EndedTrack(_Track):
         async def recv(self):
@@ -858,6 +922,23 @@ def test_media_stream_error_ends_the_audio_stream_cleanly(monkeypatch) -> None:
         await asyncio.wait_for(_drain(connector), timeout=1)
         assert connector.is_connected is False
         await connector.disconnect()
+
+    asyncio.run(run())
+
+
+def test_media_stream_error_records_agent_track_ended(monkeypatch) -> None:
+    class _EndedTrack(_Track):
+        async def recv(self):
+            raise MediaStreamError
+
+    _, _, connector = _ready(monkeypatch, remote_track=_EndedTrack())
+
+    async def run():
+        await connector.connect()
+        await asyncio.wait_for(_drain(connector), timeout=1)
+        assert connector.end_cause == "agent_track_ended"
+        await connector.disconnect()
+        assert connector.end_cause == "agent_track_ended"
 
     asyncio.run(run())
 
@@ -960,6 +1041,686 @@ def test_cancelling_bridge_run_reaps_all_media_tasks():
     asyncio.run(run())
 
 
+def test_bridge_run_returns_room_disconnect_cause() -> None:
+    async def wait_forever() -> None:
+        await asyncio.Event().wait()
+
+    async def finish_immediately() -> None:
+        return None
+
+    async def run() -> str | None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="secret",
+            room_name="room",
+            identity="bridge",
+            connector=_connector(),
+        )
+        bridge._room_to_provider = wait_forever
+        bridge._provider_to_room = wait_forever
+        bridge._watchdog = wait_forever
+        bridge._wait_for_room_disconnect = finish_immediately
+        return await bridge.run()
+
+    assert asyncio.run(run()) == "bridge_room_disconnected"
+
+
+def test_bridge_run_returns_simulator_track_ended_cause() -> None:
+    async def wait_forever() -> None:
+        await asyncio.Event().wait()
+
+    async def finish_immediately() -> None:
+        return None
+
+    async def run() -> str | None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="secret",
+            room_name="room",
+            identity="bridge",
+            connector=_connector(),
+        )
+        bridge._room_to_provider = finish_immediately
+        bridge._provider_to_room = wait_forever
+        bridge._watchdog = wait_forever
+        bridge._wait_for_room_disconnect = wait_forever
+        return await bridge.run()
+
+    assert asyncio.run(run()) == "simulator_track_ended"
+
+
+@pytest.mark.parametrize(
+    "cause", ["provider_ended:ended", "media_failed", "agent_track_ended"]
+)
+def test_bridge_run_returns_connector_cause(cause: str) -> None:
+    async def wait_forever() -> None:
+        await asyncio.Event().wait()
+
+    async def finish_immediately() -> None:
+        return None
+
+    async def run() -> str | None:
+        connector = _connector()
+        connector._mark_ended(cause)
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="secret",
+            room_name="room",
+            identity="bridge",
+            connector=connector,
+        )
+        bridge._room_to_provider = wait_forever
+        bridge._provider_to_room = finish_immediately
+        bridge._watchdog = wait_forever
+        bridge._wait_for_room_disconnect = wait_forever
+        return await bridge.run()
+
+    assert asyncio.run(run()) == cause
+
+
+def test_speech_stall_raises_when_caller_spoke_and_provider_silent(monkeypatch) -> None:
+    monkeypatch.setattr(bridge_livekit, "PROVIDER_SPEECH_STALL_SECONDS", 0.2)
+    loud_pcm = (4000).to_bytes(2, "little", signed=True) * 160
+    silent_pcm = b"\x00\x00" * 160
+
+    class _FakeFrame:
+        def __init__(self, data: bytes, sample_rate: int = 16000) -> None:
+            self.data = memoryview(data)
+            self.sample_rate = sample_rate
+
+    class _FakeAudioStream:
+        def __init__(self, _track) -> None:
+            self._sent = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            self._sent += 1
+            if self._sent <= 3:
+                return SimpleNamespace(frame=_FakeFrame(loud_pcm))
+            await asyncio.sleep(0.05)
+            return SimpleNamespace(frame=_FakeFrame(silent_pcm))
+
+        async def aclose(self) -> None:
+            return None
+
+    class _SilentProviderConnector:
+        is_agent_ready = True
+        end_cause = None
+        call_id = "call_1"
+
+        async def send_audio(self, _data: bytes, _rate: int) -> None:
+            return None
+
+        async def recv_audio(self):
+            while True:
+                yield silent_pcm, 48000
+                await asyncio.sleep(0.02)
+
+        async def disconnect(self) -> None:
+            return None
+
+    class _FakeAudioSource:
+        async def capture_frame(self, _frame) -> None:
+            return None
+
+        async def wait_for_playout(self) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bridge_livekit.rtc, "AudioStream", _FakeAudioStream)
+
+    async def run() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="secret",
+            room_name="room",
+            identity="bridge",
+            connector=_SilentProviderConnector(),
+        )
+        loop = asyncio.get_running_loop()
+        bridge._track_future = loop.create_future()
+        bridge._track_future.set_result(SimpleNamespace())
+        bridge._room_disconnected = loop.create_future()
+        bridge._audio_source = _FakeAudioSource()
+        await asyncio.wait_for(bridge.run(), timeout=2.0)
+
+    with pytest.raises(RuntimeError, match="provider_speech_stall"):
+        asyncio.run(run())
+
+
+def test_speech_stall_does_not_raise_while_held_or_when_no_reply_owed(
+    monkeypatch,
+) -> None:
+    import time
+
+    from fi.simulate.simulation.engines.livekit import (
+        TARGET_BUSY_UNTIL,
+        _target_held,
+    )
+
+    monkeypatch.setattr(bridge_livekit, "PROVIDER_SPEECH_STALL_SECONDS", 0.12)
+
+    async def run_held() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_connector(),
+            is_target_held=_target_held,
+        )
+        now = time.monotonic()
+        bridge._last_audio_at = now
+        bridge._last_provider_audio_at = now
+        bridge._record_caller_speech(now - 1.0)
+        token = TARGET_BUSY_UNTIL.set(lambda: time.time() + 10.0)
+        try:
+            task = asyncio.create_task(bridge._watchdog())
+            await asyncio.sleep(0.25)
+            assert not task.done(), "watchdog raised while target was held"
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        finally:
+            TARGET_BUSY_UNTIL.reset(token)
+
+    async def run_no_reply_owed() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_connector(),
+        )
+        now = time.monotonic()
+        bridge._last_audio_at = now
+        bridge._last_provider_audio_at = now
+        # Provider spoke after caller, so no reply is owed.
+        bridge._last_caller_speech_at = now - 2.0
+        bridge._last_provider_speech_at = now - 1.0
+        task = asyncio.create_task(bridge._watchdog())
+        await asyncio.sleep(0.25)
+        assert not task.done(), "watchdog raised when no reply was owed"
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run_held())
+    asyncio.run(run_no_reply_owed())
+
+
+def test_speech_stall_measures_from_end_of_caller_turn_not_start(monkeypatch) -> None:
+    import time
+
+    # Caller speaks continuously for 75% of the threshold, then the agent replies
+    # after 35% of the threshold (>100% from turn start, <100% from caller's last word).
+    threshold = 0.4
+    monkeypatch.setattr(bridge_livekit, "PROVIDER_SPEECH_STALL_SECONDS", threshold)
+    loud_pcm = (4000).to_bytes(2, "little", signed=True) * 160
+    silent_pcm = b"\x00\x00" * 160
+
+    class _FakeFrame:
+        def __init__(self, data: bytes, sample_rate: int = 16000) -> None:
+            self.data = memoryview(data)
+            self.sample_rate = sample_rate
+
+    class _LongCallerTurnStream:
+        def __init__(self, _track) -> None:
+            self._start = time.monotonic()
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(0.03)
+            elapsed = time.monotonic() - self._start
+            # Speak continuously for ~75% of threshold (0.30 s), then go silent.
+            pcm = loud_pcm if elapsed < threshold * 0.75 else silent_pcm
+            return SimpleNamespace(frame=_FakeFrame(pcm))
+
+        async def aclose(self) -> None:
+            return None
+
+    class _DelayedReplyConnector:
+        is_agent_ready = True
+        end_cause = "provider_ended:ended"
+        call_id = "call_1"
+
+        def __init__(self) -> None:
+            self._start = time.monotonic()
+
+        async def send_audio(self, _data: bytes, _rate: int) -> None:
+            return None
+
+        async def recv_audio(self):
+            # Stay silent for ~110% of threshold from turn start (~35% after caller stops),
+            # then speak and end cleanly.
+            while time.monotonic() - self._start < threshold * 1.10:
+                yield silent_pcm, 48000
+                await asyncio.sleep(0.02)
+            yield loud_pcm, 48000
+            await asyncio.sleep(0.02)
+
+        async def disconnect(self) -> None:
+            return None
+
+    class _FakeAudioSource:
+        async def capture_frame(self, _frame) -> None:
+            return None
+
+        async def wait_for_playout(self) -> None:
+            return None
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(bridge_livekit.rtc, "AudioStream", _LongCallerTurnStream)
+
+    async def run() -> str | None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_DelayedReplyConnector(),
+        )
+        loop = asyncio.get_running_loop()
+        bridge._track_future = loop.create_future()
+        bridge._track_future.set_result(SimpleNamespace())
+        bridge._room_disconnected = loop.create_future()
+        bridge._audio_source = _FakeAudioSource()
+        return await asyncio.wait_for(bridge.run(), timeout=3.0)
+
+    assert asyncio.run(run()) == "provider_ended:ended"
+
+
+def test_bridge_latches_only_the_simulator_identity_track(monkeypatch) -> None:
+    class _FakeRemoteTrack:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+    class _FakeRoom:
+        def __init__(self) -> None:
+            self.handlers = {}
+            self.remote_participants = {}
+            self.local_participant = SimpleNamespace(publish_track=self._publish)
+
+        async def _publish(self, *_args, **_kwargs) -> None:
+            return None
+
+        def on(self, event: str):
+            def decorator(fn):
+                self.handlers[event] = fn
+                return fn
+
+            return decorator
+
+        async def connect(self, _url: str, _token: str) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+    class _NoopConnector:
+        call_id = "call_1"
+        end_cause = None
+
+        async def connect(self) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+    monkeypatch.setattr(bridge_livekit.rtc, "RemoteAudioTrack", _FakeRemoteTrack)
+    monkeypatch.setattr(bridge_livekit.rtc, "Room", _FakeRoom)
+    monkeypatch.setattr(
+        bridge_livekit.rtc,
+        "AudioSource",
+        lambda *_a, **_kw: SimpleNamespace(aclose=lambda: asyncio.sleep(0)),
+    )
+    monkeypatch.setattr(
+        bridge_livekit.rtc.LocalAudioTrack,
+        "create_audio_track",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+
+    other_track = _FakeRemoteTrack("other")
+    sim_track = _FakeRemoteTrack("sim")
+    mic = bridge_livekit.rtc.TrackSource.SOURCE_MICROPHONE
+    other_participant = SimpleNamespace(
+        identity="recorder-1",
+        kind=bridge_livekit.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        track_publications={
+            "p1": SimpleNamespace(sid="TR_other", source=mic, track=other_track)
+        },
+    )
+    sim_participant = SimpleNamespace(
+        identity="simulator-1",
+        kind=bridge_livekit.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        track_publications={},
+    )
+
+    async def run() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_NoopConnector(),
+            source_identity="simulator-1",
+        )
+        bridge._room.remote_participants = {"recorder-1": other_participant}
+        await bridge.connect()
+        assert bridge._track_future is not None
+        assert not bridge._track_future.done()
+
+        # Track from wrong participant must be ignored.
+        bridge._room.handlers["track_subscribed"](
+            other_track,
+            SimpleNamespace(sid="TR_other_2", source=mic),
+            other_participant,
+        )
+        assert not bridge._track_future.done()
+
+        # Track from the simulator identity latches.
+        bridge._room.handlers["track_subscribed"](
+            sim_track,
+            SimpleNamespace(sid="TR_sim", source=mic),
+            sim_participant,
+        )
+        assert bridge._track_future.done()
+        assert bridge._track_future.result() is sim_track
+        await bridge.aclose()
+
+    asyncio.run(run())
+
+
+def test_bridge_relatches_after_republish(monkeypatch) -> None:
+    class _FakeRemoteTrack:
+        def __init__(self, frames: list[bytes], block_after: bool = False) -> None:
+            self.frames = list(frames)
+            self.block_after = block_after
+
+    class _FakeFrame:
+        def __init__(self, data: bytes) -> None:
+            self.data = memoryview(data)
+            self.sample_rate = 16000
+
+    class _FakeAudioStream:
+        def __init__(self, track: _FakeRemoteTrack) -> None:
+            self._track = track
+            self._idx = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._idx < len(self._track.frames):
+                data = self._track.frames[self._idx]
+                self._idx += 1
+                await asyncio.sleep(0)
+                return SimpleNamespace(frame=_FakeFrame(data))
+            if self._track.block_after:
+                await asyncio.Event().wait()
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeRoom:
+        def __init__(self) -> None:
+            self.handlers = {}
+            self.remote_participants = {}
+            self.local_participant = SimpleNamespace(publish_track=self._publish)
+
+        async def _publish(self, *_args, **_kwargs) -> None:
+            return None
+
+        def on(self, event: str):
+            def decorator(fn):
+                self.handlers[event] = fn
+                return fn
+
+            return decorator
+
+        async def connect(self, _url: str, _token: str) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+    sent: list[bytes] = []
+
+    class _RecordingConnector:
+        is_agent_ready = True
+        call_id = "call_1"
+        end_cause = None
+
+        async def connect(self) -> None:
+            return None
+
+        async def send_audio(self, data: bytes, _rate: int) -> None:
+            sent.append(data)
+
+        async def disconnect(self) -> None:
+            return None
+
+    monkeypatch.setattr(bridge_livekit.rtc, "RemoteAudioTrack", _FakeRemoteTrack)
+    monkeypatch.setattr(bridge_livekit.rtc, "AudioStream", _FakeAudioStream)
+    monkeypatch.setattr(bridge_livekit.rtc, "Room", _FakeRoom)
+    monkeypatch.setattr(
+        bridge_livekit.rtc,
+        "AudioSource",
+        lambda *_a, **_kw: SimpleNamespace(aclose=lambda: asyncio.sleep(0)),
+    )
+    monkeypatch.setattr(
+        bridge_livekit.rtc.LocalAudioTrack,
+        "create_audio_track",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+
+    frame_one = (1111).to_bytes(2, "little", signed=True) * 40
+    frame_two = (2222).to_bytes(2, "little", signed=True) * 40
+    mic = bridge_livekit.rtc.TrackSource.SOURCE_MICROPHONE
+    sim_participant = SimpleNamespace(
+        identity="simulator-1",
+        kind=bridge_livekit.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        track_publications={},
+    )
+    track_one = _FakeRemoteTrack([frame_one], block_after=True)
+    track_two = _FakeRemoteTrack([frame_two], block_after=False)
+
+    monkeypatch.setattr(bridge_livekit, "TRACK_RELATCH_TIMEOUT_SECONDS", 0.1)
+
+    async def run() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_RecordingConnector(),
+            source_identity="simulator-1",
+        )
+        await bridge.connect()
+        bridge._room.handlers["track_subscribed"](
+            track_one,
+            SimpleNamespace(sid="TR_1", source=mic),
+            sim_participant,
+        )
+        task = asyncio.create_task(bridge._room_to_provider())
+        while frame_one not in sent:
+            await asyncio.sleep(0.01)
+
+        # Unpublish track 1, then publish track 2 on the same simulator identity.
+        bridge._room.handlers["track_unpublished"](
+            SimpleNamespace(sid="TR_1", source=mic),
+            sim_participant,
+        )
+        await asyncio.sleep(0.02)
+        bridge._room.handlers["track_subscribed"](
+            track_two,
+            SimpleNamespace(sid="TR_2", source=mic),
+            sim_participant,
+        )
+        await asyncio.wait_for(task, timeout=2.0)
+        await bridge.aclose()
+
+    asyncio.run(run())
+    assert frame_one in sent
+    assert frame_two in sent
+    assert sent.index(frame_one) < sent.index(frame_two)
+
+
+def test_bridge_relatches_when_stream_eos_arrives_before_track_unpublished(
+    monkeypatch,
+) -> None:
+    class _FakeRemoteTrack:
+        def __init__(self, frames: list[bytes]) -> None:
+            self.frames = list(frames)
+
+    class _FakeFrame:
+        def __init__(self, data: bytes) -> None:
+            self.data = memoryview(data)
+            self.sample_rate = 16000
+
+    class _FakeAudioStream:
+        def __init__(self, track: _FakeRemoteTrack) -> None:
+            self._track = track
+            self._idx = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._idx < len(self._track.frames):
+                data = self._track.frames[self._idx]
+                self._idx += 1
+                await asyncio.sleep(0)
+                return SimpleNamespace(frame=_FakeFrame(data))
+            raise StopAsyncIteration
+
+        async def aclose(self) -> None:
+            return None
+
+    class _FakeRoom:
+        def __init__(self) -> None:
+            self.handlers = {}
+            self.remote_participants = {}
+            self.local_participant = SimpleNamespace(publish_track=self._publish)
+
+        async def _publish(self, *_args, **_kwargs) -> None:
+            return None
+
+        def on(self, event: str):
+            def decorator(fn):
+                self.handlers[event] = fn
+                return fn
+
+            return decorator
+
+        async def connect(self, _url: str, _token: str) -> None:
+            return None
+
+        async def disconnect(self) -> None:
+            return None
+
+    sent: list[bytes] = []
+
+    class _RecordingConnector:
+        is_agent_ready = True
+        call_id = "call_1"
+        end_cause = None
+
+        async def connect(self) -> None:
+            return None
+
+        async def send_audio(self, data: bytes, _rate: int) -> None:
+            sent.append(data)
+
+        async def disconnect(self) -> None:
+            return None
+
+    monkeypatch.setattr(bridge_livekit.rtc, "RemoteAudioTrack", _FakeRemoteTrack)
+    monkeypatch.setattr(bridge_livekit.rtc, "AudioStream", _FakeAudioStream)
+    monkeypatch.setattr(bridge_livekit.rtc, "Room", _FakeRoom)
+    monkeypatch.setattr(
+        bridge_livekit.rtc,
+        "AudioSource",
+        lambda *_a, **_kw: SimpleNamespace(aclose=lambda: asyncio.sleep(0)),
+    )
+    monkeypatch.setattr(
+        bridge_livekit.rtc.LocalAudioTrack,
+        "create_audio_track",
+        lambda *_a, **_kw: SimpleNamespace(),
+    )
+    monkeypatch.setattr(bridge_livekit, "TRACK_RELATCH_TIMEOUT_SECONDS", 0.25)
+
+    frame_one = (3333).to_bytes(2, "little", signed=True) * 40
+    frame_two = (4444).to_bytes(2, "little", signed=True) * 40
+    mic = bridge_livekit.rtc.TrackSource.SOURCE_MICROPHONE
+    sim_participant = SimpleNamespace(
+        identity="simulator-1",
+        kind=bridge_livekit.rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+        track_publications={},
+    )
+    # track_one hits StopAsyncIteration immediately after frame_one, BEFORE track_unpublished!
+    track_one = _FakeRemoteTrack([frame_one])
+    track_two = _FakeRemoteTrack([frame_two])
+
+    async def run() -> None:
+        bridge = bridge_livekit.LiveKitAudioBridge(
+            url="ws://localhost",
+            api_key="key",
+            api_secret="s" * 32,
+            room_name="room",
+            identity="bridge",
+            connector=_RecordingConnector(),
+            source_identity="simulator-1",
+        )
+        await bridge.connect()
+        bridge._room.handlers["track_subscribed"](
+            track_one,
+            SimpleNamespace(sid="TR_1", source=mic),
+            sim_participant,
+        )
+        task = asyncio.create_task(bridge._room_to_provider())
+        while frame_one not in sent:
+            await asyncio.sleep(0.01)
+        # Allow track_one's AudioStream to hit EOS before any track_unpublished arrives.
+        await asyncio.sleep(0.03)
+        assert not task.done(), "bridge exited on EOS before relatch window elapsed"
+
+        # Now late track_unpublished + replacement track_subscribed arrive.
+        bridge._room.handlers["track_unpublished"](
+            SimpleNamespace(sid="TR_1", source=mic),
+            sim_participant,
+        )
+        await asyncio.sleep(0.01)
+        bridge._room.handlers["track_subscribed"](
+            track_two,
+            SimpleNamespace(sid="TR_2", source=mic),
+            sim_participant,
+        )
+        await asyncio.wait_for(task, timeout=2.0)
+        await bridge.aclose()
+
+    asyncio.run(run())
+    assert frame_one in sent
+    assert frame_two in sent
+    assert sent.index(frame_one) < sent.index(frame_two)
+
+
 # --- Dileep's review of #302, 17 Nov ---------------------------------------
 
 
@@ -1053,19 +1814,21 @@ class _Refused:
 
 
 @pytest.mark.parametrize(
-    ("responses", "code"),
+    ("responses", "code", "retryable"),
     [
-        ([_NotJson(201)], "retell_webcall_response_invalid"),
-        ([_Refused()], "retell_webcall_create_failed"),
+        ([_NotJson(201)], "retell_webcall_response_invalid", False),
+        # Refused or reset: the most common passing cause, so it is retried.
+        ([_Refused()], "retell_webcall_create_failed", True),
         (
             [_Response(201, CALL), _NotJson(201)],
             "retell_webcall_session_response_invalid",
+            False,
         ),
-        ([_Response(201, CALL), _Refused()], "retell_webcall_session_failed"),
+        ([_Response(201, CALL), _Refused()], "retell_webcall_session_failed", True),
     ],
 )
 def test_a_post_that_fails_without_a_status_is_still_coded(
-    monkeypatch, responses, code
+    monkeypatch, responses, code, retryable
 ) -> None:
     http = _Http(responses)
     _install(monkeypatch, http, _PeerConnection())
@@ -1074,6 +1837,63 @@ def test_a_post_that_fails_without_a_status_is_still_coded(
         asyncio.run(_connector().connect())
 
     assert exc.value.code == code
+    assert exc.value.status is None
+    assert exc.value.retryable is retryable
+    assert http.closed
+
+
+class _Raising:
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    async def __aenter__(self):
+        raise self._error
+
+    async def __aexit__(self, *_args):
+        return None
+
+
+# What aiohttp reads from a connection key when one of its connector errors is printed.
+_HOST = SimpleNamespace(ssl=True, is_ssl=True, host="api.retellai.com", port=443)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        retell.aiohttp.ClientConnectorSSLError(
+            _HOST, ssl.SSLError(1, "WRONG_VERSION_NUMBER")
+        ),
+        retell.aiohttp.ClientConnectorCertificateError(
+            _HOST, ssl.CertificateError("certificate verify failed")
+        ),
+        retell.aiohttp.ServerFingerprintMismatch(b"a", b"b", "api.retellai.com", 443),
+    ],
+    ids=["tls", "certificate", "fingerprint"],
+)
+@pytest.mark.parametrize(
+    ("answered", "code"),
+    [
+        ([], "retell_webcall_create_failed"),
+        ([_Response(201, CALL)], "retell_webcall_session_failed"),
+    ],
+    ids=["create", "session"],
+)
+def test_a_tls_failure_is_not_retried(monkeypatch, answered, code, error) -> None:
+    http = _Http([*answered, _Raising(error)])
+    pc = _PeerConnection()
+    _install(monkeypatch, http, pc)
+
+    with pytest.raises(RetellWebCallError) as exc:
+        asyncio.run(_connector().connect())
+
+    assert exc.value.code == code
+    assert exc.value.status is None
+    assert exc.value.retryable is False
+    assert exc.value.__cause__ is error
+    assert str(error)
+    assert [request[0] for request in http.requests].count("POST") == len(answered) + 1
+    if answered:
+        assert pc.closed
     assert http.closed
 
 
@@ -1084,6 +1904,8 @@ def test_a_post_that_fails_without_a_status_is_still_coded(
         (RetellWebCallError("retell_webcall_session_failed", 502), True),
         (RetellWebCallError("retell_webcall_create_failed", 429), True),
         (RetellWebCallError("retell_webcall_create_timeout"), True),
+        (RetellWebCallError("retell_webcall_create_failed", transient=True), True),
+        (RetellWebCallError("retell_webcall_session_failed", transient=True), True),
         (RetellWebCallError("retell_webcall_create_failed", 422), False),
         (RetellWebCallError("retell_webcall_session_failed", 401), False),
         (RetellWebCallError("retell_webcall_response_invalid"), False),

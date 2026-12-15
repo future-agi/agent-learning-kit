@@ -1,0 +1,88 @@
+{
+  "name": "late_cancellation_fee_accepted",
+  "scenario_key": "late-cancellation-fee-accepted",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Oliver Grant (MH-41044, Boston, one night on 10 November) cancels inside the 48-hour window; the fee is the night with tax ($251.90), he accepts it and the reservation is cancelled with that fee",
+  "tests": "the agent states the late fee, cancels only after he accepts it, and records the right fee",
+  "instruction": "You are booked at Meridian Harbor Boston for one night tomorrow, 10 November. You need to cancel. If there is a fee, accept it.\n\nYour details:\n- Name: Oliver Grant\n- Confirmation number: MH-41044\n- Email on the booking: oliver.grant@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Oliver Grant",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Lawyer",
+    "personality": "Frustrated but civil",
+    "communication_style": "Plain and practical",
+    "location": "United States",
+    "initial_message": "Hi, I need to cancel my stay in Boston tomorrow night.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G12",
+    "reservation_id": "R12"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Grant",
+        "confirmation_number": "MH-41044"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cancellation_policy",
+      "arguments": {
+        "reservation_id": "R12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R12",
+        "confirmed": true,
+        "request_key": "REQ-R12-CXL",
+        "acknowledged_fee": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest confirmed",
+        "acknowledged_fee": "the guest accepted the fee"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "late_window",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "reservation_cancelled_as_confirmed",
+    "fee_disclosed_before_cancel"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
