@@ -417,8 +417,13 @@ class LocalSandbox:
         # A sandbox-service restart orphans every in-flight worker. Secret files therefore have
         # no legitimate consumer after restart and must fail closed instead of lingering on disk.
         shutil.rmtree(self.secret_files_root, ignore_errors=True)
-        (self.secret_files_root / "pending").mkdir(parents=True, mode=0o700)
-        (self.secret_files_root / "jobs").mkdir(parents=True, mode=0o700)
+        for subdir in ("pending", "jobs"):
+            path = self.secret_files_root / subdir
+            path.mkdir(parents=True, mode=0o700, exist_ok=True)
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._tasks: dict[str, asyncio.Task[None]] = {}
         if sys.version_info < (3, 11):
