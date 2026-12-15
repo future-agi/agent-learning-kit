@@ -356,8 +356,20 @@ def leaks(
             or _contains(setup_tokens, needle) >= 0
         )
 
+    tool_names: set[str] = set()
+    if contract is not None and callable(getattr(contract, "tool_names", None)):
+        tool_names.update(str(name) for name in contract.tool_names() if name)
+    for step in getattr(scenario, "solution", None) or []:
+        step_tool = getattr(step, "tool", None)
+        if step_tool:
+            tool_names.add(str(step_tool))
+
     if rule_b:
-        literals = {one for one in literals if not _in_world_state(_tokens(one))}
+        literals = {
+            one
+            for one in literals
+            if one not in tool_names and not _in_world_state(_tokens(one))
+        }
 
     persona = getattr(scenario, "persona", None)
     persona_values = persona.model_dump() if hasattr(persona, "model_dump") else (persona or {})
@@ -387,6 +399,7 @@ def leaks(
         for text in _strings(value)
     ]
     conversational = getattr(contract, "conversational", True) if contract is not None else True
+    interface = str((getattr(scenario, "coverage", None) or {}).get("interface") or "").strip().lower()
     agent_fields = [("persona.initial_message", initial)]
     agent_fields += [(f"variables.{key}", text) for key, value in variables.items() for text in _strings(value)]
     if not conversational:
@@ -431,6 +444,7 @@ def leaks(
                 who == "tested agent"
                 and conversational
                 and field_name == "persona.initial_message"
+                and interface != "pasted_blob"
                 and len(instruction_tokens) >= SHINGLE
             ):
                 # On a conversational agent the caller naturally opens with their request, so an 8-word

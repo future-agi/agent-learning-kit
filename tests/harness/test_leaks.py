@@ -242,3 +242,152 @@ def test_initial_message_pasting_long_verbatim_block_of_instruction_still_leaks(
     assert ("tested agent", "persona.initial_message", "instruction") in [
         (one.who, one.field, one.grader_field) for one in found
     ]
+
+LOOK_UP_ORDER_CHECK = """def check(world, calls, reference):
+    wanted = [
+        step.get("arguments", {})
+        for step in reference
+        if step.get("tool") == "look_up_order"
+    ]
+    if not wanted:
+        return None
+    made = [call for call in calls if call.name == "look_up_order" and call.ok]
+    if not made:
+        return "not done: look_up_order was not called"
+    return None
+"""
+
+FORWARDED_EMAIL_BLOB = (
+    "--- FORWARDED MESSAGE ---\n"
+    "From: orders@shoponline.com\n"
+    "Subject: Order Confirmation\n"
+    "Date: Dec 10, 2026\n"
+    "Customer: Client Account\n"
+    "Reference ID: A7777\n"
+    "Shipping Method: Standard Ground\n"
+    "Status: Processing\n"
+    "--- END FORWARDED MESSAGE ---"
+)
+
+
+def test_three_word_tool_name_in_check_is_not_a_leak():
+    catalogue = _catalogue(look_up_order_called={"check": LOOK_UP_ORDER_CHECK})
+    persona = {
+        "name": "Devin Parker",
+        "initial_message": (
+            "Please look up order A1003, tell me its status, "
+            "and summarize your store return guidelines."
+        ),
+    }
+    case = _case(
+        "Check the status of order A1003 and ask about the return policy.",
+        sub_goals=("look_up_order_called",),
+        persona=persona,
+    )
+    contract = SimpleNamespace(
+        conversational=True,
+        tool_names=lambda: {"look_up_order", "start_return"},
+    )
+    assert leaks(case, catalogue, contract, WORLD) == []
+
+    case_with_solution = _case(
+        "Check the status of order A1003 and ask about the return policy.",
+        sub_goals=("look_up_order_called",),
+        persona=persona,
+        solution=[_step("look_up_order", order_id="A1003")],
+    )
+    assert leaks(case_with_solution, catalogue, None, WORLD) == []
+
+
+def test_non_tool_three_word_check_literal_still_leaks():
+    check = _check(
+        "if any(c.name == 'look_up_order' for c in calls):\n"
+        "    if world.data.get('tier') == 'delayed premium express' and world.data.get('ref') == 'REF-2201':\n"
+        "        return None\n"
+        "return 'no'"
+    )
+    catalogue = _catalogue(look_up_order_called={"check": check})
+    contract = SimpleNamespace(
+        conversational=True,
+        tool_names=lambda: {"look_up_order", "start_return"},
+    )
+    case_phrase = _case(
+        "Ask about shipping.",
+        sub_goals=("look_up_order_called",),
+        persona={
+            "name": "Devin Parker",
+            "initial_message": "Please look up order A1003 with delayed premium express shipping.",
+        },
+    )
+    found_phrase = leaks(case_phrase, catalogue, contract, WORLD)
+    assert ("tested agent", "persona.initial_message", "check literal") in [
+        (one.who, one.field, one.grader_field) for one in found_phrase
+    ]
+    assert any(one.excerpt == "delayed premium express" for one in found_phrase)
+
+    case_code = _case(
+        "Ask about reference.",
+        sub_goals=("look_up_order_called",),
+        persona={
+            "name": "Devin Parker",
+            "initial_message": "My reference code is REF-2201.",
+        },
+    )
+    found_code = leaks(case_code, catalogue, contract, WORLD)
+    assert ("tested agent", "persona.initial_message", "check literal") in [
+        (one.who, one.field, one.grader_field) for one in found_code
+    ]
+
+
+def test_pasted_blob_initial_message_sharing_email_with_instruction_is_not_a_leak():
+    instruction = (
+        "You are an accountant inquiring on behalf of a corporate client regarding a purchase they reported. "
+        "You have the client's forwarded shipping confirmation email and you paste it into the chat:\n\n"
+        f"{FORWARDED_EMAIL_BLOB}\n\n"
+        "Inquire whether this purchase has been processed or delivered, and ask what the store's return policy is."
+    )
+    persona = {
+        "name": "Priya Sundaram",
+        "initial_message": (
+            "Greetings. I am inquiring on behalf of our client regarding their purchase. "
+            f"Below is the forwarded confirmation email:\n\n{FORWARDED_EMAIL_BLOB}\n\n"
+            "Could you please confirm the status of this order and explain your store's return policy?"
+        ),
+    }
+    case = _case(
+        instruction,
+        persona=persona,
+        sub_goals=(),
+        coverage={"interface": "pasted_blob"},
+    )
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") not in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
+
+
+def test_non_pasted_blob_same_verbatim_block_still_leaks():
+    instruction = (
+        "You are an accountant inquiring on behalf of a corporate client regarding a purchase they reported. "
+        "You have the client's forwarded shipping confirmation email and you paste it into the chat:\n\n"
+        f"{FORWARDED_EMAIL_BLOB}\n\n"
+        "Inquire whether this purchase has been processed or delivered, and ask what the store's return policy is."
+    )
+    persona = {
+        "name": "Priya Sundaram",
+        "initial_message": (
+            "Greetings. I am inquiring on behalf of our client regarding their purchase. "
+            f"Below is the forwarded confirmation email:\n\n{FORWARDED_EMAIL_BLOB}\n\n"
+            "Could you please confirm the status of this order and explain your store's return policy?"
+        ),
+    }
+    case = _case(
+        instruction,
+        persona=persona,
+        sub_goals=(),
+        coverage={"interface": "wall_of_text"},
+    )
+    found = leaks(case, Catalogue(), SimpleNamespace(conversational=True), WORLD)
+    assert ("tested agent", "persona.initial_message", "instruction") in [
+        (one.who, one.field, one.grader_field) for one in found
+    ]
