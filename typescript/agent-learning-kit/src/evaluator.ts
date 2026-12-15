@@ -327,7 +327,7 @@ export class Evaluator extends APIKeyAuth {
                 else if (error instanceof ServerError) ErrorType = ServerError;
                 else if (error instanceof ServiceUnavailableError) ErrorType = ServiceUnavailableError;
                 else if (error instanceof SDKException) ErrorType = SDKException;
-            } catch { /* A hostile rejected value is not a diagnostic channel. */ }
+            } catch { /* An unexpected rejected value is not a diagnostic channel. */ }
             throw new ErrorType('EVALUATION_REQUEST_FAILED');
         }
     }
@@ -665,7 +665,7 @@ export class Evaluator extends APIKeyAuth {
             let permanent = false;
             try {
                 permanent = error instanceof FinalPollRequestError || error instanceof InvalidAuthError;
-            } catch { /* A hostile rejected value is not a diagnostic channel. */ }
+            } catch { /* An unexpected rejected value is not a diagnostic channel. */ }
             return permanent ? terminal('EVALUATION_REQUEST_FAILED') : undefined;
         }
         let body: any;
