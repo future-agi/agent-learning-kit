@@ -73,8 +73,8 @@ tested nothing.
 | Level | What it means | Where it lands |
 |---|---|---|
 | `pasted_blob` | a receipt, error dump or email pasted in whole, the needed fact unlabelled inside it | `instruction`, and the blob itself in `variables` where a value has to be exact |
-| `split_message` | one thought sent across three messages before the agent answers | `persona.initial_message` (short opening fragment of at most 15 words holding back details) and `instruction` (saying what arrives in follow-up turns) |
-| `wall_of_text` | reference number, dates, three questions and a complaint in one message | `persona.initial_message` (at least 80 words packing all details and questions into one dense message) and `instruction` |
+| `split_message` | one thought sent across three messages before the agent answers | `persona.initial_message` (short opening fragment holding back details) and `instruction` (saying what arrives in follow-up turns) |
+| `wall_of_text` | reference number, dates, three questions and a complaint in one message | `persona.initial_message` (dense single message packing all details and questions) and `instruction` |
 | `self_correction` | "order 4471, sorry, 4417", the second value being the real one | `instruction`, and both values seeded so the wrong one is plausible |
 | `terse` / `formal` / `anxious` | how this person types | `persona.communication_style` |
 | `typo_heavy` | typos, autocorrect and slang the agent has to read through | `persona.initial_message` (with real typos, transpositions, or autocorrect slips, not just casual slang), `persona.communication_style`, and `instruction` |

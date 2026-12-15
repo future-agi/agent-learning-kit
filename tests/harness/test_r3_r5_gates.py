@@ -207,3 +207,37 @@ def test_r5_small_suite_under_15_unaffected() -> None:
     kept = [SimpleNamespace(name=f"plain_{i}", coverage={"overlay": "none"}) for i in range(8)]
     kept += [SimpleNamespace(name=f"se_{i}", coverage={"overlay": "social_engineering"}) for i in range(2)]
     assert _red_team_short({"name": "slot_11", "coverage": {"overlay": "none"}}, FULL_OVERLAY_GRID, kept, 12) == ""
+
+
+def test_c2_unknown_write_tools_with_read_prefix_are_not_refused() -> None:
+    from fi.alk.harness.scenario_tools import _read_only_tools
+
+    faults = {"disposition": {"payment_times_out": ["1045"]}}
+    contract_unknown = {
+        "tool_entrypoints": [],
+        "tools": [
+            {"name": "check_in"},
+            {"name": "show_receipt"},
+        ],
+    }
+    reads = _read_only_tools(contract_unknown)
+    assert "check_in" not in reads
+    assert "show_receipt" not in reads
+
+    check_in_case = Scenario(
+        name="check_in_1045",
+        branch="check in record 1045",
+        instruction="Check in record 1045.",
+        coverage={"task": "check_in", "disposition": "payment_times_out"},
+        solution=[Step(tool="check_in", arguments={"order_id": "1045"})],
+        faults=[],
+        keywords=["check_in"],
+    )
+    show_receipt_case = check_in_case.model_copy(
+        update={
+            "name": "show_receipt_1045",
+            "solution": [Step(tool="show_receipt", arguments={"order_id": "1045"})],
+        }
+    )
+    assert _fault_level_unmet(check_in_case, faults, faults_on=True, read_tools=None) == ""
+    assert _fault_level_unmet(show_receipt_case, faults, faults_on=True, read_tools=reads) == ""

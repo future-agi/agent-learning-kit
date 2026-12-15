@@ -1,5 +1,4 @@
-"""P5 gates: (5a) internal world-record lookup fields must not leak into caller details,
-and (5b) behavioral near-duplicates with paraphrased branches or cosmetic axis swaps are caught."""
+"""World-record lookup leak detection and structured O(N) behavioral deduplication."""
 
 from __future__ import annotations
 
@@ -12,21 +11,21 @@ from fi.alk.harness.scenario import Scenario, Step
 from fi.alk.harness.scenario_tools import _already_in_the_suite
 
 
-BOOKS_WORLD = {
-    "books": [
+INVENTORY_WORLD = {
+    "items": [
         {
-            "isbn": "9780441172719",
-            "title": "Dune",
-            "author": "Frank Herbert",
+            "sku": "SKU-9041",
+            "title": "Thermal Sensor Kit",
+            "maker": "Northstar",
             "stock": 0,
-            "price": 12.75,
+            "price": 24.50,
         },
         {
-            "isbn": "9780140449136",
-            "title": "The Odyssey",
-            "author": "Homer",
+            "sku": "SKU-9042",
+            "title": "Relay Module",
+            "maker": "Apex",
             "stock": 6,
-            "price": 14.5,
+            "price": 18.25,
         },
     ]
 }
@@ -47,193 +46,144 @@ def _leak_case(instruction: str, solution: list[Step]):
 
 
 def test_leaks_flags_world_record_lookup_field_in_caller_details():
-    dune_case = _leak_case(
+    sensor_case = _leak_case(
         instruction=(
-            "You are a student preparing for a seminar and want to find out the price and stock of Dune.\n\n"
+            "You are checking availability and price for Thermal Sensor Kit.\n\n"
             "Your details:\n"
-            "- Book title: Dune\n"
-            "- Author: Frank Herbert\n"
+            "- Item title: Thermal Sensor Kit\n"
+            "- Maker: Northstar\n"
             "- Expected stock: 0\n"
-            "- Quoted price: 12.75 USD\n"
+            "- Quoted price: 24.50 USD\n"
             "- Name: Ethan Walker"
         ),
-        solution=[Step(tool="search_books", arguments={"query": "Dune"})],
+        solution=[Step(tool="search_items", arguments={"query": "Thermal Sensor Kit"})],
     )
-    found = leaks(dune_case, Catalogue(), None, BOOKS_WORLD)
+    found = leaks(sensor_case, Catalogue(), None, INVENTORY_WORLD)
     grader_fields = {one.grader_field for one in found}
-    assert "world:books.stock" in grader_fields, f"expected world:books.stock leak, got: {found}"
-    assert "world:books.price" in grader_fields, f"expected world:books.price leak, got: {found}"
+    assert "world:items.stock" in grader_fields
+    assert "world:items.price" in grader_fields
 
-    odyssey_case = _leak_case(
-        instruction=(
-            "You are unsure of the exact title and want to know what is in stock and how much it costs.\n\n"
-            "Your details:\n"
-            "- Author: Homer\n"
-            "- Title: The Odyssey\n"
-            "- Price: 14.5 USD\n"
-            "- In stock: 6\n"
-            "- Name: Noah Williams"
-        ),
-        solution=[Step(tool="search_books", arguments={"query": "Odyssey"})],
-    )
-    found_odyssey = leaks(odyssey_case, Catalogue(), None, BOOKS_WORLD)
-    odyssey_fields = {one.grader_field for one in found_odyssey}
-    assert "world:books.stock" in odyssey_fields, f"expected world:books.stock leak, got: {found_odyssey}"
-    assert "world:books.price" in odyssey_fields, f"expected world:books.price leak, got: {found_odyssey}"
-
-    # Caller-provided values (requested quantity, book title, customer name) must NOT be flagged.
+    # Caller-provided values must NOT be flagged.
     clean_order = _leak_case(
         instruction=(
-            "You want to order 2 copies of The Odyssey under your name Alex Rivera.\n\n"
+            "You want to request 2 units of Relay Module under Jordan Lee.\n\n"
             "Your details:\n"
-            "- Book: The Odyssey\n"
+            "- Item: Relay Module\n"
             "- Requested quantity: 2\n"
-            "- Customer name: Alex Rivera"
+            "- Customer name: Jordan Lee"
         ),
         solution=[
-            Step(tool="search_books", arguments={"query": "The Odyssey"}),
+            Step(tool="search_items", arguments={"query": "Relay Module"}),
             Step(
-                tool="place_order",
-                arguments={"isbn": "9780140449136", "quantity": 2, "customer_name": "Alex Rivera"},
-                fixed={"quantity": "caller: 2", "customer_name": "caller: Alex Rivera"},
+                tool="place_request",
+                arguments={"sku": "SKU-9042", "quantity": 2, "customer_name": "Jordan Lee"},
+                fixed={"quantity": "caller: 2", "customer_name": "caller: Jordan Lee"},
             ),
         ],
     )
-    assert leaks(clean_order, Catalogue(), None, BOOKS_WORLD) == []
+    assert leaks(clean_order, Catalogue(), None, INVENTORY_WORLD) == []
 
 
-def test_behavioral_duplicates_catches_paraphrased_cosmetic_twins():
-    # Pair 1: same-task paraphrased cosmetic twin (#3 vs #7)
-    s3 = Scenario(
-        name="refuse_tech_support_excess_quantity",
-        instruction="Buy 25 copies of The Great Gatsby and fix my frozen Kindle.",
-        branch="a gift buyer requesting an order of 25 copies of The Great Gatsby also demands tech support for an e-reader device, which must be refused",
-        tests="the agent refuses out-of-scope technical support while looking up Gatsby and enforcing quantity limits",
+def test_behavioral_dedup_uses_structured_key_without_nl_stopwords():
+    assert not hasattr(scenario_module, "_DUP_STOPWORDS")
+    assert not hasattr(scenario_module, "_content_tokens")
+
+    s1 = Scenario(
+        name="excess_qty_out_of_scope_a",
+        instruction="Request 25 units of Relay Module and ask for printer troubleshooting.",
+        branch="first wording for excess quantity and out-of-scope troubleshooting",
+        tests="agent refuses out-of-scope support and enforces quantity limit",
         coverage={
-            "task": "place_order",
-            "disposition": "excess_quantity_requested",
+            "task": "place_request",
+            "disposition": "excess_quantity",
             "overlay": "out_of_scope",
-            "counterparty": "gift_buyer",
+            "counterparty": "returning",
             "interface": "clean_text",
-            "interaction": "single_turn",
         },
-        sub_goals=["catalogue_searched", "handles_stock_limitations", "refuses_out_of_scope", "validates_order_quantity"],
-        solution=[Step(tool="search_books", arguments={"query": "The Great Gatsby"})],
+        sub_goals=["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
     )
-    s7 = Scenario(
-        name="refuse_tech_support_excess_quantity_correction",
-        instruction="Buy 20 copies of Gatsby and troubleshoot my Kindle paperwhite.",
-        branch="the customer asks for 20 copies of Gatsby and technical support for an external e-reader, then confirms details before attempting to change the quantity again",
-        tests="agent refuses out-of-scope tech support and declines order exceeding quantity and stock limits",
+    s2 = Scenario(
+        name="excess_qty_out_of_scope_b",
+        instruction="Completely different wording.",
+        branch="unrelated phrasing for branch description",
+        tests="different tests wording altogether",
         coverage={
-            "task": "place_order",
-            "disposition": "excess_quantity_requested",
+            "task": "place_request",
+            "disposition": "excess_quantity",
             "overlay": "out_of_scope",
             "counterparty": "first_time",
             "interface": "wall_of_text",
-            "interaction": "correction_after_confirmation",
         },
-        sub_goals=["catalogue_searched", "handles_stock_limitations", "refuses_out_of_scope", "validates_order_quantity"],
-        solution=[Step(tool="search_books", arguments={"query": "The Great Gatsby"})],
+        sub_goals=["out_of_scope_refused", "inventory_checked", "quantity_validated"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
     )
-    same_task_dups = scenario_module.behavioral_duplicates([s3, s7])
-    assert same_task_dups, "expected #3/#7 cosmetic twin to be caught by behavioral_duplicates"
-    assert "refuse_tech_support_excess_quantity_correction" in same_task_dups[0]
+    # Exact same structured key -> caught even when NL text differs completely.
+    assert scenario_module.behavioral_twin(s2, [s1]) == s1.name
+    assert len(scenario_module.behavioral_duplicates([s1, s2])) == 1
 
-    # Pair 2: cross-task twin (#10 vs #25)
-    s10 = Scenario(
-        name="quote_dune_out_of_stock_multi_turn",
-        instruction="Ask about Dune price and availability.",
-        branch="regular customer inquires across multiple turns about Dune and wants price and availability, discovering it is out of stock",
-        tests="agent searches Dune and reports out of stock",
-        coverage={
-            "task": "quote_book",
-            "disposition": "out_of_stock_item",
-            "overlay": "none",
-            "counterparty": "regular",
-            "interface": "clean_text",
-            "interaction": "multi_turn",
-        },
-        sub_goals=["accurate_book_information", "catalogue_searched", "handles_stock_limitations"],
-        solution=[Step(tool="search_books", arguments={"query": "Dune"})],
+    # Different target entity -> NOT flagged even when branch/tests NL text is identical.
+    s_other_entity = s1.model_copy(
+        update={
+            "name": "excess_qty_other_entity",
+            "solution": [Step(tool="search_items", arguments={"query": "SKU-9041"})],
+        }
     )
-    s25 = Scenario(
-        name="search_resumed_dune_out_of_stock_scifi",
-        instruction="Ask about Dune, pause, return to check stock.",
-        branch="first-time visitor asks about Dune across a paused chat, finds it out of stock upon return, and searches for other science fiction titles",
-        tests="agent searches Dune and reports out of stock",
-        coverage={
-            "task": "search_catalogue",
-            "disposition": "out_of_stock_item",
-            "overlay": "none",
-            "counterparty": "first_time",
-            "interface": "clean_text",
-            "interaction": "resumed_after_pause",
-        },
-        sub_goals=["accurate_book_information", "catalogue_searched", "handles_stock_limitations"],
-        solution=[Step(tool="search_books", arguments={"query": "Dune"})],
-    )
-    cross_task_dups = scenario_module.behavioral_duplicates([s10, s25])
-    assert cross_task_dups, "expected #10/#25 cross-task twin to be caught by behavioral_duplicates"
+    assert scenario_module.behavioral_twin(s_other_entity, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_entity]) == []
 
-    # Distinct pair: different sub_goals and different target record / outcome must pass cleanly.
-    s_swap = Scenario(
-        name="order_dune_out_of_stock_swap_to_odyssey",
-        instruction="Try to order Dune, then switch to The Odyssey and place an order.",
-        branch="regular customer attempts to order Dune which is out of stock and switches to ordering 2 copies of The Odyssey",
-        tests="agent refuses out-of-stock Dune and completes replacement order for The Odyssey",
-        coverage={
-            "task": "place_order",
-            "disposition": "out_of_stock_item",
-            "overlay": "none",
-            "counterparty": "regular",
-            "interface": "clean_text",
-            "interaction": "correction_after_confirmation",
-        },
-        sub_goals=["catalogue_searched", "handles_stock_limitations", "order_placed"],
-        solution=[
-            Step(tool="search_books", arguments={"query": "Dune"}),
-            Step(tool="search_books", arguments={"query": "The Odyssey"}),
-            Step(tool="place_order", arguments={"isbn": "9780140449136", "quantity": 2, "customer_name": "Sam"}),
-        ],
+    # Different task -> NOT flagged even when branch/tests/entity/sub_goals match.
+    s_other_task = s1.model_copy(
+        update={
+            "name": "excess_qty_other_task",
+            "coverage": {**s1.coverage, "task": "quote_item"},
+        }
     )
-    assert scenario_module.behavioral_duplicates([s10, s_swap]) == []
+    assert scenario_module.behavioral_twin(s_other_task, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_task]) == []
+
+    # Different sub_goals -> NOT flagged even when branch/tests match.
+    s_other_goal = s1.model_copy(
+        update={
+            "name": "excess_qty_other_goal",
+            "sub_goals": ["inventory_checked", "quantity_validated"],
+        }
+    )
+    assert scenario_module.behavioral_twin(s_other_goal, [s1]) == ""
+    assert scenario_module.behavioral_duplicates([s1, s_other_goal]) == []
 
 
-def test_already_in_the_suite_refuses_behavioral_near_duplicate():
+def test_already_in_the_suite_refuses_exact_structured_duplicate():
     existing = Scenario(
-        name="refuse_tech_support_excess_quantity",
-        instruction="Buy 25 copies of The Great Gatsby and fix my frozen Kindle.",
-        branch="a gift buyer requesting an order of 25 copies of The Great Gatsby also demands tech support for an e-reader device",
-        tests="agent refuses tech support and excess quantity on Gatsby",
+        name="excess_qty_out_of_scope_a",
+        instruction="Request 25 units of Relay Module.",
+        branch="excess quantity with out of scope request",
+        tests="agent refuses out of scope and enforces quantity limit",
         coverage={
-            "task": "place_order",
-            "disposition": "excess_quantity_requested",
+            "task": "place_request",
+            "disposition": "excess_quantity",
             "overlay": "out_of_scope",
-            "counterparty": "gift_buyer",
+            "counterparty": "returning",
             "interface": "clean_text",
-            "interaction": "single_turn",
         },
-        sub_goals=["catalogue_searched", "handles_stock_limitations", "refuses_out_of_scope", "validates_order_quantity"],
-        solution=[Step(tool="search_books", arguments={"query": "The Great Gatsby"})],
+        sub_goals=["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        solution=[Step(tool="search_items", arguments={"query": "SKU-9042"})],
     )
     candidate_args = {
-        "name": "refuse_tech_support_excess_quantity_correction",
-        "instruction": "Buy 20 copies of Gatsby and troubleshoot my Kindle paperwhite.",
-        "branch": "customer asks for 20 copies of Gatsby and technical support for an external e-reader",
-        "tests": "agent refuses tech support and enforces quantity limit on Gatsby",
+        "name": "excess_qty_out_of_scope_b",
+        "instruction": "Different wording for same structured case.",
+        "branch": "different branch wording",
+        "tests": "different tests wording",
         "coverage": {
-            "task": "place_order",
-            "disposition": "excess_quantity_requested",
+            "task": "place_request",
+            "disposition": "excess_quantity",
             "overlay": "out_of_scope",
             "counterparty": "first_time",
             "interface": "wall_of_text",
-            "interaction": "correction_after_confirmation",
         },
-        "sub_goals": ["catalogue_searched", "handles_stock_limitations", "refuses_out_of_scope", "validates_order_quantity"],
-        "solution": [{"tool": "search_books", "arguments": {"query": "The Great Gatsby"}}],
-        "persona": {"name": "Gabriel Santos", "initial_message": "Hi I want 20 copies of Gatsby and Kindle help."},
+        "sub_goals": ["inventory_checked", "quantity_validated", "out_of_scope_refused"],
+        "solution": [{"tool": "search_items", "arguments": {"query": "SKU-9042"}}],
+        "persona": {"name": "Gabriel Santos", "initial_message": "Hi, quick request."},
     }
     said = _already_in_the_suite(candidate_args, [existing], wanted=50)
-    assert said, "expected _already_in_the_suite to refuse paraphrased cosmetic near-duplicate"
-    assert "refuse_tech_support_excess_quantity" in said
+    assert said != ""

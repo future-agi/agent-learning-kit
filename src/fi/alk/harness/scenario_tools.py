@@ -1894,15 +1894,9 @@ def _record_over_its_share(
     )
 
 
-_READ_ONLY_TOOL_RE = re.compile(
-    r"^(?:get|list|lookup|find|search|read|fetch|inspect|view|show|describe|check)(?:_|$)",
-    re.I,
-)
-
-
 def _read_only_tools(contract: Any) -> set[str]:
-    """Tools that only read data (no state mutation): HTTP read endpoints plus contract tools that
-    read without declaring tables_changed (or carry a standard read-only verb prefix without mutating)."""
+    """Tools declared read-only by contract metadata: HTTP read endpoints plus tools that declare
+    tables_read without declaring tables_changed."""
     reads = {t.strip().lower() for t in _read_tools(contract) if t}
     tools = (
         contract.get("tools")
@@ -1927,7 +1921,7 @@ def _read_only_tools(contract: Any) -> set[str]:
         )
         if tables_changed:
             reads.discard(name)
-        elif tables_read or _READ_ONLY_TOOL_RE.match(name):
+        elif tables_read:
             reads.add(name)
     return reads
 
@@ -1950,11 +1944,9 @@ def _fault_level_unmet(
 
     def _is_read_only(step: Step) -> bool:
         tool_name = str(step.tool or "").strip().lower()
-        if not tool_name:
+        if not tool_name or read_set is None:
             return False
-        if read_set is not None:
-            return tool_name in read_set
-        return bool(_READ_ONLY_TOOL_RE.match(tool_name))
+        return tool_name in read_set
 
     if faults_on and candidate.faults and fault_levels:
         placed = {
@@ -4322,19 +4314,8 @@ def accept_scenario(
     # What a new key is drawn from, so it can be drawn again; empty for a key the case already holds.
     fresh = ""
     # Restored and already back (an edit of the restored case) is an ordinary edit of it.
-    # A substantive rewrite of an unpersisted scenario under a new name refreshes its key to match.
     if previous is not None:
-        if (
-            renaming
-            or previous.scenario_id
-            or previous.restored_from
-            or case_key
-            or scenario.name == previous.name
-        ):
-            scenario.scenario_key = previous.scenario_key
-        else:
-            fresh = scenario_slug(scenario.name)
-            scenario.scenario_key = unused_key(fresh, keys)
+        scenario.scenario_key = previous.scenario_key
     elif restored:
         # A case this environment had and lost comes back as itself, under its own key, so its history is its own.
         scenario.scenario_key = restored
@@ -4458,8 +4439,6 @@ def accept_scenario(
             proof,
             solution_steps=len(scenario.solution),
         )
-        if previous is not None and proof_key(previous) != proof_key(scenario):
-            discard_proofs(world_root, {proof_key(previous)})
     elif renamed_from and (
         not scenario.scenario_key
         or previous is None
@@ -6274,24 +6253,6 @@ def scenario_tools(
                 stranger = []
             if stranger:
                 return _refuse(stranger[0])
-        if isinstance(args.get("persona"), dict) and (rows := _world_rows()):
-            reference = args.get("solution") if isinstance(args.get("solution"), list) else []
-            reads = _read_tools(contract)
-            off = premise_off_the_record(
-                args.get("instruction"),
-                str((args.get("persona") or {}).get("name") or ""),
-                args.get("coverage") if isinstance(args.get("coverage"), dict) else {},
-                rows,
-                _held_values(
-                    [
-                        step.get("arguments")
-                        for step in reference
-                        if isinstance(step, dict) and str(step.get("tool")) not in reads
-                    ]
-                ),
-            )
-            if off:
-                return _refuse(off)
         if cap():
             already = any(one.name == same for one in kept)
             if not already and len(kept) >= cap():
@@ -6357,6 +6318,24 @@ def scenario_tools(
                 result["content"][0]["text"] += records_of_someone_else(
                     kept_one, world_root
                 )
+                if isinstance(args.get("persona"), dict) and (rows := _world_rows()):
+                    reference = args.get("solution") if isinstance(args.get("solution"), list) else []
+                    reads = _read_tools(contract)
+                    off = premise_off_the_record(
+                        args.get("instruction"),
+                        str((args.get("persona") or {}).get("name") or ""),
+                        args.get("coverage") if isinstance(args.get("coverage"), dict) else {},
+                        rows,
+                        _held_values(
+                            [
+                                step.get("arguments")
+                                for step in reference
+                                if isinstance(step, dict) and str(step.get("tool")) not in reads
+                            ]
+                        ),
+                    )
+                    if off:
+                        result["content"][0]["text"] += f"\nNote: {off}"
             except Exception:  # noqa: BLE001 - the note never changes whether a scenario was kept
                 pass
             result["content"][0]["text"] += (

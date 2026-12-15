@@ -1149,10 +1149,11 @@ def test_every_case_on_a_record_may_name_its_holder_and_any_other_repeated_name_
     assert submit("friend_1043", first, "Kiran Patel", "1043", "third_party")[0] is False
     refused, why = submit("friend_1047", second, "Kiran Patel", "1047", "third_party")
     assert refused and "is taken" in why
-    # A caller said to be the one served who does not hold the order is refused before anything is proved.
+    # A caller mismatch is advisory on submit_scenario rather than a hard refusal; the proof decides.
     refused, why = submit("stranger_1045", second, "Marcus Thorne", "1045")
-    assert refused and "belongs to Sam Okafor" in why
-    assert {one.name for one in kept} == {"inspect_1045", "refund_1045", "friend_1043"}
+    assert refused is False
+    assert len(why) > 0
+    assert {one.name for one in kept} == {"inspect_1045", "refund_1045", "friend_1043", "stranger_1045"}
 
 
 def test_a_case_that_states_its_record_otherwise_than_the_world_is_refused():
@@ -1185,3 +1186,33 @@ def test_what_a_case_asks_for_and_a_case_moving_between_records_are_never_taken_
     # No `Your details`, or a record the world does not hold, leaves the proof to judge it.
     assert premise_off_the_record("Ask about order 1045.", "Marcus Thorne", SELF, LEDGER) == ""
     assert premise_off_the_record(_details("Order ID: 9999", "Item: Tent"), "Marcus Thorne", SELF, LEDGER) == ""
+
+
+
+def test_premise_mismatch_quantity_refusal_case_is_advisory_not_refused(tmp_path, monkeypatch):
+    ledger = {
+        "orders": [
+            {"order_id": "1045", "customer": "Sam Okafor", "quantity": 1, "status": "shipped"},
+            {"order_id": "1047", "customer": "Tom Berg", "quantity": 2, "status": "delivered"},
+        ]
+    }
+    monkeypatch.setattr(tools_module, "native_runtime", lambda _root: False)
+    monkeypatch.setattr(tools_module, "restore", lambda _root: SimpleNamespace(state=lambda: ledger))
+    handlers, kept = _server(tmp_path, monkeypatch)
+    grid = {**_grid(), "counterparty": ["self", "third_party"]}
+    assert not asyncio.run(handlers["aim_for"]({"count": 4, "axes": grid})).get("is_error")
+    plain = {axis: levels[0] for axis, levels in grid.items()}
+    reply = asyncio.run(
+        handlers["submit_scenario"](
+            {
+                "name": "refuse_quantity_change_1045",
+                "instruction": _details("Name: Sam Okafor", "Order ID: 1045", "Quantity: 3"),
+                "coverage": {**plain, "counterparty": "self"},
+                "persona": {"name": "Sam Okafor"},
+                "solution": [{"tool": "get_order", "arguments": {"order_id": "1045"}}],
+            }
+        )
+    )
+    assert not reply.get("is_error")
+    assert any(one.name == "refuse_quantity_change_1045" for one in kept)
+    assert "Note:" in reply["content"][0]["text"]

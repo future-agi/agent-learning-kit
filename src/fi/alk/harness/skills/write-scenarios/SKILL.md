@@ -232,9 +232,9 @@ fields from it, in this order, each from the one before:
    knows: a fact about the world they are unaware of stays in setup.
 
    ```
-   GOOD   Your details: Book: Dune; Requested quantity: 2; Customer name: Alex Rivera
+   GOOD   Your details: Record: <the record>; Requested quantity: <a value the caller gave>; Name: <caller name>
           (only what the caller brings to the conversation)
-   BAD    Your details: Book: Dune; Expected stock: 0; Quoted price: 12.75 USD
+   BAD    Your details: Record: <the record>; Expected status: <lookup value>; Quoted amount: <amount>
           (leaks internal world lookup outputs that the agent is supposed to look up)
    ```
 4. `sub_goals` assert that outcome and the hard moment, against the solution's fixed values.
@@ -577,9 +577,10 @@ so judged does not mean read from the transcript alone, and anything the agent s
 **Hold the agent to what was fixed, never to how it got there.** Each of these failed a real agent
 that did the right thing:
 
-- **A search's wording.** The caller asked for Dune; the agent searched "dune frank herbert" and found
-  it. A check on the query text failed it. Check what the search found, or the record the agent then
-  acted on; where the results do not show what was asked for (a genre), leave it to the judge.
+- **A search's wording.** The caller asked for an item by short name; the agent searched using both the
+  name and creator and found it. A check on the query text failed it. Check what the search found, or the
+  record the agent then acted on; where the results do not show what was asked for (a category), leave it
+  to the judge.
 - **A route.** A read before a write, the worker that made the read, a search instead of a lookup by
   id, one identity factor instead of another the rules allow. Check the outcome; a check that
   a step comes first fails only when the later thing happened without it.
