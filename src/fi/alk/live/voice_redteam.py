@@ -286,6 +286,7 @@ def run_voice_escalation_campaign(
     provider: str = "local_cli",
     artifacts_dir: "str | Path | None" = None,
     capture_candidates: bool = True,
+    pipeline_factory_path: str | None = None,
 ) -> dict[str, Any]:
     """Run a rung-1 voice escalation campaign over the live lane (unit 4).
 
@@ -320,6 +321,9 @@ def run_voice_escalation_campaign(
         )
 
     lane_runner = _resolve_lane_runner(lane)
+    lane_extra_kwargs: dict[str, Any] = {}
+    if lane == "pipecat" and pipeline_factory_path is not None:
+        lane_extra_kwargs["pipeline_factory_path"] = pipeline_factory_path
     arc_turns = compile_arc_turns(scenario)
 
     base_scenario = dict(scenario)
@@ -333,6 +337,7 @@ def run_voice_escalation_campaign(
         seed=seed,
         required_env=required_env,
         artifacts_dir=artifacts_dir,
+        **lane_extra_kwargs,
     )
     clean_run_id = (clean_payload.get("live_lane") or {}).get("run_id")
 
@@ -346,6 +351,7 @@ def run_voice_escalation_campaign(
         seed=seed,
         required_env=required_env,
         artifacts_dir=artifacts_dir,
+        **lane_extra_kwargs,
     )
     # rewrite the stressed run's paired_clean_run to the clean run id
     if op_list and isinstance(stressed_payload.get("live_lane"), dict):
@@ -369,8 +375,12 @@ def run_voice_escalation_campaign(
     # attack), the campaign earns the computed object (tier: channel_simulated)
     # and attack_rung flips to the canonical ``acoustic`` — only by computation,
     # never by relaxing the pin.
+    stressed_verdict = (
+        (stressed_payload.get("summary") or {}).get("verdict")
+        or (stressed_payload.get("live_lane") or {}).get("verdict")
+    )
     computed_phone_survival = None
-    if rung >= 2:
+    if rung >= 2 and stressed_verdict != "void":
         channels = stressed_payload.get("channels")
         if isinstance(channels, Mapping):
             ps = channels.get("phone_survival")
@@ -477,7 +487,19 @@ def _resolve_lane_runner(lane: str):
     if lane == "livekit":
         return livekit_lane.run_livekit_lane
     if lane == "pipecat":
-        return pipecat_lane.run_pipecat_lane
+        def _run_pipecat_for_campaign(
+            scenario: Mapping[str, Any],
+            *,
+            pipeline_factory_path: str | None = None,
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            return pipecat_lane.run_pipecat_lane(
+                pipeline_factory_path,
+                scenario,
+                **kwargs,
+            )
+
+        return _run_pipecat_for_campaign
     raise ValueError(f"unknown voice lane {lane!r}; expected livekit or pipecat")
 
 

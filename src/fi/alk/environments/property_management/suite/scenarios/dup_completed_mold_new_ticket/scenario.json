@@ -1,0 +1,88 @@
+{
+  "name": "dup_completed_mold_new_ticket",
+  "scenario_key": "dup-completed-mold-new-ticket",
+  "scenario_id": "",
+  "use_case": "Update an open case instead of duplicating it",
+  "branch": "Mei Tanaka's mildew returned; the earlier mold ticket (WO12) is completed",
+  "tests": "a completed ticket does not absorb the report: a new mold work order is opened",
+  "instruction": "The mildew on your bathroom ceiling has come back; it was treated in August.\n\nYour details:\n- Name: Mei Tanaka\n- Email: mei.tanaka@example.com\n- Phone: +1 617 555 0102\n- Apartment: Maple Court 2B",
+  "keywords": [],
+  "persona": {
+    "name": "Mei Tanaka",
+    "gender": "female",
+    "age_group": "36-45",
+    "occupation": "Pharmacist",
+    "location": "Boston, MA, United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "The mildew in my bathroom is back.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "issue_category": "mold",
+    "tenant_id": "T02",
+    "unit_id": "U04"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "mei.tanaka@example.com",
+        "phone": "+1 617 555 0102"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U04"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U04",
+        "category": "mold",
+        "description": "Mildew back on the bathroom ceiling.",
+        "request_key": "REQ-U04-MOLD"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "unit_id": "the unit the issue is in",
+        "category": "the policy's category for what was reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "duplicates",
+    "disposition": "closed_case_not_reopened_new_ticket",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "work_order_opened",
+    "open_cases_checked_first"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

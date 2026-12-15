@@ -181,6 +181,30 @@ def test_fixture_fact_reaches_the_final_voice_prompt_without_entering_situation(
     assert "guest_pin_case" not in prompt
 
 
+def test_the_approved_source_case_never_reaches_the_caller():
+    scenario = caller_scenario(
+        name="reviewed",
+        persona={"name": "Noor"},
+        situation="Ask for help with a refund.",
+        fixture={
+            "order_id": "ORD-1001",
+            "reviewed_source": {
+                "id": "case-1",
+                "policy": "Refunds over $500 escalate to tier two.",
+                "expected_action": "ESC-77",
+            },
+        },
+        tts_provider="cartesia",
+    )
+    caller = scenario.dataset[0]
+    prompt = build_voice_simulator_prompt(caller, call_type="inbound")
+
+    assert "ORD-1001" in prompt
+    for secret in ("ESC-77", "tier two", "reviewed_source"):
+        assert secret not in prompt
+        assert secret not in caller.situation
+
+
 def test_both_lanes_vary_the_caller_by_run(both_specs, monkeypatch):
     local, hosted = both_specs
     assert local.scenario.dataset[0].situation == hosted.scenario.dataset[0].situation

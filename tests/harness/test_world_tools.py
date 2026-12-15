@@ -136,11 +136,12 @@ def test_a_routed_call_is_graded_by_the_environment_s_operations_not_the_custome
         ("change_booking", {"id": "B2"}),
     ]
     log = cr._read_action_log(dsn)
-    assert cr.trial_state_changes(log, {})[0]["committed_actions"] == [
-        "find_booking",
+    agent_changes = cr.trial_state_changes(log, {})[0]
+    assert agent_changes["committed_actions"] == [
         "change_booking",
         "change_booking",
     ]
+    assert agent_changes["read_actions"] == ["find_booking"]
     other = {
         "actor_id": "clerk",
         "name": "change_booking",
@@ -437,3 +438,21 @@ def test_a_release_s_world_is_seeded_and_served_without_the_superuser(
             connection.execute(f'DROP DATABASE IF EXISTS "{world}" WITH (FORCE)')
             connection.execute(f'ALTER DATABASE "{baseline}" WITH IS_TEMPLATE false')
             connection.execute(f'DROP DATABASE IF EXISTS "{baseline}" WITH (FORCE)')
+
+
+def test_read_tool_logs_effect_read_and_leaves_no_change_true(dsn) -> None:
+    world = _world(dsn)
+    outcome = world.call("find_booking", {"id": "B1"})
+    assert outcome.status == "ok"
+
+    log = cr._read_action_log(dsn)
+    assert len(log) == 1
+    assert log[0]["effect"] == "read"
+    assert log[0]["outcome"] == "committed"
+
+    agent = cr.trial_state_changes(log, {})[0]
+    assert agent["read"] == 1
+    assert agent["read_actions"] == ["find_booking"]
+    assert agent["committed"] == 0
+    assert agent["committed_actions"] == []
+    assert agent["no_change"] is True

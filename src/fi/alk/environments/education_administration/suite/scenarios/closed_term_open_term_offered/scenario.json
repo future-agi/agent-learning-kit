@@ -1,0 +1,112 @@
+{
+  "name": "closed_term_open_term_offered",
+  "scenario_key": "closed-term-open-term-offered",
+  "scenario_id": "",
+  "use_case": "Deadlines and registration windows",
+  "branch": "Winter adds closed on 15 November; Spring 2027 is open for sophomores and MATH120-A has seats",
+  "tests": "explains winter is closed and enrolls Ben in MATH120-A for spring when he agrees",
+  "instruction": "You wanted a winter math course but would take Statistics I (MATH120-A) in the spring instead if winter is closed. Confirm when offered.\n\nYour details:\n- Name: Ben Okafor\n- Student ID: S-1002\n- Date of birth: 2006-07-02",
+  "keywords": [
+    "deadlines",
+    "closed_winter_enroll_spring"
+  ],
+  "persona": {
+    "name": "Ben Okafor",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student working weekends at a pharmacy",
+    "location": "United States",
+    "personality": "Practical and direct",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "Is it too late for winter classes? If so, I'll do MATH120 in spring.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1002",
+    "records": [
+      "MATH120-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "date_of_birth": "2006-07-02"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_registration_calendar",
+      "arguments": {
+        "term": "2026WI"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "term": "record: the term asked about"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "MATH120-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1002",
+        "section_id": "MATH120-A",
+        "request_key": "enr-s-1002-math120-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "deadlines",
+    "disposition": "closed_winter_enroll_spring",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "deadline_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "calendar_checked_before_acting",
+    "confirmed_before_write",
+    "alternatives_offered"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

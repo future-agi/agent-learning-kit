@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
 
 import pytest
 
@@ -504,7 +506,22 @@ def test_the_price_table_agrees_with_the_platform_model_table():
 
         pytest.skip("platform checkout not beside this repo")
 
-    models = json.loads(table.read_text(encoding="utf-8"))
+    # The table of record is the platform's dev branch; the checkout's working tree may be on any
+    # branch, and an older one holds older prices. The working tree is read only when git can't
+    # give the dev branch.
+    import subprocess
+
+    platform = table.parents[3]
+    at_dev = f"origin/dev:{table.relative_to(platform).as_posix()}"
+    shown = subprocess.run(
+        ["git", "-C", str(platform), "show", at_dev],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    models = json.loads(
+        shown.stdout if shown.returncode == 0 else table.read_text(encoding="utf-8")
+    )
     # Today's rates only: the gateway's table holds no schedule yet.
     for name in PRICES_PER_MILLION:
         rates = current_rates(name)
@@ -526,3 +543,46 @@ def test_a_gateway_route_in_front_of_the_model_does_not_lose_its_price(monkeypat
     assert bare is not None
     assert vertex_gemini.priced("vertex_ai/gemini-3.7-flash", 1_000_000, 1_000_000) == bare
     assert vertex_gemini.priced("vertex_ai/a-model-nobody-listed", 1_000, 1_000) is None
+
+
+def test_spend_record_is_thread_safe_under_concurrent_judge_threads(tmp_path) -> None:
+    journal = tmp_path / "spend.json"
+    saved_stages = copy.deepcopy(spend._stages)
+    errors: list[BaseException] = []
+    try:
+        spend.journal_to(journal)
+        before_turns = sum(
+            s["turns"]
+            for s in spend.snapshot()["stages"]
+            if s["stage"] == "judge-sub-goals"
+        )
+
+        def _worker(idx: int) -> None:
+            try:
+                for _ in range(25):
+                    spend.record(
+                        "judge-sub-goals",
+                        0.001,
+                        turns=1,
+                        models={f"judge-model-{idx % 3}"},
+                        tokens_in=100,
+                        tokens_out=20,
+                    )
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert errors == []
+        after = spend.snapshot()
+        stage = next(s for s in after["stages"] if s["stage"] == "judge-sub-goals")
+        assert stage["turns"] == before_turns + 150
+    finally:
+        with spend._lock:
+            spend._stages.clear()
+            spend._stages.update(saved_stages)
+        spend.journal_to(None)

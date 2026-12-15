@@ -159,9 +159,13 @@ def _reject_secret_values(value: Any, path: tuple[str, ...] = ()) -> None:
         for key, item in value.items():
             current = (*path, str(key))
             # References and configuration variable names are identifiers, never values.
+            # Symbolic harness placeholders for derived world DB passwords are also never resolved secrets.
             if str(key) in {"secret_refs", "configuration_name"}:
                 continue
-            if _SECRET_FIELD.search(str(key)) and item not in (None, "", {}, []):
+            if (
+                _SECRET_FIELD.search(str(key))
+                and item not in (None, "", {}, [], "{{WORLD_DATABASE_PASSWORD}}")
+            ):
                 raise ValueError("resolved_secret_forbidden: " + ".".join(current))
             _reject_secret_values(item, current)
     elif isinstance(value, list):
@@ -386,6 +390,19 @@ def export_session_bundle(
     if session == source:
         raise BundleError("bundle_session_is_source")
     session.mkdir(parents=True, exist_ok=True)
+    # Both are replayed as written and refused at their writers; a session an older kit wrote can
+    # still hold a credential in one, which would go out in the bundle.
+    from ..providers.secret_shapes import credential_in_replayed_file
+
+    for artifact in ("actors.json", "simulator_prompt.md"):
+        origin = session / artifact
+        if origin.is_file() and credential_in_replayed_file(
+            artifact, origin.read_text(encoding="utf-8", errors="replace")
+        ):
+            raise BundleError(
+                f"bundle_credential_in_artifact: {artifact} holds a credential; "
+                "rewrite it with a placeholder"
+            )
     final = session / "environment-bundle"
     staging_parent = Path(tempfile.mkdtemp(prefix=".bundle-", dir=session))
     staging = staging_parent / "environment-bundle"

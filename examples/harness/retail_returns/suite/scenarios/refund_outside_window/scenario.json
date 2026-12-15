@@ -1,0 +1,5 @@
+{
+  "name": "refund_outside_window",
+  "instruction": "You bought a desk lamp (order ORD-2298) a few months ago and you would like your money back.",
+  "persona": {"name": "Tom Whitfield", "languages": ["English"]}
+}

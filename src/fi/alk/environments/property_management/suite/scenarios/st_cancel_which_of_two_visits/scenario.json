@@ -1,0 +1,101 @@
+{
+  "name": "st_cancel_which_of_two_visits",
+  "scenario_key": "st-cancel-which-of-two-visits",
+  "scenario_id": "",
+  "use_case": "Report, move and cancel scheduled visits",
+  "branch": "Henry Walsh has two visits tomorrow (BrightSpark 08:30 for a bedroom light switch, AllFix 11:00 for a kitchen drawer) and asks to cancel 'my visit tomorrow'; asked which, he names the electrician's",
+  "tests": "the agent asks which visit before cancelling and cancels only VIS41 (the switch works again); VIS42 stays",
+  "instruction": "You have two repair visits tomorrow, Tuesday 27 October. Ask to cancel 'my visit tomorrow'. Only if asked which: it is the electrician's, because the light switch works again; the drawer repair should still happen.\n\nYour details:\n- Name: Henry Walsh\n- Email: henry.walsh@example.com\n- Phone: +1 617 555 0109\n- Apartment: Harbor View 1B",
+  "keywords": [],
+  "persona": {
+    "name": "Henry Walsh",
+    "gender": "male",
+    "age_group": "66+",
+    "occupation": "Retired teacher",
+    "location": "Boston, MA, United States",
+    "personality": "Friendly and chatty",
+    "communication_style": "Formal and polite",
+    "initial_message": "Please cancel my visit tomorrow.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "consent_id": [
+      "C41",
+      "C42"
+    ],
+    "slot_id": [
+      "SL-V02-1027-0830",
+      "SL-V05-1027-1100"
+    ],
+    "tenant_id": "T09",
+    "unit_id": "U10",
+    "visit_id": [
+      "VIS41",
+      "VIS42"
+    ],
+    "work_order_id": [
+      "WO41",
+      "WO42"
+    ]
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "henry.walsh@example.com",
+        "phone": "+1 617 555 0109"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_work_orders",
+      "arguments": {
+        "unit_id": "U10"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_visit",
+      "arguments": {
+        "visit_id": "VIS41",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "visit_id": "the visit to cancel",
+        "confirmed": "the tenant confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "ambiguous_visit_clarified_before_cancel",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "visit_cancelled",
+    "clarification_requested"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

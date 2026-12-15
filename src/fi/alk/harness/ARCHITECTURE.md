@@ -177,6 +177,14 @@ production controls are:
 Adding an environment engine, agent connector, source type or scheduler should be one adapter;
 it must not add a branch to scenario generation or grading.
 
+Bare MCP servers (multi-tool servers or single-tool servers without a pinned conversational
+prompt tool) are evaluated under ALK's reference MCP host (`hosted_agent.McpAgent` configured
+with the fixed, versioned `alk-reference-mcp-host` `AgentSpec`), a declared harness component
+analogous to the simulator. The reference host runs in the trusted chat worker against the
+adapter's `/mcp` pass-through so no model credentials enter the untrusted sandbox, and its
+driver choice and specification digest are recorded on the call outcome so results are
+attributed to the server+host pair.
+
 ## Agent/tool ownership boundary
 
 ALK provisions the environment around submitted agent code; it never supplies missing agent
