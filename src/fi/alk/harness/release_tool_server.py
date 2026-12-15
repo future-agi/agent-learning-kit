@@ -37,15 +37,13 @@ import inspect
 import json
 import os
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-import psycopg
-
 from fi.alk.harness import request_binding
 from fi.alk.harness.world_door import read_call_execution_id_file
-from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
 RESULT_LIMIT = 15_000
 BINDING_FILE = "binding.json"
@@ -110,25 +108,63 @@ def retell_operation_id(body: Any, name: str, arguments: Any) -> str | None:
     return tool_id
 
 
-class _Refused(Exception):
+class Refused(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
 
 
+BindingCheck = Callable[[Any, Any, list[tuple[str, Any]]], None]
+
+
+def postgres_binding(database_url: str) -> BindingCheck:
+    """Verify a request against ``_alk_active_call`` in PostgreSQL, recording strays."""
+    import psycopg
+
+    def check(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
+        token = request_binding.token_from_request(headers, body)
+        with psycopg.connect(database_url, autocommit=True) as connection:
+            active = connection.execute(
+                "SELECT token, secret_sha256 FROM _alk_active_call WHERE slot = 1"
+            ).fetchone()
+            reason = request_binding.refusal(active, headers, body)
+            if reason is None:
+                return
+            for tool, arguments in requests:
+                connection.execute(
+                    "INSERT INTO _alk_stray_calls "
+                    "(provider_call_id, token, tool, arguments, reason, at) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)",
+                    (
+                        request_binding.provider_call_id(body),
+                        token,
+                        tool,
+                        request_binding.stray_arguments(arguments),
+                        reason,
+                        time.time(),
+                    ),
+                )
+        raise Refused(reason)
+
+    return check
+
+
 def make_handler(
-    world: WorldTools,
+    world: Any,
     tool_path: str,
     event_path: str,
     *,
-    request_binding_on: bool = False,
+    binding: BindingCheck | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     tool_path = "/" + tool_path.strip("/")
     event_path = "/" + event_path.strip("/")
-    database_url = world.database_url
-    agent_tools = sorted(
-        tool.name for tool in getattr(world.binding, "agent_tools", None) or []
-    ) or sorted(world.handlers)
+    request_binding_on = binding is not None
+    handlers = sorted(getattr(world, "handlers", ()) or ())
+    world_binding = getattr(world, "binding", None)
+    agent_tools = (
+        sorted(tool.name for tool in getattr(world_binding, "agent_tools", None) or [])
+        or handlers
+    )
 
     try:
         call_params = inspect.signature(world.call).parameters
@@ -161,39 +197,6 @@ def make_handler(
             **extra,
         )
 
-    def check_binding(headers: Any, body: Any, requests: list[tuple[str, Any]]) -> None:
-        """Raise ``_Refused`` after recording every request in ``_alk_stray_calls``."""
-        token = request_binding.token_from_request(headers, body)
-        with psycopg.connect(database_url, autocommit=True) as connection:
-            active = connection.execute(
-                "SELECT token, secret_sha256 FROM _alk_active_call WHERE slot = 1"
-            ).fetchone()
-            if active is None:
-                reason = "no_active_call"
-            elif not request_binding.secret_matches(
-                request_binding.presented_secret(headers), active[1]
-            ):
-                reason = "bad_secret"
-            elif token != active[0]:
-                reason = "stray"
-            else:
-                return
-            for tool, arguments in requests:
-                connection.execute(
-                    "INSERT INTO _alk_stray_calls "
-                    "(provider_call_id, token, tool, arguments, reason, at) "
-                    "VALUES (%s, %s, %s, %s, %s, %s)",
-                    (
-                        request_binding.provider_call_id(body),
-                        token,
-                        tool,
-                        request_binding.stray_arguments(arguments),
-                        reason,
-                        time.time(),
-                    ),
-                )
-        raise _Refused(reason)
-
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args: object) -> None:
             return
@@ -218,7 +221,7 @@ def make_handler(
                     200,
                     {
                         "ok": True,
-                        "tools": sorted(world.handlers),
+                        "tools": handlers,
                         "agent_tools": agent_tools,
                     },
                 )
@@ -275,10 +278,10 @@ def make_handler(
                 )
                 for entry in entries
             ]
-            if request_binding_on:
+            if binding is not None:
                 try:
-                    check_binding(self.headers, body, requests)
-                except _Refused as refused:
+                    binding(self.headers, body, requests)
+                except Refused as refused:
                     if refused.reason == "bad_secret":
                         self._reply(401, {"error": "bad_secret"})
                         return
@@ -316,10 +319,10 @@ def make_handler(
 
         def _retell(self, body: dict[str, Any]) -> None:
             name, arguments = str(body["name"]), _parsed(body["args"])
-            if request_binding_on:
+            if binding is not None:
                 try:
-                    check_binding(self.headers, body, [(name, arguments)])
-                except _Refused as refused:
+                    binding(self.headers, body, [(name, arguments)])
+                except Refused as refused:
                     if refused.reason == "bad_secret":
                         self._reply(401, {"error": "bad_secret"})
                     else:
@@ -384,6 +387,7 @@ def make_handler(
 
 def main() -> None:
     from fi.alk.harness.releases import load_agent_binding, load_servers, load_tools
+    from fi.alk.harness.world_tools import WorldTools, attach_servers, load_handlers
 
     here = Path(__file__).resolve().parent
     binding_file = here / BINDING_FILE
@@ -401,7 +405,9 @@ def main() -> None:
         world,
         os.environ.get("TOOL_PATH", "/provider/tools"),
         os.environ.get("EVENT_PATH", "/provider/events"),
-        request_binding_on=os.environ.get("REQUEST_BINDING") == "1",
+        binding=postgres_binding(database_url)
+        if os.environ.get("REQUEST_BINDING") == "1"
+        else None,
     )
     ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), handler).serve_forever()
 

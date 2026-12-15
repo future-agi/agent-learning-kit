@@ -59,6 +59,7 @@ from fi.alk.bench.upstream_tau import (
     derive_banking_read_log_allowlist,
 )
 
+from . import user_files
 from .hosted_scheduler import (
     Call,
     CallOutcome,
@@ -1397,6 +1398,7 @@ def dispatch_benchmark_world_trial(
             try:
                 tool_server_url = server.agent_base_url
                 proxy_target_file: Path | None = None
+                active_call_file: Path | None = None
                 if leased_runtime is not None and isinstance(
                     getattr(leased_runtime, "metadata", None), Mapping
                 ):
@@ -1405,14 +1407,14 @@ def dispatch_benchmark_world_trial(
                     )
                     if isinstance(raw_target, str) and raw_target.strip():
                         proxy_target_file = Path(raw_target.strip())
-                        proxy_target_file.parent.mkdir(parents=True, exist_ok=True)
-                        proxy_target_file.write_text(
-                            tool_server_url + "\n", encoding="utf-8"
+                        user_files.overwrite_own_file(
+                            proxy_target_file, (tool_server_url + "\n").encode("utf-8")
                         )
-                        try:
-                            proxy_target_file.chmod(0o644)
-                        except OSError:
-                            pass
+                    raw_active_call = leased_runtime.metadata.get(
+                        "benchmark_active_call_file"
+                    )
+                    if isinstance(raw_active_call, str) and raw_active_call.strip():
+                        active_call_file = Path(raw_active_call.strip())
                 if user_simulator_driver is not None:
                     import concurrent.futures
 
@@ -1455,13 +1457,14 @@ def dispatch_benchmark_world_trial(
                     except Exception as exc:  # noqa: BLE001
                         agent_exc = exc
             finally:
-                if proxy_target_file is not None:
-                    try:
-                        # Clear in-place rather than unlinking so harness-owned 0o644 file
-                        # stays reusable across trials inside a svc-tools-owned world_dir.
-                        proxy_target_file.write_text("", encoding="utf-8")
-                    except OSError:
-                        pass
+                for pointer_file in (proxy_target_file, active_call_file):
+                    if pointer_file is not None:
+                        try:
+                            # Clear in-place without following links so harness-owned 0o644 files
+                            # stay reusable across trials inside a svc-tools-owned world_dir.
+                            user_files.overwrite_own_file(pointer_file, b"")
+                        except OSError:
+                            pass
                 server_cm.__exit__(None, None, None)
         else:
             if user_simulator_driver is not None:

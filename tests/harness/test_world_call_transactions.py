@@ -383,11 +383,11 @@ def tool_server(pg_world):
     from http.server import ThreadingHTTPServer
 
     from fi.alk.harness import request_binding
-    from fi.alk.harness.release_tool_server import make_handler
+    from fi.alk.harness.release_tool_server import make_handler, postgres_binding
 
     tools, url = pg_world
     request_binding.register_active_call(url, token=TOKEN, secret=SECRET, scenario_key="s1")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tools, "/provider/tools", "/provider/events", request_binding_on=True))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tools, "/provider/tools", "/provider/events", binding=postgres_binding(url)))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}/provider/tools", url

@@ -68,6 +68,31 @@ def _write_exclusive(path: Path, content: bytes, mode: int) -> None:
         os.close(fd)
 
 
+def overwrite_own_file(path: Path, content: bytes) -> None:
+    """Overwrite an existing regular file owned by this process's UID, never through a link.
+
+    Opens without ``O_CREAT`` and without ``O_TRUNC`` first so neither a symlink nor a hard link
+    to another file is ever created or truncated. Refuses non-regular files, hard-linked files
+    (``st_nlink != 1``), and files owned by another UID with ``OSError(EPERM)``.
+    """
+    fd = os.open(path, os.O_WRONLY | _NO_LINK)
+    try:
+        info = os.fstat(fd)
+        if not (
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.geteuid()
+        ):
+            raise OSError(errno.EPERM, "not a harness-owned regular file", str(path))
+        os.ftruncate(fd, 0)
+        os.set_blocking(fd, True)
+        view = memoryview(content)
+        while view:
+            view = view[os.write(fd, view) :]
+    finally:
+        os.close(fd)
+
+
 def place_file(
     path: Path, content: bytes, mode: int, *, verify_content: bool = False
 ) -> None:

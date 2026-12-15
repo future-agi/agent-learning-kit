@@ -243,6 +243,19 @@ class ProcessRuntimeError(RuntimeError):
         super().__init__(f"{stage}/{code}{located}: {message}")
 
 
+_BENCHMARK_POINTER_FILES: tuple[tuple[str, str, str], ...] = (
+    (
+        "ALK_BENCHMARK_PROXY_TARGET_FILE",
+        "benchmark_proxy_target_file",
+        "benchmark_world_url.txt",
+    ),
+    (
+        "ALK_BENCHMARK_ACTIVE_CALL_FILE",
+        "benchmark_active_call_file",
+        "benchmark_active_call.json",
+    ),
+)
+
 # §2f's closed build/run failure-code table (hosted-execution-seams.md §4.6) -> FailureDomain.
 # THE single home for this map (v1.15's §2f-map cleanup) — `hosted_scheduler.py`/
 # `hosted_entrypoint.py` import it rather than keeping their own copies. It is a FALLBACK ONLY:
@@ -4291,11 +4304,12 @@ def spawn_source_process(
                 0o444,
                 verify_content=True,
             )
-        if "ALK_BENCHMARK_PROXY_TARGET_FILE" in process.environment:
-            # Pre-create the per-trial proxy target pointer owned by the harness UID (0o644)
-            # before world_dir is chowned to svc-tools, so the harness can update it in-place
-            # under PER_USER isolation while svc-tools reads it.
-            user_files.place_file(world_dir / "benchmark_world_url.txt", b"", 0o644)
+        for env_key, _meta_key, file_name in _BENCHMARK_POINTER_FILES:
+            if env_key in process.environment:
+                # Pre-create the per-trial benchmark pointer owned by the harness UID (0o644)
+                # before world_dir is chowned to svc-tools, so the harness can update it in-place
+                # under PER_USER isolation while svc-tools reads it.
+                user_files.place_file(world_dir / file_name, b"", 0o644)
         if resolved_user is not None:
             chown(world_dir, resolved_user.pw_uid, resolved_user.pw_gid)
             # Worker channel tokens written before this world directory was given away stay readable by its process.
@@ -13047,6 +13061,24 @@ class ProcessRuntimeProvider:
         metadata: dict[str, Any] = (
             {"workspace_roots": workspace_roots} if workspace_roots else {}
         )
+        for env_key, meta_key, file_name in _BENCHMARK_POINTER_FILES:
+            proxy_proc = next(
+                (
+                    one
+                    for one in self._manifest.processes
+                    if env_key in (getattr(one, "environment", None) or {})
+                ),
+                None,
+            )
+            if proxy_proc is not None:
+                # Always publish the fixed pre-created scratch file rather than trusting the
+                # manifest env string, so a crafted bundle cannot steer harness writes elsewhere.
+                metadata[meta_key] = str(
+                    world_scratch_dir(
+                        self._context.work_directory, world_index, proxy_proc.name
+                    )
+                    / file_name
+                )
         control = self._manifest.runtime.control_service
         if control is None:
             return metadata
@@ -13083,27 +13115,6 @@ class ProcessRuntimeProvider:
             metadata["world_door_route"] = env["ALK_WORLD_DOOR_ROUTE"]
             if env.get("ALK_WORLD_DOOR_MARK"):
                 metadata["world_door_mark"] = _fill(env["ALK_WORLD_DOOR_MARK"])
-        proxy_proc = next(
-            (
-                one
-                for one in self._manifest.processes
-                if (getattr(one, "environment", None) or {}).get(
-                    "ALK_BENCHMARK_PROXY_TARGET_FILE"
-                )
-            ),
-            None,
-        )
-        if proxy_proc is not None:
-            proxy_target = (getattr(proxy_proc, "environment", None) or {}).get(
-                "ALK_BENCHMARK_PROXY_TARGET_FILE"
-            )
-            if proxy_target:
-                metadata["benchmark_proxy_target_file"] = _fill(
-                    proxy_target,
-                    world_scratch_dir(
-                        self._context.work_directory, world_index, proxy_proc.name
-                    ),
-                )
         trace = env.get("HARNESS_TOOL_TRACE")
         if trace:
             metadata["tool_trace_path"] = _fill(trace)
