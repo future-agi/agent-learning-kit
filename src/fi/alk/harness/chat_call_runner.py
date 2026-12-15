@@ -75,7 +75,7 @@ from . import tool_evidence as evidence
 from .world.runtime import Call, GeneratedWorld, graded_calls, trace_row
 from .world.stores import StoreError
 from .world.stores.postgres import AttachedPostgresStore, attached_world_store
-from .world_door import door_failure, world_action
+from .world_door import apply_held_tokens, door_failure, world_action
 
 logger = logging.getLogger(__name__)
 
@@ -2040,6 +2040,14 @@ class HostedChatCallRunner:
         if is_benchmark_world:
             capture_failed = False
         else:
+            if door is not None:
+                pre_log = _readable_trial_log(
+                    door,
+                    trial_started,
+                    proxied=(proxied or site_world),
+                    call_execution_id=call_execution_id,
+                )
+                transcript.calls[:] = apply_held_tokens(transcript.calls, pre_log)
             file_read_failed = False
             try:
                 transcript.calls[:] = collect_seam_calls(

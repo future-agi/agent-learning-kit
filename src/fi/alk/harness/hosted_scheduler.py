@@ -1156,7 +1156,7 @@ def _classify_check(value: object) -> _Verdict:
     if value is True:
         return _Verdict(True, None, False, silent=False)
     if value is None:
-        return _Verdict(True, None, False, silent=True)
+        return _Verdict(True, None, False, silent=False)
     if isinstance(value, str):
         if value.strip() == "":
             return _Verdict(True, None, False, silent=True)
@@ -1171,8 +1171,8 @@ def _classify_check(value: object) -> _Verdict:
 def _sub_goal_reason(goal: SubGoal, verdict: _Verdict) -> str | None:
     """What to show a reader for this sub-goal, on a pass as much as on a failure.
 
-    A check returning ``None`` or ``""`` returned no evidence; distinguish that honestly from
-    an explicit ``True`` return so silent checks do not masquerade as verified evidence.
+    A check returning ``None`` or ``True`` is the documented pass return; only an empty
+    string ``""`` is treated as silent so standard ``return None`` checks do not read as missing evidence.
     """
     what = str(getattr(goal, "what", "") or "").strip().rstrip(".")
     if verdict.held:
@@ -4214,7 +4214,7 @@ class HostedScheduler:
             inconclusive = (
                 (
                     f"participant {worker} made no tool call the test environment recorded"
-                    if not lane
+                    if not lane and not goal.judged
                     else f"participant {worker} passed its time limit, so its result is partial"
                     if worker in stopped
                     or any(
@@ -4253,6 +4253,15 @@ class HostedScheduler:
                         reason=f"{UNMEASURED}{missing}",
                         judged=goal.judged != "",
                     )
+                )
+                continue
+            if worker and not lane and goal.judged and not getattr(goal, "both", False):
+                # A judged-only (verifier="llm") worker sub-goal whose worker made no tool calls (for example, a
+                # refusal handled before invoking the worker) is graded by the judge from the transcript and world
+                # state. A code+judge (both=True) worker sub-goal still runs its code check against the empty lane.
+                judged_pending.append((len(sub_goal_results), goal))
+                sub_goal_results.append(
+                    SubGoalResult(name=goal.name, held=None, reason=None, judged=True)
                 )
                 continue
             outcome = await _run_phase(

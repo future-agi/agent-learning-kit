@@ -150,6 +150,86 @@ def door_failure(result: Any) -> str | None:
     return None
 
 
+# The exceptions the in-process door raises in the agent's tool when it holds a call. `in_process_door_bootstrap.py`
+# defines them; it runs inside the agent and imports nothing of the kit's, so their names are kept here as well.
+HELD_CALL_ERRORS = ("ToolTimedOut", "ToolUnavailable", "ToolFailed", "ToolRefused", "WorkerStopped")
+HELD_TOKEN_RE = re.compile(r"\[alk-held:([A-Za-z0-9_-]+)\]")
+
+
+def held_token_ids(value: Any) -> list[str]:
+    """Extract every `[alk-held:<action_id>]` token from a tool result (string or nested dict/list)."""
+    if isinstance(value, str):
+        return HELD_TOKEN_RE.findall(value)
+    if isinstance(value, Mapping):
+        found: list[str] = []
+        for item in value.values():
+            found.extend(held_token_ids(item))
+        return found
+    if isinstance(value, (list, tuple)):
+        found = []
+        for item in value:
+            found.extend(held_token_ids(item))
+        return found
+    return []
+
+
+def apply_held_tokens(
+    calls: Sequence[Any],
+    log: Iterable[Mapping[str, Any]] | None,
+) -> list[Any]:
+    """Reclassify agent-reported calls whose result carries a `[alk-held:<action_id>]` token confirmed by a
+    held (`faulted` or `refused`) agent row in the door's action log."""
+    held_rows: dict[str, Mapping[str, Any]] = {
+        str(row["action_id"]): row
+        for row in (log or ())
+        if (row.get("actor_id") or AGENT) == AGENT
+        and row.get("outcome") in ("faulted", "refused")
+        and row.get("action_id")
+    }
+    if not held_rows:
+        return list(calls)
+    from .failure_reasons import NO_ERROR_GIVEN
+
+    consumed: set[str] = set()
+    out: list[Any] = []
+    for call in calls:
+        if getattr(call, "source", "") == AGENT:
+            token_ids = [
+                *held_token_ids(getattr(call, "result", None)),
+                *held_token_ids(getattr(call, "error", None)),
+            ]
+            matched_id = next(
+                (tid for tid in token_ids if tid in held_rows and tid not in consumed),
+                None,
+            )
+            if matched_id is not None:
+                consumed.add(matched_id)
+                if getattr(call, "ok", False):
+                    matched = held_rows[matched_id]
+                    err = (
+                        str(
+                            matched.get("error")
+                            or matched.get("refusal")
+                            or matched.get("refusal_code")
+                            or NO_ERROR_GIVEN
+                        ).strip()[:2000]
+                        or NO_ERROR_GIVEN
+                    )
+                    out.append(
+                        replace(
+                            call,
+                            ok=False,
+                            result=None,
+                            error=err,
+                            refused=bool(getattr(call, "refused", False))
+                            or matched.get("outcome") == "refused",
+                        )
+                    )
+                    continue
+        out.append(call)
+    return out
+
+
 # The code of a row that marks a call of the agent's which ran without the door deciding or recording it: the trial's
 # evidence is incomplete. Never a call or a change itself.
 EVIDENCE_INCOMPLETE = "evidence_incomplete"

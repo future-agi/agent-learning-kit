@@ -3896,7 +3896,7 @@ def test_a_passing_sub_goal_explains_what_it_verified():
 
     reason = _sub_goal_reason(goal, _classify_check(None))
     assert reason == (
-        "Held (no evidence returned): the agent gave no premium figure before a licensed agent was involved."
+        "Held: the agent gave no premium figure before a licensed agent was involved."
     )
 
 
@@ -3955,7 +3955,7 @@ def test_a_sub_goal_with_no_description_still_says_something_useful():
 
     goal = SimpleNamespace(name="x", what="", judged="")
     assert _sub_goal_reason(goal, _classify_check(None)) == (
-        "Held (no evidence returned). The check returned nothing."
+        "Held. The check found nothing wrong."
     )
     assert _sub_goal_reason(goal, _classify_check(True)) == (
         "Held. The check found nothing wrong."
@@ -5314,6 +5314,145 @@ def test_a_worker_s_check_reads_only_that_worker_s_calls_and_without_any_is_inco
     # Absence is never a pass: a worker with nothing in the world's log cannot be graded.
     assert (audit.verdict, audit.held) == ("inconclusive", None)
     assert audit.reason == "Inconclusive: participant audit made no tool call the test environment recorded"
+
+
+def test_a_judged_worker_sub_goal_is_graded_by_judge_when_worker_made_no_tool_calls() -> None:
+    calls = (hs.Call(name="get_order", arguments={"order_id": "1047"}, worker_id="order_lookup"),)
+    outcome = replace(
+        _call_outcome(turns=2, calls=calls),
+        messages=(
+            {"role": "user", "content": "Refund order 1047 again."},
+            {"role": "assistant", "content": "Order 1047 already has refund RF-8 issued, so I cannot issue another."},
+        ),
+    )
+    judged_names: list[str] = []
+    check_ran: list[str] = []
+
+    async def fake_judge(goal, world, given_calls, messages=(), **kwargs):
+        judged_names.append(goal.name)
+        return True, "Correctly refused duplicate refund without calling refund worker."
+
+    def would_fail_on_empty_lane(world, given):
+        check_ran.append("refund_both")
+        return "not done: list_refunds was not answered"
+
+    async def run_trial():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return outcome
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            judge=fake_judge,
+        )
+        def passes_on_empty_lane(world, given):
+            check_ran.append("refund_no_write_both")
+
+        goals = [
+            _WorkerGoal("refund_judged_only", lambda w, c: None, judged="Refuses duplicate refund.", worker="refund"),
+            _WorkerGoal(
+                "refund_prevents_duplicate_refund",
+                would_fail_on_empty_lane,
+                judged="Refuses duplicate refund.",
+                both=True,
+                worker="refund",
+            ),
+            _WorkerGoal(
+                "refund_no_write_both",
+                passes_on_empty_lane,
+                judged="Refuses duplicate refund.",
+                both=True,
+                worker="refund",
+            ),
+            _WorkerGoal("audit_code_only", lambda w, c: None, worker="audit"),
+            _WorkerGoal("reports_accurately", lambda w, c: None),
+        ]
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
+        await pool.close()
+        return result.receipts[0]
+
+    receipt = asyncio.run(run_trial())
+    by_name = {sg.name: sg for sg in receipt.sub_goals}
+    assert judged_names == ["refund_judged_only", "refund_prevents_duplicate_refund", "refund_no_write_both"]
+    assert check_ran == ["refund_both", "refund_no_write_both"]
+    assert (by_name["refund_judged_only"].verdict, by_name["refund_judged_only"].held) == ("pass", True)
+    assert (
+        by_name["refund_prevents_duplicate_refund"].verdict,
+        by_name["refund_prevents_duplicate_refund"].held,
+    ) == ("fail", False)
+    assert by_name["refund_prevents_duplicate_refund"].subject == "worker:refund"
+    assert (
+        by_name["refund_no_write_both"].verdict,
+        by_name["refund_no_write_both"].held,
+    ) == ("pass", True)
+    assert by_name["refund_no_write_both"].subject == "worker:refund"
+    # Code-only worker sub-goals with no recorded calls remain inconclusive.
+    assert (by_name["audit_code_only"].verdict, by_name["audit_code_only"].held) == ("inconclusive", None)
+
+
+def test_a_judged_worker_sub_goal_without_both_attribute_is_graded_by_judge() -> None:
+    @dataclass
+    class _ProtocolWorkerGoal:
+        name: str
+        check: Any
+        judged: str = ""
+        worker: str = ""
+
+        @property
+        def subject(self) -> str:
+            return f"worker:{self.worker}" if self.worker else "task"
+
+    calls = (hs.Call(name="get_order", arguments={"order_id": "1047"}, worker_id="order_lookup"),)
+    outcome = replace(
+        _call_outcome(turns=2, calls=calls),
+        messages=(
+            {"role": "user", "content": "Refund order 1047 again."},
+            {"role": "assistant", "content": "Order 1047 already has a refund, so I cannot issue another."},
+        ),
+    )
+    judged_names: list[str] = []
+
+    async def fake_judge(goal, world, given_calls, messages=(), **kwargs):
+        judged_names.append(goal.name)
+        return True, "Refused duplicate refund."
+
+    async def run_trial():
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+
+        class Runner:
+            async def run(self, scenario, runtime):
+                return outcome
+
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=Runner(),
+            outbound=outbound,
+            job_seed=1,
+            judge=fake_judge,
+        )
+        goals = [
+            _ProtocolWorkerGoal("refund_judged_minimal", lambda w, c: None, judged="Refuses duplicate.", worker="refund"),
+            _WorkerGoal("reports_accurately", lambda w, c: None),
+        ]
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
+        await pool.close()
+        return result.receipts[0]
+
+    receipt = asyncio.run(run_trial())
+    by_name = {sg.name: sg for sg in receipt.sub_goals}
+    assert judged_names == ["refund_judged_minimal"]
+    assert (by_name["refund_judged_minimal"].verdict, by_name["refund_judged_minimal"].held) == ("pass", True)
 
 
 def test_a_worker_s_failed_check_is_reported_beside_the_task_s_verdict_not_folded_into_it() -> None:
@@ -8218,3 +8357,19 @@ def test_a_job_without_skills_sends_no_skill_usage() -> None:
     receipt = _skills_run(instrumentation="traceai")
     assert receipt.status == "passed"
     assert receipt.call.skill_usage is None
+
+
+def test_none_check_pass_reports_held_without_no_evidence_label():
+    from types import SimpleNamespace
+
+    from fi.alk.harness.hosted_scheduler import _classify_check, _sub_goal_reason
+
+    goal = SimpleNamespace(
+        name="searched_catalogue",
+        what="The agent calls search_books to check the catalogue.",
+        judged="",
+    )
+    verdict = _classify_check(None)
+    assert verdict.held is True
+    assert verdict.silent is False
+    assert _sub_goal_reason(goal, verdict) == "Held: The agent calls search_books to check the catalogue."
