@@ -17,7 +17,10 @@ import json
 import secrets
 import time
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+from . import user_files
 
 SECRET_HEADER = "x-alk-tool-secret"
 BINDING_HEADER = "x-alk-binding"
@@ -111,6 +114,64 @@ def register_active_call(
             "scenario_key = EXCLUDED.scenario_key, registered_at = EXCLUDED.registered_at",
             (token, secret_sha256(secret), scenario_key, time.time()),
         )
+
+
+def register_active_call_file(
+    path: str | Path, *, token: str, secret: str, scenario_key: str
+) -> None:
+    """Overwrite the pre-created harness-owned active-call file in place, never following links.
+
+    Writes in place (no temp-file rename and no file creation) because under PER_USER isolation
+    the harness pre-creates this 0o644 file before chowning the world directory to ``svc-tools``.
+    """
+    payload = json.dumps(
+        {
+            "token": token,
+            "secret_sha256": secret_sha256(secret),
+            "scenario_key": scenario_key,
+            "registered_at": time.time(),
+        },
+        sort_keys=True,
+    )
+    user_files.overwrite_own_file(Path(path), payload.encode("utf-8"))
+
+
+def read_active_call_file(path: str | Path) -> tuple[str, str] | None:
+    """Return ``(token, secret_sha256)`` from the active-call file, or None when empty/unreadable."""
+    try:
+        raw = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    token = _text(parsed.get("token"))
+    expected_secret = _text(parsed.get("secret_sha256"))
+    if not token or not expected_secret:
+        return None
+    return (token, expected_secret)
+
+
+def refusal(
+    active: tuple[str, str] | None, headers: Mapping[str, str] | Any, body: Any
+) -> str | None:
+    """Return the refusal reason for a bound request, or None if it matches ``active``."""
+    if active is None:
+        return "no_active_call"
+    expected_token, expected_secret_sha256 = active
+    if not secret_matches(presented_secret(headers), expected_secret_sha256):
+        return "bad_secret"
+    token = token_from_request(headers, body)
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), expected_token.encode("utf-8")
+    ):
+        return "stray"
+    return None
 
 
 def read_stray_calls(dsn: str) -> list[dict[str, Any]]:

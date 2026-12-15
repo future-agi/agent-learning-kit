@@ -371,10 +371,10 @@ class RetellChatCallRunner:
         if call_execution_id:
             bound = {**bound, "call_execution_id": call_execution_id}
         # A request-bound world's tool server runs the agent's calls and traces them as the
-        # environment's own tools; that trace, not the names Retell reports, is what checks read.
-        # Only a release bundle binds requests, and its seam is the tool trace, so the binding
-        # decides.
-        traced = binding is not None
+        # environment's own tools when backed by PostgreSQL; that trace, not the names Retell
+        # reports, is what checks read. Public benchmark worlds bind via an active-call file and
+        # record tool calls inside the per-trial benchmark world server instead.
+        traced = binding is not None and binding.dsn is not None
         if traced:
             endpoint = _find_postgres_endpoint(runtime)
             if endpoint is not None:

@@ -613,6 +613,7 @@ jobs:
               tests/harness/test_provider_import.py \
               tests/harness/test_provider_drift.py \
               tests/harness/test_provider_binding_cleaning_rule.py \
+              tests/harness/test_benchmark_provider_proxy.py \
               tests/harness/test_multi_agent_compatibility_references.py \
               tests/harness/test_source_folder.py \
               tests/test_harness_refusals.py \
@@ -1098,6 +1099,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pytest -q -rs --color=no \
+            tests/harness/test_benchmark_provider_proxy.py \
             tests/harness/test_benchmark_user_agent_runtime.py \
             tests/test_bench.py \
             tests/test_bench_artifact_in.py \
