@@ -144,15 +144,21 @@ class AutoEvalResult:
     metric_results: List[Any] = field(default_factory=list)  # Core EvalResults
     blocked_by_scanner: bool = False
     total_latency_ms: float = 0.0
+    errors: List[str] = field(default_factory=list)
 
     @property
     def summary(self) -> Dict[str, Any]:
         """Get a summary of the results."""
-        summary = {
+        from ..llm.usage import aggregate_usage
+
+        summary: Dict[str, Any] = {
             "passed": self.passed,
             "blocked_by_scanner": self.blocked_by_scanner,
             "total_latency_ms": self.total_latency_ms,
         }
+
+        if self.errors:
+            summary["errors"] = list(self.errors)
 
         if self.scan_result:
             summary["scan_passed"] = self.scan_result.passed
@@ -163,13 +169,26 @@ class AutoEvalResult:
             )
 
         if self.metric_results:
-            summary["metric_results"] = {
-                getattr(r, "eval_name", "unknown"): {
+            metric_summary: Dict[str, Dict[str, Any]] = {}
+            for r in self.metric_results:
+                entry: Dict[str, Any] = {
                     "score": getattr(r, "score", None),
                     "passed": getattr(r, "passed", None),
+                    "status": getattr(r, "status", "completed"),
                 }
-                for r in self.metric_results
-            }
+                err = getattr(r, "error", None)
+                if err:
+                    entry["error"] = err
+                usage = getattr(r, "usage", None)
+                if isinstance(usage, dict) and usage:
+                    entry["usage"] = dict(usage)
+                metric_summary[getattr(r, "eval_name", "unknown")] = entry
+            summary["metric_results"] = metric_summary
+            agg_usage = aggregate_usage(
+                getattr(r, "usage", None) for r in self.metric_results
+            )
+            if agg_usage is not None:
+                summary["usage"] = agg_usage
 
         if self.eval_result:
             batch = (
@@ -207,12 +226,25 @@ class AutoEvalResult:
         if self.metric_results:
             lines.append(f"\nMetric Results ({len(self.metric_results)}):")
             for r in self.metric_results:
-                status = "PASSED" if getattr(r, "passed", False) else "FAILED"
-                score = getattr(r, "score", "N/A")
+                r_status = getattr(r, "status", "completed")
+                r_error = getattr(r, "error", None)
+                status = (
+                    "PASSED"
+                    if (r_status == "completed" and getattr(r, "passed", False) is True)
+                    else "FAILED"
+                )
+                score = getattr(r, "score", None)
+                score_str = "N/A" if score is None else (
+                    f"{score:.2f}" if isinstance(score, float) else str(score)
+                )
                 name = getattr(r, "eval_name", "unknown")
-                if isinstance(score, float):
-                    score = f"{score:.2f}"
-                lines.append(f"  {name}: {status} (score: {score})")
+                detail = f" - {r_error}" if r_error else ""
+                lines.append(f"  {name}: {status} (score: {score_str}){detail}")
+
+        if self.errors:
+            lines.append(f"\nErrors ({len(self.errors)}):")
+            for err in self.errors:
+                lines.append(f"  - {err}")
 
         if self.eval_result:
             batch = (
