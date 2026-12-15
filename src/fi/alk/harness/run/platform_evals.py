@@ -190,8 +190,9 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
     )
     if existing is not None:
         # Refresh the harness instructions while preserving the owner's model and settings.
-        detail = manager.get_template(existing.id)
-        if detail.instructions != wanted:
+        get_template = getattr(manager, "get_template", None)
+        detail = get_template(existing.id) if callable(get_template) else existing
+        if getattr(detail, "instructions", None) != wanted:
             manager.update_template(existing.id, instructions=wanted)
         return True
     try:
