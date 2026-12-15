@@ -33,7 +33,7 @@ from .egress_failure import (
     runtime_endpoint_hosts,
     runtime_proxy_blocked_hosts,
 )
-from .job import HarnessStage, job_actors_switch
+from .job import HarnessStage, actors_on, job_actors_switch
 from .call_runner import (
     ArtifactUploader,
     CallRunnerContext,
@@ -63,6 +63,7 @@ from .outbound import ArtifactKind, format_rfc3339_millis
 from .process_runtime import AgentProcess, EnvironmentRuntime
 from .run.conversation import ChatActors, TargetConversationEnded, Transcript, converse
 from .scenario import Scenario as ConversationScenario
+from .scenario_clock import record_date_shift
 from .source_folder import contract_folder
 from .usage import (
     UsageDenied,
@@ -1486,6 +1487,16 @@ async def _drive_conversation(
 class HostedChatCallRunner:
     """Drive a repository chat ingress inside its leased world."""
 
+    sends_fixture = False
+
+    @property
+    def sends_starts_with(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
+    @property
+    def replays_pre_run(self) -> bool:
+        return actors_on(job_actors_switch(self._context.job))
+
     def __init__(self, adapter: ArtifactUploader, context: CallRunnerContext) -> None:
         from .call_runner import TrialRecords, is_site_bundle, sealed_seed
 
@@ -1524,6 +1535,11 @@ class HostedChatCallRunner:
     ) -> None:
         """Whether the trial started from the seed, as the process that ran its setup read it first."""
         self._records.started(id(runtime), state)
+
+    def shift_dates(self, keys: Sequence[str], anchor: Any, days: int) -> None:
+        """The scheduler moved these trials' dates `days` (keys are execution keys): the
+        document read for the trial's call is moved to match."""
+        record_date_shift(self._context.job.metadata, keys, anchor, days)
 
     async def run(
         self,
@@ -1571,6 +1587,7 @@ class HostedChatCallRunner:
             _scenario_document(self._context.bundle_dir, source_key),
             getattr(self._context.job, "metadata", None),
             source_key,
+            scenario.scenario_key,
         )
         runtime_meta = getattr(runtime, "metadata", None) or {}
         bench_world_runtime = str(runtime_meta.get("world_runtime") or "")

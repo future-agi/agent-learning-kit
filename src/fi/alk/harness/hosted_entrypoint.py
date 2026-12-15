@@ -3552,6 +3552,7 @@ async def run_job(
             benchmark_agent_driver=benchmark_agent_driver,
             benchmark_user_simulator_driver=benchmark_user_simulator_driver,
             rl_attempt=rl_attempt,
+            pinned_clock=_composed_from_release(bundle_dir),
         )
         result: RunResult = await scheduler.run(scenarios)
 
