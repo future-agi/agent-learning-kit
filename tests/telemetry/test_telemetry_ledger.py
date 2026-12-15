@@ -813,3 +813,33 @@ def test_a_row_not_cleaned_is_refused_by_the_cli_and_once_forgotten_is_not_queue
     assert main(["runs", "sync", "--queued"]) == 0
     assert "nothing queued" in capsys.readouterr().out
     assert sent == []
+
+
+def test_a_credential_in_a_rows_key_is_cleaned_and_a_page_query_is_kept(ledger_env):
+    from fi.alk.telemetry import _row
+
+    password, token = "Zq9" + "fakePw41", "Zq9" + "fakeTk52"
+    with_password = f"https://svc:{password}@one.example.com/a"
+    with_token = f"https://two.example.com/a?token={token}"
+    pages = {
+        "https://h.example.com/a?page=1": True,
+        "https://h.example.com/a?page=2": False,
+    }
+    row = telemetry.build_ledger_row(
+        _payload(
+            summary={"verdict": "pass", with_password: 1.0, with_token: 2.0},
+            gate_outcomes={with_password: True, with_token: False, **pages},
+            capture={"redaction": {with_token: "drop"}},
+        )
+    )
+
+    blob = telemetry.canonical_row_bytes(row).decode("utf-8")
+    assert password not in blob
+    assert token not in blob
+    assert pages.items() <= row["gate_outcomes"].items()
+    assert len(row["scores"]) == 2
+    assert row["run_id"] == telemetry.canonical_row_address(row)
+    # Sync sends a stored row only when cleaning it again changes nothing.
+    assert telemetry.canonical_row_bytes(
+        _row._redact_value(row, ())
+    ) == telemetry.canonical_row_bytes(row)
