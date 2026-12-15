@@ -100,6 +100,9 @@ def test_live_native_no_action_gate(tmp_path, monkeypatch, native_api, body, err
         async def reset(self, *args, **kwargs):
             records.clear()
 
+        async def healthy(self, *args, **kwargs):
+            return True
+
         async def close(self, **kwargs):
             self.closed = True
 
