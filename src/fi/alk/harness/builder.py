@@ -38,7 +38,7 @@ from .scenario_tools import (
     world_summary,
 )
 from .source_folder import contract_folder
-from .scenarios import writer_worker
+from .scenarios import contract_flags, writer_worker
 from .session import Stage
 from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
@@ -121,6 +121,7 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
+                **contract_flags(contract),
             )
         return _ok(text)
 
@@ -862,7 +863,16 @@ def environment_brief(contract: AgentContract, out: Path, overview: dict[str, An
                 "; ".join(
                     f"{run['run_id'][:8]} {run['state']} ({run['completed']} done, "
                     f"{run['failed']} failed of {run['calls']} calls)"
-                    + (f", {run['failure'].get('code')}" if run.get("failure") else "")
+                    # The reason code comes from the run's failure, else from the failure the
+                    # platform shows its audience; a value with no code adds nothing.
+                    + next(
+                        (
+                            f", {reason['code']}"
+                            for reason in (run.get("failure"), run.get("public_failure"))
+                            if isinstance(reason, dict) and reason.get("code")
+                        ),
+                        "",
+                    )
                     for run in runs
                 )
                 or "none yet"
@@ -926,6 +936,17 @@ def open_for_building(
         servers[platform.name] = platform
     if reviewed is not None:
         servers.update(reviewed.tool_servers())
+    read_root: str | tuple[str, ...] | None = None
+    if contract is None:
+        inherited = (
+            work.spec.read_root
+            if isinstance(work.spec.read_root, tuple)
+            else (work.spec.read_root,)
+            if work.spec.read_root
+            else ()
+        )
+        roots = tuple(dict.fromkeys((*inherited, str(out))))
+        read_root = roots[0] if len(roots) == 1 else (roots or None)
     spec = SessionSpec(
         system_prompt=(
             load_skill(BUILDER)
@@ -945,6 +966,7 @@ def open_for_building(
         max_turns=BUILDER_TURNS,
         model=chosen_model(),
         ask=ask,
+        read_root=read_root,
     )
     return Stage(spec, name=BUILDER)
 

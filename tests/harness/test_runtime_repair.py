@@ -118,6 +118,97 @@ def test_runtime_patch_refuses_required_environment_keyed_by_environment_name(tm
     assert "Key it by one of: agent" in str(raised.value)
 
 
+@pytest.mark.parametrize(
+    "written, expected",
+    [
+        ({"PORT": ["agent"]}, {"agent": ["PORT"]}),
+        ({"TOKEN": ["agent"]}, {"agent": ["TOKEN"]}),
+        (
+            {"agent": ["A_B"], "DATABASE_URL": ["agent"]},
+            {"agent": ["A_B", "DATABASE_URL"]},
+        ),
+    ],
+)
+def test_runtime_patch_turns_back_any_upper_case_key_that_names_processes(
+    tmp_path, written, expected
+):
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment=written)
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == expected
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        {"PORT": ["worker"]},
+        {"TOKEN": []},
+        {"PORT": ["agent"], "TOKEN": ["OPENAI_API_KEY"]},
+    ],
+)
+def test_runtime_patch_refuses_a_single_word_key_that_is_not_a_process(tmp_path, written):
+    # Accepted, it would fail only at sealing with runtime_required_environment_scope_unknown.
+    _service(tmp_path)
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    patch = _patch(contract, required_environment=written)
+
+    with pytest.raises(ValueError, match="keyed_by_environment_name") as raised:
+        validate_runtime_plan_patch(
+            tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+        )
+    assert "Key it by one of: agent" in str(raised.value)
+
+
+def test_runtime_patch_keeps_a_native_key_naming_a_root_compose_service(tmp_path):
+    # A native plan whose required names are all wired on a root Compose service runs on that
+    # file, so the service name is a valid key though the repair's native process set lacks it.
+    _service(tmp_path)
+    (tmp_path / "compose.yaml").write_text(
+        "services:\n"
+        "  app:\n"
+        "    build: ./service\n"
+        "    environment:\n"
+        "      OPENAI_API_KEY: ${OPENAI_API_KEY}\n"
+    )
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    required = {"app": ["OPENAI_API_KEY"]}
+    patch = _patch(contract, execution="native", required_environment=required)
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == required
+
+
+@pytest.mark.parametrize("service", ["dialogue", "API"])
+def test_runtime_patch_keeps_a_compose_key_naming_its_own_service(tmp_path, service):
+    _service(tmp_path)
+    (tmp_path / "compose.yaml").write_text(
+        f"services:\n  {service}:\n    build: ./service\n"
+    )
+    contract = AgentContract(agent="agent", runtime=Runtime(language="python"))
+    required = {service: ["OPENAI_API_KEY"]}
+    patch = _patch(
+        contract,
+        execution="compose",
+        compose_file="compose.yaml",
+        service=service,
+        required_environment=required,
+    )
+
+    repaired = validate_runtime_plan_patch(
+        tmp_path, contract, patch, allowed_diagnostic_codes={"generated_runtime_plan_invalid"}
+    )
+
+    assert repaired.runtime.required_environment == required
+
+
 @pytest.mark.parametrize("interface", [
     None,
     {"kind": "", "protocol": "acp"},
@@ -6078,3 +6169,19 @@ def test_tool_observation_repair_allows_source_evidenced_request_variables(tmp_p
             ),
             allowed_diagnostic_codes={"chat_tool_evidence_unverified"},
         )
+
+
+def test_google_generative_ai_api_key_allowed_in_runtime_repair() -> None:
+    from fi.alk.harness.runtime_repair import (
+        _alias_providers,
+        _is_allowed_required_env_addition,
+    )
+
+    assert _alias_providers(frozenset({"GOOGLE_GENERATIVE_AI_API_KEY"})) == frozenset(
+        {"google", "gemini"}
+    )
+    assert _is_allowed_required_env_addition(
+        {"agent": []},
+        {"agent": ["GOOGLE_GENERATIVE_AI_API_KEY"]},
+        frozenset(),
+    )

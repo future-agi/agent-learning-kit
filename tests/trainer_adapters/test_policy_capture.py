@@ -399,6 +399,7 @@ def test_make_path_b_rollout_func_returns_aligned_columns(monkeypatch) -> None:
                 policy_base_url="https://tunnel.example/v1",
                 trials=2,
                 poll_interval=0.0,
+                sleep_fn=lambda _s: None,
             )
             out = rollout_func(["t1"], None)
             assert out == {
@@ -427,10 +428,9 @@ def test_policy_capture_proxy_enforces_inbound_bearer_auth() -> None:
 
         with PolicyCaptureProxy(vllm_url) as proxy:
             assert proxy.inbound_api_key
-            assert proxy.auth_token == proxy.inbound_api_key
             assert proxy.inbound_api_key != "fi-path-b"
 
-            bearer = {"Authorization": f"Bearer {proxy.auth_token}"}
+            bearer = {"Authorization": f"Bearer {proxy.inbound_api_key}"}
             wrong = {"Authorization": "Bearer wrong-token"}
             non_ascii = {"Authorization": "Bearer cl\u00e9"}
             for method in ("GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS"):
@@ -463,7 +463,7 @@ def test_policy_capture_proxy_enforces_inbound_bearer_auth() -> None:
                 "/v1/chat/completions",
                 {"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]},
                 headers={
-                    "Authorization": f"Bearer {proxy.auth_token}",
+                    "Authorization": f"Bearer {proxy.inbound_api_key}",
                     EPISODE_HEADER: "ep-auth",
                 },
             )

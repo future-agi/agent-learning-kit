@@ -28,7 +28,11 @@ from test_bundle_author_v2 import (
     author_bundle_v2,
 )
 import fi.alk.harness as _harness_pkg
-from fi.alk.harness.bundle_author_v2 import _CALLBACK_SPAN_ENVIRONMENT, _SOURCE_TOOL_TRACE_VERSION
+from fi.alk.harness.bundle_author_v2 import (
+    _CALLBACK_SPAN_ENVIRONMENT,
+    _SOURCE_TOOL_TRACE_VERSION,
+    _callback_adapter_source,
+)
 from fi.alk.harness.tools import accept_contract
 
 _UV_OFFLINE_ENV = {"UV_NO_SYNC": "1", "UV_OFFLINE": "1"}
@@ -269,6 +273,11 @@ SERVED = {
 }
 
 
+_RECORDED_ADAPTER = (
+    '"""HTTP bridge embedded into hosted bundles for ``fi.simulate`` callbacks.'
+)
+
+
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
@@ -349,7 +358,18 @@ def record(path: str) -> None:
 
 
 def _golden() -> dict:
-    return json.loads(GOLDEN.read_text())
+    golden = json.loads(GOLDEN.read_text())
+    # A callback bundle's command carries the adapter's whole source. That is the kit's own code,
+    # not the reading's, so the recorded copy stands for today's.
+    for record in golden.values():
+        if "run_command" in record:
+            record["run_command"] = [
+                _callback_adapter_source()
+                if part.startswith(_RECORDED_ADAPTER)
+                else part
+                for part in record["run_command"]
+            ]
+    return golden
 
 
 def _callback_cases() -> list[str]:

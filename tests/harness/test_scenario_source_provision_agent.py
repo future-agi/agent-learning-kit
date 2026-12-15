@@ -412,6 +412,61 @@ def test_detection_gets_all_three_folders(
     ]
 
 
+@pytest.mark.parametrize(
+    ("runtime_language", "expected_kwarg", "expected_framework"),
+    [
+        ("node", "javascript", "langgraph"),
+        ("python", "python", "crewai"),
+    ],
+    ids=["node_contract", "python_contract"],
+)
+def test_detection_passes_contract_language_for_node_and_python_contracts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_language: str,
+    expected_kwarg: str,
+    expected_framework: str,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "crew.py").write_text("from crewai import Crew\nCrew()\n", encoding="utf-8")
+    (repo / "src").mkdir()
+    (repo / "src" / "graph.ts").write_text(
+        "import { StateGraph } from '@langchain/langgraph';\n"
+        "export const g = new StateGraph<any>(s);\n",
+        encoding="utf-8",
+    )
+
+    bundle = tmp_path / "bundle"
+    contract = _contract("p")
+    contract["runtime"] = {"language": runtime_language}
+    _write_bundle(bundle, contract)
+
+    calls: list[dict[str, Any]] = []
+    real_detect = ss.detect_framework
+
+    def spy(folder: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return real_detect(folder, **kwargs)
+
+    monkeypatch.setattr(ss, "detect_framework", spy)
+    folders = FrameworkFolders(repo, repo, None)
+
+    payload = _provision(
+        bundle,
+        SourceKind.GITHUB,
+        ss.BundleScenarioSource(framework_folders=folders),
+    )
+
+    assert calls == [
+        {"repo_root": repo, "package_dir": None, "language": expected_kwarg}
+    ]
+    assert (
+        payload["agent"]["agent"]["extension"]["framework"]["name"]
+        == expected_framework
+    )
+
+
 def test_a_password_in_a_prompt_url_reaches_neither_the_prompt_nor_the_document(
     tmp_path: Path,
 ) -> None:
@@ -517,6 +572,33 @@ def test_a_build_names_an_unparsed_file_inside_the_documents_hash(
         source=source,
     )
     assert reading == payload["agent"]
+
+
+def test_a_reading_names_an_unparsed_prompt_file_outside_the_agents_folder(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    (source / "one").mkdir(parents=True)
+    (source / "one" / "agent.py").write_text("x = 1\n", encoding="utf-8")
+    (source / "prompts").mkdir()
+    (source / "prompts" / "persona.py").write_text(
+        "label = t'{x}'\nPROMPT = \"You book visits.\"\n", encoding="utf-8"
+    )
+    contract = {
+        "agent": "booker",
+        "system_prompt_excerpt": 'PROMPT = "You book visits."',
+        "system_prompt_from": [
+            {"path": "prompts/persona.py", "start_line": 2, "end_line": 2}
+        ],
+        "runtime": {"language": "python", "workdir": "one", "source_subfolder": "one"},
+    }
+
+    reading = ss.authored_agent_document(
+        json.dumps(contract), subfolder="one", framework=None, source=source
+    )
+
+    unparsed = reading["agent"]["extension"]["source"]["unparsed"]
+    assert [one["path"] for one in unparsed] == ["prompts/persona.py"]
 
 
 # -- TH-9500: the persona record is cleaned before it leaves (plan v1.1 section 5, test P1) ------

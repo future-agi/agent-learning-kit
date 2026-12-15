@@ -8,7 +8,6 @@ import json
 import os
 import sys
 import tarfile
-import tomllib
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -20,6 +19,11 @@ from fi.alk.config import AgentLearningConfig
 from fi.alk._facade import optional_module
 from fi.alk.cli import main
 from fi.simulate.manifest import ManifestError
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 

@@ -1690,6 +1690,7 @@ def path_b_rollout_func(
     transport: Any = None,
     start_run_fn: Callable[..., Mapping[str, Any]] | None = None,
     run_episodes_fn: Callable[[str], Mapping[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> PathBRolloutFunc:
     """Build a TRL ``rollout_func`` for Path B runs via ``POST /simulate/api/rl/v1/runs``.
 
@@ -1714,4 +1715,5 @@ def path_b_rollout_func(
         transport=transport,
         start_run_fn=start_run_fn,
         run_episodes_fn=run_episodes_fn,
+        sleep_fn=sleep_fn,
     )

@@ -4417,6 +4417,214 @@ def test_provider_end_call_evidence_recovers_short_call_for_eval() -> None:
     assert outcome.failure is None
     assert outcome.metadata["provider_end_call_recovered"] is True
 
+_INBOUND_CALLER = "+14155550100"
+_INBOUND_DIALED = "+16505550111"
+
+
+def _provider_call_row(
+    provider: str, call_id: str, *, caller: str, dialed: str, later: bool
+) -> dict:
+    """One ended call, numbered the way each provider reports an inbound call."""
+    if provider == "vapi":
+        # Our LiveKit number is the Vapi "customer"; the caller is its phoneNumber.
+        return {
+            "id": call_id,
+            "status": "ended",
+            "customer": {"number": dialed},
+            "phoneNumber": {"number": caller},
+            "createdAt": "2026-07-30T10:00:20Z" if later else "2026-07-30T10:00:05Z",
+            "startedAt": "2026-07-30T10:00:20Z" if later else "2026-07-30T10:00:05Z",
+            "endedReason": "assistant-ended-call" if later else "customer-ended-call",
+            "cost": 0.91 if later else 0.12,
+        }
+    return {
+        "call_id": call_id,
+        "call_status": "ended",
+        "from_number": caller,
+        "to_number": dialed,
+        "start_timestamp": 1_785_405_620_000 if later else 1_785_405_605_000,
+        "end_timestamp": 1_785_405_680_000 if later else 1_785_405_640_000,
+        "disconnection_reason": "agent_hangup" if later else "user_hangup",
+        "call_cost": {"combined_cost": 91 if later else 12},
+    }
+
+
+def _run_inbound_polling(
+    monkeypatch,
+    tmp_path,
+    provider: str,
+    rows: list[dict],
+    attributes: dict[str, str],
+) -> tuple[livekit.EvidenceSourceSummary | None, list, list]:
+    import httpx
+    from datetime import datetime, timezone
+
+    from fi.simulate.agent.definition import ProviderEvidenceConfig
+
+    requests: list[httpx.Request] = []
+    by_id = {str(row.get("id") or row.get("call_id")): row for row in rows}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if provider == "vapi" and path == "/call":
+            return httpx.Response(200, json=rows)
+        if provider == "vapi" and path.startswith("/call/"):
+            return httpx.Response(200, json=by_id[path.removeprefix("/call/")])
+        if provider == "retell" and path == "/v3/list-calls":
+            return httpx.Response(200, json=rows)
+        if provider == "retell" and path.startswith("/v2/get-call/"):
+            return httpx.Response(200, json=by_id[path.removeprefix("/v2/get-call/")])
+        raise AssertionError(f"unexpected provider request {path}")
+
+    name = "VapiEvidenceSource" if provider == "vapi" else "RetellEvidenceSource"
+    real_source = getattr(livekit, name)
+
+    def build(config, *, api_key=None, api_base_url=None):
+        client = httpx.AsyncClient(
+            base_url="https://provider.test", transport=httpx.MockTransport(handler)
+        )
+        return real_source(config, api_key=api_key, client=client)
+
+    monkeypatch.setattr(livekit, name, build)
+    summary, artifacts = asyncio.run(
+        livekit._collect_provider_evidence(
+            config=ProviderEvidenceConfig(
+                provider=provider,
+                call_id_source="polling_window",
+                polling_window_seconds=60,
+                poll_interval_seconds=0.01,
+                poll_deadline_seconds=0.05,
+            ),
+            transport=TelephonyTransport(kind="sip_inbound"),
+            run_id="run-inbound",
+            test_case_id="case-inbound",
+            case_directory=tmp_path,
+            started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+            target=livekit._TargetParticipant(
+                identity="sip_caller",
+                sid="PA_caller",
+                audio_track_sid="TR_caller",
+                attributes=attributes,
+            ),
+            provider_api_key="test-key",
+        )
+    )
+    return summary, artifacts, requests
+
+
+_INBOUND_SIP_ATTRIBUTES = {
+    "sip.phoneNumber": _INBOUND_CALLER,
+    "sip.trunkPhoneNumber": _INBOUND_DIALED,
+}
+
+
+@pytest.mark.parametrize("own_first", [True, False])
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_matches_only_the_participant_call(
+    monkeypatch, tmp_path, provider: str, own_first: bool
+) -> None:
+    own = _provider_call_row(
+        provider, "call-A", caller=_INBOUND_CALLER, dialed=_INBOUND_DIALED, later=False
+    )
+    foreign = _provider_call_row(
+        provider, "call-B", caller="+12125550199", dialed="+13125550177", later=True
+    )
+    rows = [own, foreign] if own_first else [foreign, own]
+
+    summary, _artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, dict(_INBOUND_SIP_ATTRIBUTES)
+    )
+
+    assert summary is not None and summary.available is True
+    assert summary.metadata["call_id"] == "call-A"
+    if provider == "vapi":
+        assert summary.metadata["cost"] == {"total": 0.12, "breakdown": None}
+        assert summary.metadata["caller_phone"] == "***0100"
+    else:
+        assert summary.metadata["cost"] == {"combined_cost": 12}
+        filters = json.loads(requests[0].content)["filter_criteria"]
+        assert filters["from_number"]["value"] == _INBOUND_CALLER
+        assert filters["to_number"]["value"] == _INBOUND_DIALED
+    assert not [r for r in requests if "call-B" in r.url.path]
+
+    # B's agent hangup must not turn this short failed case into a completed one.
+    outcome = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.RUNNING,
+        "insufficient_conversation",
+        "Conversation ended before the required alternating turns completed",
+        messages=[
+            {"role": "assistant", "content": "What should I save?"},
+            {"role": "user", "content": "Dark mode."},
+        ],
+    )
+    livekit._recover_successful_provider_end_call(outcome, summary)
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+
+
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_without_numbers_attaches_no_call(
+    monkeypatch, tmp_path, provider: str
+) -> None:
+    rows = [
+        _provider_call_row(
+            provider, "call-B", caller="+12125550199", dialed="+13125550177", later=True
+        )
+    ]
+
+    summary, artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, {}
+    )
+
+    assert summary is not None and summary.available is False
+    assert "call_id" not in summary.metadata
+    assert "cost" not in summary.metadata
+    assert summary.metadata["reason"] == (
+        "vapi_call_id_missing" if provider == "vapi" else "retell_call_not_matched"
+    )
+    assert artifacts == []
+    assert not [r for r in requests if "call-B" in r.url.path]
+
+
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_with_two_matching_calls_attaches_no_call(
+    monkeypatch, tmp_path, provider: str
+) -> None:
+    rows = [
+        _provider_call_row(
+            provider,
+            "call-A",
+            caller=_INBOUND_CALLER,
+            dialed=_INBOUND_DIALED,
+            later=False,
+        ),
+        _provider_call_row(
+            provider,
+            "call-B",
+            caller=_INBOUND_CALLER,
+            dialed=_INBOUND_DIALED,
+            later=True,
+        ),
+    ]
+
+    summary, artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, dict(_INBOUND_SIP_ATTRIBUTES)
+    )
+
+    assert summary is not None and summary.available is False
+    assert "call_id" not in summary.metadata
+    assert summary.metadata["reason"] == (
+        "vapi_call_id_missing" if provider == "vapi" else "retell_call_not_matched"
+    )
+    assert artifacts == []
+    fetched = [
+        r for r in requests if "/call/" in r.url.path or "get-call" in r.url.path
+    ]
+    assert fetched == []
+
 
 def test_provider_end_call_does_not_hide_a_no_conversation_failure() -> None:
     outcome = livekit._failure_outcome(
@@ -6083,6 +6291,180 @@ def test_caller_mood_rises_on_refusals_and_repeats_and_eases_on_progress() -> No
     assert "edge goes out" in mood.brief(_Ctx(turns)).messages()[-1].text_content
     turns += [("assistant", "Thanks."), ("user", "Anything else?")]
     assert mood.brief(_Ctx(turns)).messages()[-1].text_content == "Anything else?"
+
+
+def _caller_context(turns):
+    from livekit.agents.llm import ChatContext
+
+    context = ChatContext()
+    for role, text in turns:
+        context.add_message(role=role, content=text)
+    return context
+
+
+_SAID_TWICE = "I need to cancel tomorrow's booking please."
+
+
+def test_caller_echo_brief_when_caller_repeats_its_own_line() -> None:
+    plain = Persona(persona={"name": "Noor"}, situation="Cancel my booking.", outcome="")
+    repeated = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Okay, and what name is it under?"),
+        ]
+    )
+
+    briefed = livekit._caller_echo_brief(repeated, plain)
+
+    assert "You already said" in briefed.messages()[-1].text_content
+    assert _SAID_TWICE in briefed.messages()[-1].text_content
+    assert len(repeated.messages()) == 5
+    # Nothing is kept between calls, so a discarded speculative run leaves the next one unchanged.
+    again = livekit._caller_echo_brief(repeated, plain)
+    assert [message.text_content for message in again.messages()] == [
+        message.text_content for message in briefed.messages()
+    ]
+
+    differs = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", "The nine o'clock one, from the airport to my hotel."),
+            ("user", "Okay, and what name is it under?"),
+        ]
+    )
+    assert livekit._caller_echo_brief(differs, plain) is differs
+
+    for ask in ("Sorry, could you repeat that?", "Sorry, I didn't catch that.", "Come again?"):
+        asked_again = _caller_context(
+            [
+                ("user", "Hi, how can I help?"),
+                ("assistant", _SAID_TWICE),
+                ("user", "Which booking is that?"),
+                ("assistant", _SAID_TWICE),
+                ("user", ask),
+            ]
+        )
+        assert livekit._caller_echo_brief(asked_again, plain) is asked_again, ask
+
+    short = _caller_context(
+        [
+            ("user", "Is that the booking at nine?"),
+            ("assistant", "Yes, that's right."),
+            ("user", "And it's for two people?"),
+            ("assistant", "Yes, that's right."),
+            ("user", "Great."),
+        ]
+    )
+    assert livekit._caller_echo_brief(short, plain) is short
+    assert livekit._caller_echo_brief(None, plain) is None
+
+
+def test_caller_echo_brief_stays_out_when_the_scenario_has_the_caller_repeat() -> None:
+    repeated = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", "Which booking is that?"),
+            ("assistant", _SAID_TWICE),
+        ]
+    )
+    for persona in (
+        Persona(
+            persona={"name": "Noor"},
+            situation="You repeat yourself as if unheard.",
+            outcome="",
+        ),
+        Persona(
+            persona={"name": "Noor", "keywords": ["repetitive", "impatient"]},
+            situation="Cancel my booking.",
+            outcome="",
+        ),
+    ):
+        assert livekit._repetition_licensed(persona)
+        assert livekit._caller_echo_brief(repeated, persona) is repeated
+
+    # The harness adds a habit, a reaction to being blocked and two moves to every situation. None
+    # of them asks for the same line twice, so none may switch the guard off for every caller.
+    from fi.alk.harness import simulator_voice
+
+    added = [
+        simulator_voice._DEFAULT_CALL_HABIT,
+        *(habit for _words, habit in simulator_voice._CALL_HABITS),
+        *simulator_voice._WHEN_BLOCKED,
+        *simulator_voice._WHEN_BLOCKED_SHORT_FUSE,
+        *simulator_voice._CALL_MOVES,
+    ]
+    for text in added:
+        persona = Persona(persona={"name": "Noor"}, situation=text, outcome="")
+        assert not livekit._repetition_licensed(persona), text
+
+
+def test_llm_node_applies_echo_brief_after_mood(monkeypatch) -> None:
+    from fi.simulate.simulation.models import BehaviorPolicy
+
+    captured: list = []
+
+    async def _base_llm_node(self, chat_ctx, tools, model_settings):
+        captured.append(chat_ctx)
+        yield "okay"
+
+    monkeypatch.setattr(livekit.Agent, "llm_node", _base_llm_node, raising=False)
+    monkeypatch.delenv("HARNESS_ANSWERED_BY", raising=False)
+
+    def agent_for(persona):
+        agent = livekit._TestRunnerAgent.__new__(livekit._TestRunnerAgent)
+        agent._persona = persona
+        agent._mood = livekit._CallerMood(persona)
+        agent._session = SimpleNamespace(history=SimpleNamespace(items=[]))
+        agent._mailbox_greeted = False
+        agent._voicemail_greeting = None
+        agent._end_requested = asyncio.Event()
+        agent._goodbye_said = False
+        return agent
+
+    async def drain(agent, chat_ctx):
+        return [chunk async for chunk in agent.llm_node(chat_ctx, [], None)]
+
+    persona = Persona(
+        persona={"name": "Noor"},
+        situation="Cancel my booking.",
+        outcome="",
+        behavior_policy=BehaviorPolicy(interruption_propensity=0.2),
+    )
+    refusal = "I'm afraid I can't cancel bookings on this line today."
+    context = _caller_context(
+        [
+            ("user", "Hi, how can I help?"),
+            ("assistant", _SAID_TWICE),
+            ("user", refusal),
+            ("assistant", _SAID_TWICE),
+            ("user", refusal),
+        ]
+    )
+
+    assert asyncio.run(drain(agent_for(persona), context)) == ["okay"]
+    sent = [message.text_content for message in captured[-1].messages()]
+    assert "You are frustrated" in sent[-2]
+    assert "You already said" in sent[-1]
+    assert len(context.messages()) == 5
+
+    # The opening brief needs a caller that has not spoken and the echo brief one that has spoken
+    # twice, so the opening brief is checked on its own context.
+    opening = Persona(
+        persona={"name": "Noor", "initial_message": "I need to cancel tomorrow's booking."},
+        situation="Cancel my booking.",
+        outcome="",
+    )
+    greeted = _caller_context([("user", "Hi, how can I help?")])
+    assert asyncio.run(drain(agent_for(opening), greeted)) == ["okay"]
+    sent = [message.text_content for message in captured[-1].messages()]
+    assert "This is your first turn" in sent[-1]
+    assert not any("You already said" in text for text in sent)
 
 
 def test_a_target_turn_a_call_actor_answered_is_kept_and_never_answered_by_the_person() -> (

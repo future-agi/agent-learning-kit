@@ -408,7 +408,19 @@ class ToolEntry(BaseModel):
     # Set at seal time when the world's door is bound to this tool but cannot stand in front of it (why, in words);
     # empty when it can. The platform reads it so a fault or acting actor on the tool is held back, not run.
     door_unreached: str = ""
+    # Set by the world builder when it adopts an `import` tool for a stdio MCP server the sandbox can't start: that
+    # server's name. The stdio plan keeps the tool on it, served by this function in the agent's process.
+    stdio_server: str = ""
     notes: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_fields(self, handler: Any) -> dict[str, Any]:
+        # An entry without `stdio_server` writes the same bytes as before the field existed, so no contract's
+        # fingerprint changes for it.
+        data = handler(self)
+        if not data.get("stdio_server"):
+            data.pop("stdio_server", None)
+        return data
 
 
 # What a separate worker's id may hold: it names the worker's channel placeholder (`WORKER_CHANNEL_<id>`).
@@ -912,7 +924,8 @@ class RuntimeInterface(BaseModel):
         default="",
         description="Generated chat supports http, callable, command, or mcp. Use callable "
         "for a source-exported agent_callback or an explicit module:callable entrypoint "
-        "(e.g. pkg.mod:func or pkg.mod:Class.method). Use command only for a noninteractive "
+        "(e.g. pkg.mod:func or pkg.mod:Class.method), or for a langgraph.json that declares "
+        "exactly one graph with runtime.command left empty. Use command only for a noninteractive "
         "entrypoint consuming JSON stdin, plain text stdin, an argv prompt "
         "({{new_message_content}}), a file path argument ({{input_file}}), or "
         "ALK_USER_MESSAGE/ALK_MESSAGES_JSON and returning the chat response on stdout. "
@@ -1495,9 +1508,17 @@ class Runtime(BaseModel):
     required_environment: dict[str, list[str]] = Field(
         default_factory=dict,
         description=(
-            "Required environment names keyed by process name, never by environment name: "
-            '{"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control process is agent; '
-            "under Compose a process is its service name. No values."
+            "Always answer: the environment variables the selected process can't start or "
+            "answer without (an API key, a base URL, a token), keyed by process name, never by "
+            'environment name: {"agent": ["OPENAI_API_KEY", "LIVEKIT_URL"]}. The native control '
+            "process is agent; under Compose a process is its service name. No values. A "
+            "variable is not required only when the code falls back to a value that works "
+            "without it (a port, a log level, a public base URL). A default that can't work "
+            'keeps it required: os.getenv("OPENAI_API_KEY", ""), os.environ.get("TOKEN", None), '
+            "a pydantic BaseSettings field with no default (the field's name after env_prefix), "
+            "a key read from .env through load_dotenv. If it needs none, give the process an "
+            'empty list, {"agent": []}: an empty object says nothing, and the save asks for an '
+            "answer."
         ),
     )
     secret_files: dict[str, list[RuntimeSecretFile]] = Field(default_factory=dict)
@@ -1534,8 +1555,9 @@ class Runtime(BaseModel):
     interface: RuntimeInterface | None = None
     tool_service: RuntimeToolService | None = Field(
         default=None,
-        description="For native execution only: the separate HTTP server the source ships for the agent's tools, "
-        "when the agent's command does not start it. A Compose selection starts its own services instead.",
+        description="The separate HTTP server the source ships for the agent's tools, when the agent's command "
+        "does not start it. Not available with Compose: a Compose selection starts its own services instead. "
+        "It needs neither execution native nor a runtime.command (auto with an empty command is fine).",
     )
 
     # The folder of the repository this agent lives in. The harness records it when the
@@ -1762,7 +1784,8 @@ def generated_chat_interface_problem(runtime: Runtime | None) -> str | None:
         f"{code}: inspect the source and declare runtime.interface.kind. Generated chat "
         "supports http with fi.alk, openai_chat, or json_template, and callable, command, "
         "or mcp with fi.alk. Callable supports a source-exported agent_callback or an explicit "
-        "module:function / pkg.mod:Class.method entrypoint. Declare command only for a proven "
+        "module:function / pkg.mod:Class.method entrypoint, or a langgraph.json declaring exactly "
+        "one graph with runtime.command left empty. Declare command only for a proven "
         "noninteractive entrypoint consuming JSON/text stdin, an argv prompt "
         "({{new_message_content}} with command_input.mode='argv'), a file path argument "
         "({{input_file}} with command_input.mode='temp_file'), or ALK_USER_MESSAGE/"
@@ -2013,6 +2036,10 @@ class AgentContract(BaseModel):
     # not grade on it. Copied lines are as written, not complete: they are the ones the reading
     # named.
     system_prompt_copied: bool = False
+    # Set by the save, never by the reading: true when the excerpt (and each part's own copy) is the
+    # prompt's text, read from the lines that hold it, rather than the lines as written. The agent
+    # document then keeps it whole instead of unwrapping a name or a key from its front.
+    system_prompt_is_text: bool = False
     # None is unknown. Kept only when its name was found on the line cited in the source.
     model: ModelSource | None = None
     hard_constraints: list[str] = Field(default_factory=list)
@@ -2068,6 +2095,8 @@ class AgentContract(BaseModel):
         # And for whether the prompt was copied, kept only when it was.
         if not data.get("system_prompt_copied"):
             data.pop("system_prompt_copied", None)
+        if not data.get("system_prompt_is_text"):
+            data.pop("system_prompt_is_text", None)
         if not data.get("amendment_records"):
             data.pop("amendment_records", None)
         if not data.get("rule_sources"):
@@ -2425,6 +2454,7 @@ KEPT_AS_WRITTEN = (
     "AgentContract.system_prompt_from",
     "AgentContract.unconfirmed_prompt_from",
     "AgentContract.system_prompt_copied",
+    "AgentContract.system_prompt_is_text",
     # Where a rule is written: the rule, the file and its line as quoted, matched against the cases' citations.
     "AgentContract.rule_sources",
     "RuleSource.rule",
@@ -2503,6 +2533,8 @@ KEPT_AS_WRITTEN = (
     # Set by the seal from the kit's own constant text, not written by a reader; the platform
     # tests it for emptiness and quotes it as set.
     "ToolEntry.door_unreached",
+    # Set by the world builder from a server name in the agent's `.mcp.json`, compared as written.
+    "ToolEntry.stdio_server",
     "Dependency.name",
     "Dependency.kind",
     "Dependency.used_by",

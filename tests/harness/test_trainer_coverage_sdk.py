@@ -10,6 +10,7 @@ import json
 from typing import Any, Iterator, Mapping
 
 import pytest
+import requests
 
 from fi.alk import rl_cli, trainer
 from fi.alk.cli import main as alk_main
@@ -351,7 +352,30 @@ def test_start_run_reads_the_model_key_from_the_named_variable_never_an_argument
     assert body["policy"] == {"base_url": "https://gw.example/v1", "api_key": "model-key", "model": "qwen"}
     assert (body["task_specs"], body["trials"], body["parallelism"]) == (["t1", "t2"], 4, 2)
     assert (body["training_run"], body["round"], body["checkpoint"]) == ("run-a", 3, "c3")
+    assert "release_digest" not in body
     assert "model-key" not in capsys.readouterr().out
+
+
+def test_start_run_pins_the_release_digest_when_given(keys: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FI_POLICY_API_KEY", "model-key")
+    transport = _Recorder((201, {"run_id": "r1", "state": "queued"}))
+    code = _cli(
+        transport, "start-run", "retail", "--policy-base-url", "https://gw.example/v1", "--release-digest", "sha256:abc",
+    )  # fmt: skip
+    assert code == 0
+    assert transport.sent[0][3]["release_digest"] == "sha256:abc"
+
+
+class _Unreachable(_Recorder):
+    def request(self, method: str, url: str, *, headers: Mapping[str, str], json_body: Any = None) -> tuple[int, Any]:
+        self.sent.append((method, url, dict(headers), json_body))
+        raise requests.exceptions.ConnectionError("connection refused")
+
+
+def test_a_network_error_prints_one_line_and_exits_one(keys: None, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _cli(_Unreachable(), "environments") == 1
+    printed = capsys.readouterr()
+    assert printed.out == "" and printed.err.startswith("alk rl: ") and "Traceback" not in printed.err
 
 
 def test_a_missing_model_key_stops_before_any_call(

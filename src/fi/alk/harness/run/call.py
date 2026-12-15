@@ -142,11 +142,11 @@ def main(argv: list[str] | None = None) -> int:
         for one in result.settled:
             print(one.line())
         for name in result.judged:
-            print(f"  [?] {name} — judged, not graded here")
+            print(f"  [?] {name} — judgment pending")
         print("\nwhat the agent actually did:")
         for call in result.calls or ["(no tool calls reached the world)"]:
             print(f"  {call}")
-        return 0 if result.settled and result.met == len(result.settled) else 2
+        return 0 if result.verdict == "PASS" else 2
     finally:
         webhook.stop()
         if tunnel is not None:
