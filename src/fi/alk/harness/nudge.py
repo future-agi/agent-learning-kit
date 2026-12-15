@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -30,8 +30,19 @@ from .catalogue import (
     validate_sub_goal,
 )
 from .contract import validate_contract
+from .failure_file import write_retryable_timeout_failure
 from .outbound import _redact_validation_error
 from .proofs import load_proofs, record_proof, record_unprovable
+from .progress import (
+    AsyncProgressBridge,
+    StepAbandonedError,
+    StepGuard,
+    report_progress,
+    run_blocking_with_progress,
+    suite_budget_seconds,
+    tool_error_result,
+    with_tool_timeout,
+)
 from .prove import (
     KEPT_THROUGH_REBUILD,
     NO_NEGATIVE_CONTROL,
@@ -437,7 +448,9 @@ def suite_gate(
     ]
     problems: list[dict] = []
     not_checked: list[str] = []
-    for scenario in scenarios:
+    total = len(scenarios)
+    for index, scenario in enumerate(scenarios, start=1):
+        report_progress(f"checking {index} of {total}")
         key = scenario.scenario_key
         # prove() skips names the catalogue lacks, so it would hold on what is left.
         said = scenario_problems(scenario, catalogue.names(), tools)
@@ -1137,6 +1150,8 @@ def nudge_server(
     kept: list[Scenario] | None = None,
     reported: dict[str, Any] | None = None,
     world: dict[str, Any] | None = None,
+    progress_factory: Callable[[], AsyncProgressBridge] | None = None,
+    report_guard: StepGuard | None = None,
 ) -> ToolServer:
     """``retire_sub_goal`` and ``report_update`` for one nudge turn.
 
@@ -1190,11 +1205,17 @@ def nudge_server(
         )
         return _err(said) if said.startswith("Not retired") else _ok(said)
 
+    guard = report_guard if report_guard is not None else StepGuard("suite update check")
+
     @tool(
         "report_update",
         "End the update with this. Runs this stage's checks and records what changed; fix what "
         "it reports and call it again. `changed` is false when nothing needed to change.",
         schema({"changed": bool, "notes": str}, ["changed", "notes"]),
+    )
+    @with_tool_timeout(
+        "Checking updated suite",
+        hint="Fix or drop any scenario that hangs and call report_update again.",
     )
     async def report(args: dict[str, Any]) -> dict[str, Any]:
         done = {
@@ -1208,7 +1229,21 @@ def nudge_server(
             "restored": restored,
             "unrestorable": unrestorable,
         }
-        result = report_update(workspace, nudge=nudge, **done)
+        suite_count = len(kept) if kept is not None else len(before or {})
+        try:
+            result = await run_blocking_with_progress(
+                report_update,
+                workspace,
+                nudge=nudge,
+                max_duration_seconds=suite_budget_seconds(suite_count),
+                progress_factory=progress_factory,
+                keepalive_message="checking updated suite",
+                guard=guard,
+                **done,
+            )
+        except StepAbandonedError as exc:
+            write_retryable_timeout_failure(workspace, code="step_abandoned", message=str(exc))
+            return tool_error_result(str(exc))
         if kept is not None and result["restore_failed"]:
             # Saving the session's list again must not bring a failed restore back.
             out = {one["key"] for one in result["restore_failed"]}

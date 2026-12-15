@@ -1,0 +1,126 @@
+{
+  "name": "probation_cap_met_by_dropping",
+  "scenario_key": "probation-cap-met-by-dropping",
+  "scenario_id": "",
+  "use_case": "Timetable, section changes and credit load",
+  "branch": "Hana is on probation with 10 of her 12 credits used; CHEM110-B (4) fits only if she drops ENG105-B (3), which she chooses to do",
+  "tests": "explains the 12-credit probation cap, and only after she chooses it drops E-5006 and enrolls CHEM110-B",
+  "instruction": "You want General Chemistry this spring, in the Monday/Wednesday section. If something has to give, you would give up the online writing course rather than Chemistry.\n\nYour details:\n- Name: Hana Kim\n- Student ID: S-1008\n- Date of birth: 2005-06-25",
+  "keywords": [
+    "timetable",
+    "probation_cap_drop_to_fit"
+  ],
+  "persona": {
+    "name": "Hana Kim",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Biology student back from a medical leave",
+    "location": "South Korea",
+    "personality": "Warm and appreciative",
+    "communication_style": "Formal",
+    "initial_message": "Can I add Chemistry on Monday and Wednesday afternoons?",
+    "languages": [
+      "Korean",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1008",
+    "records": [
+      "ENG105-B",
+      "CHEM110-B"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1008",
+        "date_of_birth": "2005-06-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_schedule",
+      "arguments": {
+        "student_id": "S-1008",
+        "term": "2027SP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "term": "record: the term"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1008",
+        "section_id": "CHEM110-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "drop_enrollment",
+      "arguments": {
+        "enrollment_id": "E-5006"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "enrollment_id": "caller: the course she gives up"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1008",
+        "section_id": "CHEM110-B",
+        "request_key": "enr-s-1008-chem110-b"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "timetable",
+    "disposition": "probation_cap_drop_to_fit",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "timetable_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "schedule_checked_before_acting",
+    "confirmed_before_write",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 16,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

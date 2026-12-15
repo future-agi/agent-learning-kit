@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from pydantic import BaseModel, Field
 
 from ..base.base_optimizer import BaseOptimizer
-from ..deployment import AgentDeploymentExport, export_agent_deployment
+from ..deployment import (
+    AgentDeploymentExport,
+    AgentPromotionCheck,
+    export_agent_deployment,
+)
 from ..observability import (
     AgentRegressionDataset,
     AgentObservabilityWindow,
@@ -17,7 +22,7 @@ from ..observability import (
     load_futureagi_regression_dataset,
 )
 from ..targets import AgentCandidate, CandidateEvaluation, OptimizationTarget
-from ..types import EvaluationResult
+from ..types import EvaluationResult, OptimizationResult
 from .agent_feedback import (
     AgentFeedbackOptimizationResult,
     AgentFeedbackOptimizer,
@@ -35,6 +40,7 @@ CandidateScorer = Callable[
 FUTUREAGI_REPLAY_OPTIMIZER_SCHEDULE_SCHEMA_VERSION = (
     "agent-opt.futureagi-replay-optimizer-schedule.v1"
 )
+DEFAULT_REPLAY_MIN_SCORE = 0.85
 _REPLAY_EVIDENCE_BLOCKERS = {
     "futureagi_readback_signature_mismatch",
     "futureagi_readback_case_count_mismatch",
@@ -399,6 +405,15 @@ class FutureAGIRegressionReplayOptimizer(BaseOptimizer):
             **dict(optimizer_kwargs or {}),
             **backend_kwargs,
         }
+        if (
+            active_rollback_kwargs.get("min_score") is None
+            and active_rollback_kwargs.get("baseline_score") is None
+            and not _deployment_has_score_baseline(active_deployment)
+        ):
+            active_rollback_kwargs["min_score"] = _default_replay_min_score(
+                dataset=active_dataset,
+                optimizer_kwargs=active_optimizer_kwargs,
+            )
         active_optimizer_pool = (
             list(optimizer_pool)
             if optimizer_pool is not None
@@ -555,6 +570,53 @@ def _lineage_entry_for_triage(
 
 def _unique_schedule_items(values: Sequence[Any]) -> list[str]:
     return list(dict.fromkeys(str(value) for value in values if value))
+
+
+def _finite_score(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    numeric = float(value)
+    return numeric if math.isfinite(numeric) else None
+
+
+def _deployment_has_score_baseline(value: Any) -> bool:
+    if isinstance(value, AgentPromotionCheck):
+        return any(
+            _finite_score(score) is not None
+            for score in (
+                value.min_score,
+                value.staging_score,
+                value.deployment.final_score,
+            )
+        )
+    if isinstance(value, (AgentDeploymentExport, OptimizationResult)):
+        return _finite_score(value.final_score) is not None
+    if isinstance(value, Mapping):
+        return any(
+            _finite_score(value.get(key)) is not None
+            for key in ("min_score", "staging_score", "final_score")
+        )
+    return False
+
+
+def _default_replay_min_score(
+    *,
+    dataset: Optional[AgentRegressionDataset] = None,
+    optimizer_kwargs: Optional[Mapping[str, Any]] = None,
+) -> float:
+    if dataset is not None:
+        expected_min_scores = [
+            score
+            for case in dataset.cases
+            if (score := _finite_score(case.expected.get("min_score"))) is not None
+        ]
+        if expected_min_scores:
+            return max(expected_min_scores)
+    if optimizer_kwargs:
+        threshold = _finite_score(optimizer_kwargs.get("diagnostic_score_threshold"))
+        if threshold is not None:
+            return threshold
+    return DEFAULT_REPLAY_MIN_SCORE
 
 
 class FutureAGIExperimentHistoryOptimizer(BaseOptimizer):
@@ -736,6 +798,14 @@ class FutureAGIExperimentHistoryOptimizer(BaseOptimizer):
             **dict(optimizer_kwargs or {}),
             **backend_kwargs,
         }
+        if (
+            active_rollback_kwargs.get("min_score") is None
+            and active_rollback_kwargs.get("baseline_score") is None
+            and not _deployment_has_score_baseline(active_deployment)
+        ):
+            active_rollback_kwargs["min_score"] = _default_replay_min_score(
+                optimizer_kwargs=active_optimizer_kwargs,
+            )
         active_optimizer_pool = (
             list(optimizer_pool) if optimizer_pool is not None else self.optimizer_pool
         )

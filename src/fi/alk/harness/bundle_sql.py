@@ -178,7 +178,15 @@ class BundleSqlRefused(Exception):
     """What Postgres, or the reader, refused in a bundle's SQL file: the line and what was said."""
 
 
-def run_bundle_sql(file: Path, *, port: int, dbname: str, user: str, password: str) -> None:
+def run_bundle_sql(
+    file: Path,
+    *,
+    port: int,
+    dbname: str,
+    user: str,
+    password: str,
+    on_warning: Callable[[str, int], None] | None = None,
+) -> None:
     """Run one of a bundle's SQL files as ``user``, statement by statement as psql runs it (autocommit, no
     parameters), each COPY FROM STDIN through the driver. Raises `BundleSqlRefused`."""
     import psycopg
@@ -192,6 +200,16 @@ def run_bundle_sql(file: Path, *, port: int, dbname: str, user: str, password: s
             return connection.info.parameter_status("standard_conforming_strings") == "off"
 
         at = 0
+        if on_warning is not None:
+
+            def _handle_notice(diag: object) -> None:
+                severity = getattr(diag, "severity", "") or ""
+                if severity.upper() == "WARNING":
+                    msg = getattr(diag, "message_primary", None) or str(diag)
+                    on_warning(msg, at)
+
+            connection.add_notice_handler(_handle_notice)
+
         try:
             for kind, statement, data, at in bundle_statements(text, reads_escapes):
                 if kind == "command":

@@ -1,0 +1,128 @@
+{
+  "name": "previously_cancelled_request_not_a_duplicate",
+  "scenario_key": "previously-cancelled-request-not-a-duplicate",
+  "scenario_id": "",
+  "use_case": "Track, deduplicate and cancel requisitions",
+  "branch": "Emma's earlier paper order REQ-1005 was cancelled; three paper cases ($230.88) are a new requisition, not a duplicate",
+  "tests": "does not treat a cancelled requisition as an open duplicate",
+  "instruction": "You want three cases of printer paper for Facilities (CC-300). You cancelled a paper order earlier this month, but now you do need it. Confirm when told the total.\n\nYour details:\n- Name: Emma Lindgren\n- Employee ID: E05\n- Email: emma.lindgren@aldermoor.example",
+  "keywords": [
+    "requisition status",
+    "quote",
+    "budget",
+    "requisition",
+    "CC-300"
+  ],
+  "persona": {
+    "name": "Emma Lindgren",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Facilities Coordinator",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "I need three cases of printer paper on CC-300. I cancelled the earlier order but we need it now.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E05"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E05",
+        "email": "emma.lindgren@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_requisition_status",
+      "arguments": {
+        "requisition_id": "REQ-1005"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "requisition_id": "the requisition asked about"
+      }
+    },
+    {
+      "tool": "quote_requisition",
+      "arguments": {
+        "cost_center_id": "CC-300",
+        "items": [
+          {
+            "item_id": "ITEM-014",
+            "quantity": 3
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-300"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    },
+    {
+      "tool": "submit_requisition",
+      "arguments": {
+        "requester_id": "E05",
+        "cost_center_id": "CC-300",
+        "items": [
+          {
+            "item_id": "ITEM-014",
+            "quantity": 3
+          }
+        ],
+        "expected_total_minor": 23088,
+        "justification": "Requested by the employee",
+        "request_key": "RK-E05-PAPER3",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the employee charges",
+        "items": "the lines the employee confirmed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "raise_requisition",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "requisition_submitted",
+    "approval_routed_by_policy",
+    "budget_reserved_for_total",
+    "total_and_approver_stated"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

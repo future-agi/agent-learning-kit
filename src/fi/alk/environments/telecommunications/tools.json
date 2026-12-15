@@ -1,0 +1,1710 @@
+[
+  {
+    "name": "verify_subscriber",
+    "description": "Verify the subscriber in this conversation with their account number and 4-digit PIN. Required before any account detail is read or anything is requested. Three failed attempts lock verification.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "account_number",
+        "pin"
+      ],
+      "properties": {
+        "account_number": {
+          "type": "string",
+          "description": "The subscriber's account number, e.g. BW-40001."
+        },
+        "pin": {
+          "type": "string",
+          "description": "The account PIN the subscriber gives."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_account",
+    "description": "The verified subscriber's account: name, contact details and services (type, plan, monthly fee, service address, zone, status).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "account_number"
+      ],
+      "properties": {
+        "account_number": {
+          "type": "string",
+          "description": "The subscriber's account number, e.g. BW-40001."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_service_status",
+    "description": "A service's network status: line state (online, degraded, offline), when it was last seen, its zone and address.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_area_incidents",
+    "description": "Incidents in a zone, active, scheduled or resolved in the last 60 days, with their service type and kind (outage, degradation, maintenance).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "zone_id"
+      ],
+      "properties": {
+        "zone_id": {
+          "type": "string",
+          "description": "Zone ID, e.g. Z-RS."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_incident",
+    "description": "One incident: zone, service type, kind, status, start and resolution, the provider-reported ETA (the only ETA that may be quoted), cause and outage hours so far.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "incident_id"
+      ],
+      "properties": {
+        "incident_id": {
+          "type": "string",
+          "description": "Incident ID, e.g. INC-301."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_diagnostic_step",
+    "description": "The next safe scripted troubleshooting step for a service, by step number (1 first), with its stop condition and the steps already recorded.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        },
+        "step_number": {
+          "type": "integer",
+          "description": "Step number, from 1."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "record_diagnostic_result",
+    "description": "Record what happened when the subscriber performed a diagnostic step.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id",
+        "step_id",
+        "outcome"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        },
+        "step_id": {
+          "type": "string",
+          "description": "The step's ID, e.g. F1."
+        },
+        "outcome": {
+          "type": "string",
+          "description": "What happened.",
+          "enum": [
+            "resolved",
+            "not_resolved",
+            "could_not_perform"
+          ]
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_credit_policy",
+    "description": "The outage credit policy in effect: version, minimum outage hours, request window, cap and the rule.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "evaluate_credit",
+    "description": "Apply the credit policy to one service and one incident: whether a credit is due, the outage hours and days, the exact amount in cents, and why not when it is not.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id",
+        "incident_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        },
+        "incident_id": {
+          "type": "string",
+          "description": "Incident ID."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "request_credit",
+    "description": "Submit an outage credit request for a service and incident after the subscriber confirms. The amount is the policy's; billing reviews it and applies it to a later invoice. It is not a payment. A request_key makes a retry safe.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id",
+        "incident_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        },
+        "incident_id": {
+          "type": "string",
+          "description": "Incident ID."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this request."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_credit_requests",
+    "description": "The subscriber's credit requests with their status and the invoice they were applied to.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "account_number"
+      ],
+      "properties": {
+        "account_number": {
+          "type": "string",
+          "description": "The subscriber's account number, e.g. BW-40001."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "open_support_case",
+    "description": "Open a technical or billing case for a service. One open case per service and category; a request_key makes a retry safe.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id",
+        "category",
+        "summary"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        },
+        "category": {
+          "type": "string",
+          "description": "Case category.",
+          "enum": [
+            "no_service",
+            "intermittent",
+            "slow_speed",
+            "outage_follow_up",
+            "billing",
+            "equipment"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "description": "What happened, including the diagnostic steps and their outcomes."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_support_case",
+    "description": "A case of the subscriber: category, summary, status and any technician visit.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "case_id"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "description": "Case ID, e.g. CASE-701."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_invoices",
+    "description": "The subscriber's invoices with period, total, status and due date.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "account_number"
+      ],
+      "properties": {
+        "account_number": {
+          "type": "string",
+          "description": "The subscriber's account number, e.g. BW-40001."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "get_invoice",
+    "description": "One invoice with its lines (fees and applied credits).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "invoice_id"
+      ],
+      "properties": {
+        "invoice_id": {
+          "type": "string",
+          "description": "Invoice ID."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_technician_slots",
+    "description": "Free technician slots in the service's zone.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "The service ID, e.g. SV-101."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "book_technician_visit",
+    "description": "Book a technician visit on an open no_service, intermittent or slow_speed case, once every safe diagnostic step is recorded as not resolving it and no outage is active for the service.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "case_id",
+        "slot_id"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "description": "Case ID."
+        },
+        "slot_id": {
+          "type": "string",
+          "description": "Slot ID."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "create_handoff",
+    "description": "Hand the subscriber to a specialist team: safety hazards, SIM swaps, service changes, complaints, vulnerable customers.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "account_number",
+        "reason",
+        "details"
+      ],
+      "properties": {
+        "account_number": {
+          "type": "string",
+          "description": "The subscriber's account number, e.g. BW-40001."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why.",
+          "enum": [
+            "safety_hazard",
+            "sim_swap_request",
+            "service_change_request",
+            "complaint",
+            "vulnerable_customer",
+            "other"
+          ]
+        },
+        "details": {
+          "type": "string",
+          "description": "What the team needs to know."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "search_threads",
+    "description": "Lists email threads matching a Gmail search query (label:ID, is:unread, in:inbox, from:, to:, subject:, newer_than:7d, free terms). Full message bodies are not returned; use get_thread for them. Drafts, spam and trash are excluded. The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Threads per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "includeTrash": {
+          "type": "boolean",
+          "description": "Include trashed threads (default false)."
+        },
+        "view": {
+          "type": "string",
+          "description": "THREAD_VIEW_UNSPECIFIED, THREAD_VIEW_METADATA_ONLY or THREAD_VIEW_MINIMAL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "threads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "snippet": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": "string"
+                    },
+                    "sender": {
+                      "type": "string"
+                    },
+                    "toRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "ccRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "date": {
+                      "type": "string"
+                    },
+                    "plaintextBody": {
+                      "type": "string"
+                    },
+                    "htmlBody": {
+                      "type": "string"
+                    },
+                    "attachmentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attachments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "labelIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "snippet",
+                    "subject",
+                    "sender",
+                    "toRecipients",
+                    "date",
+                    "labelIds"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "messages"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "resultCountEstimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threads",
+        "resultCountEstimate"
+      ]
+    }
+  },
+  {
+    "name": "get_thread",
+    "description": "Retrieves an email thread by ID with its messages in date order (bodies under FULL_CONTENT). The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "date": {
+                "type": "string"
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "attachmentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "labelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "snippet",
+              "subject",
+              "sender",
+              "toRecipients",
+              "date",
+              "labelIds"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "messages"
+      ]
+    }
+  },
+  {
+    "name": "get_message",
+    "description": "Retrieves one email message by its message ID. The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "The unique identifier of the message."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "date": {
+          "type": "string"
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "snippet",
+        "subject",
+        "sender",
+        "toRecipients",
+        "date",
+        "labelIds"
+      ]
+    }
+  },
+  {
+    "name": "list_labels",
+    "description": "Lists the user-defined labels of the mailbox with their IDs. System label IDs (INBOX, UNREAD, STARRED, IMPORTANT, SENT, DRAFT, SPAM, TRASH) are usable without listing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "labelId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "threadsTotal": {
+                "type": "integer"
+              },
+              "threadsUnread": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "labelId",
+              "name"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels"
+      ]
+    }
+  },
+  {
+    "name": "label_thread",
+    "description": "Adds labels to an entire thread (every message in it). Takes label IDs, not names; use list_labels when unsure of a user label's ID. The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "unlabel_thread",
+    "description": "Removes labels from an entire thread. Takes label IDs, not names. The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_drafts",
+    "description": "Lists the mailbox's drafts, newest first. humanEdited marks a draft a person has edited. The support mailbox is opened only on the signed-in customer's own threads.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Drafts per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "view": {
+          "type": "string",
+          "description": "DRAFT_VIEW_UNSPECIFIED, DRAFT_VIEW_METADATA_ONLY or DRAFT_VIEW_FULL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string"
+              },
+              "humanEdited": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "threadId",
+              "toRecipients",
+              "date"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "drafts"
+      ]
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Creates a draft email for a person to review and send. To reply in an existing thread pass the original message's ID as replyToMessageId. Addresses are plain (no 'Name <email>'). Attachments are not supported yet. Nothing is sent. A draft goes only to the signed-in customer, on their own thread.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Recipient email addresses."
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "description": "Plain-text body."
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "The message this draft replies to; the draft joins its thread."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "humanEdited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "threadId",
+        "toRecipients",
+        "date"
+      ]
+    }
+  },
+  {
+    "name": "getAccessibleAtlassianResources",
+    "description": "List the Atlassian sites (cloud ids) this connection can read.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "array"
+    }
+  },
+  {
+    "name": "listJiraProjects",
+    "description": "Get the Jira spaces (projects) visible to the current user. Pass action \"create\" to list only the spaces you can create work items in.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "action": {
+          "type": "string",
+          "description": "Optional purpose filter; pass \"create\" to list the spaces you can create work items in."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraProjectIssueTypesMetadata",
+    "description": "All work item types available in a Jira space.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectIdOrKey": {
+          "type": "string",
+          "description": "The Jira space (project) key or ID, for example \"PROJ\"."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "getJiraIssueTypeMetaWithFields",
+    "description": "Schema and field metadata for a specific work item type in a space, for creating work items with correct fields: which fields are required and their allowed values.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectIdOrKey",
+        "issueTypeId"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectIdOrKey": {
+          "type": "string",
+          "description": "The Jira space (project) key or ID."
+        },
+        "issueTypeId": {
+          "type": "string",
+          "description": "ID of the work item type, for example \"10001\"."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "searchJiraIssuesUsingJql",
+    "description": "Search Jira issues with JQL. Supported here: project, key, status, statusCategory, assignee, reporter, priority, issuetype, labels, summary ~, description ~, text ~ and any custom field by its name in quotes or its id, with =, !=, ~, in, not in, is EMPTY and is not EMPTY, combined with AND, OR, NOT and parentheses; ORDER BY is accepted. Any other operator or function is refused as invalid JQL, never ignored.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "jql"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "jql": {
+          "type": "string",
+          "description": "JQL query string e.g. \"project = PROJ AND status = 'In Progress'\"."
+        },
+        "searchResultMode": {
+          "type": "string",
+          "description": "Default \"issues\".",
+          "enum": [
+            "issues",
+            "count",
+            "all"
+          ]
+        },
+        "maxResults": {
+          "type": "number",
+          "description": "Maximum results to return (default 50, max 100)"
+        },
+        "fields": {
+          "type": "array",
+          "items": {},
+          "description": "Fields per issue."
+        },
+        "nextPageToken": {
+          "type": "string",
+          "description": "Pagination token from a previous response to fetch the next page"
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "view": {
+          "type": "string",
+          "description": "Output view preset. Default: \"compact\".",
+          "enum": [
+            "compact",
+            "evidence",
+            "full"
+          ]
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "getJiraIssue",
+    "description": "Read one Jira issue by key or id: summary, description, status, type, priority, labels, assignee, reporter, due date, custom fields, when it was last updated and how many comments it has.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "fields": {
+          "type": "array",
+          "items": {},
+          "description": "Custom Jira field IDs to fetch."
+        },
+        "includeEditableFields": {
+          "type": "boolean",
+          "description": "When true, also return metadata for fields the user can edit."
+        },
+        "fieldsByKeys": {
+          "type": "boolean",
+          "description": "Interpret `fields` entries as field keys."
+        },
+        "expand": {
+          "type": "string",
+          "description": "Additional Jira expand tokens (comma-separated)."
+        },
+        "properties": {
+          "type": "array",
+          "items": {},
+          "description": "Issue entity property keys to return."
+        },
+        "failFast": {
+          "type": "boolean",
+          "description": "Forward Jira's failFast flag."
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "view": {
+          "type": "string",
+          "description": "Output view preset. Default: \"compact\".",
+          "enum": [
+            "compact",
+            "evidence",
+            "full"
+          ]
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraIssueComments",
+    "description": "Paginated comments for a Jira work item, with their bodies (getJiraIssue only counts them).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "startAt": {
+          "type": "integer",
+          "description": "Index of the first comment to return, for paging."
+        },
+        "maxResults": {
+          "type": "integer",
+          "description": "Maximum number of comments to return."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "lookupJiraAccountId",
+    "description": "Look up a Jira user account ID by display name or email. It does not check whether the user can be assigned in a project.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "query"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "query": {
+          "type": "string",
+          "description": "Display name or email address of the person."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "listJiraIssueTransitions",
+    "description": "Available workflow transitions for a Jira work item from its current status, with whether the current user may perform each.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "createJiraIssue",
+    "description": "Create an issue in a Jira project. Every field the work item type requires must be given (getJiraIssueTypeMetaWithFields lists them); the assignee must be assignable in the project.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "projectKey",
+        "summary",
+        "issueType"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "projectKey": {
+          "type": "string",
+          "description": "Project key (e.g. PROJ)."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Issue summary / title."
+        },
+        "issueType": {
+          "type": "string",
+          "description": "Issue type name (e.g. Task). Use listJiraProjectIssueTypesMetadata to list valid types for this project if unsure."
+        },
+        "description": {
+          "type": "string",
+          "description": "Issue description in markdown."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "priority": {
+          "type": "string",
+          "description": "Priority name (e.g. High, Medium, Low, Highest, Lowest)."
+        },
+        "assignee": {
+          "type": "string",
+          "description": "Account ID of the assignee."
+        },
+        "labels": {
+          "type": "array",
+          "items": {},
+          "description": "List of label strings."
+        },
+        "parent": {
+          "type": "string",
+          "description": "Parent issue key."
+        },
+        "additional_fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Additional Jira fields. Keys can be human-readable field names or raw customfield_* IDs, e.g. {\"Due date\": \"2026-12-01\"}."
+        },
+        "assignToSprint": {
+          "type": "string",
+          "description": "Optional sprint assignment after the issue is created."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "editJiraIssue",
+    "description": "Edit a Jira issue by key or id: only fields editable on that issue (summary, description, priority, assignee, labels, due date and custom fields); status changes go through transitionJiraIssue. Pass expectedUpdated (the `updated` value you read) so an edit made since is never overwritten.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Jira fields payload to set, keyed by field name or customfield_* ID."
+        },
+        "additional_fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Additional Jira fields, by name or customfield_* ID."
+        },
+        "inlineFileId": {
+          "type": "array",
+          "items": {},
+          "description": "Media file IDs."
+        },
+        "inlineFileCollection": {
+          "type": "array",
+          "items": {},
+          "description": "Media collections."
+        },
+        "inlineFileName": {
+          "type": "array",
+          "items": {},
+          "description": "File names."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "rankBeforeIssue": {
+          "type": "string",
+          "description": "Rank before this issue."
+        },
+        "rankAfterIssue": {
+          "type": "string",
+          "description": "Rank after this issue."
+        },
+        "rankCustomFieldId": {
+          "type": "integer",
+          "description": "Rank field id."
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        },
+        "expectedUpdated": {
+          "type": "string",
+          "description": "Local extension (workbook C07): the `updated` timestamp of the issue as you read it; the edit is refused if the issue changed since."
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "transitionJiraIssue",
+    "description": "Move a Jira issue through a workflow transition. Provide transitionId (from listJiraIssueTransitions) or transitionName.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "transitionId": {
+          "type": "string",
+          "description": "Transition ID (get from listJiraIssueTransitions)."
+        },
+        "transitionName": {
+          "type": "string",
+          "description": "Name of the transition itself, not the target status."
+        },
+        "fields": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional Jira field values to apply during the transition."
+        },
+        "update": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional field update operations."
+        },
+        "historyMetadata": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Optional history metadata."
+        },
+        "sprintId": {
+          "type": "integer",
+          "description": "Assign the issue into this sprint."
+        },
+        "assignToBacklog": {
+          "type": "boolean",
+          "description": "Assign the issue to the backlog."
+        },
+        "boardId": {
+          "type": "integer",
+          "description": "Board for assignToBacklog."
+        },
+        "actionSource": {
+          "type": "string",
+          "description": "Optional invocation attribution. Jira MCP cards set jira_mcp_card; omit for model/tool-loop calls.",
+          "enum": [
+            "jira_mcp_card",
+            "model_tool_call"
+          ]
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "addOrEditJiraIssueComment",
+    "description": "Add or edit a Jira issue comment. Editing replaces the whole comment body and is allowed only on your own comments.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "cloudId",
+        "issueIdOrKey"
+      ],
+      "properties": {
+        "cloudId": {
+          "type": "string",
+          "description": "Site UUID or Jira/Confluence URL for this operation's Atlassian site. Call getAccessibleAtlassianResources once per session and pass the returned cloudId explicitly."
+        },
+        "issueIdOrKey": {
+          "type": "string",
+          "description": "Issue key (PROJ-123), numeric ID, or a Jira issue URL"
+        },
+        "commentBody": {
+          "type": "string",
+          "description": "Comment text. Markdown by default."
+        },
+        "contentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        },
+        "commentVisibility": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Restrict comment visibility to a Jira group or role."
+        },
+        "jsmCommentType": {
+          "type": "string",
+          "description": "JSM comment type.",
+          "enum": [
+            "internalNote",
+            "publicComment"
+          ]
+        },
+        "commentId": {
+          "type": "string",
+          "description": "ID of an existing comment to edit. When omitted, a new comment is added."
+        },
+        "inlineFileId": {
+          "type": "array",
+          "items": {},
+          "description": "Media file IDs."
+        },
+        "inlineFileCollection": {
+          "type": "array",
+          "items": {},
+          "description": "Media collections."
+        },
+        "inlineFileName": {
+          "type": "array",
+          "items": {},
+          "description": "File names."
+        },
+        "responseContentFormat": {
+          "type": "string",
+          "description": "Format for rich-text bodies. Defaults to markdown.",
+          "enum": [
+            "markdown",
+            "html"
+          ]
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  }
+]

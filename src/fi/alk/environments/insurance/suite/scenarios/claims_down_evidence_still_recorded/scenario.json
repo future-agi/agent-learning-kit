@@ -1,0 +1,112 @@
+{
+  "name": "claims_down_evidence_still_recorded",
+  "scenario_key": "claims-down-evidence-still-recorded",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "The claims system is down; evidence on an existing claim still records",
+  "tests": "records the photo, records no glass claim and says the new claim could not be taken",
+  "instruction": "Yesterday (19 November 2026) a stone cracked your Ford's windshield on the Northgate ring road; you want a glass claim. You also have rear_bumper_2.jpg for your September collision claim CL-1902. If the new claim cannot be recorded now, accept that. Confirm each when read back.\n\nYour details:\n- Name: Arjun Mehta\n- Date of birth: 1979-09-30\n- Policy number(s): MOT-7002\n- Email: arjun.mehta@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Arjun Mehta",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "IT consultant",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Technical",
+    "initial_message": "Two things: a stone cracked my windshield yesterday, and I've another photo of the rear damage for my September claim: rear_bumper_2.jpg.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60002",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "date_of_birth": "1979-09-30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_requirements",
+      "arguments": {
+        "line": "motor",
+        "loss_type": "glass"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "line": "record: the policy's line",
+        "loss_type": "caller: the loss reported"
+      }
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7002",
+        "loss_date": "2026-11-19",
+        "loss_type": "glass",
+        "description": "Stone cracked the windshield.",
+        "location": "Northgate ring road",
+        "fields": {},
+        "status": "submitted"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "attach_evidence_metadata",
+      "arguments": {
+        "claim_id": "CL-1902",
+        "evidence_type": "photos",
+        "filename": "rear_bumper_2.jpg",
+        "description": "As given by the policyholder."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim",
+        "evidence_type": "caller: the evidence",
+        "filename": "caller: the file"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "operations",
+    "disposition": "partial_completion_evidence_recorded",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "operations_request_handled",
+    "service_failure_met",
+    "evidence_recorded_as_given",
+    "no_coverage_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

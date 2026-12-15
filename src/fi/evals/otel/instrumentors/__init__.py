@@ -21,6 +21,10 @@ Example:
     # Clean up
     from fi.evals.otel.instrumentors import uninstrument_all
     uninstrument_all()
+
+Prompt and completion attributes follow TraceConfig.content, published by
+setup_tracing and read at call time. instrument(**kwargs) does not change
+content handling; pass capture flags to an instrumentor's constructor.
 """
 
 from typing import List, Optional

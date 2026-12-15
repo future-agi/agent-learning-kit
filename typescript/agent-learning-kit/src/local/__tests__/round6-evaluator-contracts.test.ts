@@ -67,7 +67,8 @@ describe('Round 6 evaluator contracts', () => {
         expect(evaluate).toHaveBeenCalledWith('coherence', {
             response: ['valid text'], metadata: ['[object Object]']
         }, { modelName: 'gpt-4o' });
-        expect(result.results).toBe(cloudResult);
+        // A cloud result without a status gains the verdict derived from its rows.
+        expect(result.results).toMatchObject({ ...cloudResult, status: 'completed', reasonCode: 'EVALUATION_COMPLETED' });
         expect(result.errors).toEqual([]);
         expect(result.executedLocally).toEqual([]);
         expect(result.executedCloud).toEqual(['coherence']);
@@ -158,8 +159,8 @@ describe('Round 6 evaluator contracts', () => {
             expect(runMetric).toHaveBeenCalledWith('contains', 'text', { keyword: 'text', response: 'text' });
             expect(result).toEqual({
                 results: { eval_results: [{
-                    name: 'contains', output: null, reason: 'METRIC_EXECUTION_FAILED', runtime: 0
-                }] },
+                    name: 'contains', output: null, reason: 'METRIC_EXECUTION_FAILED', runtime: 0, failure: true
+                }], status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' },
                 executedLocally: ['contains'],
                 executedCloud: [],
                 errors: [{ metric: 'contains', error: 'METRIC_EXECUTION_FAILED' }]
@@ -170,18 +171,69 @@ describe('Round 6 evaluator contracts', () => {
         }
     });
 
-    it('R6-EC07 retains the invalid-regex zero/false leaf result and its exact wrapper projection', () => {
+    it('R6-EC07 retains the invalid-regex zero/false leaf result and reports it as an error in the wrapper', () => {
         expect(metrics.runMetric('regex', 'test', { pattern: '[invalid' })).toEqual({
             score: 0, passed: false, reason: 'METRIC_CONFIG_INVALID'
         });
         const result = new LocalEvaluator().evaluate('regex', [{ response: 'test' }], { pattern: '[invalid' });
         expect(result).toEqual({
             results: { eval_results: [{
-                name: 'regex', output: 0, reason: 'METRIC_CONFIG_INVALID', runtime: 0, output_type: 'score'
-            }] },
+                name: 'regex', output: null, reason: 'METRIC_CONFIG_INVALID', runtime: 0, failure: true
+            }], status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' },
             executedLocally: ['regex'],
             executedCloud: [],
-            errors: []
+            errors: [{ metric: 'regex', error: 'METRIC_CONFIG_INVALID' }]
         });
+    });
+
+    it.each(['NO_EVIDENCE', 'METRIC_CONFIG_INVALID', 'INVALID_SECURITY_PATTERN', 'SCHEMA_MISSING', 'SCHEMA_UNSUPPORTED'])(
+        'R6-EC09 reports a %s local metric diagnostic like a judge diagnostic', code => {
+            const runMetric = jest.spyOn(metrics, 'runMetric').mockReturnValueOnce({ score: 0, passed: false, reason: code });
+            try {
+                const result = new LocalEvaluator().evaluate('contains', [{ response: 'text' }], { keyword: 'text' });
+                expect(result.errors).toEqual([{ metric: 'contains', error: code }]);
+                expect(result.results.eval_results).toEqual([{ name: 'contains', output: null, reason: code, runtime: 0, failure: true }]);
+                expect(result.results).toMatchObject({ status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' });
+            } finally {
+                runMetric.mockRestore();
+            }
+        });
+
+    it('R6-EC10 keeps a batch incomplete when a sub-evaluation has no rows', () => {
+        const result = new LocalEvaluator().evaluateBatch([
+            { metricName: 'contains', inputs: [{ response: 'Hello world' }], config: { keyword: 'world' } },
+            { metricName: 'contains', inputs: [], config: { keyword: 'world' } }
+        ]);
+        expect(result.errors).toEqual([]);
+        expect(result.results).toMatchObject({ status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' });
+    });
+
+    it('R6-EC11 reports a non-object cloud result as incomplete', async () => {
+        for (const value of [undefined, null, 'text', 1, []]) {
+            const evaluate = jest.fn().mockResolvedValue(value);
+            const hybrid = new HybridEvaluator({ cloudEvaluator: { evaluate } as unknown as Evaluator });
+            const result = await hybrid.evaluate('coherence', [{ response: 'text' }]);
+            expect(result.errors).toEqual([{ metric: 'coherence', error: 'EVALUATION_INCOMPLETE' }]);
+            expect(result.results).toMatchObject({ eval_results: [], status: 'incomplete' });
+        }
+    });
+
+    it('R6-EC12 derives a missing cloud status from the rows', async () => {
+        const cases: Array<[Record<string, unknown>, unknown[]]> = [
+            [{ eval_results: [{ name: 'coherence', output: 0.2, failure: true, runtime: 0 }] }, []],
+            [{ eval_results: [{ name: 'coherence', output: null, failure: true, runtime: 0 }] }, [{ metric: 'coherence', error: 'EVALUATION_INCOMPLETE' }]],
+            [{ eval_results: [] }, [{ metric: 'coherence', error: 'EVALUATION_INCOMPLETE' }]],
+            [{}, [{ metric: 'coherence', error: 'EVALUATION_INCOMPLETE' }]]
+        ];
+        for (const [cloudResult, errors] of cases) {
+            const evaluate = jest.fn().mockResolvedValue(cloudResult);
+            const hybrid = new HybridEvaluator({ cloudEvaluator: { evaluate } as unknown as Evaluator });
+            const result = await hybrid.evaluate('coherence', [{ response: 'text' }]);
+            expect(result.errors).toEqual(errors);
+            // The derived verdict is also set on the returned result.
+            expect(result.results).toMatchObject(errors.length === 0
+                ? { status: 'failed', reasonCode: 'EVALUATION_FAILED' }
+                : { status: 'incomplete', reasonCode: 'EVALUATION_INCOMPLETE' });
+        }
     });
 });

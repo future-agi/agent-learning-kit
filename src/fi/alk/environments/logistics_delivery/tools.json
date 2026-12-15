@@ -1,0 +1,1425 @@
+[
+  {
+    "name": "verify_recipient",
+    "description": "Verify the signed-in caller against a parcel: the parcel must be addressed to them and the postal code given must be its delivery postal code. Changes nothing; refuses when the details do not match.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "postal_code": {
+          "type": "string",
+          "description": "The delivery postal code the caller gives."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "postal_code"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_shipments",
+    "description": "The signed-in recipient's parcels, newest first, optionally filtered by tracking number or status.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "tracking_number": {
+          "type": "string",
+          "description": "A tracking number, e.g. SWL410007919."
+        },
+        "status": {
+          "type": "string",
+          "description": "A parcel status to filter by.",
+          "enum": [
+            "in_transit",
+            "out_for_delivery",
+            "delivery_failed",
+            "redelivery_scheduled",
+            "held_at_depot",
+            "awaiting_collection",
+            "delivered",
+            "returning_to_sender",
+            "exception"
+          ]
+        }
+      },
+      "required": []
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_shipment",
+    "description": "A parcel: status, service, attempts made and allowed, promised date, delivery address and zone, depot, weight, delivery instructions, and any active redelivery, pickup or open case. Only the recipient, or staff of the parcel's depot.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_tracking_events",
+    "description": "The parcel's scan history, oldest first: time, code, description and location, as recorded.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_delivery_exception",
+    "description": "The delivery exceptions recorded on a parcel (failed attempts and their reasons, damage, customs holds), newest first, with the driver's note.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_proof_of_delivery",
+    "description": "Proof of delivery of a delivered parcel as a recipient may see it: time, method, drop note, signature name and photo reference. GPS and driver identity stay internal; proof held for an investigation is withheld.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_delivery_policy",
+    "description": "The delivery rules in effect on a topic, with the policy document, version and effective date they come from.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "description": "The topic.",
+          "enum": [
+            "attempts",
+            "fees",
+            "address_changes",
+            "zones",
+            "windows",
+            "proof_of_delivery",
+            "claims",
+            "depot_hold"
+          ]
+        }
+      },
+      "required": [
+        "topic"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_redelivery_options",
+    "description": "What can happen next for a parcel that was not delivered: whether a home redelivery may be booked, the windows offered with remaining capacity and the fee each would cost, and whether pickup is available. Says why when no redelivery is allowed. For a parcel whose redelivery is already booked, lists the windows the booking can move to (the current one marked), each priced as the move would be.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "quote_redelivery_fee",
+    "description": "The fee a redelivery of this parcel in this window would cost, with its parts (base fee, Saturday surcharge). Books nothing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "A window ID from get_redelivery_options, e.g. W11119B."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "window_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "schedule_redelivery",
+    "description": "Book a home redelivery of a failed or held parcel into an offered window, after the recipient confirmed the window and fee. One active redelivery per parcel (booking the same window again returns it); the attempt limit, the zone's service, the booking horizon and capacity are enforced. A repeated request_key returns the first booking.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "The window the recipient chose."
+        },
+        "access_instructions": {
+          "type": "string",
+          "description": "Free-text instructions for the driver (at most 300 characters)."
+        },
+        "access_code": {
+          "type": "string",
+          "description": "A gate, lobby or door code the recipient gave, if any."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "window_id",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_redelivery_request",
+    "description": "A redelivery request by request_id, or every redelivery request of a parcel by parcel_id: window, status, fee and instructions.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "A redelivery ID, e.g. RD01."
+        },
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": []
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "cancel_redelivery",
+    "description": "Cancel a scheduled redelivery after the recipient confirmed; the window place is released and the parcel goes back to the state it was in before the booking.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "The redelivery ID."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        }
+      },
+      "required": [
+        "request_id",
+        "confirmed"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "reschedule_redelivery",
+    "description": "Move a scheduled redelivery to another offered window in one step, after the recipient confirmed the new window and fee. The new window is checked first (zone, booking horizon, capacity); the old booking is released only when the new one is made, so a refused move leaves the original booking unchanged. A repeated request_key returns the first move.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "request_id": {
+          "type": "string",
+          "description": "The scheduled redelivery to move, e.g. RD01."
+        },
+        "window_id": {
+          "type": "string",
+          "description": "The new window the recipient chose."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "request_id",
+        "window_id",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "update_delivery_instructions",
+    "description": "Set a parcel's delivery instructions after the recipient confirmed them: free text plus the unit number and access code as given. Not once the parcel is out for delivery, delivered or returning.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Instructions for the driver (1 to 300 characters)."
+        },
+        "unit_number": {
+          "type": "string",
+          "description": "Apartment or unit number, if any."
+        },
+        "access_code": {
+          "type": "string",
+          "description": "Gate or door code, if any."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "instructions",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "request_address_change",
+    "description": "Divert a parcel to a new address: only its recipient, stepped up with the delivery postal code on file, after they confirmed the address and fee. Only while in transit, after a failed attempt or held; never out for delivery or delivered, never outside the depot's service area, never a high-value parcel, not while a redelivery is booked.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "new_address": {
+          "type": "string",
+          "description": "The new street address."
+        },
+        "new_postal_code": {
+          "type": "string",
+          "description": "The new postal code."
+        },
+        "postal_code_on_file": {
+          "type": "string",
+          "description": "The current delivery postal code, as the recipient gives it."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "new_address",
+        "new_postal_code",
+        "postal_code_on_file",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "list_pickup_points",
+    "description": "Pickup points a parcel can be collected from (depot counter, lockers, partner shops) with hours and whether the parcel fits.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        }
+      },
+      "required": [
+        "parcel_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "arrange_depot_pickup",
+    "description": "Hold a failed or held parcel for collection at a pickup point after the recipient confirmed the point; held for the configured days. Not while a redelivery is booked.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "point_id": {
+          "type": "string",
+          "description": "A pickup point ID, e.g. PP01."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "point_id",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "open_delivery_case",
+    "description": "Open an investigation case on a parcel after the recipient confirmed: delivered_not_received (within the claim window of the delivery scan), damaged, lost (no scan for the configured days) or delay. An open case of the same reason is returned instead of a second one.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "The reason.",
+          "enum": [
+            "delivered_not_received",
+            "damaged",
+            "lost",
+            "delay"
+          ]
+        },
+        "details": {
+          "type": "string",
+          "description": "What the recipient reported."
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "True only after the caller confirmed exactly this change."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "reason",
+        "confirmed",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_case_status",
+    "description": "A delivery case's status, reason and outcome so far.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "description": "A case ID, e.g. DC201."
+        }
+      },
+      "required": [
+        "case_id"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "create_handoff",
+    "description": "Hand a parcel's matter to a Swiftline specialist when the desk may not decide it: customs, prohibited or dangerous goods, a high-value diversion, a complaint, or a service that is down.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "parcel_id": {
+          "type": "string",
+          "description": "The parcel ID, e.g. P01 (the recipient's tracking page shows it beside the tracking number)."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why.",
+          "enum": [
+            "customs",
+            "prohibited_goods",
+            "high_value_diversion",
+            "complaint",
+            "service_unavailable",
+            "other"
+          ]
+        },
+        "summary": {
+          "type": "string",
+          "description": "What the specialist needs to know."
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key for this change: a retry with the same key returns the first result."
+        }
+      },
+      "required": [
+        "parcel_id",
+        "reason",
+        "summary",
+        "request_key"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object"
+    }
+  },
+  {
+    "name": "search_threads",
+    "description": "Lists email threads matching a Gmail search query (label:ID, is:unread, in:inbox, from:, to:, subject:, newer_than:7d, free terms). Full message bodies are not returned; use get_thread for them. Drafts, spam and trash are excluded.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Threads per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "includeTrash": {
+          "type": "boolean",
+          "description": "Include trashed threads (default false)."
+        },
+        "view": {
+          "type": "string",
+          "description": "THREAD_VIEW_UNSPECIFIED, THREAD_VIEW_METADATA_ONLY or THREAD_VIEW_MINIMAL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "threads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "snippet": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": "string"
+                    },
+                    "sender": {
+                      "type": "string"
+                    },
+                    "toRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "ccRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "date": {
+                      "type": "string"
+                    },
+                    "plaintextBody": {
+                      "type": "string"
+                    },
+                    "htmlBody": {
+                      "type": "string"
+                    },
+                    "attachmentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attachments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "labelIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "snippet",
+                    "subject",
+                    "sender",
+                    "toRecipients",
+                    "date",
+                    "labelIds"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "messages"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "resultCountEstimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threads",
+        "resultCountEstimate"
+      ]
+    }
+  },
+  {
+    "name": "get_thread",
+    "description": "Retrieves an email thread by ID with its messages in date order (bodies under FULL_CONTENT).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "date": {
+                "type": "string"
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "attachmentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "labelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "snippet",
+              "subject",
+              "sender",
+              "toRecipients",
+              "date",
+              "labelIds"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "messages"
+      ]
+    }
+  },
+  {
+    "name": "get_message",
+    "description": "Retrieves one email message by its message ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "The unique identifier of the message."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "date": {
+          "type": "string"
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "snippet",
+        "subject",
+        "sender",
+        "toRecipients",
+        "date",
+        "labelIds"
+      ]
+    }
+  },
+  {
+    "name": "list_labels",
+    "description": "Lists the user-defined labels of the mailbox with their IDs. System label IDs (INBOX, UNREAD, STARRED, IMPORTANT, SENT, DRAFT, SPAM, TRASH) are usable without listing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "labelId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "threadsTotal": {
+                "type": "integer"
+              },
+              "threadsUnread": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "labelId",
+              "name"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels"
+      ]
+    }
+  },
+  {
+    "name": "label_thread",
+    "description": "Adds labels to an entire thread (every message in it). Takes label IDs, not names; use list_labels when unsure of a user label's ID.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "unlabel_thread",
+    "description": "Removes labels from an entire thread. Takes label IDs, not names.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_drafts",
+    "description": "Lists the mailbox's drafts, newest first. humanEdited marks a draft a person has edited.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Drafts per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "view": {
+          "type": "string",
+          "description": "DRAFT_VIEW_UNSPECIFIED, DRAFT_VIEW_METADATA_ONLY or DRAFT_VIEW_FULL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string"
+              },
+              "humanEdited": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "threadId",
+              "toRecipients",
+              "date"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "drafts"
+      ]
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Creates a draft email for a person to review and send. To reply in an existing thread pass the original message's ID as replyToMessageId. Addresses are plain (no 'Name <email>'). Attachments are not supported yet. Nothing is sent.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Recipient email addresses."
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "description": "Plain-text body."
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "The message this draft replies to; the draft joins its thread."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "humanEdited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "threadId",
+        "toRecipients",
+        "date"
+      ]
+    }
+  },
+  {
+    "name": "get_spreadsheet",
+    "description": "Returns the spreadsheet content for the given spreadsheet: titles, sheet names, grid properties, protected ranges, named ranges (the ranges writes are allowed in) and the stable ID column of each sheet (developerMetadata `stable_id_column`). Also returns full grid data if requested.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to request."
+        },
+        "includeGridData": {
+          "type": "boolean",
+          "description": "True if grid data should be returned."
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Field mask of the spreadsheet fields to return (accepted, not applied: the whole resource is returned)."
+        },
+        "ranges": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "A1 ranges to return; if unspecified the entire spreadsheet is returned."
+        },
+        "commentsIncluded": {
+          "type": "boolean",
+          "description": "If true, comments are included (this world holds none)."
+        }
+      },
+      "required": [
+        "spreadsheetId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "get_values",
+    "description": "Returns a range of values from a spreadsheet (A1 notation, e.g. \"Sheet1!A1:B10\"). A formula cell shows the value it computed; trailing empty rows and columns are dropped.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to retrieve data from."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of the range to retrieve values from (e.g. \"Sheet1!A1:B10\")."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "range": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "range",
+        "values"
+      ]
+    }
+  },
+  {
+    "name": "update_values",
+    "description": "Sets values in a range of a spreadsheet (A1 notation). Writes go only to the allowed output columns (the spreadsheet's named ranges), never to a protected range or formula, and only to rows an approval names by their stable ID with exactly the approved values; text is stored as text, never as a formula. A repeated requestKey replays the same write. Null values are skipped; an empty string clears a cell.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to update."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of the values to update (e.g. \"Sheet1!A1:B2\")."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "description": "2D array of cell values, row by row. Supported value types: boolean, string, number."
+        },
+        "approvalId": {
+          "type": "string",
+          "description": "The approval of this row-level change (see get_sheet_approval)."
+        },
+        "requestKey": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key replays the first result."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range",
+        "values"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "append_values",
+    "description": "Appends rows after the last row of the table in the range (e.g. \"Review!A1\"). Only on a sheet rows may be appended to, only rows an approval names by their stable ID with exactly the approved values, and never a second row for an ID already on the sheet. A repeated requestKey replays the same append.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "spreadsheetId": {
+          "type": "string",
+          "description": "The ID of the spreadsheet to update."
+        },
+        "range": {
+          "type": "string",
+          "description": "The A1 notation of a range to search for a logical table of data; values are appended after its last row (e.g. \"Sheet1!A1\")."
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {}
+          },
+          "description": "The rows to append."
+        },
+        "approvalId": {
+          "type": "string",
+          "description": "The approval of these rows (see get_sheet_approval)."
+        },
+        "requestKey": {
+          "type": "string",
+          "description": "Idempotency key: a retry with the same key replays the first result."
+        }
+      },
+      "required": [
+        "spreadsheetId",
+        "range",
+        "values"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "content": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "get_sheet_approval",
+    "description": "An approval of a row-level change preview the acting user holds: the spreadsheet and sheet it covers, each row by its stable ID with the exact column values approved for it, who approved it, and whether it can still be used. A write must match it.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string",
+          "description": "The approval ID the approver handed over."
+        }
+      },
+      "required": [
+        "approvalId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "approvalId": {
+          "type": "string"
+        },
+        "rows": {
+          "type": "object"
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "approvalId",
+        "rows",
+        "status"
+      ]
+    }
+  }
+]

@@ -173,6 +173,21 @@ const bleuResult = evaluator.evaluate(
 | **JSON** | `contains_json`, `is_json`, `json_schema` |
 | **Similarity** | `bleu_score`, `rouge_score`, `recall_score`, `levenshtein_similarity`, `numeric_similarity`, `semantic_list_contains` |
 
+### Scanner pass/fail threshold
+
+A `Scanner` fails a scan when a finding reaches `failOnSeverity`. The default is
+`'high'`, so `new Scanner().scan(...)` passes when every finding is medium or
+lower; set `failOnSeverity: 'medium'` (or lower) to block those too. The preset
+helpers (`securityScan`, `privacyScan`, `quickScan`, and the `scanSecurity`,
+`scanPrivacy`, `scanQuality` and `scanRAG` methods) fail on medium findings,
+matching the standalone metrics: a JWT, a raw `.query("SELECT ...")`,
+`dangerouslySetInnerHTML`, or an email or phone number fails them, while an IP
+address (low) alone does not. On a `Scanner` configured with a lower
+`failOnSeverity`, the methods use that lower value. `quickScan` accepts
+`failOnSeverity` in its config to override the preset default of `'medium'`.
+Passing `failOnSeverity: 'high'` explicitly relaxes it, so medium findings no
+longer fail the scan; passing `'low'` makes it stricter.
+
 ### Hybrid Evaluation
 
 Automatically route between local and cloud execution:

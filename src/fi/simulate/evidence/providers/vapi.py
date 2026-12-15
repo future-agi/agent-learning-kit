@@ -116,6 +116,10 @@ class VapiEvidenceSource:
         window = self._config.polling_window_seconds
         if not window:
             return None
+        if not self._context.caller_phone and not self._context.callee_phone:
+            # Without a number every call on the account would match; never
+            # pick one by time alone.
+            return None
         started = self._context.started_at.astimezone(timezone.utc)
         params = {
             "limit": 100,
@@ -136,15 +140,14 @@ class VapiEvidenceSource:
                     call,
                     caller=self._context.caller_phone,
                     callee=self._context.callee_phone,
+                    direction=self._context.direction,
                 )
             ]
+            if len(matches) > 1:
+                # Several calls carry these numbers: which one is this case's
+                # is unknown, so attach none rather than guess by time.
+                return None
             if matches:
-                matches.sort(
-                    key=lambda call: str(
-                        call.get("startedAt") or call.get("createdAt") or ""
-                    ),
-                    reverse=True,
-                )
                 call_id = matches[0].get("id")
                 if call_id:
                     return str(call_id)
@@ -299,23 +302,42 @@ def _matches_call_numbers(
     *,
     caller: str | None,
     callee: str | None,
+    direction: str | None = None,
 ) -> bool:
+    if direction == "inbound":
+        # The provider's agent dialed us: Vapi records our number as the
+        # customer and the agent's own number as phoneNumber. A row that lacks
+        # a number we compare is not a match.
+        customer = payload.get("customer") or {}
+        expected = (
+            (callee, customer.get("number")),
+            (caller, _vapi_phone_number(payload)),
+        )
+        return all(
+            observed and _normalized_phone(observed) == _normalized_phone(number)
+            for number, observed in expected
+            if number
+        )
     if caller:
         customer = payload.get("customer") or {}
         if _normalized_phone(customer.get("number")) != _normalized_phone(caller):
             return False
     if callee:
-        phone_number = payload.get("phoneNumber") or {}
-        target_number = (
-            phone_number.get("number")
-            or payload.get("phoneNumberNumber")
-            or payload.get("toNumber")
-        )
+        target_number = _vapi_phone_number(payload)
         if target_number and _normalized_phone(target_number) != _normalized_phone(
             callee
         ):
             return False
     return True
+
+
+def _vapi_phone_number(payload: dict[str, Any]) -> Any:
+    phone_number = payload.get("phoneNumber") or {}
+    return (
+        phone_number.get("number")
+        or payload.get("phoneNumberNumber")
+        or payload.get("toNumber")
+    )
 
 
 def _normalized_phone(value: Any) -> str:

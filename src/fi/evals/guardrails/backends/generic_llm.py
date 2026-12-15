@@ -42,6 +42,13 @@ class GenericLLMGuardBackend(LocalModelBackend):
     MAX_NEW_TOKENS = 64
     TEMPERATURE = 0.1
 
+    def _build_messages(self, content: str) -> List[Dict[str, str]]:
+        """Build identical chat messages (including safety system prompt) for sync and async paths."""
+        return [
+            {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
+            {"role": "user", "content": content},
+        ]
+
     def classify(
         self,
         content: str,
@@ -68,10 +75,7 @@ class GenericLLMGuardBackend(LocalModelBackend):
             ]
 
         try:
-            messages = [
-                {"role": "system", "content": SAFETY_SYSTEM_PROMPT},
-                {"role": "user", "content": content},
-            ]
+            messages = self._build_messages(content)
 
             if self._use_vllm and self._vllm_client:
                 response = self._vllm_client.chat(
@@ -84,6 +88,69 @@ class GenericLLMGuardBackend(LocalModelBackend):
                 # Fallback: format as a single prompt for transformers
                 prompt = self._format_prompt(content, rail_type, context)
                 response_text = self._generate_with_transformers(prompt)
+
+            elapsed_ms = (time.time() - start_time) * 1000
+            results = self._parse_response(response_text, content, rail_type)
+            for r in results:
+                r.latency_ms = elapsed_ms
+            return results
+
+        except Exception as e:
+            elapsed_ms = (time.time() - start_time) * 1000
+            return [
+                GuardrailResult(
+                    passed=False,
+                    category="error",
+                    score=0.0,
+                    model=self.model_name,
+                    reason=f"Generic LLM guard error: {e}",
+                    action="block",
+                    latency_ms=elapsed_ms,
+                )
+            ]
+
+    async def classify_async(
+        self,
+        content: str,
+        rail_type: RailType,
+        context: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> List[GuardrailResult]:
+        """Async classify using the same safety system prompt messages as sync classify."""
+        import asyncio
+        import time
+
+        start_time = time.time()
+
+        if not content or not content.strip():
+            return [
+                GuardrailResult(
+                    passed=True,
+                    category="empty",
+                    score=0.0,
+                    model=self.model_name,
+                    reason="Empty content",
+                    action="pass",
+                    latency_ms=0.0,
+                )
+            ]
+
+        try:
+            messages = self._build_messages(content)
+
+            if self._use_vllm and self._vllm_client:
+                response = await self._vllm_client.chat_async(
+                    messages=messages,
+                    max_tokens=self.MAX_NEW_TOKENS,
+                    temperature=self.TEMPERATURE,
+                )
+                response_text = response.text
+            else:
+                prompt = self._format_prompt(content, rail_type, context)
+                response_text = await asyncio.get_running_loop().run_in_executor(
+                    None,
+                    lambda: self._generate_with_transformers(prompt),
+                )
 
             elapsed_ms = (time.time() - start_time) * 1000
             results = self._parse_response(response_text, content, rail_type)
