@@ -1354,7 +1354,9 @@ def _password_is_reference(password: str) -> bool:
 
 
 def _is_reference(value: object) -> bool:
-    return isinstance(value, str) and value.startswith(_REFERENCE_STARTS)
+    """Whether the whole value is one reference or several: `$ecretP4ss` and `<x>tail` only open
+    like one."""
+    return isinstance(value, str) and bool(_REFERENCES_ONLY.fullmatch(value.strip()))
 
 
 def _names_a_credential(name: str) -> bool:
@@ -1534,7 +1536,7 @@ def credential_in_check_code(
     code: str, *, made_up: Collection[str] = (), named: bool = True
 ) -> bool:
     """`credential_in` for code, which also refuses a credential-named assignment with a literal
-    value (`password = "x"`). A reference (`$...`, `<...>`, `{{...}}`), an empty string, a
+    value (`password = "x"`). A whole reference (`$NAME`, `${name}`, `<...>`, `{{...}}`), an empty string, a
     comparison (`==`), the marked placeholder and a value in `made_up` are not one. Prose and URLs
     never hold this form, so `credential_in` alone does not read it."""
     if credential_in(code, made_up=made_up, named=named):
