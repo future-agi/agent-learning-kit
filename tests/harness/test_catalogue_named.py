@@ -71,6 +71,11 @@ def test_catalogue_named_reflects_same_length_rename_and_swap():
     assert catalogue.named("beta") is None
     assert catalogue.named("beta_v2") is catalogue.sub_goals[1]
 
+    # Shrinking the list invalidates stale cached indices safely.
+    catalogue.sub_goals.pop()
+    assert catalogue.named("beta_v2") is None
+    assert catalogue.named("gamma") is catalogue.sub_goals[0]
+
 
 def test_write_scenarios_after_same_length_catalogue_restore_writes_restored_check(tmp_path):
     scenario = Scenario(

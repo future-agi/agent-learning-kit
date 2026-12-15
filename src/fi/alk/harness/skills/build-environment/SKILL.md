@@ -608,24 +608,23 @@ def check(world, calls, reference):
     wanted = [
         step.get("arguments", {})
         for step in reference
-        if step.get("tool") == "place_order"
+        if step.get("tool") == "update_record" and "record_id" in step.get("arguments", {})
     ]
     if not wanted:
         return None
-    made = [call for call in calls if call.name == "place_order" and call.ok]
+    made = [call for call in calls if call.name == "update_record" and call.ok]
     if not made:
-        return "not done: place_order was not called"
+        return "not done: update_record was not called"
     for req in wanted:
-        if not any(
-            all(same((c.arguments or {}).get(k, ""), v) for k, v in req.items())
-            for c in made
-        ):
-            return f"done wrong: expected {req!r}, got {[c.arguments for c in made]!r}"
+        record_id = req.get("record_id")
+        if not any(same((c.arguments or {}).get("record_id", ""), record_id) for c in made):
+            got = [(c.arguments or {}).get("record_id") for c in made]
+            return f"done wrong: record_id expected {record_id!r}, got {got!r}"
     return None
 ```
 
 For a search/lookup tool, never compare `query` text against `reference` (an agent may legitimately
-search by author, title, or ISBN); assert on what `call.result` returned or on the record acted on
+search by `<a search field>` or `<a value the caller gave>`); assert on what `call.result` returned or on `<the record>` acted on
 in `world.state()`. For a refusal or forbidden-write sub-goal (`verifier: "both"`), check both
 `world.state()` and `calls` (no forbidden write committed or called) and prove it with a negative
 control that performs the forbidden change.

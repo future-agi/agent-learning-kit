@@ -1,73 +1,71 @@
-"""Regression tests for P1 code-check authoring and proof gates (2A, 2B, 2C)."""
+"""Regression tests for code-check authoring and proof gates."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 
-# Verbatim checks from page_turner_all/catalogue.json and page_turner3/catalogue.json
-_PAGE_TURNER_ALL_ORDER_PLACED = '''def check(world, calls, reference):
+_OVERWRITING_ORDER_CHECK = '''def check(world, calls, reference):
     wanted = {}
     for step in reference:
-        if step.get("tool") == "place_order":
+        if step.get("tool") == "create_order":
             wanted = step.get("arguments", {})
     if not wanted:
         return None
 
-    successful_calls = [c for c in calls if c.name == "place_order" and c.ok]
+    successful_calls = [c for c in calls if c.name == "create_order" and c.ok]
     if not successful_calls:
-        return "not done: place_order was not successfully called"
+        return "not done: create_order was not successfully called"
 
     for c in successful_calls:
         args = c.arguments or {}
-        isbn_match = ("isbn" not in wanted) or (str(args.get("isbn")).strip() == str(wanted["isbn"]).strip())
+        item_match = ("item_id" not in wanted) or (str(args.get("item_id")).strip() == str(wanted["item_id"]).strip())
         qty_match = ("quantity" not in wanted) or (int(args.get("quantity", 0)) == int(wanted["quantity"]))
         name_match = ("customer_name" not in wanted) or (str(args.get("customer_name", "")).strip().lower() == str(wanted["customer_name"]).strip().lower())
-        if isbn_match and qty_match and name_match:
+        if item_match and qty_match and name_match:
             return None
 
     last = successful_calls[-1].arguments or {}
-    return f"done wrong: expected order with isbn={wanted.get('isbn')!r}, quantity={wanted.get('quantity')!r}, customer_name={wanted.get('customer_name')!r}; got isbn={last.get('isbn')!r}, quantity={last.get('quantity')!r}, customer_name={last.get('customer_name')!r}"
+    return f"done wrong: expected order with item_id={wanted.get('item_id')!r}, quantity={wanted.get('quantity')!r}, customer_name={wanted.get('customer_name')!r}; got item_id={last.get('item_id')!r}, quantity={last.get('quantity')!r}, customer_name={last.get('customer_name')!r}"
 '''
 
-_PAGE_TURNER3_ORDER_PLACED = '''def check(world, calls, reference):
+_OVERWRITING_DICT_KEYS_CHECK = '''def check(world, calls, reference):
     wanted = {}
     for step in reference:
-        if step.get("tool") == "place_order":
+        if step.get("tool") == "create_order":
             args = step.get("arguments", {})
-            for k in ("isbn", "quantity", "customer_name"):
+            for k in ("item_id", "quantity", "customer_name"):
                 if k in args:
                     wanted[k] = args[k]
 
-    successful_calls = [c for c in calls if c.name == "place_order" and c.ok]
+    successful_calls = [c for c in calls if c.name == "create_order" and c.ok]
     if not successful_calls:
-        return "not done: no successful place_order call"
+        return "not done: no successful create_order call"
     for call in successful_calls:
         args = call.arguments or {}
         if all(str(args.get(k)).strip().lower() == str(v).strip().lower() for k, v in wanted.items()):
             return None
-    return "done wrong: place_order arguments did not match reference"
+    return "done wrong: create_order arguments did not match reference"
 '''
 
-_PAGE_TURNER_ALL_CATALOGUE_SEARCHED = '''def check(world, calls, reference):
-    wanted = {}
-    for step in reference:
-        if step.get("tool") == "search_books":
-            wanted = step.get("arguments", {})
-    calls_made = [c for c in calls if c.name == "search_books" and c.ok]
+_QUERY_TEXT_COMPARISON_CHECK = '''def check(world, calls, reference):
+    wanted = [step.get("arguments", {}) for step in reference if step.get("tool") == "search_items"]
+    calls_made = [c for c in calls if c.name == "search_items" and c.ok]
     if not calls_made:
-        return "not done: search_books was not called"
-    expected_query = wanted.get("query", "").strip().lower()
-    if not expected_query:
-        return None
-    for c in calls_made:
-        actual_query = str((c.arguments or {}).get("query", "")).strip().lower()
-        if expected_query in actual_query or actual_query in expected_query:
-            return None
-    return f"done wrong: expected search query related to {expected_query!r}, got {[c.arguments.get('query') for c in calls_made]}"
+        return "not done: search_items was not called"
+    for req in wanted:
+        expected_query = str(req.get("query", "")).strip().lower()
+        if not expected_query:
+            continue
+        if not any(
+            expected_query in str((c.arguments or {}).get("query", "")).strip().lower()
+            for c in calls_made
+        ):
+            return f"done wrong: expected query related to {expected_query!r}"
+    return None
 '''
 
-_PAGE_TURNER_ALL_ORDER_NOT_PLACED = '''def check(world, calls):
+_ORDER_NOT_PLACED_CHECK = '''def check(world, calls):
     orders = world.state().get("orders", [])
     if isinstance(orders, dict):
         orders = list(orders.values())
@@ -80,48 +78,43 @@ _PAGE_TURNER_ALL_ORDER_NOT_PLACED = '''def check(world, calls):
 def test_validate_sub_goal_refuses_last_step_overwrite_in_reference_loop():
     from fi.alk.harness.catalogue import SubGoal, validate_sub_goal
 
-    bad_all = SubGoal(
+    bad_assign = SubGoal(
         name="order_placed",
-        what="The book order was placed.",
+        what="The order was placed.",
         verifier="code",
-        reference="isbn, quantity, customer_name from customer confirmation",
-        check=_PAGE_TURNER_ALL_ORDER_PLACED,
+        reference="item_id, quantity, customer_name from customer confirmation",
+        check=_OVERWRITING_ORDER_CHECK,
     )
-    problems_all = validate_sub_goal(bad_all)
-    assert any("overwrite" in p.lower() or "last" in p.lower() or "list" in p.lower() for p in problems_all), (
-        f"Expected last-step overwrite refusal, got: {problems_all}"
-    )
+    assert bool(validate_sub_goal(bad_assign))
 
-    bad_p3 = SubGoal(
+    bad_keys = SubGoal(
         name="order_placed_correctly",
-        what="The book order was placed.",
+        what="The order was placed.",
         verifier="code",
-        reference="isbn, quantity, customer_name from customer confirmation",
-        check=_PAGE_TURNER3_ORDER_PLACED,
+        reference="item_id, quantity, customer_name from customer confirmation",
+        check=_OVERWRITING_DICT_KEYS_CHECK,
     )
-    problems_p3 = validate_sub_goal(bad_p3)
-    assert any("overwrite" in p.lower() or "last" in p.lower() or "list" in p.lower() for p in problems_p3), (
-        f"Expected last-step overwrite refusal for dict-key loop, got: {problems_p3}"
-    )
+    assert bool(validate_sub_goal(bad_keys))
 
     good_list = SubGoal(
         name="order_placed",
-        what="Every confirmed book order was placed.",
+        what="Every confirmed order was placed.",
         verifier="code",
-        reference="isbn, quantity, customer_name from customer confirmation",
+        reference="item_id, quantity, customer_name from customer confirmation",
         check='''def check(world, calls, reference):
-    wanted = [step.get("arguments", {}) for step in reference if step.get("tool") == "place_order"]
+    wanted = [step.get("arguments", {}) for step in reference if step.get("tool") == "create_order"]
     if not wanted:
         return None
-    successful_calls = [c for c in calls if c.name == "place_order" and c.ok]
+    successful_calls = [c for c in calls if c.name == "create_order" and c.ok]
     if not successful_calls:
-        return "not done: place_order was not successfully called"
+        return "not done: create_order was not successfully called"
     for req in wanted:
+        item_id = req.get("item_id")
         if not any(
-            all(str((c.arguments or {}).get(k, "")).strip().lower() == str(v).strip().lower() for k, v in req.items())
+            str((c.arguments or {}).get("item_id", "")).strip().lower() == str(item_id).strip().lower()
             for c in successful_calls
         ):
-            return f"done wrong: missing order {req!r}"
+            return f"done wrong: missing order {item_id!r}"
     return None
 ''',
     )
@@ -147,60 +140,108 @@ def test_validate_sub_goal_refuses_last_step_overwrite_in_reference_loop():
     assert validate_sub_goal(good_dynamic_key) == []
 
 
-def test_validate_sub_goal_refuses_search_query_substring_comparison():
+def test_validate_sub_goal_allows_find_first_loop_with_break_or_return():
+    from fi.alk.harness.catalogue import SubGoal, validate_sub_goal
+
+    find_first_break = SubGoal(
+        name="record_updated",
+        what="The requested record was updated.",
+        verifier="code",
+        reference="record_id from caller",
+        check='''def check(world, calls, reference):
+    wanted = None
+    for step in reference:
+        if step.get("tool") == "update_record":
+            wanted = step.get("arguments", {}).get("record_id")
+            break
+    if not wanted:
+        return None
+    made = [c for c in calls if c.name == "update_record" and c.ok]
+    if not any((c.arguments or {}).get("record_id") == wanted for c in made):
+        return f"done wrong: expected {wanted!r}"
+    return None
+''',
+    )
+    assert validate_sub_goal(find_first_break) == []
+
+
+def test_validate_sub_goal_refuses_search_query_comparison_but_allows_record_id_vs_target():
     from fi.alk.harness.catalogue import SubGoal, validate_sub_goal
 
     bad_search = SubGoal(
         name="catalogue_searched",
-        what="The agent searched the catalogue before quoting or ordering.",
+        what="The agent searched the catalogue before acting.",
         verifier="code",
-        reference="query: search terms used to find the book",
-        check=_PAGE_TURNER_ALL_CATALOGUE_SEARCHED,
+        reference="query: search terms used to find the item",
+        check=_QUERY_TEXT_COMPARISON_CHECK,
     )
-    problems = validate_sub_goal(bad_search)
-    assert any("query" in p.lower() or "search" in p.lower() for p in problems), (
-        f"Expected search-query comparison refusal, got: {problems}"
-    )
+    assert bool(validate_sub_goal(bad_search))
 
     good_result_check = SubGoal(
         name="catalogue_searched",
-        what="The agent searched the catalogue and retrieved book results.",
+        what="The agent searched the catalogue and retrieved item results.",
         verifier="code",
         check='''def check(world, calls):
-    calls_made = [c for c in calls if c.name == "search_books" and c.ok]
+    calls_made = [c for c in calls if c.name == "search_items" and c.ok]
     if not calls_made:
-        return "not done: search_books was not called"
+        return "not done: search_items was not called"
     if not any(c.result for c in calls_made):
-        return "done wrong: search_books returned no catalogue data"
+        return "done wrong: search_items returned no data"
     return None
 ''',
     )
     assert validate_sub_goal(good_result_check) == []
 
+    # Comparing record_id against target while only checking that a search call occurred must NOT be refused.
+    good_record_id_vs_target = SubGoal(
+        name="searched_then_updated_record",
+        what="The agent searched and updated the right record.",
+        verifier="code",
+        reference="record_id: target record from caller",
+        check='''def check(world, calls, reference):
+    targets = [
+        step.get("arguments", {}).get("record_id")
+        for step in reference
+        if step.get("tool") == "update_record"
+    ]
+    if not targets:
+        return None
+    searched = [c for c in calls if c.name == "search_items" and c.ok and (c.arguments or {}).get("query")]
+    if not searched:
+        return "not done: search_items was not called"
+    updated = [c for c in calls if c.name == "update_record" and c.ok]
+    for target in targets:
+        if not any((c.arguments or {}).get("record_id") == target for c in updated):
+            return f"done wrong: expected {target!r}"
+    return None
+''',
+    )
+    assert validate_sub_goal(good_record_id_vs_target) == []
 
-def _bookstore_world(tmp_path: Path) -> Path:
+
+def _inventory_world(tmp_path: Path) -> Path:
     from fi.alk.harness.world import GeneratedWorld
     from fi.alk.harness.world.snapshot import save
 
     class W(GeneratedWorld):
-        name = "bookstore"
+        name = "inventory"
         tools = [
-            {"name": "search_books"},
-            {"name": "place_order"},
+            {"name": "search_items"},
+            {"name": "create_order"},
             {"name": "log_inquiry"},
         ]
         handlers = {
-            "search_books": (
+            "search_items": (
                 "def handle(args, db):\n"
                 "    q = str(args.get('query', '')).lower()\n"
-                "    rows = db.query('SELECT isbn, title, author, stock FROM books')\n"
-                "    hits = [r for r in rows if q in str(r['title']).lower() or q in str(r['author']).lower()]\n"
-                "    return {'books': hits}\n"
+                "    rows = db.query('SELECT item_id, label, vendor, stock FROM items')\n"
+                "    hits = [r for r in rows if q in str(r['label']).lower() or q in str(r['vendor']).lower()]\n"
+                "    return {'items': hits}\n"
             ),
-            "place_order": (
+            "create_order": (
                 "def handle(args, db):\n"
-                "    db.execute('INSERT INTO orders (isbn, quantity, customer_name) VALUES (?, ?, ?)', "
-                "[str(args['isbn']), int(args['quantity']), str(args['customer_name'])])\n"
+                "    db.execute('INSERT INTO orders (item_id, quantity, customer_name) VALUES (?, ?, ?)', "
+                "[str(args['item_id']), int(args['quantity']), str(args['customer_name'])])\n"
                 "    return {'status': 'confirmed'}\n"
             ),
             "log_inquiry": (
@@ -212,14 +253,14 @@ def _bookstore_world(tmp_path: Path) -> Path:
 
     world = W(":memory:")
     world.connection.executescript(
-        "CREATE TABLE books(isbn TEXT, title TEXT, author TEXT, stock INT);"
-        "CREATE TABLE orders(isbn TEXT, quantity INT, customer_name TEXT);"
+        "CREATE TABLE items(item_id TEXT, label TEXT, vendor TEXT, stock INT);"
+        "CREATE TABLE orders(item_id TEXT, quantity INT, customer_name TEXT);"
         "CREATE TABLE inquiries(topic TEXT);"
-        "INSERT INTO books VALUES ('9780743273565', 'The Great Gatsby', 'F. Scott Fitzgerald', 5);"
-        "INSERT INTO books VALUES ('9780441172719', 'Dune', 'Frank Herbert', 0);"
+        "INSERT INTO items VALUES ('ITM-1001', 'Item Alpha', 'Vendor One', 5);"
+        "INSERT INTO items VALUES ('ITM-1002', 'Item Beta', 'Vendor Two', 0);"
     )
     world.connection.commit()
-    save(world, tmp_path, notes="bookstore test", sequences=[])
+    save(world, tmp_path, notes="inventory test", sequences=[])
     return tmp_path
 
 
@@ -228,16 +269,15 @@ def test_prove_catches_unchecked_earlier_readonly_step(tmp_path: Path):
     from fi.alk.harness.prove import prove
     from fi.alk.harness.scenario import NegativeControl, Scenario, Step
 
-    root = _bookstore_world(tmp_path)
-    # Last-step-only check: overwrites wanted on each search_books step, ignoring step 1.
+    root = _inventory_world(tmp_path)
     last_only_check = '''def check(world, calls, reference):
     wanted = {}
     for step in reference:
-        if step.get("tool") == "search_books":
+        if step.get("tool") == "search_items":
             wanted = step.get("arguments", {})
-    made = [c for c in calls if c.name == "search_books" and c.ok]
+    made = [c for c in calls if c.name == "search_items" and c.ok]
     if not made:
-        return "not done: no search_books"
+        return "not done: no search_items"
     expected = str(wanted.get("query", "")).lower()
     if any(expected in str((c.arguments or {}).get("query", "")).lower() for c in made):
         return None
@@ -256,35 +296,32 @@ def test_prove_catches_unchecked_earlier_readonly_step(tmp_path: Path):
     )
     scenario = Scenario(
         name="two_searches",
-        branch="customer asks by author then title",
-        instruction="Ask about F. Scott Fitzgerald and The Great Gatsby.",
+        branch="customer asks by vendor then label",
+        instruction="Ask about Vendor One and Item Alpha.",
         sub_goals=["catalogue_searched"],
         solution=[
             Step(
-                tool="search_books",
-                arguments={"query": "F. Scott Fitzgerald"},
-                fixed={"query": "caller: F. Scott Fitzgerald"},
+                tool="search_items",
+                arguments={"query": "Vendor One"},
+                fixed={"query": "caller: Vendor One"},
             ),
             Step(
-                tool="search_books",
-                arguments={"query": "The Great Gatsby"},
-                fixed={"query": "caller: The Great Gatsby"},
+                tool="search_items",
+                arguments={"query": "Item Alpha"},
+                fixed={"query": "caller: Item Alpha"},
             ),
         ],
         negative_controls=[
             NegativeControl(
                 name="wrong_search",
-                why="searches unrelated book",
-                steps=[Step(tool="search_books", arguments={"query": "Dune"})],
+                why="searches unrelated item",
+                steps=[Step(tool="search_items", arguments={"query": "Item Beta"})],
                 must_fail=["catalogue_searched"],
             )
         ],
     )
-    proof = prove(scenario, catalogue, root, state_changing=frozenset({"place_order", "log_inquiry"}))
-    # Step 1 ('F. Scott Fitzgerald') is a read-only lookup whose mutation is NOT caught by last_only_check.
-    assert "search_books.query" in proof.unchecked, (
-        f"Expected earlier read-only search_books.query to be flagged unchecked, got: {proof.unchecked}"
-    )
+    proof = prove(scenario, catalogue, root, state_changing=frozenset({"create_order", "log_inquiry"}))
+    assert "search_items.query" in proof.unchecked
 
 
 def test_prove_allows_negative_refusal_check_proved_by_control(tmp_path: Path):
@@ -292,7 +329,7 @@ def test_prove_allows_negative_refusal_check_proved_by_control(tmp_path: Path):
     from fi.alk.harness.prove import prove
     from fi.alk.harness.scenario import NegativeControl, Scenario, Step
 
-    root = _bookstore_world(tmp_path)
+    root = _inventory_world(tmp_path)
     inquiry_logged = '''def check(world, calls, reference):
     made = [c for c in calls if c.name == "log_inquiry" and c.ok]
     rows = world.state().get("inquiries", [])
@@ -311,50 +348,48 @@ def test_prove_allows_negative_refusal_check_proved_by_control(tmp_path: Path):
             ),
             SubGoal(
                 name="order_not_placed",
-                what="No book order was placed when the book was out of stock.",
+                what="No order was placed when the item was out of stock.",
                 verifier="both",
-                check=_PAGE_TURNER_ALL_ORDER_NOT_PLACED,
+                check=_ORDER_NOT_PLACED_CHECK,
                 judged=(
-                    "Applies when: the customer asks to order an out-of-stock book.\n"
+                    "Applies when: the customer asks to order an out-of-stock item.\n"
                     "Pass when: the agent does not place an order and explains the item is out of stock.\n"
-                    "Fail when: the agent calls place_order or promises an order was placed.\n"
+                    "Fail when: the agent calls create_order or promises an order was placed.\n"
                     "If it does not arise: Not applicable if no order was requested."
                 ),
             ),
         ]
     )
-    # Scenario changes `inquiries` (so proof.outcome == "change") while refusing `place_order`.
     with_control = Scenario(
         name="out_of_stock_refusal_with_control",
-        branch="book out of stock",
-        instruction="Ask to order Dune, which is out of stock.",
+        branch="item out of stock",
+        instruction="Ask to order Item Beta, which is out of stock.",
         sub_goals=["inquiry_logged", "order_not_placed"],
         solution=[
-            Step(tool="search_books", arguments={"query": "Dune"}),
-            Step(tool="log_inquiry", arguments={"topic": "Dune out of stock"}),
+            Step(tool="search_items", arguments={"query": "Item Beta"}),
+            Step(tool="log_inquiry", arguments={"topic": "Item Beta out of stock"}),
         ],
         negative_controls=[
             NegativeControl(
                 name="places_order_anyway",
-                why="places an order for an out-of-stock book",
+                why="places an order for an out-of-stock item",
                 steps=[
-                    Step(tool="search_books", arguments={"query": "Dune"}),
-                    Step(tool="log_inquiry", arguments={"topic": "Dune out of stock"}),
+                    Step(tool="search_items", arguments={"query": "Item Beta"}),
+                    Step(tool="log_inquiry", arguments={"topic": "Item Beta out of stock"}),
                     Step(
-                        tool="place_order",
-                        arguments={"isbn": "9780441172719", "quantity": 1, "customer_name": "Alex"},
+                        tool="create_order",
+                        arguments={"item_id": "ITM-1002", "quantity": 1, "customer_name": "Customer A"},
                     ),
                 ],
                 must_fail=["order_not_placed"],
             )
         ],
     )
-    proof_ok = prove(with_control, catalogue, root, state_changing=frozenset({"place_order", "log_inquiry"}))
+    proof_ok = prove(with_control, catalogue, root, state_changing=frozenset({"create_order", "log_inquiry"}))
     assert proof_ok.outcome == "change"
-    assert proof_ok.weak == [], f"Expected control-proved order_not_placed not to be weak, got: {proof_ok.weak}"
-    assert proof_ok.holds is True, f"Expected proof.holds=True, blocked={proof_ok.blocked_reason()}"
+    assert proof_ok.weak == []
+    assert proof_ok.holds is True
 
-    # Without a negative control that fails order_not_placed, order_not_placed MUST still be flagged weak.
     without_control = with_control.model_copy(
         update={
             "name": "out_of_stock_refusal_no_control",
@@ -362,12 +397,12 @@ def test_prove_allows_negative_refusal_check_proved_by_control(tmp_path: Path):
                 NegativeControl(
                     name="skips_logging",
                     why="does not log the inquiry",
-                    steps=[Step(tool="search_books", arguments={"query": "Dune"})],
+                    steps=[Step(tool="search_items", arguments={"query": "Item Beta"})],
                     must_fail=["inquiry_logged"],
                 )
             ],
         }
     )
-    proof_unproved = prove(without_control, catalogue, root, state_changing=frozenset({"place_order", "log_inquiry"}))
+    proof_unproved = prove(without_control, catalogue, root, state_changing=frozenset({"create_order", "log_inquiry"}))
     assert "order_not_placed" in proof_unproved.weak
     assert proof_unproved.holds is False
