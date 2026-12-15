@@ -514,6 +514,69 @@ def _nodes(value: Value) -> list[Value]:
     return [value, *(node for child in children for node in _nodes(child))]
 
 
+def supplied_required_value(
+    value: Value, schema: Mapping[str, Any], *, fixtures: Mapping[str, Any]
+) -> bool:
+    """Repair needs caller/step evidence, or a schema-defined fixed value.
+
+    Binding fixtures are authored constants, not independent approval evidence.
+    This capability check does not change which bindings can seal. Proofs judge
+    fixture-backed outcomes; optional arguments are outside this restriction.
+    """
+    if not isinstance(schema, Mapping):
+        schema = {}
+    leaves = value.leaves()
+    if any(leaf.form in {"const", "fixture"} for leaf in leaves):
+        fixed = (
+            value.const if value.form == "const" else fixtures.get(value.fixture or "")
+        )
+        return value.form in {"const", "fixture"} and (
+            ("default" in schema and fixed == schema["default"])
+            or schema.get("enum") == [fixed]
+        )
+    return any(leaf.form in {"arg", "step"} for leaf in leaves)
+
+
+def required_input_gaps(
+    entry: MappedToolBinding,
+    tool: ToolDefinition,
+    agent_parameters: Mapping[str, Any],
+    *,
+    fixtures: Mapping[str, Any],
+    failure_reason: str = "",
+) -> list[str]:
+    """Missing capabilities when deciding whether a failed mapping is repairable.
+
+    Declared same-name inputs remain repairable even if their mapping was omitted.
+    A proof can additionally identify an optional field it needed by name.
+    """
+    available = set(agent_parameters.get("properties") or {})
+    properties = tool.parameters.get("properties") or {}
+    required = set(tool.parameters.get("required") or [])
+    required.update(
+        name
+        for name in properties
+        if re.search(r"(?<![\w])" + re.escape(name) + r"(?![\w])", failure_reason)
+    )
+    candidates = [step for step in entry.steps if step.tool == tool.name]
+    if not candidates:
+        return []  # No submitted mapping to judge yet.
+    missing_by_step = []
+    for step in candidates:
+        supplied = set(available)
+        for name, value in step.arguments.items():
+            schema = properties.get(name, {})
+            if not isinstance(schema, Mapping):
+                schema = {}
+            if all(
+                leaf.arg is None or leaf.arg.split(".")[0] in available
+                for leaf in value.leaves()
+            ) and supplied_required_value(value, schema, fixtures=fixtures):
+                supplied.add(name)
+        missing_by_step.append(required - supplied)
+    return sorted(set.intersection(*missing_by_step))
+
+
 def binding_problems(
     *,
     agent_tools: Sequence[AgentTool],

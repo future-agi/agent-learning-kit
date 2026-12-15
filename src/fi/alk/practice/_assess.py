@@ -61,16 +61,34 @@ def assess(
     calibration_mass_by_cell: Dict[str, float] = {}
     for cell in cells:
         for _ in range(max(1, int(repeats))):
-            meter.charge("assess", 1)
+            if meter.remaining() < 1:
+                meter.charge("assess", 1)
             scored = cell_scorer(cell)
+            verdict = str(scored.get("verdict", "pass"))
+            executed = bool(scored.get("executed", True)) and verdict != "void"
+            if executed:
+                meter.charge("assess", 1)
+            provenance: Dict[str, Any] = {
+                "round": round_no,
+                "seed": seed,
+                "executed": executed,
+            }
+            if scored.get("agent_type"):
+                provenance["agent_type"] = str(scored.get("agent_type"))
+            if scored.get("metric_averages"):
+                provenance["metric_averages"] = dict(scored.get("metric_averages") or {})
+            if not executed:
+                provenance["unscored"] = True
+                if scored.get("error"):
+                    provenance["error"] = str(scored.get("error"))
             row = _loss.verdict_row(
                 eval_ref=scored.get("eval", "agent_report"),
                 cell=cell,
                 scalar=float(scored.get("scalar", 0.0)),
-                verdict=str(scored.get("verdict", "pass")),
+                verdict=verdict,
                 evidence_class=str(scored.get("evidence_class", "local_gate")),
-                fidelity_admissible=bool(scored.get("fidelity_admissible", True)),
-                provenance={"round": round_no, "seed": seed},
+                fidelity_admissible=bool(scored.get("fidelity_admissible", True)) and executed,
+                provenance=provenance,
             )
             verdicts.append(row)
             if row["verdict"] == "unstable":

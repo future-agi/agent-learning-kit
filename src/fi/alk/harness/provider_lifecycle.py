@@ -311,6 +311,7 @@ def build_lifecycle_invocation(
     required_secret_values: Mapping[str, str],
     output_relative_path: str,
     receipt_path: Path | None = None,
+    extra_environment: Mapping[str, str] | None = None,
 ) -> LifecycleInvocation:
     missing = sorted(
         name for name in required_secret_values if not required_secret_values.get(name)
@@ -352,6 +353,7 @@ def build_lifecycle_invocation(
         "ALK_EVENT_URL": context.event_url,
         "ALK_TOOL_BASE_URL": context.tool_base_url,
         **required_secret_values,
+        **(extra_environment or {}),
     }
     if receipt_path is not None:
         environment["ALK_PROVIDER_RECEIPT"] = str(receipt_path)

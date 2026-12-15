@@ -1,0 +1,77 @@
+{
+  "name": "quote_extension_guest_declines",
+  "scenario_key": "quote-extension-guest-declines",
+  "scenario_id": "",
+  "use_case": "Quotes, rates, taxes and folios",
+  "branch": "Fatima Hassan asks the price of adding Thursday night 19 November to her accessible Boston stay; the quote gives the new total and difference; she decides not to go ahead, so nothing changes",
+  "tests": "the agent quotes the change, reads back the price and expiry, and commits nothing when the guest declines",
+  "instruction": "You are booked at Meridian Harbor Boston from 16 to 19 November in the accessible king. Ask how much one more night (leaving Friday 20 November) would cost. After hearing the price, decide not to go ahead.\n\nYour details:\n- Name: Fatima Hassan\n- Confirmation number: MH-41366\n- Email on the booking: fatima.hassan@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Fatima Hassan",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Nurse",
+    "personality": "Skeptical and probing",
+    "communication_style": "Polite but firm",
+    "location": "United States",
+    "initial_message": "Hi, how much would it be to add one more night in Boston?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G15",
+    "reservation_id": "R15",
+    "inventory_night": "P1-AK:2026-11-19"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Hassan",
+        "confirmation_number": "MH-41366"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R15",
+        "new_check_out": "2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "quote",
+    "disposition": "declined",
+    "interaction": "single_request",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "quote_given_not_committed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

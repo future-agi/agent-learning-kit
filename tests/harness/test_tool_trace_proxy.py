@@ -729,3 +729,319 @@ def test_the_proxy_tells_a_test_condition_from_its_own_failure(monkeypatch, outc
     handler._enter()
 
     assert replies == [(status, detail)]
+
+
+class _FailingConn:
+    def __init__(self, error: Exception):
+        self._error = error
+        self.closed = False
+        self.close_calls = 0
+
+    def execute(self, *_args):
+        raise self._error
+
+    def close(self):
+        self.close_calls += 1
+        self.closed = True
+
+
+class _RowConn:
+    def __init__(self, row: tuple | None):
+        self._row = row
+        self.closed = False
+
+    def execute(self, *_args):
+        return SimpleNamespace(fetchone=lambda: self._row)
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.mark.parametrize(
+    "error_factory",
+    [
+        lambda psycopg: psycopg.errors.AdminShutdown("terminating connection due to administrator command"),
+        lambda psycopg: psycopg.errors.CrashShutdown("crash shutdown"),
+        lambda psycopg: psycopg.OperationalError("server closed the connection unexpectedly"),
+        lambda psycopg: psycopg.InterfaceError("the connection is closed"),
+    ],
+    ids=["AdminShutdown", "CrashShutdown", "OperationalError", "InterfaceError"],
+)
+def test_a_faults_connection_the_world_reset_terminated_is_reopened_once(monkeypatch, error_factory):
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy as tp
+
+    expected = [{"tool": "list_faq_topics", "mode": "unavailable"}]
+    dead = _FailingConn(error_factory(psycopg))
+    fresh = _RowConn((expected, "42"))
+    connects: list[tuple[tuple, dict]] = []
+
+    def _fake_connect(*args, **kwargs):
+        connects.append((args, kwargs))
+        return fresh
+
+    monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
+    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", dead)
+    monkeypatch.setattr(tp, "_FAULTS_TRIAL", None)
+    monkeypatch.setattr(psycopg, "connect", _fake_connect)
+
+    assert tp._trial_faults() == expected
+    assert len(connects) == 1
+    assert dead.close_calls == 1
+    assert tp._FAULTS_CONNECTION is fresh
+    assert tp._FAULTS_TRIAL == "42"
+
+
+def test_a_reopened_faults_connection_that_also_fails_holds_and_is_not_kept(monkeypatch):
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy as tp
+
+    dead = _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command"))
+    connect_calls = 0
+
+    def _failing_connect(*_args, **_kwargs):
+        nonlocal connect_calls
+        connect_calls += 1
+        raise psycopg.errors.CannotConnectNow("the database system is starting up")
+
+    monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
+    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", dead)
+    monkeypatch.setattr(psycopg, "connect", _failing_connect)
+
+    with pytest.raises(psycopg.errors.CannotConnectNow):
+        tp._trial_faults()
+    assert connect_calls == 1
+    assert dead.close_calls == 1
+    assert tp._FAULTS_CONNECTION is None
+
+    # A fresh connect failure (not a reused handle) must not retry twice.
+    with pytest.raises(psycopg.errors.CannotConnectNow):
+        tp._trial_faults()
+    assert connect_calls == 2
+    assert tp._FAULTS_CONNECTION is None
+
+    # Once the database comes back, the next call opens a new handle and succeeds.
+    fresh = _RowConn(([], "99"))
+    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: fresh)
+    assert tp._trial_faults() == []
+    assert tp._FAULTS_CONNECTION is fresh
+
+
+def test_a_query_error_on_a_live_faults_connection_is_not_retried(monkeypatch):
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy as tp
+
+    live = _FailingConn(psycopg.errors.InsufficientPrivilege("permission denied for table _alk_trial_faults"))
+    connects: list[object] = []
+
+    monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
+    monkeypatch.setattr(tp, "_FAULTS_CONNECTION", live)
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **kw: connects.append((a, kw)))
+
+    with pytest.raises(psycopg.errors.InsufficientPrivilege):
+        tp._trial_faults()
+    assert connects == []
+    assert live.close_calls == 0
+    assert tp._FAULTS_CONNECTION is live
+
+
+def test_a_non_strict_read_reopens_a_terminated_connection_too(monkeypatch):
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy as tp
+
+    fresh = _RowConn((123.5, {"refund": 99.0}))
+
+    monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
+    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: fresh)
+
+    assert tp._trial_row("worker_deadline_at, worker_deadlines") == (123.5, {"refund": 99.0})
+    assert tp._FAULTS_CONNECTION is fresh
+
+    # When both the reused handle and its reconnect fail, non-strict returns None and drops the dead handle.
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
+    monkeypatch.setattr(
+        psycopg,
+        "connect",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(psycopg.OperationalError("connection refused")),
+    )
+    assert tp._trial_row("worker_deadline_at, worker_deadlines") is None
+    assert tp._FAULTS_CONNECTION is None
+
+
+def test_world_door_commits_write_after_terminated_faults_connection_reconnects(monkeypatch):
+    import psycopg
+
+    from fi.alk.harness import tool_trace_proxy as tp
+    from fi.alk.harness.world_door import AGENT, DictRoster, Executed, MemoryLog, ToolCall, WorldDoor
+
+    class _WorldExec:
+        def __init__(self):
+            self.seen: list[str] = []
+
+        def run(self, call: ToolCall) -> Executed:
+            self.seen.append(call.action)
+            return Executed(200, {"ok": True})
+
+    monkeypatch.setattr(tp, "DATABASE_URL", "postgresql://example")
+    monkeypatch.setattr(
+        tp,
+        "_FAULTS_CONNECTION",
+        _FailingConn(psycopg.errors.AdminShutdown("terminating connection due to administrator command")),
+    )
+    monkeypatch.setattr(psycopg, "connect", lambda *_args, **_kwargs: _RowConn(([], "7")))
+
+    executor = _WorldExec()
+    door = WorldDoor(executor, MemoryLog(), DictRoster({}), faults=tp._trial_faults)
+    outcome = door.enter(
+        ToolCall(action="mcp", name="mcp", actor=AGENT, method="POST", arguments={"method": "tools/call"})
+    )
+
+    assert outcome.outcome == "committed"
+    assert outcome.status == 200
+    assert executor.seen == ["mcp"]
+
+
+def test_two_concurrent_calls_against_one_world_write_and_read_only_their_own_rows(
+    proxy, store
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+    from fi.alk.harness.world_door import CALL_EXECUTION_ID_HEADER, PostgresLog
+
+    url, _rows = proxy
+    dsn = store.dsn()
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-concurrent",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "database": RuntimeEndpoint(
+                capability="database",
+                protocol="postgres",
+                address=dsn,
+                configuration_name="DATABASE_URL",
+            )
+        },
+    )
+    barrier = threading.Barrier(2)
+
+    def run_call(call_execution_id: str, item_id: str) -> tuple[list[dict], list[str]]:
+        barrier.wait(timeout=10)
+        cr._clear_tool_trace_calls(dsn, call_execution_id=call_execution_id)
+        status, _body = _post(
+            url,
+            "/ok",
+            {"item": item_id},
+            **{CALL_EXECUTION_ID_HEADER: call_execution_id},
+        )
+        assert status == 201
+        barrier.wait(timeout=10)
+        # A second clear for the other call must not wipe this call's rows.
+        own_calls = cr.collect_tool_trace_calls(
+            runtime, strict=True, call_execution_id=call_execution_id
+        )
+        own_log_rows = PostgresLog(dsn).rows(call_execution_id=call_execution_id)
+        return own_log_rows, [
+            f"{call.name}:{call.arguments.get('item')}:{call.call_execution_id}"
+            for call in own_calls
+        ]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(run_call, "call-alpha", "A1")
+        second = pool.submit(run_call, "call-beta", "B2")
+        alpha_rows, alpha_calls = first.result(timeout=20)
+        beta_rows, beta_calls = second.result(timeout=20)
+
+    assert alpha_calls == ["ok:A1:call-alpha"]
+    assert beta_calls == ["ok:B2:call-beta"]
+    assert [row["call_execution_id"] for row in alpha_rows] == ["call-alpha"]
+    assert [row["call_execution_id"] for row in beta_rows] == ["call-beta"]
+
+
+def test_old_table_without_call_execution_id_column_still_writes_and_reads(
+    proxy, store
+):
+    import psycopg
+
+    from fi.alk.harness import call_runner as cr
+    from fi.alk.harness.process_runtime import (
+        EnvironmentRuntime,
+        RuntimeEndpoint,
+        RuntimeState,
+    )
+    from fi.alk.harness.world_door import CALL_EXECUTION_ID_HEADER, PostgresLog
+
+    url, rows = proxy
+    dsn = store.dsn()
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        connection.execute("DROP TABLE _alk_tool_trace")
+        connection.execute(
+            "CREATE TABLE _alk_tool_trace (id bigserial PRIMARY KEY, name text NOT NULL, arguments jsonb NOT NULL, "
+            "result jsonb, ok boolean NOT NULL, error text, at double precision NOT NULL)"
+        )
+
+    assert (
+        _post(
+            url,
+            "/ok",
+            {"item": "stale"},
+            **{CALL_EXECUTION_ID_HEADER: "call-stale"},
+        )[0]
+        == 201
+    )
+    assert len(rows()) == 1
+    # An old table without call_execution_id falls back to the legacy full clear.
+    cr._clear_tool_trace_calls(dsn, call_execution_id="call-other")
+    assert rows() == []
+
+    assert (
+        _post(
+            url,
+            "/ok",
+            {"item": "legacy"},
+            **{CALL_EXECUTION_ID_HEADER: "call-legacy"},
+        )[0]
+        == 201
+    )
+    runtime = EnvironmentRuntime(
+        runtime_id="rt-legacy",
+        world_index=0,
+        bundle_digest="sha256:" + "0" * 64,
+        state=RuntimeState.READY,
+        endpoints={
+            "database": RuntimeEndpoint(
+                capability="database",
+                protocol="postgres",
+                address=dsn,
+                configuration_name="DATABASE_URL",
+            )
+        },
+    )
+    calls = cr.collect_tool_trace_calls(
+        runtime, strict=True, call_execution_id="call-legacy"
+    )
+    assert [(call.name, call.arguments) for call in calls] == [
+        ("ok", {"item": "legacy"})
+    ]
+    assert len(PostgresLog(dsn).rows(call_execution_id="call-legacy")) == 1
+    assert len(rows()) == 1

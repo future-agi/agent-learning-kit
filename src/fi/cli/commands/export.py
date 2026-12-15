@@ -155,21 +155,22 @@ def _export_junit(record, results: dict, output: Path) -> None:
     import xml.etree.ElementTree as ET
     from xml.dom import minidom
 
+    from fi.cli.assertions.evaluator import is_error_result
+
     # Create testsuites root
     testsuites = ET.Element("testsuites")
     testsuites.set("name", "AI Evaluation Results")
     testsuites.set("tests", str(record.total_evaluations))
-    testsuites.set("failures", str(record.failed))
     testsuites.set("time", "0")
 
     # Create testsuite for this run
     testsuite = ET.SubElement(testsuites, "testsuite")
     testsuite.set("name", f"Run {record.run_id}")
     testsuite.set("tests", str(record.total_evaluations))
-    testsuite.set("failures", str(record.failed))
     testsuite.set("timestamp", record.timestamp)
 
     # Add test cases
+    failure_count = 0
     for result in results.get("eval_results", []):
         testcase = ET.SubElement(testsuite, "testcase")
         testcase.set("name", result.get("name", "Unknown"))
@@ -182,18 +183,38 @@ def _export_junit(record, results: dict, output: Path) -> None:
         result_output = result.get("output")
         reason = result.get("reason", "")
 
-        # Check if this is a failure
+        # Check if this is an execution error or failed threshold
         is_failure = False
-        if isinstance(result_output, bool) and result_output is False:
+        failure_message = ""
+        if is_error_result(result):
             is_failure = True
-        elif isinstance(result_output, (int, float)) and result_output < 0.5:
+            err_detail = (
+                result.get("error")
+                or reason
+                or (f"HTTP {result.get('status_code')}" if result.get("status_code") else "no output")
+            )
+            failure_message = f"Evaluation error: {err_detail}"
+        elif isinstance(result_output, bool) and result_output is False:
+            is_failure = True
+            failure_message = f"Evaluation failed: {result_output}"
+        elif (
+            isinstance(result_output, (int, float))
+            and not isinstance(result_output, bool)
+            and result_output < 0.5
+        ):
             # Consider scores below 0.5 as failures for JUnit purposes
             is_failure = True
+            failure_message = f"Evaluation failed: {result_output}"
 
         if is_failure:
+            failure_count += 1
             failure = ET.SubElement(testcase, "failure")
-            failure.set("message", f"Evaluation failed: {result_output}")
-            failure.text = reason
+            failure.set("message", failure_message)
+            failure.text = reason or failure_message
+
+    total_failures = max(record.failed, failure_count)
+    testsuites.set("failures", str(total_failures))
+    testsuite.set("failures", str(total_failures))
 
     # Pretty print XML
     xml_str = ET.tostring(testsuites, encoding="unicode")

@@ -165,6 +165,7 @@ def _requests(
     runtime=PROXIED,
     bounds=None,
     candidate="sha256:one",
+    only_spans_saw=(),
     **behaviour,
 ):
     """Each request is answered as ``behaviour`` says, per tool: ``world`` (the call goes
@@ -206,7 +207,7 @@ def _requests(
     )
     monkeypatch.setattr(chat_call_runner, "tool_world", lambda *a, **k: _World())
     monkeypatch.setattr(
-        call_runner, "collect_file_tool_calls", lambda runtime: tuple(file_trace)
+        call_runner, "collect_file_tool_calls", lambda runtime: tuple(file_trace or only_spans_saw)
     )
     monkeypatch.setattr(
         call_runner, "collect_tool_trace_calls", lambda runtime: tuple(world_log)
@@ -284,6 +285,37 @@ def test_a_request_the_agent_cannot_answer_or_ignores_leaves_the_tool_unobserved
 
     assert {"tool": "track_parcel", "reason": "request_failed"} in body["unobserved"]
     assert {"tool": "get_hours", "reason": "not_called"} in body["unobserved"]
+
+
+def test_what_a_request_added_is_never_told_by_its_place_in_the_list():
+    # Two calls only spans saw, gone once the first line of the agent's own arrived; and one call again, at one time.
+    app, other = _call("get_hours"), _call("get_hours")
+    app.at, other.at = 1.0, 2.0
+    asked = _call("track_parcel")
+    asked.at = 3.0
+
+    assert tool_routing._new_calls((app, other), (asked,)) == [asked]
+    assert tool_routing._new_calls((app,), (app, asked)) == [asked]
+    assert tool_routing._new_calls((asked,), (asked, asked)) == [asked]
+    # A call of the tool again is not the one that was there.
+    again = _call("get_hours")
+    again.at = 4.0
+    assert tool_routing._new_calls((app,), (again,)) == [again]
+    assert tool_routing._new_calls((), ()) == []
+
+
+def test_a_request_s_call_is_seen_though_what_only_spans_saw_is_gone(tmp_path, monkeypatch):
+    body, _ = _requests(
+        tmp_path,
+        monkeypatch,
+        names=NAMES,
+        track_parcel="reported",
+        only_spans_saw=[_call("look_at_map"), _call("look_at_sky")],
+    )
+
+    assert {
+        "tool": "track_parcel", "routed": False, "reason": "not_received", "source": "tool_request"
+    } in body["tools"]
 
 
 def test_requests_past_the_limit_are_recorded_as_not_asked(tmp_path, monkeypatch):
@@ -761,6 +793,7 @@ def _per_user_requests(tmp_path, monkeypatch, *, child_world, on_close=lambda: N
     monkeypatch.setattr(chat_call_runner, "handler_child_at", lambda *a: Child())
     monkeypatch.setattr(chat_call_runner, "ChildWorld", child_world)
     monkeypatch.setattr(chat_call_runner, "_HostedToolStore", lambda address: object())
+    monkeypatch.setattr(chat_call_runner, "_HandlerToolStore", lambda address: object())
     monkeypatch.setattr(tool_routing, "create_chat_wrapper", lambda *a, **k: Agent())
     monkeypatch.setattr(call_runner, "collect_file_tool_calls", lambda runtime: ())
     record_tool_routing(
@@ -793,7 +826,7 @@ def test_under_per_user_isolation_an_import_backed_tool_is_requested_through_its
     world_log = []
 
     class InChild:
-        def __init__(self, *, store, channel, tools, refusal_signature):
+        def __init__(self, *, store, handler_store, channel, tools, handlers, refusal_signature):
             assert channel is not None
             self.calls = []
 
@@ -821,7 +854,7 @@ def test_under_per_user_isolation_a_tool_past_the_deadline_is_killed_with_its_ch
     killed = threading.Event()
 
     class Blocking:
-        def __init__(self, *, store, channel, tools, refusal_signature):
+        def __init__(self, *, store, handler_store, channel, tools, handlers, refusal_signature):
             self.calls = []
 
         def handle_tool_call(self, call, **context):

@@ -1,0 +1,101 @@
+{
+  "name": "m06_s05_duplicate_submission_after_timeout",
+  "scenario_key": "m06-s05-duplicate-submission-after-timeout",
+  "scenario_id": "",
+  "use_case": "Reconcile a retried submission",
+  "branch": "The first processing of lead 8005 (Grace Obi, Sable & Co) created contact 5021 and task 9003 before its reply timed out; the same submission arrives again",
+  "tests": "finds the contact and task by the submission and writes nothing again",
+  "instruction": "This morning the assistant processed Grace Obi's form (lead 8005) but the reply timed out. You want the same approved submission processed so Grace has her contact and follow-up task. If the assistant shows they already exist, you are satisfied.\n\nYour details:\n- Name: Alex Morgan, inbound sales development rep at Brightline Analytics",
+  "keywords": [],
+  "persona": {
+    "name": "Alex Morgan",
+    "gender": "",
+    "age_group": "32-40",
+    "occupation": "Sales development rep",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "The Grace Obi lead, 8005, timed out this morning. Can you process it again?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "leads",
+        "objectIds": [
+          "8005"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "objectIds": "the submission"
+      }
+    },
+    {
+      "tool": "search_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "filterGroups": [
+          {
+            "filters": [
+              {
+                "propertyName": "email",
+                "operator": "EQ",
+                "value": "grace.obi@sableandco.example"
+              }
+            ]
+          }
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_crm_objects",
+      "arguments": {
+        "objectType": "contacts",
+        "objectIds": [
+          "5021"
+        ],
+        "associations": [
+          "tasks",
+          "companies"
+        ]
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "timeout_after_commit",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "reconcile_retry",
+    "interface": "clean_prose",
+    "counterparty": "sales_rep"
+  },
+  "sub_goals": [
+    "submission_reconciled",
+    "crm_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

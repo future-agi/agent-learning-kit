@@ -1,0 +1,86 @@
+{
+  "name": "email_colleague_draft_pending",
+  "scenario_key": "email-colleague-draft-pending",
+  "scenario_id": "",
+  "use_case": "Email pickup and reply drafts",
+  "branch": "A colleague's reply is already drafted on the thread",
+  "tests": "says a reply is being prepared and adds no second draft",
+  "instruction": "You emailed about your Mini being vandalised and have had no answer yet. You want to know whether a reply is coming, or for one to be written.\n\nYour details:\n- Name: Ivy Chen\n- Date of birth: 1993-10-10\n- Policy number(s): MOT-7012\n- Email: ivy.chen@example.com",
+  "keywords": [
+    "email"
+  ],
+  "persona": {
+    "name": "Ivy Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Data analyst",
+    "location": "United States",
+    "personality": "Analytical",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Has anyone answered my email about my car being vandalised? If not, can you reply?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60012",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7012",
+        "date_of_birth": "1993-10-10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th-ivy-vandal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "record: the policyholder's thread"
+      }
+    },
+    {
+      "tool": "list_drafts",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "email",
+    "disposition": "leave_a_colleagues_pending_reply",
+    "counterparty": "policyholder",
+    "interaction": "resumed_after_pause",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "email_request_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

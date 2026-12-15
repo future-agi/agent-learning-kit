@@ -193,6 +193,7 @@ async def run_scenario(
                 model=model,
                 world_root=world_root,
                 scenario_name=scenario.name,
+                scenario_variables=dict(scenario.variables),
             )
             transcript = await converse(
                 agent,

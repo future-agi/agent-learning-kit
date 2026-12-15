@@ -4,6 +4,7 @@ The HTTP surface of the world's door (`world_door.py`): every rule lives in the 
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
@@ -14,7 +15,9 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
     from world_door import (
         pinned_options,
         AGENT,
+        CALL_EXECUTION_ID_HEADER,
         HttpExecutor,
+        MCP_REQUEST_HEADERS,
         PostgresLog,
         PostgresRecords,
         PostgresRoster,
@@ -32,8 +35,10 @@ try:  # Beside the proxy in a bundle; the harness package when run from source.
         WorldDoor,
         action_tool,
         declared_read,
+        forwarded,
         is_timeout,
         method_action,
+        read_call_execution_id_file,
         route_values,
         world_action,
     )
@@ -41,7 +46,9 @@ except ImportError:  # pragma: no cover - imported as part of the package
     from fi.alk.harness.world_door import (  # type: ignore[no-redef]
         pinned_options,
         AGENT,
+        CALL_EXECUTION_ID_HEADER,
         HttpExecutor,
+        MCP_REQUEST_HEADERS,
         PostgresLog,
         PostgresRecords,
         PostgresRoster,
@@ -59,8 +66,10 @@ except ImportError:  # pragma: no cover - imported as part of the package
         WorldDoor,
         action_tool,
         declared_read,
+        forwarded,
         is_timeout,
         method_action,
+        read_call_execution_id_file,
         route_values,
         world_action,
     )
@@ -89,6 +98,10 @@ _FAULTS_CONNECTION = None
 _FAULTS_LOCK = threading.Lock()
 # The version of the faults row last read: the runner rewrites it at every trial's start, so a new version is a new trial.
 _FAULTS_TRIAL = None
+# Psycopg exception base class names checked across an exception's MRO so psycopg stays out of top-level imports:
+# any OperationalError or InterfaceError (including AdminShutdown, CrashShutdown, CannotConnectNow, dropped sockets,
+# and closed handles) drops the cached handle and retries once on a fresh connection.
+_RECONNECT_ERRORS = frozenset({"OperationalError", "InterfaceError"})
 
 
 def _trial_row(column: str, *, strict: bool = False) -> tuple | None:
@@ -98,20 +111,33 @@ def _trial_row(column: str, *, strict: bool = False) -> tuple | None:
     if not DATABASE_URL:
         return None
     with _FAULTS_LOCK:
-        try:
-            if _FAULTS_CONNECTION is None or _FAULTS_CONNECTION.closed:
-                import psycopg
+        for retried in (False, True):
+            reused = _FAULTS_CONNECTION is not None and not _FAULTS_CONNECTION.closed
+            try:
+                if not reused:
+                    import psycopg
 
-                _FAULTS_CONNECTION = psycopg.connect(
-                    DATABASE_URL, autocommit=True, connect_timeout=5, options=pinned_options()
-                )
-            return _FAULTS_CONNECTION.execute(
-                f"SELECT {column} FROM public._alk_trial_faults WHERE id = 1"  # noqa: S608 - a fixed column name
-            ).fetchone()
-        except Exception as exc:  # noqa: BLE001 - no table or column: nothing was ever set this trial
-            if strict and type(exc).__name__ not in {"UndefinedTable", "UndefinedColumn"}:
-                raise
-            return None
+                    _FAULTS_CONNECTION = psycopg.connect(
+                        DATABASE_URL, autocommit=True, connect_timeout=5, options=pinned_options()
+                    )
+                return _FAULTS_CONNECTION.execute(
+                    f"SELECT {column} FROM public._alk_trial_faults WHERE id = 1"  # noqa: S608 - a fixed column name
+                ).fetchone()
+            except Exception as exc:  # noqa: BLE001 - no table or column: nothing was ever set this trial
+                if _RECONNECT_ERRORS & {cls.__name__ for cls in type(exc).__mro__}:
+                    # `closed` stays False until psycopg reads the server's termination (e.g. AdminShutdown after a
+                    # world reset): drop and close the handle on any OperationalError/InterfaceError so we reconnect
+                    # once on a reused handle and never leave a dead handle cached for the next call.
+                    dead, _FAULTS_CONNECTION = _FAULTS_CONNECTION, None
+                    with contextlib.suppress(Exception):
+                        if dead is not None:
+                            dead.close()
+                    if reused and not retried:
+                        continue
+                if strict and type(exc).__name__ not in {"UndefinedTable", "UndefinedColumn"}:
+                    raise
+                return None
+    return None
 
 
 def _trial_faults() -> list[dict]:
@@ -223,12 +249,30 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.end_headers()
             return
+        accept = (self.headers.get("accept") or "").lower()
+        if "text/event-stream" in accept and "application/json" not in accept:
+            # MCP's standalone server stream: the spec's 405 says this server offers none; never held open, never logged.
+            self._not_allowed("POST")
+            return
         self._enter()
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._enter()
 
-    do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = do_POST  # noqa: N815 - BaseHTTPRequestHandler API
+    do_PUT = do_PATCH = do_HEAD = do_OPTIONS = do_POST  # noqa: N815 - BaseHTTPRequestHandler API
+
+    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        route = self.path.split("?", 1)[0]
+        if route == "/mcp" or route.endswith("/mcp"):
+            self._not_allowed("GET, POST")
+            return
+        self._enter()
+
+    def _not_allowed(self, allow: str) -> None:
+        self.send_response(405)
+        self.send_header("allow", allow)
+        self.send_header("content-length", "0")
+        self.end_headers()
 
     def _call(self) -> ToolCall:
         size = int(self.headers.get("content-length") or 0)
@@ -262,6 +306,19 @@ class Handler(BaseHTTPRequestHandler):
         if isinstance(arguments, dict):
             # The values a templated route's path carries are the call's arguments too; the body's own win.
             arguments = {**route_values(actions, sealed), **arguments}
+        fallback_call_files = (
+            (
+                os.path.join(
+                    os.path.dirname(os.path.dirname(WORKER_CHANNELS_FILE)),
+                    "simulation_call_execution_id",
+                ),
+            )
+            if WORKER_CHANNELS_FILE
+            else ()
+        )
+        call_execution_id = (
+            self.headers.get(CALL_EXECUTION_ID_HEADER) or ""
+        ).strip() or read_call_execution_id_file(fallback_paths=fallback_call_files)
         return ToolCall(
             action=action,
             name=route.rstrip("/").rsplit("/", 1)[-1] or "unknown",
@@ -280,6 +337,8 @@ class Handler(BaseHTTPRequestHandler):
             tool=action_tool(actions, sealed),
             # A templated read (`GET <resource>.{id}`) covers each record it is called for, as an allow-list does.
             effect="read" if declared_read(READ_ACTIONS, sealed, (actions or {}).keys()) else "",
+            headers=forwarded(self.headers, MCP_REQUEST_HEADERS),
+            call_execution_id=call_execution_id,
         )
 
     def _enter(self) -> None:
@@ -312,6 +371,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(outcome.status)
         if outcome.content_type:
             self.send_header("content-type", outcome.content_type)
+        for header_name, header_value in outcome.headers.items():
+            self.send_header(header_name, header_value)
         if self.command != "HEAD":
             self.send_header("content-length", str(len(content)))
         self.end_headers()
