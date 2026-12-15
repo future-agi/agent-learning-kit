@@ -18,6 +18,7 @@ from pathlib import Path
 from . import files
 import re
 from collections.abc import Mapping, Sequence
+import dataclasses
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,7 +33,7 @@ from .errors import (
     WorldUsageError,
 )
 from .observation import HttpObservationHandle, ObservationWorld
-from .runtime import Call, refusal_code_for
+from .runtime import HANDLER_ROUTE, Call, refusal_code_for
 from .stores.postgres import PostgresStore
 from .workspace_channel import WorkspaceClient, WorkspaceService
 
@@ -71,6 +72,19 @@ _WRITE_VERBS = frozenset(
 # A route in `endpoint_for` naming a tool the bundle's MCP Toolbox serves, rather than a path behind the tool proxy.
 MCP_ROUTE = "mcp:"
 WORLD_MCP_ROUTE = "world_mcp:"
+
+
+def forward_in_agent(
+    handler_world: Any, tool: str, arguments: Mapping[str, Any] | None, *, record_as: str = ""
+) -> Call:
+    """Play `tool` with the agent's own code: its generated handler, run by `handler_world` (a `ChildWorld`, whose
+    handlers run in a handler child as the agent's process ran). Nothing of the agent's code runs in this process."""
+    if handler_world is None:
+        raise WorldUnavailable(f"no handler child is bound to this world, so {tool} cannot be played")
+    call = handler_world.call(tool, dict(arguments or {}))
+    if record_as and call.name != record_as:
+        call = dataclasses.replace(call, name=record_as)
+    return call
 
 
 def _catalogue_text(value: Any) -> str:
@@ -151,6 +165,8 @@ class HostedWorld(HttpObservationHandle):
         self._tool_proxy = ""
         self._mcp_toolbox = ""
         self._world_mcp = ""
+        # The handler child's world a `HANDLER_ROUTE` plays an in-process tool on, when a live proof binds one.
+        self._handler_world: Any = None
         self._site_url = ""
         self._site_key = ""
         self._site_tools: set[str] = set()
@@ -322,12 +338,15 @@ class HostedWorld(HttpObservationHandle):
         *,
         mcp_toolbox: str = "",
         world_mcp: str = "",
+        handler_world: Any = None,
     ) -> None:
         """Let `call` play the tools in `endpoint_for`: a path goes through the tool proxy, an `MCP_ROUTE` to the
-        bundle's MCP Toolbox at `mcp_toolbox`, and a `WORLD_MCP_ROUTE` to `world_mcp`."""
+        bundle's MCP Toolbox at `mcp_toolbox`, a `WORLD_MCP_ROUTE` to `world_mcp`, and a `HANDLER_ROUTE` to the
+        agent's own code in `handler_world`'s handler child."""
         self._tool_proxy = str(tool_proxy or "").rstrip("/")
         self._mcp_toolbox = str(mcp_toolbox or "").rstrip("/")
         self._world_mcp = str(world_mcp or "").rstrip("/")
+        self._handler_world = handler_world
         self.endpoint_for = {
             name: str(path).strip("/") for name, path in endpoint_for.items() if path
         }
@@ -651,6 +670,13 @@ class HostedWorld(HttpObservationHandle):
                 record_as=record_as,
                 record=record,
             )
+        if endpoint.startswith(HANDLER_ROUTE):
+            call = forward_in_agent(
+                self._handler_world, endpoint[len(HANDLER_ROUTE) :], arguments, record_as=record_as
+            )
+            if record:
+                self.calls.append(call)
+            return call
         if not self._tool_proxy:
             raise WorldUnavailable(
                 "no tool proxy is bound to this world, so no tool can be played"
@@ -791,7 +817,8 @@ class HostedWorld(HttpObservationHandle):
         Only a service-backed tool bound by `bind_tools` (or a simulated site handler bound by
         `bind_site_tools` during certification) can be played: its route behind the tool proxy or
         site server is the one wire format pinned here. A tool the agent runs in its own process
-        has no endpoint, and any other is not guessed at, so both refuse.
+        is played only where a live proof bound it to a handler child (`HANDLER_ROUTE`); unbound,
+        it has no endpoint, and any other is not guessed at, so both refuse.
         """
         endpoint = self.endpoint_for.get(name)
         if endpoint:

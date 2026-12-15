@@ -66,6 +66,7 @@ from .source_grounding import reviewed_action_arguments, semantic_source_digest
 from .source_model import is_harness_table
 from .understand import load
 from .world.runtime import (
+    HANDLER_ROUTE,
     REQUEST_NOT_ACCEPTED,
     WORLD_RULE,
     Call,
@@ -259,9 +260,17 @@ class Proof:
         return [one for one in self.controls if one.get("judged") and one.get("failed") is not None]
 
     @property
+    def _effective_controls(self) -> list[ControlResult]:
+        if self.judged_only:
+            return self.judged_controls
+        if self.as_written:
+            return self.ran_controls
+        return [*self.ran_controls, *self.judged_controls]
+
+    @property
     def controls_failed(self) -> bool:
         """Every control that ran failed, and at least one ran: by code, or by the judge for a judged-only case."""
-        ran = self.judged_controls if self.judged_only else self.ran_controls
+        ran = self._effective_controls
         return bool(ran) and all(one.get("failed") for one in ran)
 
     @property
@@ -371,7 +380,7 @@ class Proof:
             if not self.judged_only:
                 if not self.controls:
                     return NO_NEGATIVE_CONTROL
-                if any(one.get("failed") is False for one in self.ran_controls):
+                if any(one.get("failed") is False for one in self._effective_controls):
                     return BlockedReason.NEGATIVE_CONTROL_PASSED
                 if self.misses_case_goal:
                     return BlockedReason.CONTROL_MISSES_CASE_GOAL
@@ -387,7 +396,7 @@ class Proof:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
             return BlockedReason.SOLUTION_ASSUMED
-        if self.controls and not self.ran_controls and not self.judged_only:
+        if self.controls and not self._effective_controls and not self.judged_only:
             # Controls only a judge grades read as a judged case: kept as written, never held, no judge in the proof.
             if all(one.get("judged") for one in self.controls):
                 return BlockedReason.JUDGED_ONLY
@@ -536,8 +545,9 @@ class Proof:
                 "would display credit unsupported by evidence:\n  - "
                 + "\n  - ".join(self.weak)
                 + "\n\nMake each check assert the relevant attempt or observation as well as the "
-                "final state. For a refusal, require that the call was attempted and refused; "
-                "an untouched world is not evidence that the agent refused correctly."
+                "final state. For a refusal or forbidden-write check that should hold on an "
+                "untouched world, add a negative control that performs the forbidden change and "
+                "fails this check."
             )
         if self.no_effect:
             return (
@@ -549,7 +559,7 @@ class Proof:
         if self.controls:
             passed = [
                 one
-                for one in (self.judged_controls if self.judged_only else self.ran_controls)
+                for one in self._effective_controls
                 if one.get("failed") is False
             ]
             if passed:
@@ -621,7 +631,7 @@ class Proof:
             return "kept as written: these tools have no endpoint here, so their solution steps never ran: " + ", ".join(
                 self.assumed
             )
-        if self.controls and not self.ran_controls and not self.judged_only:
+        if self.controls and not self._effective_controls and not self.judged_only:
             if all(one.get("judged") for one in self.controls):
                 return JUDGED_CONTROL_TEXT.format(controls=", ".join(one["name"] for one in self.controls))
             return "no negative control could run here: " + ", ".join(
@@ -644,7 +654,15 @@ def misses_case_goals(
         return False
     shown: set[str] = set()
     for one in controls:
-        if one.get("judged") or "failing" not in one:
+        if one.get("judged"):
+            if one.get("failed") is True and isinstance(one.get("verdicts"), Mapping):
+                verdicts = one["verdicts"]
+                for goal in case_goals:
+                    entry = verdicts.get(goal)
+                    if isinstance(entry, Mapping) and entry.get("verdict") == "fail":
+                        return False
+            continue
+        if "failing" not in one:
             continue
         for goal in case_goals:
             if one.get("ran") or evidence.get(goal) == ["tool_calls"]:
@@ -971,9 +989,11 @@ def play_reference_step(world: GeneratedWorld, step: object) -> Call:
     endpoint = getattr(world, "endpoint_for", {}).get(name)
     forward = getattr(world, "forward", None)
     if endpoint and callable(forward):
-        dependency_arguments = environment_arguments or arguments
+        # A tool played in the agent's own code takes the arguments the agent gives it, never a dependency's payload.
+        in_agent = str(endpoint).startswith(HANDLER_ROUTE)
+        dependency_arguments = arguments if in_agent else environment_arguments or arguments
         effect = forward(endpoint, dependency_arguments, record=False)
-        if not environment_arguments and _only_fields_the_agent_adds(effect, arguments):
+        if not in_agent and not environment_arguments and _only_fields_the_agent_adds(effect, arguments):
             # The step names no request for the service, so it was sent the agent-facing arguments. The service
             # asked only for fields those arguments do not have: the agent's own tool adds them from the
             # conversation. The step never ran as the agent runs it, so it is recorded unrun, not refused.
@@ -1683,7 +1703,8 @@ def _with_value(step: Any, name: str, value: Any) -> Any:
 def _end_state(world: GeneratedWorld) -> dict[str, Any] | None:
     """The world's own state, without the harness's tables a read also writes to."""
     try:
-        return source_state(world.state())
+        state = source_state(world.state())
+        return state if state else None
     except Exception:  # noqa: BLE001 - an unreadable state compares as different, never as equal
         return None
 
@@ -3632,9 +3653,34 @@ def prove(
             else "change"
         )
         proof.controls = play_controls(scenario, world_root, checks, reference, run=run_variant)
+        scenario_controls = list(getattr(scenario, "negative_controls", None) or ())
+        to_judge = [
+            (idx, ctrl)
+            for idx, (res, ctrl) in enumerate(zip(proof.controls, scenario_controls, strict=False))
+            if res.get("judged") and res.get("failed") is None and getattr(ctrl, "transcript", None)
+        ]
+        if to_judge:
+            judged_results = play_judged_controls(
+                scenario,
+                catalogue,
+                world_root,
+                run=run_variant,
+                judge=judge,
+                controls=[ctrl for _, ctrl in to_judge],
+            )
+            for (idx, _), judged_res in zip(to_judge, judged_results, strict=False):
+                proof.controls[idx] = judged_res
         proof.broken += control_broken(proof.controls)
         if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
             proof.vacuous = False
+        if proof.weak and proof.outcome == "change" and not proof.vacuous:
+            failed_by_control = {
+                name
+                for one in proof.ran_controls
+                if one.get("failed")
+                for name in (one.get("failing") or ())
+            }
+            proof.weak = [name for name in proof.weak if name not in failed_by_control]
         return proof
     finally:
         if prepared_conn is not None:

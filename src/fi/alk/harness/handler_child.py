@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -173,6 +174,8 @@ class HandlerChild:
     sock: socket.socket
     # The child's cgroup leaf under per-user isolation: what the agent's code starts dies with it.
     leaf: containment.Leaf | None = None
+    # What the child reported of its interpreter (`executable`, `prefix`), when started as an agent's process ran.
+    started: dict[str, Any] | None = None
 
     def close(self) -> None:
         try:
@@ -211,10 +214,144 @@ def _open_source_to(source: Path, gid: int) -> None:
         path.chmod(path.stat().st_mode | (0o050 if path.is_dir() else 0o040))
 
 
-def _python(environment: dict[str, str]) -> str:
-    """The interpreter the agent's process finds first: its venv's, which the provider puts first on its `PATH`."""
-    path = environment.get("PATH")
-    return shutil.which("python3", path=path) or shutil.which("python", path=path) or sys.executable
+@dataclass(frozen=True)
+class Interpreter:
+    """The interpreter a handler child runs on, the `sys.prefix` it must report (None where it cannot be told from
+    outside), and where it was taken from."""
+
+    python: str
+    prefix: str | None
+    source: str
+
+
+_PYTHON_NAME = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _prefix_of(python: str) -> str | None:
+    """The `sys.prefix` `python` runs with when it is a venv's (its `pyvenv.cfg` one up), else None."""
+    venv = Path(python).parent.parent
+    return str(venv) if _is_file(venv / "pyvenv.cfg") else None
+
+
+def _at(python: str, source: str) -> Interpreter:
+    return Interpreter(python, _prefix_of(python), source)
+
+
+def _resolve(word: str, directory: Path | None, search_path: str | None) -> str | None:
+    """`word` as `execvp` finds it: a path (relative to `directory`), else on `search_path`."""
+    if "/" in word:
+        path = Path(word) if Path(word).is_absolute() or directory is None else Path(directory) / word
+        return str(path) if _is_file(path) else None
+    return shutil.which(word, path=search_path)
+
+
+_LARGEST_NOTE = 1024 * 1024
+
+
+def _recorded(environment: dict[str, str]) -> Interpreter | None:
+    """The interpreter the agent's own process says runs its declared tools: the tracer the hook places in every Python
+    the agent starts notes, in the process that arms those tools, its `sys.executable` and `sys.prefix`
+    (`livekit_tool_trace_bootstrap._note_armed`). The first record that armed any tool wins: the agent's process arms
+    them on import, before anything it starts could; a process it starts that imports none of them (an MCP server, a
+    helper, a tool on a venv of its own) writes no record. A record that is not signed with the start's token (one a
+    note left from an earlier start), a recorded interpreter that is no longer a file, or a note that cannot be read,
+    is no answer."""
+    trace = str(environment.get("HARNESS_TOOL_TRACE") or "").strip()
+    if not trace:
+        return None
+    # Imported here: call_runner is the heavy module that imports this one's users.
+    from .call_runner import ARMED_NOTE, verify_hook_record
+
+    note = Path(trace + ARMED_NOTE)
+    try:
+        if not note.is_file():
+            return None
+        with open(note, "rb") as handle:
+            lines = handle.read(_LARGEST_NOTE).decode("utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    token = environment.get("ALK_HOOK_AUTH_TOKEN") or None
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or not record.get("tools") or not verify_hook_record(record, token):
+            continue
+        executable, prefix = record.get("executable"), record.get("prefix")
+        named = isinstance(executable, str) and executable and isinstance(prefix, str) and prefix
+        # A recorded interpreter that is gone is passed over like an unsigned record: the next one may still be there.
+        if named and _is_file(Path(executable)):
+            return Interpreter(executable, prefix, "agent's tool tracer")
+    return None
+
+
+def _interpreter(agent: AgentProcess) -> Interpreter:
+    """The agent's own interpreter, in this order: (a) the one its process recorded where it armed its declared tools
+    (`_recorded`); without that record, (b) its run command's first word, when that names a Python; (c) the `.venv` in
+    its directory; (d) the first Python on its `PATH`."""
+    search_path = dict(agent.environment).get("PATH")
+    recorded = _recorded(dict(agent.environment))
+    if recorded is not None:
+        return recorded
+    if agent.command and _PYTHON_NAME.match(Path(agent.command[0]).name):
+        found = _resolve(agent.command[0], agent.cwd, search_path)
+        if found:
+            return _at(found, "run command")
+    venv = Path(agent.cwd) / ".venv"
+    if _is_file(venv / "bin" / "python"):
+        return Interpreter(str(venv / "bin" / "python"), str(venv), "directory venv")
+    found = shutil.which("python3", path=search_path) or shutil.which("python", path=search_path)
+    return _at(found, "PATH") if found else Interpreter(sys.executable, None, "harness")
+
+
+def _read_started(sock: socket.socket) -> dict[str, Any]:
+    """The child's first line, what it reports of its interpreter. It sends nothing else until asked."""
+    sock.settimeout(INIT_WRITE_TIMEOUT_SECONDS)
+    pending = b""
+    try:
+        while not pending.endswith(b"\n"):
+            chunk = sock.recv(1)
+            if not chunk:
+                raise EOFError("the handler child exited before it started")
+            pending += chunk
+            if len(pending) > 64 * 1024:
+                raise ValueError("the handler child sent an oversized start report")
+    finally:
+        sock.settimeout(None)
+    message = json.loads(pending)
+    started = message.get("started") if isinstance(message, dict) else None
+    if not isinstance(started, dict):
+        raise TypeError("the handler child sent no start report")
+    return started
+
+
+def _same_path(one: str, other: str) -> bool:
+    try:
+        return one == other or os.path.realpath(one) == os.path.realpath(other)
+    except OSError:
+        return one == other
+
+
+def _wrong_interpreter(started: dict[str, Any], chosen: Interpreter) -> str:
+    """Why the child is not running the interpreter chosen for it (`_interpreter`), or "" when it is: the same
+    `sys.prefix` where the choice says which, else the same executable."""
+    prefix, executable = str(started.get("prefix") or ""), str(started.get("executable") or "")
+    if chosen.prefix is not None and _same_path(prefix, chosen.prefix):
+        return ""
+    if chosen.prefix is None and _same_path(executable, chosen.python):
+        return ""
+    return (
+        f"handler_child_wrong_interpreter: the child ran {executable!r} (prefix {prefix!r}), not the agent's "
+        f"{chosen.python!r} (prefix {chosen.prefix!r}, from the {chosen.source})"
+    )
 
 
 def start_handler_child(
@@ -259,7 +396,9 @@ def start_handler_child(
         raise
     if agent is not None:
         # The agent's own environment, its secrets among them: its code reads them as it does in its process.
-        environment, python, directory = dict(agent.environment), _python(dict(agent.environment)), agent.cwd
+        environment, directory = dict(agent.environment), agent.cwd
+        chosen = _interpreter(agent)
+        python = chosen.python
     else:
         environment = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -297,9 +436,23 @@ def start_handler_child(
         with process.stdin:
             # An agent built from a folder imports its own modules by flat name, as it does in-process.
             paths = import_paths(str(source), subfolder) if source is not None else []
-            init = {"import_paths": paths, "most_bytes": MAX_MESSAGE_BYTES}
+            init = {"import_paths": paths, "most_bytes": MAX_MESSAGE_BYTES, **({"report_start": True} if agent else {})}
             _write_init(process.stdin.fileno(), json.dumps(init).encode("utf-8"))
     except BaseException:
         HandlerChild(process, parent_end, leaf).close()
         raise
-    return HandlerChild(process, parent_end, leaf)
+    child = HandlerChild(process, parent_end, leaf)
+    if agent is None:
+        return child
+    try:
+        child.started = _read_started(parent_end)
+    except (OSError, EOFError, ValueError, TypeError) as exc:
+        child.close()
+        raise CallAborted(f"handler_child_failed: {type(exc).__name__}: {exc}", code="call_failed") from exc
+    # The agent's code needs the agent's packages: a child on another interpreter fails every call it is given, which
+    # would read as the world refusing them. It is ours, and stops here.
+    wrong = _wrong_interpreter(child.started, chosen)
+    if wrong:
+        child.close()
+        raise CallAborted(wrong, code="call_failed")
+    return child

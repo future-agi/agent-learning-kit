@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import hashlib
+import hmac
 import io
 import json
 import os
@@ -739,6 +741,259 @@ def test_with_the_agent_s_process_named_the_child_runs_its_interpreter_environme
     }
     assert "AGENT_ONLY_TH" not in os.environ and sys.version_info[:2] != other
     assert importlib.util.find_spec("agent_only_th_handler_child") is None
+
+
+def _venv_with_mark(where: Path) -> Path:
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where)], check=True)
+    site = next(where.glob("lib/python*/site-packages"))
+    (site / "agent_only_th_pinned.py").write_text("MARK = 'from the agent venv'\n")
+    return where
+
+
+_PINNED_HANDLER = (
+    "import sys\n"
+    "def handle(args, db):\n"
+    "    import agent_only_th_pinned\n"
+    "    return {'mark': agent_only_th_pinned.MARK, 'prefix': sys.prefix}\n"
+)
+
+
+def test_the_child_runs_the_venv_the_agent_s_build_made_in_its_directory_whatever_its_path_finds_first(tmp_path):
+    """The agent's build made `.venv` in its directory; a `PATH` whose first python is another (here the harness's) does
+    not move the child off it. The child reports the interpreter it runs."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    venv = _venv_with_mark(directory / ".venv")
+    agent = AgentProcess({"PATH": f"{Path(sys.executable).parent}{os.pathsep}/usr/bin:/bin"}, directory)
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    try:
+        value = HandlerChannel(child.sock).run(_PINNED_HANDLER, "pinned", {}, Db(store=None))
+    finally:
+        child.close()
+    assert value == {"mark": "from the agent venv", "prefix": str(venv)}
+    assert child.started is not None and child.started["prefix"] == str(venv)
+
+
+def _stale_venv(where: Path) -> Path:
+    # A venv without the agent's packages: what a `.venv` left in the directory holds when the agent runs elsewhere.
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(where)], check=True)
+    return where
+
+
+def _run_pinned(tmp_path: Path, agent: AgentProcess) -> tuple[Any, HandlerChild]:
+    child = start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    try:
+        return HandlerChannel(child.sock).run(_PINNED_HANDLER, "pinned", {}, Db(store=None)), child
+    finally:
+        child.close()
+
+
+def _hooked(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """The tool tracer as the provider places it in every Python the agent starts (its `sitecustomize`), the agent's
+    declared tool in `agent_th_tools`, and the environment that turns it on, with the start's signing token."""
+    hook = tmp_path / "hook"
+    hook.mkdir()
+    harness = Path(handler_child.__file__).parent
+    shutil.copy2(harness / "livekit_tool_trace_bootstrap.py", hook / "sitecustomize.py")
+    for module in ("simulation_mark_bootstrap.py", "simulation_measure.py", "simulation_worker_events.py"):
+        shutil.copy2(harness / module, hook / module)
+    (hook / "agent_th_tools.py").write_text("def refund(order_id):\n    return 'refunded'\n")
+    trace = tmp_path / "calls.jsonl"
+    bindings = [{"name": "refund", "module": "agent_th_tools", "callable": "refund"}]
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "PYTHONPATH": str(hook),
+        "HARNESS_TOOL_TRACE": str(trace),
+        "ALK_TOOL_TRACE_BINDINGS": json.dumps(bindings),
+        "ALK_HOOK_AUTH_TOKEN": "th-start-token",
+    }
+    return trace, environment
+
+
+def _start(argv: list[str], environment: dict[str, str], directory: Path) -> None:
+    """Run what the provider would start for the agent, to the end: its tracer has written its note by then."""
+    subprocess.run(argv, env=environment, cwd=directory, check=True, timeout=60)
+
+
+_ARMS = "import agent_th_tools"
+
+
+def test_an_exec_d_agent_s_own_record_names_its_interpreter_over_the_run_command_and_a_stale_venv(tmp_path):
+    """`env FOO=1 venvA/python ...` (Poetry and entry-point scripts exec the same way): the run command names `env`,
+    the directory holds a stale `.venv`, and the agent's own tracer recorded venvA. The child runs on venvA."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    command = ("env", "FOO=1", str(real / "bin" / "python"), "-c", _ARMS)
+    _start(list(command), environment, directory)
+    value, child = _run_pinned(tmp_path, AgentProcess(environment, directory, command))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+    assert child.started is not None and child.started["prefix"] == str(real)
+
+
+def test_a_python_the_agent_starts_on_another_venv_does_not_move_the_child_off_the_agent_s(tmp_path):
+    """The agent on venvA starts a tool or stdio MCP server on venvB that imports the same tool module. Both record; the
+    agent's process armed first, so venvA wins (the order `uv run --no-sync python` leaves the run command no say in)."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    other = _venv_with_mark(tmp_path / "tool" / ".venv")
+    _, environment = _hooked(tmp_path)
+    starts_a_tool = f"{_ARMS}; import subprocess; subprocess.run([{str(other / 'bin' / 'python')!r}, '-c', {_ARMS!r}])"
+    _start([str(real / "bin" / "python"), "-c", starts_a_tool], environment, directory)
+    command = ("uv", "run", "--no-sync", "python", "-m", "agent")
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, command))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_a_launcher_s_child_agent_is_the_one_its_record_names(tmp_path):
+    """A launcher that is itself a Python (hatch / pdm run style), on another interpreter, imports none of the agent's
+    tools; the child it starts on venvA does, and records venvA. The run command names the launcher's Python."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    launches = f"import subprocess; subprocess.run([{str(real / 'bin' / 'python')!r}, '-c', {_ARMS!r}])"
+    command = (sys.executable, "-c", launches)
+    _start(list(command), environment, directory)
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, command))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_a_non_python_agent_s_python_helper_records_nothing_and_the_child_falls_back(tmp_path):
+    """A shell (or node) agent starts a Python helper on venvB that imports none of the agent's tools: no record, so
+    the child takes the fallback, here the first Python on the agent's `PATH`, never the helper's venv."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    helper = _venv_with_mark(tmp_path / "helper" / ".venv")
+    on_path = _venv_with_mark(tmp_path / "on-path")
+    _, environment = _hooked(tmp_path)
+    _start(["sh", "-c", f"{helper / 'bin' / 'python'} -c pass"], environment, directory)
+    assert not Path(environment["HARNESS_TOOL_TRACE"] + ".armed").exists()
+    environment["PATH"] = f"{on_path / 'bin'}{os.pathsep}/usr/bin:/bin"
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("sh", "-c", "node agent.js")))
+    assert value["prefix"] == str(on_path)
+
+
+def test_a_record_without_the_start_s_signature_is_not_read(tmp_path):
+    """A record not signed with this start's token (one an earlier start left, or one written by hand) is passed over,
+    and the child takes the fallback. The signature is no privilege boundary: the agent's code can read the token and
+    sign a record naming another interpreter, but that only changes which of the agent's own interpreters runs its own
+    handlers."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    forged = _venv_with_mark(tmp_path / "forged" / ".venv")
+    on_path = _venv_with_mark(tmp_path / "on-path")
+    _, environment = _hooked(tmp_path)
+    record = {"tracer": "declared_tools", "tools": ["refund"], "start": "1"}
+    record |= {"executable": str(forged / "bin" / "python"), "prefix": str(forged)}
+    Path(environment["HARNESS_TOOL_TRACE"] + ".armed").write_text(json.dumps(record) + "\n")
+    environment["PATH"] = f"{on_path / 'bin'}{os.pathsep}/usr/bin:/bin"
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("sh", "-c", "node agent.js")))
+    assert value["prefix"] == str(on_path)
+
+
+@pytest.mark.parametrize("call", ["os.execv(python, argv)", "os.execvpe(python, argv, dict(os.environ))"])
+def test_a_python_launcher_that_execs_the_agent_gets_the_agent_s_signed_record(tmp_path, call):
+    """`poetry run` style: a launcher on another interpreter, itself a Python with the hook, execs the agent on venvA.
+    The exec'd agent still gets the start's token, so its signed record names venvA over the run command's Python."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    python = str(real / "bin" / "python")
+    execs = f"import os; python = {python!r}; argv = [python, '-c', {_ARMS!r}]; {call}"
+    command = (sys.executable, "-c", execs)
+    _start(list(command), environment, directory)
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, command))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def _signed_note(environment: dict[str, str], *prefixes: Path) -> None:
+    """The note as the hook signs it, one record per prefix, in order, each naming that prefix's `bin/python`."""
+    lines = []
+    for prefix in prefixes:
+        record = {"tracer": "declared_tools", "tools": ["refund"], "start": "1"}
+        record |= {"executable": str(prefix / "bin" / "python"), "prefix": str(prefix)}
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        signature = hmac.new(environment["ALK_HOOK_AUTH_TOKEN"].encode(), canonical, hashlib.sha256).hexdigest()
+        lines.append(json.dumps({**record, "_alk_sig": signature}) + "\n")
+    Path(environment["HARNESS_TOOL_TRACE"] + ".armed").write_text("".join(lines))
+
+
+def test_a_recorded_interpreter_that_is_no_longer_there_is_not_trusted(tmp_path):
+    """A signed record names an interpreter that is gone (its venv removed since): the child takes the fallback, here
+    the directory's `.venv`, instead of failing to start."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    venv = _venv_with_mark(directory / ".venv")
+    _, environment = _hooked(tmp_path)
+    _signed_note(environment, tmp_path / "gone")
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("uv", "run", "python", "-m", "agent")))
+    assert value == {"mark": "from the agent venv", "prefix": str(venv)}
+
+
+def test_a_gone_recorded_interpreter_is_passed_over_for_the_next_record(tmp_path):
+    """The first signed record names an interpreter that is gone, the next names venvA: venvA wins over the fallback
+    (here a stale `.venv` in the directory)."""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    _signed_note(environment, tmp_path / "gone", real)
+    value, _ = _run_pinned(tmp_path, AgentProcess(environment, directory, ("uv", "run", "python", "-m", "agent")))
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_without_a_running_process_the_run_command_names_the_interpreter_over_a_stale_venv(tmp_path):
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    _stale_venv(directory / ".venv")
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    agent = AgentProcess({"PATH": "/usr/bin:/bin"}, directory, (str(real / "bin" / "python"), "-m", "agent"))
+    value, _ = _run_pinned(tmp_path, agent)
+    assert value == {"mark": "from the agent venv", "prefix": str(real)}
+
+
+def test_without_process_information_the_child_takes_the_directory_venv_then_path(tmp_path):
+    """No running process and no Python in the run command (`uv run ...`): the `.venv` in the directory, and without one
+    the first Python on the agent's `PATH`. (The directory case is also the test above this group.)"""
+    with_venv = tmp_path / "with-venv"
+    with_venv.mkdir()
+    venv = _venv_with_mark(with_venv / ".venv")
+    on_path = _venv_with_mark(tmp_path / "on-path")
+    environment = {"PATH": f"{on_path / 'bin'}{os.pathsep}/usr/bin:/bin"}
+    uv = ("uv", "run", "--no-sync", "python", "-m", "agent")
+    assert _run_pinned(tmp_path, AgentProcess(environment, with_venv, uv))[0]["prefix"] == str(venv)
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert _run_pinned(tmp_path, AgentProcess(environment, bare, uv))[0]["prefix"] == str(on_path)
+
+
+def test_a_child_on_another_interpreter_than_the_agent_s_aborts_and_is_no_refusal_of_the_world(tmp_path, monkeypatch):
+    """Whatever puts the child on another interpreter than the one chosen for it, it fails every call with the agent's
+    own imports, which would read as the world refusing them. It stops at the start as ours, naming both.
+    (Replaces the a9d7fa609 test, which compared against a `.venv` named on `PATH`: the check now compares against the
+    interpreter chosen for the child, here the one the agent's tracer recorded.)"""
+    directory = tmp_path / "agent-cwd"
+    directory.mkdir()
+    real = _venv_with_mark(tmp_path / "app" / ".venv")
+    _, environment = _hooked(tmp_path)
+    _start([str(real / "bin" / "python"), "-c", _ARMS], environment, directory)
+    started = handler_child.containment.popen
+
+    def on_the_harness_python(argv, **kwargs):
+        return started([sys.executable, *argv[1:]], **kwargs)
+
+    monkeypatch.setattr(handler_child.containment, "popen", on_the_harness_python)
+    agent = AgentProcess(environment, directory, ("sh", "-c", "node agent.js"))
+    with pytest.raises(CallAborted, match="handler_child_wrong_interpreter") as raised:
+        start_handler_child(source=None, work_directory=tmp_path / "work", world_index=0, agent=agent)
+    assert sys.prefix in str(raised.value) and str(real) in str(raised.value)
 
 
 # -- review fixes: what the child's own failures, and the agent's own errors, are -----------------------------------

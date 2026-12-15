@@ -1033,6 +1033,36 @@ def _install_child_env_hooks() -> None:
         except Exception:
             pass
 
+    # Wrap os.execv / os.execve: a launcher that execs the agent (`poetry run` uses execvpe) becomes it, so the exec'd
+    # Python gets what a spawned child gets. os.execl*/execvp* reach these two; os.environ itself stays without them.
+    orig_execve = getattr(os, "execve", None)
+    for attr in ("execv", "execve"):
+        try:
+            orig_exec = getattr(os, attr, None)
+            if orig_exec is None or orig_execve is None or getattr(orig_exec, "__alk_child_env__", False):
+                continue
+
+            def _make_exec_wrapper(fn: object, takes_env: bool) -> object:
+                @functools.wraps(fn)  # type: ignore[arg-type]
+                def _wrapped_exec(path: object, argv: object, *rest: object) -> object:
+                    env = rest[0] if takes_env and rest else None
+                    try:
+                        val = (os.environ if env is None else env).get("PYTHONPATH", "")  # type: ignore[attr-defined]
+                        pypath = os.fsdecode(val) if isinstance(val, (bytes, bytearray)) else str(val)
+                        propagate = _should_propagate_to_child(path, argv, pypath)
+                    except Exception:  # noqa: BLE001 - the exec goes on as asked; only the token is not carried
+                        propagate = False
+                    if propagate:
+                        return orig_execve(path, argv, _inject_env_mapping(env))  # type: ignore[misc]
+                    return fn(path, argv, *rest)  # type: ignore[operator]
+
+                _wrapped_exec.__alk_child_env__ = True  # type: ignore[attr-defined]
+                return _wrapped_exec
+
+            setattr(os, attr, _make_exec_wrapper(orig_exec, attr == "execve"))
+        except Exception:  # noqa: BLE001, S110 - the hook must never cost the agent its start; nothing is logged here
+            pass
+
 
 def install() -> None:
     global _installed, _HOOK_AUTH_TOKEN, _CACHED_INGEST

@@ -4703,7 +4703,7 @@ def _read_file_tool_calls(
         if not isinstance(parsed, dict):
             unreadable += 1
             continue
-        if not _verify_hook_record(parsed, hook_token):
+        if not verify_hook_record(parsed, hook_token):
             unreadable += 1
             continue
         record = _storable(parsed)
@@ -4945,7 +4945,7 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
         if not (isinstance(record, dict) and isinstance(record.get("framework"), str)
                 and isinstance(record.get("state"), str)):
             return None
-        if not _verify_hook_record(record, hook_token):
+        if not verify_hook_record(record, hook_token):
             return None
         if record["framework"] in _OBSERVED_FRAMEWORKS and record["state"] in _OBSERVED_STATES:
             noted.add((record["framework"], record["state"]))
@@ -4953,8 +4953,8 @@ def _observing(runtime: EnvironmentRuntime) -> set[tuple[str, str]] | None:
 
 
 # The tool tracer's note beside the trace (`livekit_tool_trace_bootstrap._note_armed`): the declared tools the agent's
-# process traces since its last start.
-_ARMED = ".armed"
+# process traces since its last start, each record with the interpreter that armed them (`handler_child._recorded`).
+ARMED_NOTE = ".armed"
 _HOOK_SIG_FIELD = "_alk_sig"
 
 
@@ -4966,7 +4966,8 @@ def _hook_auth_token(runtime: EnvironmentRuntime) -> str | None:
     return token if isinstance(token, str) and token else None
 
 
-def _verify_hook_record(record: Mapping[str, Any], token: str | None) -> bool:
+def verify_hook_record(record: Mapping[str, Any], token: str | None) -> bool:
+    """A record the hook wrote carries the start's signature; without a token for the start, every record passes."""
     if not token:
         return True
     sig = record.get(_HOOK_SIG_FIELD)
@@ -4986,7 +4987,7 @@ def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
     path = _tool_trace_file(runtime)
     if path is None:
         return set()
-    note = Path(str(path) + _ARMED)
+    note = Path(str(path) + ARMED_NOTE)
     try:
         # The agent's process can write this folder: only a plain file is read, never a pipe or device it left.
         if not note.is_file():
@@ -5003,7 +5004,7 @@ def _armed_tools(runtime: EnvironmentRuntime) -> set[str]:
     hook_token = _hook_auth_token(runtime)
     armed: set[str] = set()
     for record in records:
-        if not isinstance(record, dict) or not _verify_hook_record(record, hook_token):
+        if not isinstance(record, dict) or not verify_hook_record(record, hook_token):
             return set()
         tools = record.get("tools")
         if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):

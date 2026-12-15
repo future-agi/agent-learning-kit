@@ -3488,6 +3488,8 @@ async def validate_once(
                         factory=factory,
                         work=work,
                         seed=job.seed or 0,
+                        bundle_dir=bundle,
+                        source=source,
                     )
                 except Exception as exc:  # noqa: BLE001 - live proofs only add evidence
                     why = outbound.redact_outbound_text(
@@ -3961,6 +3963,8 @@ async def prove_on_sealed_runtime(
                 seed=job.seed or 0,
                 keys=keys,
                 until=until,
+                bundle_dir=bundle,
+                source=source,
             )
         finally:
             await provider.close(work_directory=work)
@@ -4356,6 +4360,8 @@ async def play_this_attempt(
     factory,
     work: Path,
     seed: int,
+    bundle_dir: Path | None = None,
+    source: Path | None = None,
 ) -> dict[str, live_proof.LiveResult]:
     """Play this validation attempt's cases on its live runtime. Only this attempt's plays count: an earlier attempt's
     results are dropped first, since a repair between attempts may have changed the cases they were played on. After a
@@ -4378,6 +4384,8 @@ async def play_this_attempt(
         work=work,
         seed=seed,
         keys=keys,
+        bundle_dir=bundle_dir,
+        source=source,
     )
     if live:
         print(f"runtime validation: {live_proof.live_summary(live)}", flush=True)
@@ -4467,6 +4475,14 @@ async def _rewrite_held_cases(
             f"runtime validation: checks other cases rely on put back: {', '.join(restored)}",
             flush=True,
         )
+    weakened = _put_back_weakened_checks(catalogue_before, authoring)
+    _write_held_round_checks(authoring, weakened)
+    if weakened:
+        print(
+            "runtime validation: rewritten checks a submit would refuse put back: "
+            + "; ".join(f"{one['sub_goal']} ({one['why']})" for one in weakened),
+            flush=True,
+        )
     if restored := _put_back_files(passing_files):
         print(
             f"runtime validation: cases that were not held put back: {', '.join(restored)}",
@@ -4491,6 +4507,80 @@ async def _rewrite_held_cases(
             )
             return False
     return True
+
+
+# What the last held-case round put back of the checks it rewrote, and why: read into that round's yield entry.
+HELD_ROUND_CHECKS = "generic-harness/held-round-checks.json"
+
+
+def _write_held_round_checks(authoring: Path, put_back: list[dict[str, str]]) -> None:
+    from .json_file import write_json_atomic
+
+    path = Path(authoring) / HELD_ROUND_CHECKS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_json_atomic(path, {"put_back": put_back})
+
+
+def _held_round_checks(authoring: Path) -> list[dict[str, str]]:
+    """What the last held-case round put back, as `_write_held_round_checks` wrote it; none when unreadable."""
+    try:
+        body = json.loads((Path(authoring) / HELD_ROUND_CHECKS).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [dict(one) for one in body.get("put_back") or [] if isinstance(one, dict)] if isinstance(body, dict) else []
+
+
+def _put_back_weakened_checks(catalogue_before, authoring: Path) -> list[dict[str, str]]:
+    """Put back each check the rewrite changed that a submit would now refuse where its old text was kept: a case
+    naming it proved with the new text credits a failed attempt, leaves a fixed value unchecked, or is refused
+    (`refuses_keeping`) where the old text was not. `_keep_shared_checks` keeps what a passing case names; this keeps a
+    check every case relies on when they are all held, which no passing case protects. Returns what was put back, each
+    with why."""
+    from .catalogue import save_catalogue
+    from .prove import prove, refuses_keeping
+    from .scenario_tools import load_scenarios, write_scenarios
+
+    catalogue = load_catalogue(authoring)
+    before = {goal.name: goal for goal in catalogue_before.sub_goals}
+    changed = {
+        goal.name
+        for goal in catalogue.sub_goals
+        if goal.name in before and goal.check.strip() and goal.check != before[goal.name].check
+    }
+    if not changed:
+        return []
+    scenarios = load_scenarios(authoring)
+    why: dict[str, str] = {}
+    for scenario in scenarios:
+        names = sorted(changed & set(scenario.sub_goals) - set(why))
+        if not names:
+            continue
+        try:
+            old = prove(scenario, catalogue_before, authoring)
+            new = prove(scenario, catalogue, authoring)
+        except Exception as exc:  # noqa: BLE001 - a case that cannot be proved here says nothing about its checks
+            logger.info("held-case round: %s not proved to compare its checks: %s", scenario.name, type(exc).__name__)
+            continue
+        unchecked = sorted(set(new.unchecked) - set(old.unchecked))
+        refused = refuses_keeping(new) and not refuses_keeping(old)
+        for name in names:
+            found = []
+            if name in set(new.failed_attempts) - set(old.failed_attempts):
+                found.append("credits_failed_attempt: it passes a call that failed")
+            if unchecked:
+                found.append("unchecked: it passes a wrong value for " + ", ".join(unchecked) + ", which are fixed")
+            if refused and not found:
+                found.append(f"{str(new.blocked_reason())[:200]}: a submit refuses the case with it")
+            if found:
+                why[name] = f"{scenario.name}: " + "; ".join(found)
+    if not why:
+        return []
+    catalogue.sub_goals = [before[one.name] if one.name in why else one for one in catalogue.sub_goals]
+    save_catalogue(catalogue, authoring)
+    # A scenario folder carries the checks it names: rewrite them from the catalogue as saved (read again, so no lookup
+    # built before the put back answers with the rewritten text).
+    write_scenarios(load_scenarios(authoring), authoring, load_catalogue(authoring))
+    return [{"sub_goal": name, "why": why[name]} for name in sorted(why)]
 
 
 def _keep_shared_checks(
@@ -5557,6 +5647,9 @@ async def _validate_and_repair(
                 codes = (tally or {}).get("held_cases") or {}
                 replaceable = {key for key in held if codes.get(key) in REPLACEABLE}
                 inputs_before = proof_inputs(authoring) if held else None
+                if held:
+                    # This round's own record of what it put back, never an earlier round's.
+                    _write_held_round_checks(authoring, [])
                 rewritten = bool(held) and await _rewrite_held_cases(
                     held,
                     authoring,
@@ -5590,6 +5683,8 @@ async def _validate_and_repair(
                             if rewritten
                             else [],
                             "seconds": round(_held_clock() - round_started, 1),
+                            # Rewritten checks a submit would refuse, put back with why (`_put_back_weakened_checks`).
+                            "checks_put_back": _held_round_checks(authoring),
                         }
                     )
                     write_yield(authoring, asked, tally, yield_rounds)

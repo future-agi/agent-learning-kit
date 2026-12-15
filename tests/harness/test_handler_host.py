@@ -708,3 +708,79 @@ def test_the_handler_process_failing_is_never_a_refusal_whatever_the_signature_n
     from fi.alk.harness.world.runtime import _is_refusal
 
     assert not _is_refusal(HandlerHostError("the isolated handler process exited"), "raises RuntimeError when not found")
+
+
+def test_handler_host_passes_world_door_over_stdin_past_128kib(monkeypatch):
+    from fi.alk.harness.world import handler_host
+
+    padded = handler_host._WORLD_DOOR + "\n" + ("# " + "x" * 100 + "\n") * 200
+    assert len(padded.encode("utf-8")) > 131072
+    handler_host._close_all()
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", padded)
+    try:
+        out = run_handler(
+            "def handle(args, db):\n    return {'v': args.get('v')}\n",
+            "echo",
+            {"v": 42},
+            None,
+            mode="process",
+        )
+        assert out == {"v": 42}
+    finally:
+        handler_host._close_all()
+
+
+def test_world_door_stdin_write_uses_call_deadline_and_closes_hanging_child(monkeypatch):
+    import inspect
+    import sys
+    import time
+
+    from fi.alk.harness.world import handler_host
+
+    sig = inspect.signature(handler_host._Child.__init__)
+    assert "startup_timeout" in sig.parameters
+    assert sig.parameters["startup_timeout"].default >= handler_host.DEFAULT_TIMEOUT_SECONDS
+
+    # A child that never reads stdin must fail promptly under a short call timeout with no leaked process.
+    handler_host._close_all()
+    monkeypatch.setattr(
+        handler_host,
+        "_command",
+        lambda mode: [sys.executable, "-I", "-c", "import time; time.sleep(30)"],
+    )
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", "x" * (2 * 1024 * 1024))
+    started = time.monotonic()
+    with pytest.raises(handler_host.HandlerHostError):
+        handler_host._Child("process", startup_timeout=0.3)
+    elapsed = time.monotonic() - started
+    assert elapsed < 3.0
+    handler_host._close_all()
+
+
+def test_slow_starting_child_over_2s_succeeds_with_default_startup_timeout(monkeypatch):
+    import sys
+    import time
+
+    from fi.alk.harness.world import handler_host
+
+    handler_host._close_all()
+    slow_child = (
+        "import json, sys, time\n"
+        "time.sleep(2.2)\n"
+        "payload = json.loads(sys.stdin.buffer.readline())\n"
+        "assert len(payload['world_door']) > 1000000\n"
+        "sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    monkeypatch.setattr(
+        handler_host,
+        "_command",
+        lambda mode: [sys.executable, "-I", "-c", slow_child],
+    )
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", "x" * (2 * 1024 * 1024))
+    child = handler_host._Child("process")
+    try:
+        assert child.receive(deadline=time.monotonic() + 10.0) == {"ok": True}
+    finally:
+        child.close()
+        handler_host._close_all()

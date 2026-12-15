@@ -2099,6 +2099,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
     (
         "fi.alk.harness.authoring_runtime_validation",
         "_validate_and_repair",
+        "_write_held_round_checks",
+    ): (1, _READS + " (writes generic-harness/held-round-checks.json, not contract.json)"),
+    (
+        "fi.alk.harness.authoring_runtime_validation",
+        "_validate_and_repair",
         "adapt",
     ): (2, _READS + " (kit-adapt.json ledger, not contract.json)"),
     (

@@ -56,7 +56,7 @@ _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/work", "/run", "/home", "/tmp")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
 # The child's one kit module, handed in as source because the namespace hides the checkout.
-# shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
+# Sent over stdin on startup so it never hits Linux MAX_ARG_STRLEN (128 KiB).
 _WORLD_DOOR = (Path(__file__).parent.parent / "world_door.py").read_text(
     encoding="utf-8"
 )
@@ -180,7 +180,7 @@ def _subordinate_id(ranges: Path) -> int:
 
 
 def _command(mode: str) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
+    python = [sys.executable, "-I", "-c", _CHILD]
     if mode == "process":
         return python
     hide = "; ".join(
@@ -207,7 +207,7 @@ def _command(mode: str) -> list[str]:
 
 
 class _Child:
-    def __init__(self, mode: str) -> None:
+    def __init__(self, mode: str, *, startup_timeout: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         self.mode = mode
         try:
             self.process = subprocess.Popen(
@@ -231,12 +231,33 @@ class _Child:
         self.stderr = b""
         self.drain = threading.Thread(target=self._drain_stderr, daemon=True)
         self.drain.start()
+        self._send_with_timeout({"world_door": _WORLD_DOOR}, timeout=startup_timeout)
 
     def _drain_stderr(self) -> None:
         stream = self.process.stderr
         while chunk := os.read(stream.fileno(), 65536):
             self.stderr = (self.stderr + chunk)[-_STDERR_TAIL_BYTES:]
         stream.close()
+
+    def _send_with_timeout(self, message: dict[str, Any], timeout: float) -> None:
+        err: list[BaseException] = []
+
+        def _write() -> None:
+            try:
+                self.send(message)
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+
+        writer = threading.Thread(target=_write, daemon=True)
+        writer.start()
+        writer.join(timeout=timeout)
+        if writer.is_alive():
+            self.close()
+            raise HandlerHostError(
+                f"timed out sending world_door to isolated handler process ({self.mode})"
+            )
+        if err:
+            raise err[0]
 
     def send(self, message: dict[str, Any]) -> None:
         try:
