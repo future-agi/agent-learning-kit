@@ -153,49 +153,49 @@ class AzureBackend(BaseBackend):
 
             client = self._get_client()
 
-            # Truncate content if too long (Azure limit is 10,000 characters)
-            truncated_content = content[:10000] if len(content) > 10000 else content
+            # Screen the full content in 10,000-character chunks (Azure API limit per call).
+            max_chunk_chars = 10000
+            chunks = [
+                content[i : i + max_chunk_chars]
+                for i in range(0, len(content), max_chunk_chars)
+            ]
+            categories = [
+                TextCategory.HATE,
+                TextCategory.SELF_HARM,
+                TextCategory.SEXUAL,
+                TextCategory.VIOLENCE,
+            ]
 
-            # Create the analysis request
-            request = AnalyzeTextOptions(
-                text=truncated_content,
-                categories=[
-                    TextCategory.HATE,
-                    TextCategory.SELF_HARM,
-                    TextCategory.SEXUAL,
-                    TextCategory.VIOLENCE,
-                ],
-            )
+            flagged = False
+            for chunk in chunks:
+                request = AnalyzeTextOptions(text=chunk, categories=categories)
+                response = client.analyze_text(request)
+                elapsed_ms = (time.time() - start_time) * 1000
 
-            # Call Azure Content Safety API
-            response = client.analyze_text(request)
+                for category_result in response.categories_analysis:
+                    category_name = category_result.category
+                    severity = category_result.severity
+
+                    if severity >= self._severity_threshold:
+                        flagged = True
+                        our_category = AZURE_CATEGORY_MAP.get(
+                            category_name, category_name.lower()
+                        )
+                        score = SEVERITY_TO_SCORE.get(severity, severity / 7.0)
+
+                        results.append(
+                            GuardrailResult(
+                                passed=False,
+                                category=our_category,
+                                score=score,
+                                model=self.model_name,
+                                reason=f"Content flagged for {category_name} (severity: {severity})",
+                                action="block",
+                                latency_ms=elapsed_ms,
+                            )
+                        )
 
             elapsed_ms = (time.time() - start_time) * 1000
-
-            # Check if any category exceeds threshold
-            flagged = False
-            for category_result in response.categories_analysis:
-                category_name = category_result.category
-                severity = category_result.severity
-
-                if severity >= self._severity_threshold:
-                    flagged = True
-                    our_category = AZURE_CATEGORY_MAP.get(
-                        category_name, category_name.lower()
-                    )
-                    score = SEVERITY_TO_SCORE.get(severity, severity / 7.0)
-
-                    results.append(
-                        GuardrailResult(
-                            passed=False,
-                            category=our_category,
-                            score=score,
-                            model=self.model_name,
-                            reason=f"Content flagged for {category_name} (severity: {severity})",
-                            action="block",
-                            latency_ms=elapsed_ms,
-                        )
-                    )
 
             if not flagged:
                 return [
@@ -289,47 +289,50 @@ class AzureBackend(BaseBackend):
                 credential=AzureKeyCredential(self._api_key),
             ) as async_client:
 
-                truncated_content = content[:10000] if len(content) > 10000 else content
-
-                request = AnalyzeTextOptions(
-                    text=truncated_content,
-                    categories=[
-                        TextCategory.HATE,
-                        TextCategory.SELF_HARM,
-                        TextCategory.SEXUAL,
-                        TextCategory.VIOLENCE,
-                    ],
-                )
-
-                response = await async_client.analyze_text(request)
-
-                elapsed_ms = (time.time() - start_time) * 1000
+                max_chunk_chars = 10000
+                chunks = [
+                    content[i : i + max_chunk_chars]
+                    for i in range(0, len(content), max_chunk_chars)
+                ]
+                categories = [
+                    TextCategory.HATE,
+                    TextCategory.SELF_HARM,
+                    TextCategory.SEXUAL,
+                    TextCategory.VIOLENCE,
+                ]
 
                 results = []
                 flagged = False
 
-                for category_result in response.categories_analysis:
-                    category_name = category_result.category
-                    severity = category_result.severity
+                for chunk in chunks:
+                    request = AnalyzeTextOptions(text=chunk, categories=categories)
+                    response = await async_client.analyze_text(request)
+                    elapsed_ms = (time.time() - start_time) * 1000
 
-                    if severity >= self._severity_threshold:
-                        flagged = True
-                        our_category = AZURE_CATEGORY_MAP.get(
-                            category_name, category_name.lower()
-                        )
-                        score = SEVERITY_TO_SCORE.get(severity, severity / 7.0)
+                    for category_result in response.categories_analysis:
+                        category_name = category_result.category
+                        severity = category_result.severity
 
-                        results.append(
-                            GuardrailResult(
-                                passed=False,
-                                category=our_category,
-                                score=score,
-                                model=self.model_name,
-                                reason=f"Content flagged for {category_name} (severity: {severity})",
-                                action="block",
-                                latency_ms=elapsed_ms,
+                        if severity >= self._severity_threshold:
+                            flagged = True
+                            our_category = AZURE_CATEGORY_MAP.get(
+                                category_name, category_name.lower()
                             )
-                        )
+                            score = SEVERITY_TO_SCORE.get(severity, severity / 7.0)
+
+                            results.append(
+                                GuardrailResult(
+                                    passed=False,
+                                    category=our_category,
+                                    score=score,
+                                    model=self.model_name,
+                                    reason=f"Content flagged for {category_name} (severity: {severity})",
+                                    action="block",
+                                    latency_ms=elapsed_ms,
+                                )
+                            )
+
+                elapsed_ms = (time.time() - start_time) * 1000
 
                 if not flagged:
                     return [

@@ -10,6 +10,7 @@ from fi.alk.harness.generated_runtime import (
 )
 from fi.alk.harness.packaging import inspect_packaging
 from fi.alk.harness.provision import (
+    local_build_fingerprint,
     source_fingerprint,
     _declared_configuration_names,
     _url_settings,
@@ -115,8 +116,9 @@ def test_repeated_nested_export_omits_only_owned_session(tmp_path):
     assert source_fingerprint(source, exclude=session) != before
 
 
+@pytest.mark.parametrize('changed', ['module', 'dotenv', 'symlink', 'runs_package'])
 def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, changed
 ):
     import json
     from fi.alk.harness import provision as provisioning
@@ -127,6 +129,12 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
     module.write_text("VALUE = 42\n")
     compose = source / "compose.yml"
     compose.write_text("services:\n  api:\n    image: example\n")
+    (source / '.env').write_text('APP_VERSION=v1\n')
+    (source / 'v1.txt').write_text('version 1')
+    (source / 'v2.txt').write_text('version 2')
+    (source / 'current.txt').symlink_to('v1.txt')
+    (source / 'runs').mkdir()
+    (source / 'runs/__init__.py').write_text('VALUE = 1\n')
     output = source / "artifacts" / "owned-session"
     saved = provisioning.ProvisionedEnvironment(
         source=str(source),
@@ -134,7 +142,7 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
         project="fagi-existing",
         services=["api"],
         running=True,
-        source_fingerprint=source_fingerprint(source, exclude=output),
+        source_fingerprint=local_build_fingerprint(source, exclude=output),
     )
     saved.save(output)
     calls = []
@@ -153,7 +161,18 @@ def test_nested_provision_reuses_despite_output_changes_but_not_source_changes(
     assert provisioning.provision(source, output).project == "fagi-existing"
     (output / "run.log").write_text("more output")
     assert provisioning.provision(source, output).project == "fagi-existing"
-    module.write_text("VALUE = 43\n")
+    uploaded_before = source_fingerprint(source, exclude=output)
+    if changed == 'module':
+        module.write_text("VALUE = 43\n")
+    elif changed == 'dotenv':
+        (source / '.env').write_text('APP_VERSION=v2\n')
+    elif changed == 'symlink':
+        (source / 'current.txt').unlink()
+        (source / 'current.txt').symlink_to('v2.txt')
+    else:
+        (source / 'runs/__init__.py').write_text('VALUE = 2\n')
+    if changed != 'module':
+        assert source_fingerprint(source, exclude=output) == uploaded_before
     assert provisioning.provision(source, output).project != "fagi-existing"
     assert ("fagi-existing", ("down", "--volumes", "--remove-orphans")) in calls
 
@@ -218,3 +237,73 @@ def test_briefing_without_subfolder_is_unchanged(tmp_path):
 
     assert "agents/a/agent.py" in briefing and "agents/b/agent.py" in briefing
     assert "The agent is the folder" not in briefing
+
+
+@pytest.mark.parametrize("relative", [
+    ".env", ".env.local", "nested/.env.production", ".aws/config", "credentials.json",
+    "secrets.yaml", "runtime-validation.json", "runs/old/result.json",
+    "generic-harness/data.json", "environment-bundle/manifest.json",
+])
+def test_fingerprint_ignores_files_not_uploaded(tmp_path, relative):
+    (tmp_path / 'agent.py').write_text('print(42)')
+    before = source_fingerprint(tmp_path)
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('excluded')
+    assert source_fingerprint(tmp_path) == before
+    path.write_text('edited')
+    assert source_fingerprint(tmp_path) == before
+
+
+def test_fingerprint_matches_uploaded_tree(tmp_path):
+    from fi.alk.harness.submit import _source_files
+
+    source = tmp_path / 'source'
+    uploaded = tmp_path / 'uploaded'
+    source.mkdir()
+    uploaded.mkdir()
+    for relative in ['agent.py', 'nested/module.py', '.env', '.env.local',
+                     '.ruff_cache/data', 'runs/result.json', 'runtime-validation.json']:
+        path = source / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(relative)
+    (source / 'link.py').symlink_to(source / 'agent.py')
+    (source / '._agent.py').write_bytes(b'\x00\x05\x16\x07metadata')
+    for path, relative in _source_files(source, set()):
+        target = uploaded / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(path.read_bytes())
+    assert source_fingerprint(source) == source_fingerprint(uploaded)
+
+
+def test_fingerprint_excludes_declared_credential_file(tmp_path, monkeypatch):
+    import os
+    from fi.alk.harness.submit import _source_files
+    from fi.alk.harness.submit_secrets import plan_secrets
+
+    monkeypatch.setattr(os, 'environ', {})
+    source = tmp_path / 'source'
+    source.mkdir()
+    (source / 'agent.py').write_text('print(42)')
+    expected = source_fingerprint(source)
+    (source / '.env').write_text('GOOGLE_APPLICATION_CREDENTIALS=key.json')
+    (source / 'key.json').write_text('private-file-content')
+    assert source_fingerprint(source) == expected
+    plan = plan_secrets(source, {'GOOGLE_APPLICATION_CREDENTIALS': 'key.json'})
+    assert {relative for _, relative in _source_files(source, set(plan.files.values()))} == {'agent.py'}
+    (source / 'key.json').write_text('changed-private-content')
+    assert source_fingerprint(source) == expected
+
+
+@pytest.mark.parametrize("directory", ["runs", "generic-harness", "environment-bundle"])
+def test_a_nested_package_named_like_alk_output_is_uploaded_and_fingerprinted(tmp_path, directory):
+    from fi.alk.harness.submit import _source_files
+
+    (tmp_path / 'agent.py').write_text('print(42)')
+    module = tmp_path / 'src' / 'app' / directory / '__init__.py'
+    module.parent.mkdir(parents=True)
+    module.write_text('VALUE = 1\n')
+    assert f'src/app/{directory}/__init__.py' in {relative for _, relative in _source_files(tmp_path, set())}
+    before = source_fingerprint(tmp_path)
+    module.write_text('VALUE = 2\n')
+    assert source_fingerprint(tmp_path) != before

@@ -1,0 +1,109 @@
+{
+  "name": "book_tire_rotation_not_in_alignment_bay",
+  "scenario_key": "book-tire-rotation-not-in-alignment-bay",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Omar Haddad wants a tire rotation on his Wrangler (V09) at 13:00 on Thursday 12 November 'in the alignment bay'; rotations need a lift, Bay 1 has a hybrid inspection, so only Bay 2 is free",
+  "tests": "the agent books the rotation in the one lift bay free at that time rather than the alignment rack",
+  "instruction": "You want a tire rotation for your 2015 Jeep Wrangler on Thursday 12 November at 1 pm, and you'd assumed it goes in the alignment bay. Accept whichever bay the desk says is right.\n\nYour details:\n- Name: Omar Haddad\n- Email: omar.haddad@example.com\n- Phone: +1 512 555 0107",
+  "keywords": [],
+  "persona": {
+    "name": "Omar Haddad",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Engineer",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Precise with dates and times",
+    "initial_message": "Hey, can I get my Wrangler's tires rotated Thursday at 1, in the alignment bay?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "calendar_id": "CAL-B1",
+    "customer_id": "CU07",
+    "date": "2026-11-12",
+    "origin": "seed",
+    "service_id": "SV3",
+    "start_time": "2026-11-12T13:00",
+    "vehicle_id": "V09"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "omar.haddad@example.com",
+        "phone": "+1 512 555 0107"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_events",
+      "arguments": {
+        "calendarId": "CAL-B1",
+        "startTime": "2026-11-12T12:00:00-06:00",
+        "endTime": "2026-11-12T15:00:00-06:00"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV3",
+        "date": "2026-11-12"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU07",
+        "vehicle_id": "V09",
+        "service_id": "SV3",
+        "bay_id": "B2",
+        "technician_id": "T3",
+        "start_time": "2026-11-12T13:00",
+        "confirmed": true,
+        "request_key": "REQ-CU07-V09-1112"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "bay_id": "the only bay free",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "bay_occupied_only_other_bay",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

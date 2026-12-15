@@ -11,6 +11,8 @@ spans on the FutureAGI dashboard.
 
 from typing import Dict, Any, Optional
 
+from . import content_policy
+
 
 class GenAIAttributes:
     """
@@ -411,8 +413,10 @@ def create_evaluation_attributes(
         EvaluationAttributes.SCORE_VALUE: score,
     }
 
-    if reason:
-        attrs[EvaluationAttributes.EXPLANATION] = reason
+    # The reason can quote the evaluated text, so it follows the completion policy.
+    reason_text = content_policy.apply(reason, "completion") if reason else None
+    if reason_text:
+        attrs[EvaluationAttributes.EXPLANATION] = reason_text
     if latency_ms is not None:
         attrs[EvaluationAttributes.latency(metric)] = latency_ms
 

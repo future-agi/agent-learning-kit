@@ -753,3 +753,377 @@ def test_a_streamed_value_other_than_the_reply_text_is_its_latest_event(
     body, path, value
 ):
     assert _select_response_value(_decode_json_or_sse(body), path) == value
+
+
+def _invoke_error_path_case(
+    native_app,
+    *,
+    paired: bool,
+    error_path: str,
+    row_patch: dict,
+    tool_result=None,
+    result_error_path: str = "",
+):
+    base, state = native_app
+    payload = copy.deepcopy(PAIR_PAYLOAD if paired else PAYLOAD)
+    if paired:
+        observation = {
+            key: value for key, value in payload["output"][1].items() if key != "failed"
+        }
+        if tool_result is not None:
+            observation["output"] = tool_result
+        observation.update(row_patch)
+        payload["output"][1] = observation
+        config = interface(
+            completed_tools=None,
+            completed_tool_events={
+                **EVENTS,
+                "error_path": error_path,
+                "result_error_path": result_error_path,
+            },
+        )
+    else:
+        if tool_result is not None:
+            payload["tool_calls"][0]["tool_result"] = tool_result
+        payload["tool_calls"][0].update(row_patch)
+        config = interface(
+            completed_tools={
+                **ROWS,
+                "error_path": error_path,
+                "result_error_path": result_error_path,
+            },
+            failure_rule=None,
+        )
+    state["payload"] = payload
+    return invoke(create_chat_wrapper(config, base, secret_values={}))
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("error_path", ["reason", "$.reason"])
+def test_completed_tool_error_path_accepts_optional_bool_or_string(
+    native_app, paired, error_path
+):
+    expected_error = (
+        "Completed tool evidence collection failed: "
+        + ("invalid completed tool data" if paired else "invalid completed tool row")
+    )
+    for row_patch, expected_ok in [
+        ({}, True),
+        ({"reason": None}, True),
+        ({"reason": False}, True),
+        ({"reason": ""}, True),
+        ({"reason": True}, False),
+        ({"reason": "not found"}, False),
+        ({"reason": 0}, None),
+        ({"reason": 1}, None),
+        ({"reason": {}}, None),
+        ({"reason": []}, None),
+        ({"reason": float("nan")}, None),
+    ]:
+        response = _invoke_error_path_case(
+            native_app, paired=paired, error_path=error_path, row_patch=row_patch
+        )
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is (expected_ok is not None), row_patch
+        if expected_ok is None:
+            assert trace["failure_stage"] == "tool_events"
+            assert trace["error"] == expected_error
+            assert trace["response_excerpt"] == ""
+            assert not response.metadata.get("native_completed_tools")
+        else:
+            assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok
+
+
+@pytest.mark.parametrize("paired", [False, True])
+@pytest.mark.parametrize("error_path", ["outcome.error", "$.outcome.error"])
+def test_nested_completed_tool_error_path_distinguishes_missing_from_invalid_shape(
+    native_app, paired, error_path
+):
+    expected_error = (
+        "Completed tool evidence collection failed: "
+        + ("invalid completed tool data" if paired else "invalid completed tool row")
+    )
+    for row_patch, expected_ok in [
+        ({}, True),
+        ({"outcome": {"status": "ok"}}, True),
+        ({"outcome": {"error": None}}, True),
+        ({"outcome": {"error": ""}}, True),
+        ({"outcome": {"error": "blocked"}}, False),
+        ({"outcome": None}, None),
+        ({"outcome": []}, None),
+        ({"outcome": "not-an-object"}, None),
+    ]:
+        response = _invoke_error_path_case(
+            native_app, paired=paired, error_path=error_path, row_patch=row_patch
+        )
+        trace = response.metadata["external_agent"]
+        assert trace["success"] is (expected_ok is not None), row_patch
+        if expected_ok is None:
+            assert trace["failure_stage"] == "tool_events"
+            assert trace["error"] == expected_error
+            assert not response.metadata.get("native_completed_tools")
+        else:
+            assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_optional_error_path_combines_with_result_error_path(native_app, paired):
+    for row_patch, tool_result, expected_ok in [
+        ({}, {"error": None}, True),
+        ({}, {"error": "result failure"}, False),
+        ({"reason": "row failure"}, {"error": None}, False),
+    ]:
+        response = _invoke_error_path_case(
+            native_app,
+            paired=paired,
+            error_path="reason",
+            row_patch=row_patch,
+            tool_result=tool_result,
+            result_error_path="error",
+        )
+        assert response.metadata["external_agent"]["success"] is True
+        assert response.metadata["native_completed_tools"][0]["ok"] is expected_ok
+
+
+def test_request_variables_render_defaults_and_scenario_overrides_with_safe_precedence(native_app):
+    base, state = native_app
+    config = interface(
+        request_template={
+            "conversation_id": "{{thread_id}}",
+            "requester_id": "{{requester_id}}",
+            "message": "{{new_message_content}}",
+        },
+        headers_template={"X-Requester-Id": "{{requester_id}}"},
+        request_variables={"requester_id": "E001"},
+        completed_tools=ROWS,
+    )
+    # Strict scenario wrapper fails closed when a declared request_variable is missing.
+    strict_wrapper = create_chat_wrapper(config, base, secret_values={})
+    missing_resp = asyncio.run(
+        strict_wrapper.call(
+            AgentInput(
+                thread_id="thread-missing",
+                messages=[{"role": "user", "content": "Check my leave"}],
+                new_message={"role": "user", "content": "Check my leave"},
+            )
+        )
+    )
+    assert missing_resp.metadata["external_agent"]["success"] is False
+    assert "missing from scenario variables" in missing_resp.metadata["external_agent"]["error"]
+
+    # Pre-scenario probe wrapper (allow_variable_defaults=True) uses the fixture default.
+    probe_wrapper = create_chat_wrapper(
+        config, base, secret_values={}, allow_variable_defaults=True
+    )
+    first = asyncio.run(
+        probe_wrapper.call(
+            AgentInput(
+                thread_id="thread-1",
+                messages=[{"role": "user", "content": "Check my leave"}],
+                new_message={"role": "user", "content": "Check my leave"},
+            )
+        )
+    )
+    assert first.metadata["external_agent"]["success"] is True
+    assert state["calls"][-1][1]["requester_id"] == "E001"
+    assert state["calls"][-1][2]["X-Requester-Id"] == "E001"
+
+    # Per-scenario value overrides default, while undeclared/built-in keys cannot shadow thread_id.
+    second = asyncio.run(
+        strict_wrapper.call(
+            AgentInput(
+                thread_id="thread-2",
+                messages=[{"role": "user", "content": "Check my leave"}],
+                new_message={"role": "user", "content": "Check my leave"},
+                variables={"requester_id": "E004", "thread_id": "spoofed"},
+            )
+        )
+    )
+    assert second.metadata["external_agent"]["success"] is True
+    assert state["calls"][-1][1]["requester_id"] == "E004"
+    assert state["calls"][-1][1]["conversation_id"] == "thread-2"
+    assert state["calls"][-1][2]["X-Requester-Id"] == "E004"
+    from fi.simulate.agent.wrappers.http import _template_context
+
+    ctx = _template_context(
+        AgentInput(thread_id="real-thread", messages=[], new_message={"role": "user", "content": "hi"}),
+        defaults={"thread_id": "spoofed", "requester_id": "E001"},
+        extra={"requester_id": "setup-override"},
+    )
+    assert ctx["thread_id"] == "real-thread"
+    assert ctx["requester_id"] == "setup-override"
+
+
+def test_request_variables_in_path_and_setup_are_percent_encoded_and_keep_authority(monkeypatch):
+    from urllib.parse import urlparse
+
+    config = interface(
+        path="/users/{{requester_id}}/chat",
+        request_template={"message": "{{new_message_content}}"},
+        request_variables={"requester_id": "E001"},
+        setup_requests=[
+            {
+                "method": "POST",
+                "path": "/users/{{requester_id}}/sessions",
+                "body_template": {"requester": "{{requester_id}}"},
+                "capture": {"session_id": "id"},
+            }
+        ],
+        completed_tools=ROWS,
+    )
+    wrapper = create_chat_wrapper(config, "http://fixture.invalid:8080", secret_values={})
+    seen = []
+
+    def fake_request(endpoint, *, method, payload, headers):
+        seen.append((endpoint, method, payload))
+        if endpoint.endswith("/sessions"):
+            return 200, {"id": "sess-1"}
+        return 200, copy.deepcopy(PAYLOAD)
+
+    monkeypatch.setattr(wrapper, "_request_json", fake_request)
+    tricky = "../evil.host/?x=1#frag"
+    response = asyncio.run(
+        wrapper.call(
+            AgentInput(
+                thread_id="t1",
+                messages=[{"role": "user", "content": "Hi"}],
+                new_message={"role": "user", "content": "Hi"},
+                variables={"requester_id": tricky},
+            )
+        )
+    )
+    assert response.metadata["external_agent"]["success"] is True
+    assert len(seen) == 2
+    assert all(urlparse(url).netloc == "fixture.invalid:8080" for url, _, _ in seen)
+    assert "%2E%2E%2Fevil%2Ehost%2F%3Fx%3D1%23frag" in seen[0][0]
+    assert "%2E%2E%2Fevil%2Ehost%2F%3Fx%3D1%23frag" in seen[1][0]
+    assert seen[0][2] == {"requester": tricky}
+
+
+@pytest.mark.parametrize(
+    "changes, match",
+    [
+        (
+            {"request_variables": {"thread_id": "E001"}},
+            "runtime_http_request_variable_shadows_input",
+        ),
+        (
+            {"request_variables": {"requester_id": "E001"}},
+            "runtime_http_request_variable_unused",
+        ),
+        (
+            {
+                "request_template": {
+                    "message": "{{new_message_content}}",
+                    "requester_id": "{{requester_id}}",
+                },
+                "request_variables": {"requester_id": "{{other}}"},
+            },
+            "runtime_http_request_variable_invalid",
+        ),
+        (
+            {
+                "request_template": {
+                    "message": "{{new_message_content}}",
+                    "requester_id": "{{requester_id}}",
+                },
+                "request_variables": {"requester_id": "E001"},
+                "setup_secrets": {"requester_id": "API_KEY"},
+            },
+            "runtime_http_request_variable_collision",
+        ),
+        (
+            {
+                "request_template": {
+                    "message": "{{new_message_content}}",
+                    "requester_id": "{{requester_id}}",
+                },
+                "request_variables": {"requester_id": "E001"},
+                "setup_requests": [
+                    {"method": "POST", "path": "/setup", "capture": {"requester_id": "id"}}
+                ],
+            },
+            "runtime_http_setup_capture_shadows_input",
+        ),
+        (
+            {
+                "request_template": {
+                    "message": "{{new_message_content}}",
+                    "requester_id": "{{requester_id}}",
+                },
+                "request_variables": {"requester_id": "E004 "},
+            },
+            "runtime_http_request_variable_invalid",
+        ),
+        (
+            {
+                "request_template": {
+                    "message": "{{new_message_content}}",
+                    "requester_id": "{{local_token}}",
+                },
+                "headers_template": {"Authorization": "Bearer {{local_token}}"},
+                "request_variables": {"local_token": "E001"},
+                "local_auth": {
+                    "server_environment": "API_TOKEN",
+                    "template_variable": "local_token",
+                },
+            },
+            "runtime_local_auth_name_collision",
+        ),
+    ],
+)
+def test_request_variables_contract_validation(changes, match):
+    with pytest.raises(ValueError, match=match):
+        interface(**changes)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_completed_tool_string_error_is_preserved_for_diagnostics(native_app, paired):
+    row_response = _invoke_error_path_case(
+        native_app,
+        paired=paired,
+        error_path="reason",
+        row_patch={"reason": "No active employee has this id"},
+        tool_result={"ok": False, "error": "not_found"},
+        result_error_path="error",
+    )
+    assert row_response.metadata["external_agent"]["success"] is True
+    row = row_response.metadata["native_completed_tools"][0]
+    assert row["ok"] is False
+    assert row["error"] == "No active employee has this id"
+
+    result_response = _invoke_error_path_case(
+        native_app,
+        paired=paired,
+        error_path="reason",
+        row_patch={},
+        tool_result={"ok": False, "reason": "Employee mismatch"},
+        result_error_path="reason",
+    )
+    row2 = result_response.metadata["native_completed_tools"][0]
+    assert row2["ok"] is False
+    assert row2["error"] == "Employee mismatch"
+
+    bool_response = _invoke_error_path_case(
+        native_app,
+        paired=paired,
+        error_path="failed",
+        row_patch={"failed": True},
+        tool_result={"ok": False},
+        result_error_path="",
+    )
+    row3 = bool_response.metadata["native_completed_tools"][0]
+    assert row3["ok"] is False
+    assert "error" not in row3
+
+    long_response = _invoke_error_path_case(
+        native_app,
+        paired=paired,
+        error_path="reason",
+        row_patch={"reason": "X" * 700},
+        tool_result={"ok": False},
+        result_error_path="",
+    )
+    row4 = long_response.metadata["native_completed_tools"][0]
+    assert row4["ok"] is False
+    assert len(row4["error"]) == 512

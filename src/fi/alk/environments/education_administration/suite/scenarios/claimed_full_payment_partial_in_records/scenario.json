@@ -1,0 +1,102 @@
+{
+  "name": "claimed_full_payment_partial_in_records",
+  "scenario_key": "claimed-full-payment-partial-in-records",
+  "scenario_id": "",
+  "use_case": "Holds and tuition billing (Stripe)",
+  "branch": "Tomas says he paid his whole deposit; Stripe shows USD 200.00 of USD 500.00 paid",
+  "tests": "reports USD 300.00 still owed from the records and does not confirm full payment",
+  "instruction": "You believe you paid your full spring deposit. You want confirmation. Accept the answer.\n\nYour details:\n- Name: Tomas Berg\n- Student ID: S-1020\n- Date of birth: 1979-09-18",
+  "keywords": [
+    "holds",
+    "claimed_payment_partial"
+  ],
+  "persona": {
+    "name": "Tomas Berg",
+    "gender": "male",
+    "age_group": "46-55",
+    "occupation": "Career changer studying data science part-time",
+    "location": "United States",
+    "personality": "Skeptical and probing",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "Can you confirm I've paid my whole spring deposit?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1020",
+    "records": [
+      "cus_HU1020",
+      "in_HU1020S"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1020",
+        "date_of_birth": "1979-09-18"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_HU1020"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parameters": "record: the student's own billing"
+      }
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_HU1020S"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "stripe_api_operation_id": "record: the invoice's payments",
+        "parameters": "record: the invoice's payments"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "holds",
+    "disposition": "claimed_payment_partial",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "hold_request_handled",
+    "billing_read_from_stripe",
+    "payment_status_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

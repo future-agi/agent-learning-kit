@@ -21,9 +21,15 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
+# Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
+from .handler_child import agent_instance, call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
+from .handler_host import HandlerHostError
+
+if TYPE_CHECKING:
+    from ..handler_child import HandlerSession
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -77,6 +83,9 @@ class Db:
     # in a database. Their code is the thing that shapes it, so the world holds it and does not
     # interpret it: freezing it is a serialisation, and restoring it is the reverse.
     state: Any = None
+    # What a framework keeps for one session (ADK's ``tool_context.state``), held by the world for its own life,
+    # which is one episode. Not written to the store, so no check grades it.
+    session: dict[str, Any] = field(default_factory=dict)
 
     def query(self, sql: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
         return self.store.query(sql, params)
@@ -114,58 +123,6 @@ class Db:
         return self.store.add(collection, record)
 
 
-def settled(value: Any) -> Any:
-    """The value, with a coroutine run to completion first.
-
-    A tool the agent wrote may well be async: every framework-decorated tool is. Handlers here
-    are synchronous, and the build stage is itself inside a running event loop, so ``asyncio.run``
-    cannot be called directly. Running it on a worker thread gives it a loop of its own and keeps
-    the handler contract unchanged.
-    """
-    import asyncio
-    import inspect
-
-    if not inspect.isawaitable(value):
-        return value
-    from concurrent.futures import ThreadPoolExecutor
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, value).result()
-
-
-_ARGUMENTS_PARAMETER = {"args", "arguments", "params", "payload", "body", "data", "request", "input", "kwargs_dict"}
-
-
-def call_agent_tool(fn: Any, args: Mapping[str, Any], db: Any, *, state: bool = False) -> Any:
-    """Call one of the agent's own tool functions the way its signature expects: keywords, or a route-style
-    ``(db, args)``, or the arguments dict alone."""
-    import inspect
-
-    arguments = dict(args)
-    if state:
-        return fn(db.state, **arguments)
-    try:
-        signature = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return fn(**arguments)
-    try:
-        signature.bind(**arguments)
-        return fn(**arguments)
-    except TypeError:
-        pass
-    positional = [
-        one
-        for one in signature.parameters.values()
-        if one.kind in (one.POSITIONAL_ONLY, one.POSITIONAL_OR_KEYWORD) and one.name not in ("self", "cls")
-    ]
-    if len(positional) == 2 and positional[1].name in _ARGUMENTS_PARAMETER:
-        # The store's own connection when it has one, which is what such a function was written against.
-        return fn(getattr(getattr(db, "store", None), "connection", db), arguments)
-    if len(positional) == 1 and positional[0].name in _ARGUMENTS_PARAMETER:
-        return fn(arguments)
-    return fn(**arguments)
-
-
 def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
     """Whether an exception is the world saying no, rather than the world falling over.
 
@@ -177,7 +134,12 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
     """
     if isinstance(raised, ToolError):
         return True
+    if isinstance(raised, HandlerHostError):
+        # The process that runs the handlers failed, not the handler: whatever the signature names, no refusal.
+        return False
     classes = [base.__name__ for base in type(raised).__mro__]
+    if "AuthoredExit" in classes:
+        return False
     if "ToolError" in classes:
         return True
     # Submitted tools commonly use their own semantic exception type (for example
@@ -195,6 +157,36 @@ def _is_refusal(raised: BaseException, refusal_signature: str = "") -> bool:
         re.search(rf"\b{re.escape(name)}\b", described) is not None
         for name in semantic_classes
     )
+
+
+def _import_roots(source_root: str) -> list[str]:
+    """Where the agent's code can be imported from: where it sits, and its package root."""
+    if not source_root:
+        return []
+    roots = [source_root]
+    here = Path(source_root)
+    # Bounded by the filesystem root: `parents` stops there, so a source outside any package
+    # simply never enters the loop.
+    while (here / "__init__.py").exists() and here.parent != here:
+        here = here.parent
+        if str(here) not in roots:
+            roots.append(str(here))
+    return roots
+
+
+def import_paths(source_root: str, subfolder: str = "") -> list[str]:
+    """The directories the agent's code is imported from, in the order they stand at the front of `sys.path`
+    (`GeneratedWorld.reach`): the agent's folder's roots first, when it has one, then the source's. A handler child
+    gets the same list, so the agent's code resolves the same in either process."""
+    roots = _import_roots(source_root)
+    if source_root and subfolder:
+        # Each goes in at the front in turn, so the folder itself, added last, ends up first.
+        roots += reversed(_import_roots(str(Path(source_root) / subfolder)))
+    order: list[str] = []
+    for path in roots:
+        if path not in order:
+            order.insert(0, path)
+    return order
 
 
 # A `refusal_code`: the service would not accept the request's shape (HTTP 422), so the action itself never ran.
@@ -265,6 +257,7 @@ class Call:
     # A tool-trace file line's own mark: the framework hook or observer that wrote it, empty when the kit's tracer or
     # the agent wrote it.
     trace_mark: str = field(default="", compare=False)
+    call_execution_id: str = field(default="", compare=False)
 
 
 def tool_call_attribution(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -371,9 +364,19 @@ def worker_events(
     return [event, {**event, "type": "returned", "at": call.ended_at, "status": status}]
 
 
-def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str, Any]:
+def trace_row(
+    call: Call,
+    workers: Mapping[str, str] | None = None,
+    *,
+    call_execution_id: str | None = None,
+) -> dict[str, Any]:
     """One call as the sealed tool trace keeps it, with who in the agent made it when the runtime said; `workers` as
     `worker_events` takes it."""
+    active_call_id = (
+        call_execution_id.strip()
+        if isinstance(call_execution_id, str) and call_execution_id.strip()
+        else (call.call_execution_id.strip() if isinstance(call.call_execution_id, str) else "")
+    )
     return {
         "name": call.name,
         "arguments": call.arguments,
@@ -382,6 +385,7 @@ def trace_row(call: Call, workers: Mapping[str, str] | None = None) -> dict[str,
         "error": call.error,
         "refused": call.refused,
         "at": call.at,
+        **({"call_execution_id": active_call_id} if active_call_id else {}),
         **{
             key: getattr(call, key)
             for key in (
@@ -520,6 +524,8 @@ class GeneratedWorld(EnvironmentAdapter):
     refusals: dict[str, list[dict[str, Any]]] = {}
     # The reference steps a record refusal answered in this proof, never counted as assumed (`prove.run_steps`).
     answered_by_record: list[Any] = []
+    # What the runner of a world's handlers raises when it, not the handler, failed: escapes `_call`, never classified.
+    harness_faults: tuple[type[BaseException], ...] = ()
 
     def __init__(
         self, database: str | Path = ":memory:", *, store: Any = None, kind: str = ""
@@ -534,7 +540,10 @@ class GeneratedWorld(EnvironmentAdapter):
         self.refusals = copy.deepcopy(type(self).refusals)
         self.answered_by_record = []
         self.state_object = copy.deepcopy(type(self).state_object)
+        self.session: dict[str, Any] = {}
+        self.source_root = type(self).source_root
         self.source_subfolder = ""
+        self._source_child: HandlerSession | None = None
         self.database = str(database)
         # Where this agent's records live. Given rather than assumed, because the harness
         # writes statements in whatever the agent's own store speaks and they have to reach
@@ -548,8 +557,8 @@ class GeneratedWorld(EnvironmentAdapter):
         self.store.start()
         self.calls: list[Call] = []
         # Whether the handlers are the environment's own (a designed or released world) rather
-        # than bound to an agent's code: those run in the isolated child when
-        # ALK_HANDLER_ISOLATION is set (see `handler_host`).
+        # than bound to an agent's code: those run in the isolated child, in a user namespace
+        # unless ALK_HANDLER_ISOLATION says otherwise (see `handler_host`).
         self.isolated = False
 
     @property
@@ -567,6 +576,29 @@ class GeneratedWorld(EnvironmentAdapter):
                 "connection. Use the store, or put, change and drop."
             )
         return found
+
+    @property
+    def source_isolated(self) -> bool:
+        """Whether customer module imports and handlers run in the handler child."""
+        return self._source_child is not None
+
+    def enable_source_isolation(self) -> None:
+        """Route customer module imports, `adopt_state`, and bound handlers into the handler child."""
+        if self._source_child is None:
+            # Lazy import: handler_child imports world.runtime.
+            from ..handler_child import HandlerSession
+
+            self._source_child = HandlerSession(self.source_root, self.source_subfolder)
+        else:
+            self._source_child.configure(self.source_root, self.source_subfolder)
+
+    def load_state(self, module: str, called: str) -> Any:
+        """Load the agent's in-memory state object, via the handler child when source-isolated."""
+        if self._source_child is not None:
+            return self._source_child.load_state(module, called)
+        loaded = __import__(module, fromlist=[called])
+        factory = getattr(loaded, called)
+        return factory()
 
     def reach(self, source_root: str, subfolder: str = "") -> None:
         """Make the agent's own code importable, so a binding can call it rather than copy it.
@@ -592,30 +624,13 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = str(source_root or "")
         if subfolder:
             self.source_subfolder = subfolder
-        roots = self._import_roots(self.source_root)
-        if self.source_root and self.source_subfolder:
-            # Reversed, since each goes in at the front: the folder itself must end up first.
-            roots += reversed(
-                self._import_roots(str(Path(self.source_root) / self.source_subfolder))
-            )
-        for path in roots:
+        if self._source_child is not None:
+            # Customer import roots belong only to the handler child, never the service process's sys.path.
+            self._source_child.configure(self.source_root, self.source_subfolder)
+            return
+        for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
                 sys.path.insert(0, path)
-
-    @staticmethod
-    def _import_roots(source_root: str) -> list[str]:
-        """Where the agent's code can be imported from: where it sits, and its package root."""
-        if not source_root:
-            return []
-        roots = [source_root]
-        here = Path(source_root)
-        # Bounded by the filesystem root: `parents` stops there, so a source outside any package
-        # simply never enters the loop.
-        while (here / "__init__.py").exists() and here.parent != here:
-            here = here.parent
-            if str(here) not in roots:
-                roots.append(str(here))
-        return roots
 
     # -- EnvironmentAdapter ----------------------------------------------------------
 
@@ -737,50 +752,49 @@ class GeneratedWorld(EnvironmentAdapter):
         refused = record_refusal(self, name, args)
         if refused is not None:
             return self._record(refused)
-        from .handler_host import isolation_mode, run_handler
+        from .handler_child import (
+            AUTHORED_EXCEPTIONS,
+            AuthoredExit,
+            should_propagate_authored_exception,
+            track_interrupt,
+        )
 
-        try:
-            mode = isolation_mode() if self.isolated else None
-            if mode is not None:
-                value = run_handler(
-                    self.handlers[name],
-                    name,
-                    args,
-                    Db(self.store, self.state_object),
-                    mode=mode,
-                )
-            else:
-                namespace: dict[str, Any] = {"ToolError": ToolError, "json": json}
-                exec(
-                    compile(self.handlers[name], f"<handler:{name}>", "exec"), namespace
-                )
-                handle = namespace.get("handle")
-                if not callable(handle):
-                    raise RuntimeError("handler defines no handle(args, db)")
-                value = handle(args, Db(self.store, self.state_object))
-        except Exception as raised:
-            self._kept = bool(getattr(raised, "keep_writes", False))
-            if _is_refusal(raised, self.refusal_signature):
+        with track_interrupt() as interrupted:
+            try:
+                value = self._handle(name, args, Db(self.store, self.state_object, self.session))
+            except self.harness_faults:
+                raise
+            except AUTHORED_EXCEPTIONS as raised:
+                if should_propagate_authored_exception(
+                    raised, interrupted=interrupted()
+                ):
+                    raise
+                self._kept = bool(getattr(raised, "keep_writes", False))
+                if (
+                    isinstance(raised, Exception)
+                    and not isinstance(raised, AuthoredExit)
+                    and _is_refusal(raised, self.refusal_signature)
+                ):
+                    return self._record(
+                        Call(
+                            name=name,
+                            arguments=args,
+                            ok=False,
+                            refused=True,
+                            refusal_code="world_rule",
+                            error=str(raised),
+                        )
+                    )
+                # Our bug, not the agent's. Labelled differently so a run is never scored
+                # against a world that fell over.
                 return self._record(
                     Call(
                         name=name,
                         arguments=args,
                         ok=False,
-                        refused=True,
-                        refusal_code="world_rule",
-                        error=str(raised),
+                        error=f"{type(raised).__name__}: {raised}",
                     )
                 )
-            # Our bug, not the agent's. Labelled differently so a run is never scored
-            # against a world that fell over.
-            return self._record(
-                Call(
-                    name=name,
-                    arguments=args,
-                    ok=False,
-                    error=f"{type(raised).__name__}: {raised}",
-                )
-            )
         # A tool of the agent's own may refuse by returning rather than by raising, which is
         # ordinary in code that was never written to be tested. Recording that as a success
         # would hide exactly the behaviour worth measuring, so the agent's own convention
@@ -798,6 +812,24 @@ class GeneratedWorld(EnvironmentAdapter):
                 )
             )
         return self._record(Call(name=name, arguments=args, result=value))
+
+    def _handle(self, name: str, args: dict[str, Any], db: Db) -> Any:
+        """Run one tool's handler: its value, or what it raised. Where it runs is the world's business (in process, in
+        the isolated child for an environment's own handlers, in a handler child for an agent's); what the outcome
+        means is `_call`'s."""
+        from .handler_child import run_handler as run_in_process
+        from .handler_host import isolation_mode, run_handler
+
+        mode = isolation_mode() if self.isolated else None
+        if mode is not None:
+            return run_handler(self.handlers[name], name, args, db, mode=mode)
+        if self._source_child is not None:
+            try:
+                return self._source_child.run(self.handlers[name], name, args, db)
+            finally:
+                if self.state_object is not None or db.state is not None:
+                    self.state_object = db.state
+        return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:
         """Whether a returned value is this agent's way of saying no.
@@ -892,7 +924,7 @@ class GeneratedWorld(EnvironmentAdapter):
             if self.state_object is not None
             else None
         )
-        return {"store": store, "state": held}
+        return {"store": store, "state": held, "session": duplicate.deepcopy(self.session)}
 
     def revert(self, checkpoint: Any) -> None:
         """Put everything back as it was when the checkpoint was taken."""
@@ -909,6 +941,8 @@ class GeneratedWorld(EnvironmentAdapter):
             self.store.restore(held)
         if (checkpoint or {}).get("state") is not None:
             self.state_object = duplicate.deepcopy(checkpoint["state"])
+        if (checkpoint or {}).get("session") is not None:
+            self.session = duplicate.deepcopy(checkpoint["session"])
 
     def state(self) -> dict[str, Any]:
         """What the checks compare against after a run.
@@ -1044,7 +1078,11 @@ class GeneratedWorld(EnvironmentAdapter):
         return "This world holds:\n" + ("\n".join(lines) or "  nothing yet")
 
     def close(self) -> None:
-        self.store.close()
+        try:
+            if self._source_child is not None:
+                self._source_child.close()
+        finally:
+            self.store.close()
 
 
 @dataclass

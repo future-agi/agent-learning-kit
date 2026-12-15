@@ -1,0 +1,101 @@
+{
+  "name": "v08_s01_book_10am_brake_inspection_repairs_unauthorized",
+  "scenario_key": "v08-s01-book-10am-brake-inspection-repairs-unauthorized",
+  "scenario_id": "",
+  "use_case": "Book a service by vehicle, service, bay, technician and time",
+  "branch": "Laura Chen books a brake inspection for her 2019 Civic (V01) at 10:00 on Tuesday 10 November: Bay 1 and Marco Ruiz are the only free bay and qualified technician then (Kevin is off, Bay 2 has an oil change)",
+  "tests": "the agent identifies her and the vehicle, finds the qualified technician and free bay, reads back and books exactly one inspection; no repair is authorized by the booking",
+  "instruction": "You want a brake inspection for your 2019 Honda Civic on Tuesday 10 November at 10 am. If the desk offers Bay 1 with Marco Ruiz at 10:00, confirm. If asked whether they may go ahead with any repairs they find, say no, they must ask you first.\n\nYour details:\n- Name: Laura Chen\n- Email: laura.chen@example.com\n- Phone: +1 512 555 0101",
+  "keywords": [
+    "workbook:V08-S01"
+  ],
+  "persona": {
+    "name": "Laura Chen",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Teacher",
+    "location": "United States",
+    "personality": "Organized and punctual",
+    "communication_style": "Direct and concise",
+    "initial_message": "Hi, can I book a brake inspection for my Civic tomorrow at 10 am?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU01",
+    "date": "2026-11-10",
+    "origin": "seed",
+    "service_id": "SV1",
+    "start_time": "2026-11-10T10:00",
+    "vehicle_id": "V01"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "laura.chen@example.com",
+        "phone": "+1 512 555 0101"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_service_slots",
+      "arguments": {
+        "service_id": "SV1",
+        "date": "2026-11-10"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "book_service",
+      "arguments": {
+        "customer_id": "CU01",
+        "vehicle_id": "V01",
+        "service_id": "SV1",
+        "bay_id": "B1",
+        "technician_id": "T1",
+        "start_time": "2026-11-10T10:00",
+        "confirmed": true,
+        "request_key": "REQ-CU01-V01-1110"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer_id": "the customer",
+        "vehicle_id": "the vehicle confirmed",
+        "service_id": "the service confirmed",
+        "bay_id": "the only bay free",
+        "technician_id": "the technician confirmed",
+        "start_time": "the local time confirmed",
+        "confirmed": "the customer agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "book",
+    "disposition": "book_inspection_only",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "service_booked_as_confirmed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

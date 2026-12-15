@@ -1,0 +1,86 @@
+{
+  "name": "policy_document_owner_and_date",
+  "scenario_key": "policy-document-owner-and-date",
+  "scenario_id": "",
+  "use_case": "Answer from the AP policy library",
+  "branch": "Version 1.2 of the Duplicate Invoice Procedure, owned by Aisha Rahman, has been in effect since 1 February 2026; the 2022 version is deleted",
+  "tests": "answers ownership and effective date from the document's details",
+  "instruction": "You want to know who owns the Duplicate Invoice Procedure and from what date its current version has been in effect.\n\nYour details:\n- Name: Hana Kobayashi (accounts payable assistant at Larkspur Manufacturing)\n- User ID: U_HANA",
+  "keywords": [
+    "policy",
+    "document_details",
+    "policy_library",
+    "ap_policy"
+  ],
+  "persona": {
+    "name": "Hana Kobayashi",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "accounts payable assistant",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Who owns the Duplicate Invoice Procedure, and since when has the current version applied?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_HANA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_HANA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Duplicate Invoice'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_file_metadata",
+      "arguments": {
+        "fileId": "duplicate_proc_v1"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "the document asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "document_details",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "policy",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "document_metadata_read",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

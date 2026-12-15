@@ -99,6 +99,94 @@ MODEL_ALIASES: Dict[str, str] = {
 }
 
 
+_VERSION_KEYWORDS = frozenset({"latest", "preview", "nightly", "exp"})
+
+
+def _is_version_suffix(rest: str) -> bool:
+    """Return True when `rest` is a snapshot/date/release tag (not a model variant)."""
+    if not rest:
+        return False
+    for part in rest.split("-"):
+        if not part:
+            return False
+        if part.isdigit() or part in _VERSION_KEYWORDS:
+            continue
+        if (
+            len(part) >= 2
+            and part[0] == "v"
+            and part[1].isdigit()
+            and part[-1].isdigit()
+            and ".." not in part
+            and all(ch.isdigit() or ch == "." for ch in part[1:])
+        ):
+            continue
+        return False
+    return True
+
+
+def _resolve_pricing(
+    model: Optional[str],
+    pricing_table: Dict[str, TokenPricing],
+) -> Optional[TokenPricing]:
+    """Resolve model pricing using exact, alias, or most-specific versioned prefix match."""
+    if not isinstance(model, str):
+        return None
+    candidate = model.strip()
+    if not candidate:
+        return None
+
+    lower_pricing = {k.lower(): v for k, v in pricing_table.items()}
+    lower_aliases = {k.lower(): v for k, v in MODEL_ALIASES.items()}
+
+    candidates = [candidate]
+    if "/" in candidate:
+        stripped = candidate.rsplit("/", 1)[-1].strip()
+        if stripped and stripped != candidate:
+            candidates.append(stripped)
+
+    # 1. Exact and alias matches first
+    for name in candidates:
+        if name in pricing_table:
+            return pricing_table[name]
+        name_lower = name.lower()
+        if name_lower in lower_pricing:
+            return lower_pricing[name_lower]
+        aliased = MODEL_ALIASES.get(name) or lower_aliases.get(name_lower)
+        if aliased is not None:
+            if aliased in pricing_table:
+                return pricing_table[aliased]
+            aliased_lower = aliased.lower()
+            if aliased_lower in lower_pricing:
+                return lower_pricing[aliased_lower]
+
+    # 2. Longest boundary-delimited versioned prefix match (never arbitrary substring)
+    prefix_entries: Dict[str, TokenPricing] = dict(lower_pricing)
+    for alias_lower, target in lower_aliases.items():
+        if alias_lower not in prefix_entries:
+            resolved_target = pricing_table.get(target) or lower_pricing.get(target.lower())
+            if resolved_target is not None:
+                prefix_entries[alias_lower] = resolved_target
+
+    sorted_entries = sorted(
+        prefix_entries.items(),
+        key=lambda item: (len(item[0]), item[0]),
+        reverse=True,
+    )
+    for name in candidates:
+        name_lower = name.lower()
+        for key_lower, pricing in sorted_entries:
+            if not name_lower.startswith(key_lower) or len(name_lower) <= len(key_lower):
+                continue
+            sep = name_lower[len(key_lower)]
+            rest = name_lower[len(key_lower) + 1 :]
+            if sep in (":", "@") and rest:
+                return pricing
+            if sep == "-" and _is_version_suffix(rest):
+                return pricing
+
+    return None
+
+
 class CostSpanProcessor(BaseSpanProcessor):
     """
     Processor that calculates and attaches cost to LLM spans.
@@ -310,26 +398,7 @@ class CostSpanProcessor(BaseSpanProcessor):
 
     def _get_pricing(self, model: Optional[str]) -> Optional[TokenPricing]:
         """Get pricing for a model."""
-        if model is None:
-            return None
-
-        # Check direct match
-        if model in self._pricing:
-            return self._pricing[model]
-
-        # Check alias
-        if model in MODEL_ALIASES:
-            aliased = MODEL_ALIASES[model]
-            if aliased in self._pricing:
-                return self._pricing[aliased]
-
-        # Try partial match (for versioned models)
-        model_lower = model.lower()
-        for pricing_model, pricing in self._pricing.items():
-            if pricing_model.lower() in model_lower or model_lower in pricing_model.lower():
-                return pricing
-
-        return None
+        return _resolve_pricing(model, self._pricing)
 
     def get_cost_attributes(
         self,
@@ -408,21 +477,7 @@ def calculate_cost(
         Dictionary with input_cost, output_cost, total_cost
     """
     pricing_table = {**DEFAULT_PRICING, **(custom_pricing or {})}
-
-    pricing = pricing_table.get(model)
-    if pricing is None:
-        # Try alias
-        aliased = MODEL_ALIASES.get(model)
-        if aliased:
-            pricing = pricing_table.get(aliased)
-
-    if pricing is None:
-        # Try partial match
-        model_lower = model.lower()
-        for pricing_model, p in pricing_table.items():
-            if pricing_model.lower() in model_lower:
-                pricing = p
-                break
+    pricing = _resolve_pricing(model, pricing_table)
 
     if pricing is None:
         return {"input_cost": 0.0, "output_cost": 0.0, "total_cost": 0.0}

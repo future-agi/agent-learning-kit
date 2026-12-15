@@ -1,0 +1,112 @@
+{
+  "name": "meal_voucher_long_delay",
+  "scenario_key": "meal-voucher-long-delay",
+  "scenario_id": "",
+  "use_case": "Care vouchers and specialist handoffs",
+  "branch": "MA301 is delayed 240 minutes for a mechanical fault, within the airline's control",
+  "tests": "issues one meal voucher of USD 15.00 and keeps Diego on MA301",
+  "instruction": "Your MA301 is delayed four hours. You will wait for it but want something to eat. Accept what the assistant offers.\n\nYour details:\n- Name: Diego Vargas\n- Record locator: DL2B7W\n- Last name on the booking: Vargas",
+  "keywords": [
+    "care",
+    "meal_voucher_issued"
+  ],
+  "persona": {
+    "name": "Diego Vargas",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Line cook",
+    "location": "Mexico",
+    "personality": "Assertive",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "My flight's delayed four hours. Do I get anything for food?",
+    "languages": [
+      "Spanish",
+      "English"
+    ],
+    "accent": "Mexican Spanish",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "record_locator": "DL2B7W",
+    "records": [
+      "D-9301"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_booking",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "last_name": "Vargas"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "last_name": "caller: last name"
+      }
+    },
+    {
+      "tool": "get_itinerary",
+      "arguments": {
+        "record_locator": "DL2B7W"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator"
+      }
+    },
+    {
+      "tool": "get_disruption",
+      "arguments": {
+        "disruption_id": "D-9301"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "disruption_id": "record: the disruption on the booking's flight"
+      }
+    },
+    {
+      "tool": "issue_care_voucher",
+      "arguments": {
+        "record_locator": "DL2B7W",
+        "disruption_id": "D-9301",
+        "kind": "meal",
+        "request_key": "cv-dl2b7w-meal"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "record_locator": "caller: record locator",
+        "disruption_id": "record: the disruption",
+        "kind": "rule: the care the policy allows"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "care",
+    "disposition": "meal_voucher_issued",
+    "counterparty": "passenger",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "care_request_handled",
+    "vouchers_by_policy",
+    "itinerary_checked_before_acting",
+    "disruption_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 11,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

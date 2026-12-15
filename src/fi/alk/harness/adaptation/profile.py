@@ -30,7 +30,9 @@ from .declared import (
 from .errors import AdaptationFailure
 
 # Provider agents are inspected at their provider; an `mcp_client` agent is declared (`declared.py`).
-ADAPTABLE_CONNECTORS = ("retell_chat", "retell", "vapi", MCP_CLIENT)
+HTTP_CHAT_PROVIDER = "http"
+HTTP_CHAT_CONNECTORS = ("http", "chat_endpoint")
+ADAPTABLE_CONNECTORS = ("retell_chat", "retell", "vapi", MCP_CLIENT, *HTTP_CHAT_CONNECTORS)
 _TARGET_CREDENTIALS = {
     ProviderType.RETELL: "RETELL_API_KEY",
     ProviderType.VAPI: "VAPI_API_KEY",
@@ -66,9 +68,31 @@ def provider_of(connector: str) -> ProviderType | None:
             "compose_unsupported",
             f"adaptation supports {', '.join(ADAPTABLE_CONNECTORS)} agents, not {connector}",
         )
-    if connector == MCP_CLIENT:
+    if connector == MCP_CLIENT or connector in HTTP_CHAT_CONNECTORS:
         return None
     return ProviderType.VAPI if connector == "vapi" else ProviderType.RETELL
+
+
+def http_chat_profile(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Build a sanitized, secret-free profile from an HTTP / OpenAI-compatible chat connection."""
+    url = str(config.get("url") or config.get("source_target_id") or "").strip()
+    if not url.startswith(("http://", "https://")):
+        raise ValueError("http chat agent requires an http:// or https:// url")
+    profile: dict[str, Any] = {
+        "provider": HTTP_CHAT_PROVIDER,
+        "source_target_id": url,
+        "url": url,
+        "tools": [],
+    }
+    model = str(config.get("model") or "").strip()
+    if model:
+        profile["model"] = model
+    instructions = str(
+        config.get("target_system_prompt") or config.get("instructions") or ""
+    ).strip()
+    if instructions:
+        profile["instructions"] = instructions
+    return profile
 
 
 def build_profile(
@@ -80,7 +104,14 @@ def build_profile(
     its configuration digest is the canonical digest of the redacted profile.
     """
     provider = provider_of(connector)
-    if provider is None:
+    if connector in HTTP_CHAT_CONNECTORS:
+        try:
+            redacted = http_chat_profile(target)
+        except ValueError as exc:
+            raise AdaptationFailure("adaptation_profile_invalid", str(exc)) from exc
+        admission = []
+        definitions = []
+    elif provider is None:
         # A declaration holds only what the customer wrote down: nothing to redact, and every
         # tool is routed, so its argument names stay exactly as the agent sends them.
         try:
@@ -146,10 +177,13 @@ def profile_from_file(body: Mapping[str, Any]) -> AgentProfile:
         connector = "retell_chat" if target.get("modality") == "chat" else "retell"
     elif provider == DECLARED:
         connector = MCP_CLIENT
+    elif provider == HTTP_CHAT_PROVIDER:
+        requested = str(agent.get("connector") or "") if isinstance(agent, Mapping) else ""
+        connector = requested if requested in HTTP_CHAT_CONNECTORS else "http"
     else:
         raise AdaptationFailure(
             "adaptation_profile_invalid",
-            f"profile provider {provider!r} is not retell, vapi or {DECLARED}",
+            f"profile provider {provider!r} is not retell, vapi, {DECLARED} or {HTTP_CHAT_PROVIDER}",
         )
     return build_profile(target, connector=connector, agent=agent)
 
@@ -167,6 +201,14 @@ def profile_from_job(
         raise AdaptationFailure(
             "adaptation_job_invalid", "job metadata.adaptation.agent is missing"
         )
+    if connector in HTTP_CHAT_CONNECTORS:
+        try:
+            target = http_chat_profile(job.agent.config)
+        except ValueError as exc:
+            raise AdaptationFailure(
+                "adaptation_job_invalid", f"agent.config is not a valid HTTP chat endpoint: {exc}"
+            ) from exc
+        return build_profile(target, connector=connector, agent=agent)
     if provider is None:
         try:
             target = declared_profile(job.agent.config)
@@ -191,16 +233,25 @@ def profile_from_job(
 
 
 def select_mode(
-    profile: AgentProfile, environment_tools: Sequence[ToolDefinition]
+    profile: AgentProfile,
+    environment_tools: Sequence[ToolDefinition],
+    *,
+    site_release: bool = False,
 ) -> BindingMode:
     """§7.5 step 2: canonical when the admitted tools are exactly the environment's, each called
     as-is, same name and compatible arguments; anything else needs a routed binding.
 
     A canonical binding serves every environment tool, so an agent with fewer tools than the
     environment, even ones it calls as-is, is routed: its binding serves only its own tools
-    (`identity_mapping`), and a call to any other is refused."""
+    (`identity_mapping`), and a call to any other is refused.
+
+    A zero-tool declared browser agent targeting a simulated-site release (`site_release=True`)
+    acts through the site's pages rather than MCP tools and takes a canonical binding with empty
+    `agent_tools`."""
     admitted = {one.name for one in profile.admitted}
     if not admitted:
+        if site_release and profile.provider is None:
+            return BindingMode.CANONICAL
         return BindingMode.CONVERSATION_ONLY
     if admitted == {tool.name for tool in environment_tools} and admitted <= _as_is(
         profile, environment_tools

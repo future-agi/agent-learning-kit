@@ -17,7 +17,7 @@ import re
 import shutil
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from ..source_model import is_harness_table
 from .runtime import GeneratedWorld
@@ -26,6 +26,73 @@ DATABASE = "world.sqlite"
 HANDLERS = "handlers"
 MANIFEST = "manifest.json"
 STATE = "state.json"
+UNTESTABLE_RULES = "untestable_rules.json"
+
+
+def load_untestable_rules(root: str | Path) -> list[dict[str, str]]:
+    """Rules recorded as untestable on this agent's channel/tools, from `untestable_rules.json` or `manifest.json`."""
+    base = Path(root)
+    path = base / UNTESTABLE_RULES
+    raw: Any = None
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+    if raw is None and (base / MANIFEST).is_file():
+        try:
+            manifest = json.loads((base / MANIFEST).read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                raw = manifest.get("untestable_rules")
+        except (OSError, ValueError):
+            raw = None
+    if not isinstance(raw, list):
+        return []
+    entries: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("rule_id") or "").strip()
+        rule = str(item.get("rule") or "").strip()
+        reason = str(item.get("reason") or "").strip()
+        if (rid or rule) and reason:
+            entries.append({"rule_id": rid, "rule": rule, "reason": reason})
+    return entries
+
+
+def save_untestable_rules(root: str | Path, entries: Sequence[Mapping[str, str]]) -> Path:
+    """Persist untestable rule records atomically to `untestable_rules.json`."""
+    from ..json_file import write_json_atomic
+
+    cleaned = [
+        {
+            "rule_id": str(item.get("rule_id") or "").strip(),
+            "rule": str(item.get("rule") or "").strip(),
+            "reason": str(item.get("reason") or "").strip(),
+        }
+        for item in entries
+        if str(item.get("reason") or "").strip()
+        and (str(item.get("rule_id") or "").strip() or str(item.get("rule") or "").strip())
+    ]
+    target = Path(root) / UNTESTABLE_RULES
+    write_json_atomic(target, cleaned)
+    return target
+
+
+def clear_covered_untestable_rules(root: str | Path, covered_rule_ids: Sequence[str]) -> list[dict[str, str]]:
+    """Remove any `covered_rule_ids` from `untestable_rules.json` when a sub-goal now covers them."""
+    covered = {str(rid).strip() for rid in covered_rule_ids if str(rid).strip()}
+    if not covered:
+        return load_untestable_rules(root)
+    existing = load_untestable_rules(root)
+    remaining = [
+        entry
+        for entry in existing
+        if entry.get("rule_id") not in covered and entry.get("rule") not in covered
+    ]
+    if len(remaining) != len(existing):
+        save_untestable_rules(root, remaining)
+    return remaining
 
 
 def _provenance_from_job(source_root: Path) -> dict[str, str]:
@@ -140,6 +207,7 @@ def save(
     sequences: list[dict[str, Any]] | None = None,
     world_checks: Mapping[str, str] | None = None,
     implementation: str | None = None,
+    untestable_rules: Sequence[Mapping[str, str]] | None = None,
 ) -> Path:
     """Write the world out: the snapshot, the handlers, the module, and a manifest."""
     root = Path(path)
@@ -231,6 +299,11 @@ def save(
                 # order" as if the call worked, and a check asking whether the agent was
                 # refused is answered wrongly rather than reported as unanswerable.
                 "refusal_signature": world.refusal_signature,
+                **(
+                    {"untestable_rules": [dict(one) for one in untestable_rules]}
+                    if untestable_rules
+                    else {}
+                ),
                 "notes": notes,
             },
             indent=2,
@@ -241,7 +314,12 @@ def save(
     return root
 
 
-def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWorld:
+def restore(
+    path: str | Path,
+    *,
+    into: str | Path | None = None,
+    isolate_source: bool | None = None,
+) -> GeneratedWorld:
     """A fresh, independent copy of the frozen world.
 
     In memory by default, because a scenario should not be able to write back into the snapshot
@@ -252,6 +330,10 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     if not (root / MANIFEST).exists():
         raise FileNotFoundError(f"no world snapshot at {root}")
 
+    # Lazy import: world.__init__ imports snapshot while handler_child imports world.runtime.
+    from ..handler_child import source_isolation_active
+
+    use_isolation = source_isolation_active() if isolate_source is None else bool(isolate_source)
     manifest = read_manifest(root)
     provisioned_http = False
     if (root / "environment.json").exists():
@@ -285,6 +367,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
         world.store.load_from(root)
         world.tools = manifest.get("tool_specs", [])
         world.refusal_signature = str(manifest.get("refusal_signature") or "")
+        if use_isolation:
+            world.enable_source_isolation()
         return world
     handlers = {
         name: (root / HANDLERS / f"{name}.py").read_text(encoding="utf-8")
@@ -325,6 +409,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     world.refusals = record_refusals(root)
     # A world whose handlers bind to the agent's own code cannot run them unless that code
     # is importable again, and the frozen state is what those tools act on.
+    if use_isolation:
+        world.enable_source_isolation()
     reached = str(manifest.get("source_root") or "")
     if reached:
         world.reach(reached, str(manifest.get("source_subfolder") or ""))
@@ -405,8 +491,8 @@ def source_state(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def world_state_digest(world, *, source_only: bool = False) -> str:
     """Return a value-level baseline fingerprint without persisting world contents. ``source_only`` leaves out the
-    harness's own tables (`source_state`), for asking whether something changed the world rather than whether it was
-    restored exactly."""
+    harness's own tables (`source_state`), both for asking whether something changed the world and for reset checks
+    after restarting an agent that writes harness trace rows on startup."""
 
     state = world.read_only().state()
     if source_only:
