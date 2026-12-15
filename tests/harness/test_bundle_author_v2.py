@@ -4897,12 +4897,21 @@ def test_command_bridge_serves_a_two_minute_turn(tmp_path: Path, monkeypatch) ->
     handler = runpy.run_path(str(bridge))["Handler"]
 
     # Model the command's elapsed time without making the test wait two minutes.
-    def run(argv, *, timeout, **kwargs):
-        if timeout < 120:
-            raise subprocess.TimeoutExpired(argv, timeout)
-        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+    class FakePopen:
+        def __init__(self, argv, **kwargs):
+            self.argv = argv
+            self.pid = 999999
+            self.returncode = 0
 
-    monkeypatch.setattr(subprocess, "run", run)
+        def communicate(self, input=None, timeout=None):
+            if timeout is None or timeout < 120:
+                raise subprocess.TimeoutExpired(self.argv, timeout or 0)
+            return "ok\n", ""
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.timeout = 5
         thread = threading.Thread(target=server.handle_request)
