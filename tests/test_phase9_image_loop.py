@@ -496,7 +496,33 @@ def test_keyed_lane_marks_live_lane_with_key(monkeypatch) -> None:
         eval_budget=2,
         seed=1,
     )
-    # the keyed lane is the ONLY honest place for live_lane.
-    assert result["evidence_class"] == "live_lane"
+    # Without an execution result, the helper prepares the manifest and never stamps live_lane.
+    assert result["status"] == "prepared"
+    assert result["executed"] is False
+    assert result["evidence_class"] != "live_lane"
     assert result["fidelity_tier"] == "keyed_live_model"
     assert result["task_mode"] == "generation"
+
+    executed = il.run_keyed_image_live_proof(
+        base_agent={"model": "x"},
+        search_space={"agent.model": ["x"]},
+        objective={
+            "source": "declared",
+            "evals": [
+                {"eval": "element_presence", "weight": 1.0},
+                {"eval": "generation_alignment", "weight": 0.5},
+            ],
+            "guards": {"sentinel_rows": [{"id": "x"}], "min_guard_count": 1},
+        },
+        eval_budget=2,
+        seed=1,
+        execution_result={
+            "prompt": "generate logo",
+            "image": "artifacts/logo.png",
+            "provider_result": {"id": "gen-1"},
+            "score": 0.92,
+        },
+    )
+    assert executed["status"] == "executed"
+    assert executed["executed"] is True
+    assert executed["evidence_class"] == "live_lane"

@@ -3,7 +3,8 @@
 Retell has no PSTN-outbound API. This adapter only supports inbound legs
 (Retell agent dialed our number) and web-call bridge legs (already
 established elsewhere in the run). It matches the Retell call by
-``from_number`` + start-time window through ``POST /v3/list-calls``, then
+``from_number`` + ``to_number`` + start-time window through
+``POST /v3/list-calls`` (exactly one match, never the newest by time), then
 fetches the full call with ``GET /get-call/{call_id}``. Credentials are
 read from env.
 """
@@ -121,6 +122,10 @@ class RetellEvidenceSource:
         window = self._config.polling_window_seconds
         if not window:
             return None
+        if not context.caller_phone and not context.callee_phone:
+            # Without a number every call on the account would match; never
+            # pick one by time alone.
+            return None
         started = context.started_at
         upper = int((started + timedelta(seconds=window)).timestamp() * 1000)
         lower = int((started - timedelta(seconds=window)).timestamp() * 1000)
@@ -137,6 +142,12 @@ class RetellEvidenceSource:
                 "op": "eq",
                 "value": context.caller_phone,
             }
+        if context.callee_phone:
+            filters["to_number"] = {
+                "type": "string",
+                "op": "eq",
+                "value": context.callee_phone,
+            }
         deadline = (
             asyncio.get_running_loop().time() + self._config.poll_deadline_seconds
         )
@@ -147,21 +158,23 @@ class RetellEvidenceSource:
             )
             response.raise_for_status()
             payload = response.json()
-            candidates = _select_calls(payload)
-            terminal = [
+            matches = [
                 item
-                for item in candidates
-                if str(item.get("call_status") or "").lower() in _TERMINAL_STATUSES
-            ]
-            if terminal:
-                # Fetch the full call payload for the newest terminal match.
-                terminal.sort(
-                    key=lambda item: (
-                        item.get("end_timestamp") or item.get("start_timestamp") or 0
-                    ),
-                    reverse=True,
+                for item in _select_calls(payload)
+                if _matches_call_numbers(
+                    item, caller=context.caller_phone, callee=context.callee_phone
                 )
-                call_id = terminal[0].get("call_id")
+            ]
+            if len(matches) > 1:
+                # Several calls carry these numbers: which one is this case's
+                # is unknown, so attach none rather than guess by time.
+                return None
+            if (
+                matches
+                and str(matches[0].get("call_status") or "").lower()
+                in _TERMINAL_STATUSES
+            ):
+                call_id = matches[0].get("call_id")
                 if call_id:
                     return await self._get_call(str(call_id))
             if asyncio.get_running_loop().time() >= deadline:
@@ -295,6 +308,25 @@ class RetellEvidenceSource:
             metadata={"provider": "retell", "reason": code, **coerce_json(details)},
         )
         return ProviderFetchResult(summary=summary, artifacts=[])
+
+
+def _matches_call_numbers(
+    item: dict[str, Any],
+    *,
+    caller: str | None,
+    callee: str | None,
+) -> bool:
+    # list-calls already filters on these numbers; a row that reports a
+    # different one is still never this case's call.
+    for expected, field_name in ((caller, "from_number"), (callee, "to_number")):
+        observed = item.get(field_name)
+        if expected and observed and _digits(observed) != _digits(expected):
+            return False
+    return True
+
+
+def _digits(value: Any) -> str:
+    return "".join(character for character in str(value or "") if character.isdigit())
 
 
 def _select_calls(payload: Any) -> list[dict[str, Any]]:

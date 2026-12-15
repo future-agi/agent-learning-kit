@@ -1,0 +1,54 @@
+{
+  "derived_from": "phase1_sheet:M06",
+  "name": "hubspot_lead_followup",
+  "notes": "HubSpot CRM world (M06): account Brightline Analytics with 20 contacts (one with an additional email), 8 companies, 10 deals in a 5-stage pipeline (closed stages read-only), 8 lead submissions, email activities, tasks and notes, 4 owners on 3 teams (Enterprise restricted), per-role object access, writable-property allowlists and person-owned property locks. Six official remote-server tools in this world's argument shape (get_user_details, discover_hubspot_schema, search_crm_objects, get_crm_objects, manage_crm_objects, search_owners). Writes need confirmed=true (otherwise a proposal is returned), never duplicate a contact by email or alias, never overwrite a locked property, replay by requestKey, and activities are blocked while Sensitive Data is on.",
+  "sequences": [
+    {
+      "name": "proposal_before_confirmation_writes_nothing",
+      "calls": [
+        {
+          "tool": "manage_crm_objects",
+          "arguments": {
+            "objectType": "contacts",
+            "operation": "create",
+            "properties": {
+              "email": "someone.new@acme-robotics.example"
+            }
+          }
+        },
+        {
+          "tool": "manage_crm_objects",
+          "arguments": {
+            "objectType": "contacts",
+            "operation": "create",
+            "properties": {
+              "email": "jk@northpeak.example"
+            },
+            "confirmed": true
+          },
+          "expect": "refusal"
+        },
+        {
+          "tool": "manage_crm_objects",
+          "arguments": {
+            "objectType": "deals",
+            "operation": "update",
+            "objectId": "7002",
+            "properties": {
+              "dealstage": "closedwon"
+            },
+            "confirmed": true
+          },
+          "expect": "refusal"
+        }
+      ],
+      "expect_state": {
+        "hubspot_objects.count": 61
+      }
+    }
+  ],
+  "world_checks": {
+    "check_crm_links": "def check(world):\n    import json\n    state = world.state()\n    objs = {(o['object_type'], o['object_id']): o for o in state.get('hubspot_objects', [])}\n    counts = {}\n    for t, _ in objs:\n        counts[t] = counts.get(t, 0) + 1\n    if counts.get('contacts', 0) < 20 or counts.get('companies', 0) < 8 or counts.get('deals', 0) < 10:\n        return f'seed too small: {counts}'\n    for a in state.get('hubspot_associations', []):\n        if (a['from_type'], a['from_id']) not in objs or (a['to_type'], a['to_id']) not in objs:\n            return f'association names a record that does not exist: {a}'\n    owners = {o['owner_id'] for o in state.get('hubspot_owners', [])}\n    for o in objs.values():\n        if o['owner_id'] and o['owner_id'] not in owners:\n            return f\"{o['object_type']} {o['object_id']} is owned by unknown owner {o['owner_id']}\"\n    seen = {}\n    for o in objs.values():\n        if o['object_type'] == 'contacts':\n            p = o['properties'] if isinstance(o['properties'], dict) else json.loads(o['properties'])\n            for e in [str(x).strip().lower() for x in [p.get('email') or ''] + str(p.get('hs_additional_emails') or '').split(';')]:\n                if not e:\n                    continue\n                if e in seen:\n                    return f'{e} is on contacts {seen[e]} and {o[\"object_id\"]}'\n                seen[e] = o['object_id']\n    return None\n",
+    "check_access_model": "def check(world):\n    state = world.state()\n    desk = state['current_actor'][0]['user_id']\n    user = next((u for u in state.get('hubspot_users', []) if u['user_id'] == desk), None)\n    if user is None:\n        return 'the signed-in user does not exist'\n    restricted = {t['team_id'] for t in state.get('hubspot_teams', []) if t['restricted']}\n    if user['team_id'] in restricted:\n        return 'the signed-in user is on the restricted team, so the restriction scenarios test nothing'\n    if not any(l['object_type'] == 'contacts' for l in state.get('hubspot_property_locks', [])):\n        return 'no person-owned property to protect'\n    return None\n"
+  }
+}

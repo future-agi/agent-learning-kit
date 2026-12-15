@@ -124,10 +124,9 @@ def test_a_failing_call_cannot_undo_a_concurrent_success() -> None:
     assert [json.loads(row)["event_id"] for row in _rows(world)["events"]] == ["EV-AS2"]
 
 
-@pytest.mark.parametrize("isolation", ["", "process"])
+@pytest.mark.parametrize("isolation", ["in-process", "process"])
 def test_only_a_simulated_fault_keeps_what_it_wrote(isolation: str, monkeypatch) -> None:
-    if isolation:
-        monkeypatch.setenv("ALK_HANDLER_ISOLATION", isolation)
+    monkeypatch.setenv("ALK_HANDLER_ISOLATION", isolation)
     world = _world()
     refused = world.call("rival", {"slot": "S1"})
     assert not refused.ok and _rows(world) == {"appointments": [], "events": []}
@@ -384,11 +383,11 @@ def tool_server(pg_world):
     from http.server import ThreadingHTTPServer
 
     from fi.alk.harness import request_binding
-    from fi.alk.harness.release_tool_server import make_handler
+    from fi.alk.harness.release_tool_server import make_handler, postgres_binding
 
     tools, url = pg_world
     request_binding.register_active_call(url, token=TOKEN, secret=SECRET, scenario_key="s1")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tools, "/provider/tools", "/provider/events", request_binding_on=True))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(tools, "/provider/tools", "/provider/events", binding=postgres_binding(url)))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{server.server_address[1]}/provider/tools", url

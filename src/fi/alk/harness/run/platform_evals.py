@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -31,6 +32,7 @@ CONVERSATION = "conversation"
 # Both are needed. Without them the harness falls back to judging here, rather than failing a run
 # over a credential, because a suite that cannot run without a platform account is a worse tool.
 KEYS = ("FI_API_KEY", "FI_SECRET_KEY")
+_DEFAULT_EVALS_URL = "https://api.futureagi.com"
 
 # The judge. A typo here does not raise: an unknown model silently falls back to this same value,
 # so the only protection against sending the wrong one is sending the right one.
@@ -42,8 +44,50 @@ _ALLOWED = re.compile(r"[^a-z0-9_-]+")
 _MAX_NAME_LENGTH = 64
 
 
+def _credentials() -> tuple[str, str, str]:
+    from ..platform import _platform_credentials
+    from ..secrets import is_hosted_or_sandbox_process
+
+    # Hosted/sandbox controllers never read ambient FI_*; they use HARNESS_PLATFORM_* only.
+    if is_hosted_or_sandbox_process():
+        return _platform_credentials()
+
+    # Bare local CLI preserves dual-destination behavior: atomic FI_* takes precedence over HARNESS_PLATFORM_*.
+    fi_url = os.environ.get("FI_BASE_URL", "").strip()
+    fi_key = os.environ.get("FI_API_KEY", "").strip()
+    fi_secret = os.environ.get("FI_SECRET_KEY", "").strip()
+    if fi_url or fi_key or fi_secret:
+        return fi_url, fi_key, fi_secret
+
+    return (
+        os.environ.get("HARNESS_PLATFORM_URL", "").strip(),
+        os.environ.get("HARNESS_PLATFORM_API_KEY", "").strip(),
+        os.environ.get("HARNESS_PLATFORM_SECRET_KEY", "").strip(),
+    )
+
+
+def _client_kwargs() -> dict[str, str]:
+    base_url, api_key, secret_key = _credentials()
+    if not (api_key and secret_key):
+        raise RuntimeError("platform eval credentials are not configured")
+    # Pass explicit non-empty values so APIKeyAuth / HTTPClient never fall back to ambient FI_*.
+    return {
+        "fi_api_key": api_key,
+        "fi_secret_key": secret_key,
+        "fi_base_url": base_url or _DEFAULT_EVALS_URL,
+    }
+
+
 def configured() -> bool:
-    return all(os.environ.get(name) for name in KEYS)
+    from fi.alk import _mode
+
+    if (
+        _mode.current().execution is not _mode.Execution.PLATFORM
+        or _mode.reporting_blocked()
+    ):
+        return False
+    _base_url, api_key, secret_key = _credentials()
+    return bool(api_key and secret_key)
 
 
 def _platform_name(raw: str) -> str:
@@ -75,21 +119,16 @@ def suite_eval_name(agent: str, eval_name: str) -> str:
     return _platform_name(f"{agent}-suite-{eval_name}")
 
 
-def judge_builtin(name: str, inputs: dict[str, str]) -> dict[str, Any]:
+def judge_builtin(
+    name: str, inputs: dict[str, str], *, tries: int = 5
+) -> dict[str, Any]:
     """Run a built-in eval by identifier, with its documented inputs."""
-    from fi.evals import Evaluator
-
-    answered = Evaluator().evaluate(
-        eval_templates=name, inputs=inputs, model_name="turing_flash"
+    first = _evaluate_with_retry(
+        name, inputs=inputs, model_name="turing_flash", tries=tries
     )
-    first = (getattr(answered, "eval_results", None) or [None])[0]
-    output = getattr(first, "output", None)
-    reason = getattr(first, "reason", "") or ""
-    if first is None or (output is None and reason):
-        raise RuntimeError(f"{name} did not run: {reason or 'no result'}")
     return {
-        "output": output,
-        "why": reason,
+        "output": getattr(first, "output", None),
+        "why": getattr(first, "reason", "") or "",
         "model": getattr(first, "model", None) or "turing_flash",
     }
 
@@ -143,7 +182,7 @@ def ensure(name: str, claim: str, agent: str, rules: list[str] | None = None) ->
     """
     from fi.evals import EvalTemplateManager
 
-    manager = EvalTemplateManager()
+    manager = EvalTemplateManager(**_client_kwargs())
     wanted = instructions_for(claim, agent, rules)
     found = manager.list_templates(search=name)
     existing = next(
@@ -180,39 +219,12 @@ def judge(name: str, record: dict[str, Any], *, tries: int = 5) -> dict[str, Any
     code blocks: a run containing braces would otherwise be read as template syntax and either
     explode or quietly render as something else.
     """
-    from fi.evals import Evaluator
-
     payload = json.dumps(record, ensure_ascii=False, indent=2, default=str)
-    for attempt in range(max(1, tries)):
-        try:
-            # The model is named again here. The template carries one, but the run does not
-            # inherit it: without model_name the request arrives as "Model 'None'" and is
-            # refused, which is a 400 rather than anything about the conversation.
-            answered = Evaluator().evaluate(
-                eval_templates=name,
-                inputs={CONVERSATION: payload},
-                model_name=MODEL,
-            )
-            break
-        except Exception as failed:  # noqa: BLE001 - retried only when told to wait
-            after = _retry_after(failed)
-            if after is None and attempt + 1 >= tries:
-                raise
-            # Rate limiting is organisation-wide, so a suite running scenarios at once is
-            # exactly the shape that trips it, and the client does not back off on its own.
-            time.sleep(after if after is not None else 2.0**attempt)
-    else:  # pragma: no cover - the loop either breaks or raises
-        raise RuntimeError(f"{name} did not answer")
-
-    first = (getattr(answered, "eval_results", None) or [None])[0]
+    first = _evaluate_with_retry(
+        name, inputs={CONVERSATION: payload}, model_name=MODEL, tries=tries
+    )
     output = getattr(first, "output", None)
     reason = getattr(first, "reason", "") or ""
-    # An eval that did not run is not an eval that failed. The SDK reports a rejected request by
-    # handing back a result whose output is empty and whose reason is the error, and reading that
-    # as "the claim does not hold" would fail an agent for an expired key or a bad payload. It
-    # raises instead, and the caller falls back to judging locally.
-    if first is None or (output is None and reason):
-        raise RuntimeError(f"{name} did not run: {reason or 'no result'}")
     return {
         "held": _passed(output),
         "why": reason,
@@ -223,14 +235,108 @@ def judge(name: str, record: dict[str, Any], *, tries: int = 5) -> dict[str, Any
     }
 
 
+def _evaluate_with_retry(
+    name: str, *, inputs: dict[str, str], model_name: str, tries: int = 5
+) -> Any:
+    """Invoke Evaluator.evaluate, retrying HTTP 429 rate-limit results and exceptions."""
+    from fi.evals import Evaluator
+
+    total = max(1, tries)
+    first: Any = None
+    for attempt in range(total):
+        try:
+            # The model is named again here. The template carries one, but the run does not
+            # inherit it: without model_name the request arrives as "Model 'None'" and is
+            # refused, which is a 400 rather than anything about the conversation.
+            answered = Evaluator(**_client_kwargs()).evaluate(
+                eval_templates=name,
+                inputs=inputs,
+                model_name=model_name,
+            )
+        except Exception as failed:
+            after = _retry_after(failed)
+            if attempt + 1 >= total or (
+                after is None and not _is_rate_limited_exception(failed)
+            ):
+                raise
+            # Rate limiting is organisation-wide, so a suite running scenarios at once is
+            # exactly the shape that trips it, and the client does not back off on its own.
+            time.sleep(after if after is not None else 2.0**attempt)
+            continue
+
+        first = (getattr(answered, "eval_results", None) or [None])[0]
+        if _is_rate_limited_result(answered, first):
+            if attempt + 1 < total:
+                time.sleep(2.0**attempt)
+                continue
+            break
+        break
+
+    output = getattr(first, "output", None)
+    reason = getattr(first, "reason", "") or ""
+    # An eval that did not run is not an eval that failed. The SDK reports a rejected request by
+    # handing back a result whose output is empty and whose reason is the error, and reading that
+    # as "the claim does not hold" would fail an agent for an expired key or a bad payload. It
+    # raises instead, and the caller falls back to judging locally.
+    if first is None or (output is None and reason):
+        raise RuntimeError(f"{name} did not run: {reason or 'no result'}")
+    return first
+
+
+def _looks_rate_limited_text(text: str) -> bool:
+    lowered = text.lower()
+    return (
+        "429" in lowered
+        or "too many requests" in lowered
+        or "rate limit" in lowered
+        or "rate_limit" in lowered
+    )
+
+
+def _is_rate_limited_result(answered: Any, first: Any) -> bool:
+    """Whether Evaluator.evaluate returned a rate-limited EvalResult instead of raising."""
+    if first is None or getattr(first, "output", None) is not None:
+        return False
+    status = getattr(first, "status_code", None)
+    stopped = getattr(answered, "stopped_status_code", None)
+    if status == 429 or stopped == 429:
+        return True
+    if status is not None:
+        return False
+    return _looks_rate_limited_text(str(getattr(first, "reason", "") or ""))
+
+
+def _is_rate_limited_exception(failed: Exception) -> bool:
+    status = getattr(failed, "status_code", None)
+    if status is None:
+        response = getattr(failed, "response", None)
+        status = getattr(response, "status_code", None)
+    if status == 429:
+        return True
+    if status is not None:
+        return False
+    return _looks_rate_limited_text(str(failed))
+
+
 def _retry_after(failed: Exception) -> float | None:
     """How long the platform asked us to wait, when that is what it said."""
     response = getattr(failed, "response", None)
     headers = getattr(response, "headers", None) or {}
+    raw = None
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == "retry-after":
+                raw = value
+                break
+    elif hasattr(headers, "get"):
+        raw = headers.get("Retry-After")
     try:
-        return float(headers.get("Retry-After"))
+        delay = float(raw)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(delay) or delay < 0:
+        return None
+    return delay
 
 
 def _passed(output: Any) -> bool:

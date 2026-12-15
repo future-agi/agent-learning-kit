@@ -847,6 +847,37 @@ def test_a_failed_adaptation_records_nothing_verified(tmp_path, monkeypatch):
     assert not hosted.verified_path(workspace).exists()
 
 
+def test_a_builder_that_stopped_on_a_failure_ends_the_adaptation(tmp_path, monkeypatch):
+    """TH-14896: a builder that stalls writes its failure and stops; the control process must
+    end the adaptation with that reason instead of waiting out its whole deadline."""
+    workspace = tmp_path / "authoring"
+    output = workspace / "adaptation"
+    output.mkdir(parents=True)
+    (workspace / "failure.json").write_text(
+        json.dumps(
+            {
+                "code": "build_stalled",
+                "message": "The build made no progress in three turns, so it stopped",
+                "domain": "artifact",
+                "stage": "generating_environment",
+                "retryable": False,
+            }
+        )
+    )
+    monkeypatch.setattr(hosted.time, "sleep", lambda _s: pytest.fail("must not wait"))
+
+    assert hosted._await_result(output, tmp_path, tmp_path, "dsn", object()) == 2
+
+    result = json.loads((output / RESULT).read_text())
+    assert result["status"] == "failed"
+    assert result["failure"]["code"] == "build_stalled"
+    assert "no progress in three turns" in result["failure"]["message"]
+    assert json.loads((workspace / hosted.FINISHED_MARKER).read_text()) == {
+        "status": "failed"
+    }
+    assert not hosted.verified_path(workspace).exists()
+
+
 # --- end to end: CardGuard on Banking ----------------------------------------------------------
 
 

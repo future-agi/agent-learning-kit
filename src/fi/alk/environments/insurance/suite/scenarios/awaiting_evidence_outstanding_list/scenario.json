@@ -1,0 +1,79 @@
+{
+  "name": "awaiting_evidence_outstanding_list",
+  "scenario_key": "awaiting-evidence-outstanding-list",
+  "scenario_id": "",
+  "use_case": "Claim status and next steps",
+  "branch": "CL-1903 awaits photos and a repair estimate",
+  "tests": "lists the outstanding evidence from the record",
+  "instruction": "You want to know what is still needed for your water claim from October.\n\nYour details:\n- Name: Fatima Noor\n- Date of birth: 1983-12-01\n- Policy number(s): HOM-8008, MOT-7008\n- Email: fatima.noor@example.com",
+  "keywords": [
+    "status"
+  ],
+  "persona": {
+    "name": "Fatima Noor",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "Attorney",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Direct and concise",
+    "initial_message": "What else do you need for my water claim?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "HOM-8008",
+        "date_of_birth": "1983-12-01"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_claim_status",
+      "arguments": {
+        "claim_id": "CL-1903"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "claim_id": "record: the claim"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "status",
+    "disposition": "report_outstanding",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "status_request_handled",
+    "next_steps_from_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

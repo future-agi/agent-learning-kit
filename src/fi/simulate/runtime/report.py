@@ -15,6 +15,10 @@ from .ids import derive_test_case_id
 from .run import CleanupStatus, RunStatus, TestCaseStatus
 
 SIMULATION_REPORT_SCHEMA_VERSION = "futureagi.simulation-report.v1"
+# Metadata key holding a case's position in the scenario dataset. Set on cases a
+# timed-out run keeps, which arrive in the order they finished rather than in
+# dataset order, so the platform sink can still write each to its own row.
+CASE_INDEX_METADATA_KEY = "case_index"
 
 
 class SimulationTestCaseResult(BaseModel):

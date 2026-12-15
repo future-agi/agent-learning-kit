@@ -4,15 +4,24 @@ A designed environment's handlers, setup, readiness and checks are written by a 
 document the person uploaded can steer that model. In process, that code can reach everything the
 calling process holds: the builder's model credentials, its platform capability, a run's provider
 secrets. A source check cannot close that (`collections._sys.modules['os']` is one of many ways
-round it), so with `ALK_HANDLER_ISOLATION` set the code runs in a child process instead:
+round it), so the code runs in a child process instead. `ALK_HANDLER_ISOLATION` says which:
 
-- `namespace` (the hosted image): the child starts in a user namespace as a uid the sandbox user
-  does not own, with an empty environment, no network, and empty mounts over `/work`, `/run`,
-  `/home` and `/tmp`. It cannot read the builder's files, its environment or its peers' `/proc`.
-  When the namespace cannot be created the call fails; it never falls back.
+- `namespace`, also what an unset or blank value means: the child starts in a user namespace as a
+  uid the sandbox user does not own, with an empty environment, no network, and empty mounts over
+  `/work`, `/run`, `/home` and `/tmp`. It cannot read the builder's files, its environment or its
+  peers' `/proc`. When the namespace cannot be created the call fails; it never falls back.
 - `process`: the same child without the namespace, for a host that has none (a laptop). It does
-  not see the caller's environment, and nothing more.
-- unset: handlers run in process, as before.
+  not see the caller's environment, and nothing more. The local `design run` command sets it when
+  nothing else is set.
+- `in-process`: the code runs in the calling process, with nothing between it and the caller.
+  Only for a host that runs nothing it did not write, such as a test suite; never the default.
+
+Any other value is refused. A world whose handlers are bound to an agent's own code, rather than
+the environment's, is not isolated and runs in process whatever the setting.
+
+The setting covers what reaches this module: an isolated world's handler calls, a release's tool
+server (`world_tools`), and the setup, readiness and checks run through `checks` and `folder`. A
+hosted run's scenario phases run in `phase_worker` instead and do not read it.
 
 The child reaches a handler's database, or setup and checks' documented world methods, only through
 requests this process answers on the real world. Messages are JSON lines (see `handler_child`);
@@ -38,12 +47,19 @@ from typing import Any
 from .handler_child import AuthoredOutcome, decode, encode
 
 MODES = ("namespace", "process")
+# The explicit opt-out: the environment's code runs in the calling process.
+IN_PROCESS = "in-process"
 # The ranges `newuidmap` lets each user map ids from; the hosted image gives one to every user that
 # runs handlers. An id from it owns nothing, so the builder's 0700 directories are closed to it.
 _SUBUID = Path("/etc/subuid")
 _SUBGID = Path("/etc/subgid")
 _HIDDEN = ("/work", "/run", "/home", "/tmp")
 _CHILD = (Path(__file__).with_name("handler_child.py")).read_text(encoding="utf-8")
+# The child's one kit module, handed in as source because the namespace hides the checkout.
+# shortcut: an argv string caps at 128 KiB on Linux (MAX_ARG_STRLEN); send it over stdin past ~110 KiB.
+_WORLD_DOOR = (Path(__file__).parent.parent / "world_door.py").read_text(
+    encoding="utf-8"
+)
 # A handler is a few queries; a proof calls hundreds. Long enough for neither to trip it.
 DEFAULT_TIMEOUT_SECONDS = 60.0
 # What one message from the child may hold, so a handler cannot exhaust the caller's memory.
@@ -52,6 +68,10 @@ _MOST_MESSAGE_BYTES = 32 * 1024 * 1024
 _STDERR_TAIL_BYTES = 4096
 # Idle handler children kept for the next call; one more concurrent call than this starts its own.
 _MOST_IDLE = 4
+# Said when the namespace cannot be made: the setting that runs the child without one.
+_NO_NAMESPACE_HINT = (
+    "on a host without user namespaces set ALK_HANDLER_ISOLATION=process"
+)
 
 
 class HandlerFault(Exception):
@@ -68,15 +88,69 @@ class HandlerHostError(RuntimeError):
 
 
 def isolation_mode() -> str | None:
-    """`ALK_HANDLER_ISOLATION`, checked: `namespace`, `process`, or None when unset."""
+    """`ALK_HANDLER_ISOLATION`, checked: `namespace` when unset or blank, `process`, or None for
+    the explicit `in-process` opt-out. Anything else raises rather than guess."""
     mode = os.environ.get("ALK_HANDLER_ISOLATION", "").strip()
     if not mode:
+        return "namespace"
+    if mode == IN_PROCESS:
         return None
     if mode not in MODES:
         raise HandlerHostError(
-            f"ALK_HANDLER_ISOLATION={mode!r}; use one of {', '.join(MODES)}"
+            f"ALK_HANDLER_ISOLATION={mode!r}; "
+            f"use one of {', '.join((*MODES, IN_PROCESS))}"
         )
     return mode
+
+
+def parse_subordinate_ranges(text: str) -> dict[str, list[range]]:
+    """Parse `/etc/subuid` or `/etc/subgid` lines into `{owner: [range(...), ...]}`.
+
+    Rejects numeric-UID owners and overlapping ranges across different users.
+    """
+    parsed: dict[str, list[range]] = {}
+    seen_ranges: list[tuple[str, range]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        owner, _, rest = line.partition(":")
+        start, _, count = rest.partition(":")
+        if not owner:
+            continue
+        if owner.isdigit():
+            raise HandlerHostError(f"numeric owner {owner!r} is not allowed in subordinate ranges")
+        if not (start.isdigit() and count.isdigit() and int(count) > 0):
+            continue
+        new_range = range(int(start), int(start) + int(count))
+        for prev_owner, prev_range in seen_ranges:
+            if prev_owner != owner and prev_range.start < new_range.stop and new_range.start < prev_range.stop:
+                raise HandlerHostError(
+                    f"overlapping subordinate range between {prev_owner!r} ({prev_range}) and {owner!r} ({new_range})"
+                )
+        seen_ranges.append((owner, new_range))
+        parsed.setdefault(owner, []).append(new_range)
+    return parsed
+
+
+def check_subordinate_ranges(
+    subuid_path: Path = _SUBUID,
+    subgid_path: Path = _SUBGID,
+) -> None:
+    """Verify the hosted image's subordinate uid/gid allocation matches expectations."""
+    for path in (subuid_path, subgid_path):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise HandlerHostError(f"could not read {path}: {exc}") from exc
+        ranges = parse_subordinate_ranges(text)
+        if ranges.get("svc-control") != [range(165536, 165536 + 65536)]:
+            raise HandlerHostError(f"{path}: unexpected svc-control range {ranges.get('svc-control')!r}")
+        if ranges.get("svc-tools") != [range(655360, 655361)]:
+            raise HandlerHostError(f"{path}: unexpected svc-tools range {ranges.get('svc-tools')!r}")
+        for user in ("svc-agent", "svc-data", "svc-door", "svc-browser"):
+            if user in ranges:
+                raise HandlerHostError(f"{path}: unexpected subordinate range for {user!r}: {ranges[user]!r}")
 
 
 def _subordinate_id(ranges: Path) -> int:
@@ -91,19 +165,22 @@ def _subordinate_id(ranges: Path) -> int:
     try:
         lines = ranges.read_text(encoding="utf-8").splitlines()
     except OSError as exc:
-        raise HandlerHostError(f"could not read {ranges}: {exc}") from exc
+        raise HandlerHostError(
+            f"could not read {ranges}: {exc}; {_NO_NAMESPACE_HINT}"
+        ) from exc
     for line in lines:
         owner, _, rest = line.strip().partition(":")
         start, _, count = rest.partition(":")
         if owner in owners and start.isdigit() and count.isdigit() and int(count) > 0:
             return int(start)
     raise HandlerHostError(
-        f"user {uid} has no range in {ranges}, so it cannot isolate handlers"
+        f"user {uid} has no range in {ranges}, so it cannot isolate handlers; "
+        f"{_NO_NAMESPACE_HINT}"
     )
 
 
 def _command(mode: str) -> list[str]:
-    python = [sys.executable, "-I", "-c", _CHILD]
+    python = [sys.executable, "-I", "-c", _CHILD, _WORLD_DOOR]
     if mode == "process":
         return python
     hide = "; ".join(
@@ -123,6 +200,8 @@ def _command(mode: str) -> list[str]:
         "-ec",
         f'{hide}; exec "$@"',
         "handler-child",
+        "setpriv",
+        "--no-new-privs",
         *python,
     ]
 
@@ -143,6 +222,7 @@ class _Child:
         except OSError as exc:
             raise HandlerHostError(
                 f"could not start the isolated handler process ({mode}): {exc}"
+                + (f"; {_NO_NAMESPACE_HINT}" if mode == "namespace" else "")
             ) from exc
         self.selector = selectors.DefaultSelector()
         self.selector.register(self.process.stdout, selectors.EVENT_READ)
@@ -198,6 +278,9 @@ class _Child:
             f"the isolated handler process ({self.mode}) exited"
             + (f": {exc}" if exc else "")
             + (f"; {stderr.strip()}" if stderr.strip() else "")
+            # `unshare` starts on a host that then refuses the namespace (a restricted kernel, a
+            # container's seccomp profile) and exits; its stderr alone does not say what to set.
+            + (f"; {_NO_NAMESPACE_HINT}" if self.mode == "namespace" else "")
         )
 
     def close(self) -> None:
@@ -281,12 +364,17 @@ def _call_record(value: Any) -> dict[str, Any]:
         "refused": bool(getattr(value, "refused", False)),
         "at": float(getattr(value, "at", 0.0) or 0.0),
         "refusal_code": str(getattr(value, "refusal_code", "") or ""),
+        "worker_id": str(getattr(value, "worker_id", "") or ""),
+        "worker_label": str(getattr(value, "worker_label", "") or ""),
+        "task_id": str(getattr(value, "task_id", "") or ""),
+        "task_label": str(getattr(value, "task_label", "") or ""),
+        "delegated_to": str(getattr(value, "delegated_to", "") or ""),
     }
 
 
 def _answer_world(world: Any, request: dict[str, Any]) -> dict[str, Any]:
     method = request.get("method")
-    if method not in {"state", "query", "put", "change", "drop", "call"}:
+    if method not in {"state", "query", "put", "change", "drop", "call", "events"}:
         return {
             "error": {"type": "AttributeError", "message": f"world has no {method!r}"}
         }
@@ -305,8 +393,11 @@ def _rebuild(raised: dict[str, Any]) -> Exception:
     names = [str(name) for name in raised.get("mro") or []]
     message = str(raised.get("message") or "")
     if "ToolError" in names:
+        # An agent's own ToolError is matched by name in process, whatever category it carries: so it is here, without
+        # one. Only the world's own ToolError checks its category.
+        category = raised.get("category") if raised.get("own") else None
         try:
-            refusal = ToolError(message, category=raised.get("category"))
+            refusal = ToolError(message, category=category)
         except ValueError as exc:
             # In process the bad category raised inside the handler: a crash, not a refusal.
             return type("ValueError", (HandlerFault,), {})(str(exc))

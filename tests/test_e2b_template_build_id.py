@@ -6,6 +6,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -68,6 +69,15 @@ def test_the_template_stamps_a_build_id_only_for_an_image_this_run_built(script)
     assert "ALK_BUILD_ID" not in script.HOSTED_RUNTIME_ENV
 
 
+def test_the_template_carries_the_images_handler_isolation(script):
+    """The image's ENV may not reach a command, so the template repeats the handler isolation the
+    image sets, as it repeats PATH and the rest of that block."""
+    image = (ROOT / "Dockerfile.hosted").read_text(encoding="utf-8")
+    assert "ALK_HANDLER_ISOLATION=namespace" in image
+    for revision in (None, CLEAN):
+        assert script._template_envs(revision)["ALK_HANDLER_ISOLATION"] == "namespace"
+
+
 class _Published(Exception):
     pass
 
@@ -84,6 +94,9 @@ def template_envs(monkeypatch):
 
         def set_envs(self, envs):
             seen.append(dict(envs))
+            return self
+
+        def run_cmd(self, command, user=None):
             return self
 
         def set_user(self, user):
@@ -293,3 +306,191 @@ def test_the_browser_check_fails_a_browser_it_should_not_certify(
 ):
     result = _run_browser_check(script, tmp_path, **case)
     assert result.returncode != 0
+
+
+def _root_lock_probe(script) -> str:
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    command = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    # The root-lock half only; the setuid half reads this machine's own files.
+    return command.split(" && test ", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("status", "passes"),
+    [
+        ("root L 2024-01-01 0 99999 7 -1\n", True),
+        ("root LK 2024-01-01 0 99999 7 -1\n", True),
+        ("root P 2024-01-01 0 99999 7 -1\n", False),  # a usable password
+        ("root NP 2024-01-01 0 99999 7 -1\n", False),  # no password at all
+        ("", False),  # what a non-root user sees: passwd prints only to stderr
+    ],
+)
+def test_the_root_lock_probe_passes_only_a_locked_root(script, status, passes):
+    probe = _root_lock_probe(script)
+    assert probe.startswith("passwd -S root | ")
+    shell = probe.replace("passwd -S root", "printf '%s' \"$STATUS\"", 1)
+    result = subprocess.run(["sh", "-c", shell], env={**os.environ, "STATUS": status}, check=False)
+    assert (result.returncode == 0) is passes
+
+
+def test_the_root_lock_probe_runs_as_root_and_the_rest_as_svc_control(script):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    users = {label: script._base_check_user(label) for label, _ in script._base_checks(catalog)}
+    assert users.pop("root-locked-and-no-su-setuid") == "root"
+    assert set(users.values()) == {"svc-control"}
+
+
+def _dockerfile_setuid_strip() -> str:
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    start = text.index("RUN passwd -l root")
+    return text[start : text.index("\n\n", start)]
+
+
+def test_the_template_checks_every_binary_the_image_strips_setuid_from(script):
+    block = _dockerfile_setuid_strip()
+    stripped = re.search(r"for f in ([^;]+);", block).group(1).split()
+    assert tuple(stripped) == script.SETUID_STRIPPED
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    probe = dict(script._base_checks(catalog))["root-locked-and-no-su-setuid"]
+    for path in stripped:
+        assert f"test ! -u {path}" in probe
+
+
+def test_the_image_fails_its_build_when_a_setuid_strip_fails(tmp_path):
+    block = _dockerfile_setuid_strip().replace("\\\n", " ")
+    loop = block[block.index("for f in ") :]
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.write_text("")
+    second.write_text("")
+    file_list = re.search(r"for f in ([^;]+);", loop).group(1)
+    loop = loop.replace(file_list, f"{first} {second}", 1)
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_chmod = fake_bin / "chmod"
+    fake_chmod.write_text(f'#!/bin/sh\n[ "$2" = "{first}" ] && exit 1\nexit 0\n')
+    fake_chmod.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"}
+    result = subprocess.run(["sh", "-c", loop], env=env, check=False)
+    assert result.returncode != 0
+
+
+def test_build_template_reapplies_root_lock_and_setuid_strip_before_svc_control(
+    script, monkeypatch
+):
+    steps: list[tuple[str, object]] = []
+
+    class Template:
+        def from_image(self, image, **kwargs):
+            steps.append(("from_image", image))
+            return self
+
+        def set_envs(self, envs):
+            steps.append(("set_envs", envs))
+            return self
+
+        def run_cmd(self, command, user=None):
+            steps.append(("run_cmd", (command, user)))
+            return self
+
+        def set_user(self, user):
+            steps.append(("set_user", user))
+            return self
+
+        def set_workdir(self, workdir):
+            steps.append(("set_workdir", workdir))
+            return self
+
+        @staticmethod
+        def build(template, **kwargs):
+            return SimpleNamespace(name=kwargs["name"], build_id="12345678-1234-1234-1234-1234567890ab")
+
+    monkeypatch.setitem(sys.modules, "e2b", SimpleNamespace(Template=Template))
+    script.publish_e2b_template(
+        image_reference="futureagi/alk-hosted-runtime@sha256:abc",
+        image_revision=CLEAN,
+        source_revision=CLEAN,
+        template_name="alk-hosted-test",
+        template_alias=None,
+        cpu_count=4,
+        memory_mb=8192,
+        skip_cache=False,
+        api_key="test-key",
+    )
+    names = [name for name, _ in steps]
+    assert names == ["from_image", "set_envs", "run_cmd", "set_user", "set_workdir"]
+    command, user = dict(steps)["run_cmd"]
+    assert user == "root"
+    assert command.startswith("passwd -l root && ")
+    for path in script.SETUID_STRIPPED:
+        assert path in command
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_process_isolation_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["process-isolation-marker"]
+    assert "test -f /opt/alk/process-isolation" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/process-isolation" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_desktop_runtime_marker(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["desktop-runtime-marker"]
+    assert "test -f /opt/alk/desktop-runtime" in command
+    assert "test ! -L /opt/alk/desktop-runtime" in command
+    assert "444:root" in command
+    # The marker the check looks for is the one the image installs.
+    assert "install -m 0444 /dev/null /opt/alk/desktop-runtime" in (ROOT / "Dockerfile.hosted").read_text()
+
+
+def test_desktop_packages_and_marker_precede_hardening_and_readonly_locks():
+    text = (ROOT / "Dockerfile.hosted").read_text()
+    desktop_apt_pos = text.index("xvfb openbox x11vnc")
+    root_lock_pos = text.index("RUN passwd -l root")
+    utempter_strip_pos = text.index("utempter/utempter")
+    marker_pos = text.index("install -m 0444 /dev/null /opt/alk/desktop-runtime")
+    readonly_match = re.search(r"chmod -R a-w /opt/alk(?:\s|$)", text)
+    assert readonly_match is not None
+
+    assert desktop_apt_pos < root_lock_pos < utempter_strip_pos
+    assert marker_pos < readonly_match.start()
+def test_build_id_falls_back_to_image_file_when_env_is_unset_or_empty(monkeypatch, tmp_path):
+    build_id_file = tmp_path / "build-id"
+    build_id_file.write_text(f"{CLEAN.upper()}\n", encoding="utf-8")
+    monkeypatch.setattr(seed_contract, "_BUILD_ID_PATH", build_id_file)
+
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    assert seed_contract._build_id() == CLEAN
+
+    monkeypatch.setenv("ALK_BUILD_ID", "")
+    assert seed_contract._build_id() == CLEAN
+
+    # Explicit non-empty env takes precedence over the image file (and invalid env stays empty).
+    monkeypatch.setenv("ALK_BUILD_ID", "abc1234")
+    assert seed_contract._build_id() == "abc1234"
+
+    monkeypatch.setenv("ALK_BUILD_ID", f"{CLEAN}-dirty")
+    assert seed_contract._build_id() == ""
+
+    # Invalid file content is rejected when env is unset.
+    monkeypatch.delenv("ALK_BUILD_ID", raising=False)
+    build_id_file.write_text(f"{CLEAN}-dirty\n", encoding="utf-8")
+    assert seed_contract._build_id() == ""
+
+
+@pytest.mark.parametrize("compose_profile", [False, True])
+def test_every_template_profile_certifies_the_build_id_file(script, compose_profile):
+    catalog = json.loads((ROOT / "hosted-snapshot" / "catalog.json").read_text())
+    checks = dict(script._base_checks(catalog, compose_profile=compose_profile))
+    command = checks["build-id-file"]
+    assert "test -f /opt/alk/build-id" in command
+    assert "444:root" in command
+    assert "/opt/alk/build-id" in (ROOT / "Dockerfile.hosted").read_text()

@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 
 from fi import agentcc
+from fi.alk.harness.config import DEFAULT_MODEL
 
 # What the reconstructed agent and the simulated user run on today. Both roles run constantly, so
 # this is the setting worth revisiting first once the target can be handed to ALK.
@@ -46,22 +47,24 @@ def for_roles(override: str | None = None) -> dict[str, str]:
     """
     if override:
         return {"agent": override, "user": override, "judge": override}
-    # The Claude SDK uses a Claude-shaped wire alias when routed through AgentCC, but the
-    # actual provider model is the requested harness model. Keep the simulator's model choice
-    # and the recorded run evidence aligned with that route.
-    gateway_model = (
-        os.environ.get("ALK_HARNESS_MODEL", "").strip()
-        if os.environ.get("ALK_HARNESS", "").strip().lower() in {"claude", "claude-code"}
-        and agentcc.gateway() is not None
-        else ""
+    harness = os.environ.get("ALK_HARNESS", "").strip().lower()
+    harness_model = os.environ.get("ALK_HARNESS_MODEL", "").strip()
+    # The Claude SDK uses a Claude-shaped wire alias when routed through AgentCC (including when
+    # ALK_HARNESS is left at its default), and vertex-gemini serves Gemini models directly.
+    # Follow ALK_HARNESS_MODEL (or the Gemini default) so the run stage never falls back to a
+    # refused Claude model under either documented quickstart option.
+    use_harness_model = harness in {"", "claude", "claude-code", "vertex-gemini"} and (
+        harness == "vertex-gemini" or agentcc.gateway() is not None
     )
+    resolved_harness_model = (harness_model or DEFAULT_MODEL) if use_harness_model else ""
     return {
-        "agent": os.environ.get("ALK_AGENT_MODEL") or gateway_model or AGENT,
-        "user": os.environ.get("ALK_USER_MODEL") or gateway_model or USER,
+        "agent": os.environ.get("ALK_AGENT_MODEL") or resolved_harness_model or AGENT,
+        "user": os.environ.get("ALK_USER_MODEL") or resolved_harness_model or USER,
         # The judge rides the harness backend, so left on its own default it names a model the
         # configured backend may not be able to drive. Following the harness model keeps the
         # pairing valid with one setting; ALK_JUDGE_MODEL still wins when a run needs it.
         "judge": os.environ.get("ALK_JUDGE_MODEL")
-        or os.environ.get("ALK_HARNESS_MODEL")
+        or harness_model
+        or resolved_harness_model
         or JUDGE,
     }

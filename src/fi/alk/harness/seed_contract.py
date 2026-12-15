@@ -52,6 +52,7 @@ _SOURCE_MODEL = Path("generic-harness") / "source-model.json"
 _COMPARED = ("source", "subfolder", "evals_sha256", "generic_harness_v1")
 # The kit build is the commit the sandbox template was built from; nothing else is accepted.
 _BUILD_ID = re.compile(r"[0-9a-fA-F]{7,40}")
+_BUILD_ID_PATH = Path("/opt/alk/build-id")
 
 
 class Problem(NamedTuple):
@@ -184,6 +185,11 @@ def _kit_version() -> str:
 
 def _build_id() -> str:
     value = os.environ.get("ALK_BUILD_ID", "")
+    if not value:
+        try:
+            value = _BUILD_ID_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            value = ""
     # fullmatch: `$` would let a trailing newline through.
     return value.lower() if _BUILD_ID.fullmatch(value) else ""
 
@@ -371,8 +377,8 @@ def _refuse(output: str | Path, problem: Problem) -> int:
     return EXIT_REFUSED
 
 
-def accept_seed(path: str | Path, output: str | Path) -> int | None:
-    """Refuse a seed the build could not use; ``None`` once it is accepted and marked."""
+def validate_seed(path: str | Path, output: str | Path) -> int | None:
+    """Refuse an unusable seed without authorizing the builder to install it yet."""
     expected = os.path.normpath(os.path.abspath(seed_beside(output)))
     # Refused loudly: a seed ignored in silence would cost a reading on every build.
     if os.path.normpath(os.path.abspath(path)) != expected:
@@ -387,10 +393,23 @@ def accept_seed(path: str | Path, output: str | Path) -> int | None:
     _, problem, _ = read_seed(expected)
     if problem is not None:
         return _refuse(output, problem)
+    return None
+
+
+def mark_seed_accepted(output: str | Path) -> None:
+    """Authorize installation after seed validation and all starting-environment checks."""
     folder = Path(output)
     folder.mkdir(parents=True, exist_ok=True)
     # Only this mark lets the builder take the seed, so it comes after every check.
     _write_whole(folder / SEED_ACCEPTED, b"")
+
+
+def accept_seed(path: str | Path, output: str | Path) -> int | None:
+    """Validate and mark a seed when the caller has completed the other startup checks."""
+    refused = validate_seed(path, output)
+    if refused is not None:
+        return refused
+    mark_seed_accepted(output)
     return None
 
 

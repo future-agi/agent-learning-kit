@@ -8,6 +8,7 @@ only: importing them here would load the kit into every process that reads the l
 
 PRELOAD = [
     "fi.alk.harness.framework_detection",
+    "fi.alk.harness.js_scan",
     "fi.alk.harness.tools",
     "fi.alk.harness.bundle_author_v2",
     "fi.alk.harness.source_tool_evidence",

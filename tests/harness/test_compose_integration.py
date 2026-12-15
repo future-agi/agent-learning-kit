@@ -485,3 +485,68 @@ def test_compose_bundle_seals_the_door_outcome_before_worker_limits(
     assert door_first == [True]
     sealed = json.loads((tmp_path / "bundle" / "worker-limits.json").read_text())["scenarios"]["budgeted"]
     assert (sealed["held"], sealed["cause"], sealed["unheld_workers"]) == (True, "no_tool_proxy", ["reader"])
+
+
+@pytest.mark.parametrize(
+    ("health_path", "expected_path"),
+    [
+        ("", None),
+        (None, None),
+        ("/health", "/health"),
+        ("/", "/"),
+    ],
+)
+def test_compose_bundle_preserves_empty_or_explicit_health_path(
+    tmp_path, monkeypatch, resolved_compose_images, health_path, expected_path
+):
+    from fi.alk.harness.compose_integration import compile_bundle
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "compose.yaml").write_text(
+        "services:\n  app:\n    image: example/chat:1\n    ports: ['3000:3000']\n"
+    )
+    interface = {
+        "kind": "http",
+        "protocol": "json_template",
+        "port": 3000,
+        "path": "/chat",
+        "request_template": {"message": "{{new_message_content}}"},
+    }
+    if health_path is not None:
+        interface["health_path"] = health_path
+    contract = {
+        "modality": "chat",
+        "runtime": {
+            "execution": "compose",
+            "compose_file": "compose.yaml",
+            "service": "app",
+            "interface": interface,
+        },
+    }
+    authoring = tmp_path / "authoring"
+    authoring.mkdir()
+    (authoring / "contract.json").write_text(json.dumps(contract))
+    job = HarnessJob.model_validate(
+        {
+            "job_id": "compose",
+            "run_id": "compose",
+            "execution": "local",
+            "source": {"kind": "local_repository", "local_path": str(source)},
+            "agent": {"connector": "auto"},
+            "scenario_count": 1,
+        }
+    )
+    monkeypatch.setenv("ALK_TRUSTED_COMPOSE_SOCKET", "/private/alk/docker.sock")
+
+    manifest = compile_bundle(
+        source=source,
+        job=job,
+        authoring=authoring,
+        output=tmp_path / "bundle",
+        contract=contract,
+        include_scenarios=False,
+    )
+
+    probe = next(item for item in manifest.readiness if item.capability == "target_http")
+    assert probe.path == expected_path
