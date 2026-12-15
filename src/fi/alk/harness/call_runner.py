@@ -2522,7 +2522,7 @@ def duplicate_commits(log: Sequence[Mapping[str, Any]], solution: Sequence[Any] 
         fixed, chosen = fixed_fields(solution, action), chosen_fields(solution, action)
         tool = own_tool(first) or str(first.get("name") or "")
         # Only a tool the route does not end with: its last part alone would match `crm.update` for `ticket.update`.
-        if tool != action.rsplit(".", 1)[-1]:
+        if tool and tool != action.rsplit(".", 1)[-1]:
             fixed |= fixed_fields(solution, tool)
             chosen |= chosen_fields(solution, tool)
         for later_index in range(index + 1, len(rows)):
