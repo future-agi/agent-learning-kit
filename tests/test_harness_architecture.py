@@ -248,7 +248,12 @@ def test_failed_compose_teardown_keeps_the_environment_running(
             return 0
 
         async def build(_args):
+            from fi.alk.harness.contract import AgentContract
+
             environment.save(output)
+            (output / "contract.json").write_text(
+                AgentContract(modality="voice").model_dump_json(), encoding="utf-8"
+            )
             return 0
 
         monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
