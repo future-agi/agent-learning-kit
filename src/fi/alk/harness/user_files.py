@@ -412,3 +412,67 @@ def own_tree(
                     continue  # removed while the walk ran: nothing left to give
     finally:
         os.close(descriptor)
+
+
+def _group_shared_mode(st_mode: int, *, is_dir: bool) -> int:
+    mode = stat.S_IMODE(st_mode)
+    grant = 0o050 if is_dir else (0o040 | (0o010 if (mode & 0o100) else 0))
+    # Strip setuid/setgid (0o6000) and group/other write (0o022).
+    return (mode & ~0o6022) | grant
+
+
+def share_tree_with_group(root: Path, *, owner_uid: int) -> None:
+    """Make ``root`` and every directory or regular file inside it owned by ``owner_uid``
+    group-readable (and group-traversable/executable where the owner has execute), stripping
+    group/other write and setuid/setgid, without ever following a symlink or altering entries
+    owned by another user.
+
+    Modeled after ``own_tree``: walks by descriptor, checks ``lstat`` before opening so device
+    nodes are never opened, opens each entry with ``O_NOFOLLOW``, verifies ``fstat`` ownership
+    against ``owner_uid`` (including hard-linked files owned by ``owner_uid``, such as ``uv``'s
+    hard-linked ``.venv`` entries, so setuid/write bits cannot survive via hard links), and calls
+    ``os.fchmod`` on the open descriptor.
+    """
+    descriptor = os.open(root, _DIRECTORY)
+    try:
+        root_info = os.fstat(descriptor)
+        if root_info.st_uid == owner_uid:
+            root_mode = _group_shared_mode(root_info.st_mode, is_dir=True)
+            if stat.S_IMODE(root_info.st_mode) != root_mode:
+                os.fchmod(descriptor, root_mode)
+        for _, directories, files, current in os.fwalk(
+            ".", dir_fd=descriptor, follow_symlinks=False
+        ):
+            for name in (*directories, *files):
+                try:
+                    pre = os.stat(name, dir_fd=current, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not (stat.S_ISDIR(pre.st_mode) or stat.S_ISREG(pre.st_mode)):
+                    continue
+                if pre.st_uid != owner_uid:
+                    continue
+                try:
+                    fd = os.open(name, os.O_RDONLY | _NO_LINK, dir_fd=current)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EOPNOTSUPP):
+                        continue
+                    raise
+                try:
+                    info = os.fstat(fd)
+                    if info.st_uid != owner_uid:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        new_mode = _group_shared_mode(info.st_mode, is_dir=True)
+                    elif stat.S_ISREG(info.st_mode):
+                        new_mode = _group_shared_mode(info.st_mode, is_dir=False)
+                    else:
+                        continue
+                    if stat.S_IMODE(info.st_mode) != new_mode:
+                        os.fchmod(fd, new_mode)
+                finally:
+                    os.close(fd)
+    finally:
+        os.close(descriptor)

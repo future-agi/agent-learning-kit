@@ -14986,3 +14986,243 @@ def test_managed_dependency_exit_at_probe_timeout_stays_infrastructure() -> None
         code=ReasonCode.DEPENDS_ON_TIMEOUT,
         owner=RepairOwner.INFRASTRUCTURE,
     )
+
+
+def test_build_process_tree_shares_build_outputs_read_only_with_base_group(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import stat
+
+    from fi.alk.harness import privilege
+
+    source = tmp_path / "source"
+    source.mkdir(mode=0o700)
+    (source / "app.py").write_text("print('ok')\n", encoding="utf-8")
+    (source / "app.py").chmod(0o600)
+    source.chmod(0o700)
+
+    def fake_build_step(step, *, cwd, **kwargs):
+        venv_bin = Path(cwd) / ".venv" / "bin"
+        venv_bin.mkdir(parents=True, mode=0o700)
+        (Path(cwd) / ".venv").chmod(0o700)
+        venv_bin.chmod(0o700)
+        script = venv_bin / "tool"
+        script.write_text("#!/bin/sh\n", encoding="utf-8")
+        script.chmod(0o700)
+        pkg_file = Path(cwd) / ".venv" / "pkg.py"
+        pkg_file.write_text("X = 1\n", encoding="utf-8")
+        pkg_file.chmod(0o600)
+        return subprocess.CompletedProcess(step, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.PER_USER)
+    build_dir = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+
+    assert stat.S_IMODE(build_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "bin" / "tool").stat().st_mode) == 0o750
+    assert stat.S_IMODE((build_dir / ".venv" / "pkg.py").stat().st_mode) == 0o640
+    assert stat.S_IMODE((build_dir / "app.py").stat().st_mode) == 0o640
+
+    # Under FIXED_USER isolation, share_tree_with_group is not invoked.
+    monkeypatch.setattr(privilege, "_mode", privilege.IsolationMode.FIXED_USER)
+    fixed_build = pr.build_process_tree(
+        _source_process(
+            working_directory=".",
+            build_commands=[["fake-install"]],
+        ),
+        source_root=source,
+        build_root=tmp_path / "build-fixed",
+        run=fake_build_step,
+        user_resolver=lambda name: types.SimpleNamespace(
+            pw_uid=os.getuid(), pw_gid=os.getgid(), pw_dir=str(tmp_path / "home")
+        ),
+        require_declared_user=True,
+        chown=lambda *a, **k: None,
+    )
+    assert stat.S_IMODE((fixed_build / ".venv").stat().st_mode) == 0o700
+
+
+def test_bundle_origin_world_door_exit_and_timeout_report_infrastructure_not_compose() -> None:
+    from fi.alk.harness.diagnostics import RepairOwner
+    from fi.alk.harness.failure_reasons import FailureReason, ReasonCode
+
+    manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+                "readiness": [
+                    {
+                        "capability": "tools",
+                        "path": "/health",
+                        "timeout_seconds": 5,
+                        "interval_seconds": 1,
+                    }
+                ],
+            }
+        )
+    )
+    plan = pr.plan_ports(manifest, instances=1)
+
+    # 1. Bundle-origin world-door exits before readiness probe passes -> INFRASTRUCTURE, reason=None.
+    exited_handle = FakeHandle("PermissionError: server.py\n")
+    exited_handle.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as exit_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_handle, 15001, 0),
+            prober=lambda **kwargs: False,
+            sleep=lambda _s: None,
+        )
+    assert exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert exit_exc.value.reason is None
+
+    # 2. Bundle-origin world-door exits at probe timeout boundary -> INFRASTRUCTURE / DEPENDS_ON_TIMEOUT.
+    class _ExitAtDeadline(FakeHandle):
+        def __init__(self) -> None:
+            super().__init__("door died at deadline\n")
+            self.returncode: int | None = None
+
+        def exit_code(self) -> int | None:
+            return self.returncode
+
+    at_timeout = _ExitAtDeadline()
+    ticks = {"t": 0.0}
+
+    def _clock() -> float:
+        if ticks["t"] >= 5.0:
+            at_timeout.returncode = 1
+        return ticks["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as timeout_exc:
+        pr.wait_for_dependency(
+            manifest,
+            "world-door",
+            world_index=0,
+            port_plan=plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_timeout, 15001, 0),
+            prober=lambda **kwargs: False,
+            clock=_clock,
+            sleep=lambda s: ticks.__setitem__("t", ticks["t"] + s),
+        )
+    assert timeout_exc.value.code == "depends_on_timeout"
+    assert timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )
+
+    # 3. Same guarantee for started_check exit and timeout on a bundle-origin process.
+    started_manifest = _manifest(
+        lambda body: _control("agent")(
+            {
+                **body,
+                "readiness": [],
+                "processes": [
+                    body["processes"][0],
+                    {
+                        **body["processes"][1],
+                        "name": "world-door",
+                        "user": "svc-door",
+                        "source_origin": "bundle",
+                        "environment": {
+                            **body["processes"][1]["environment"],
+                            "PORT": "{{PORT_world-door}}",
+                        },
+                        "started_check": {"log_marker": "READY", "timeout_seconds": 1},
+                    },
+                    {
+                        **body["processes"][2],
+                        "depends_on": ["postgres", "world-door"],
+                    },
+                ],
+                "capabilities": {
+                    **body["capabilities"],
+                    "tools": {
+                        **body["capabilities"]["tools"],
+                        "service": "world-door",
+                    },
+                },
+            }
+        )
+    )
+    started_plan = pr.plan_ports(started_manifest, instances=1)
+
+    exited_started = FakeHandle("door crash\n")
+    exited_started.terminated = True
+    with pytest.raises(pr.ProcessRuntimeError) as started_exit_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", exited_started, 15001, 0),
+            sleep=lambda _s: None,
+        )
+    assert started_exit_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_exit_exc.value.reason is None
+
+    at_started_timeout = _ExitAtDeadline()
+    ticks2 = {"t": 0.0}
+
+    def _clock2() -> float:
+        if ticks2["t"] >= 1.0:
+            at_started_timeout.returncode = 1
+        return ticks2["t"]
+
+    with pytest.raises(pr.ProcessRuntimeError) as started_timeout_exc:
+        pr.wait_for_dependency(
+            started_manifest,
+            "world-door",
+            world_index=0,
+            port_plan=started_plan,
+            spawned=pr.SpawnedWorldProcess("world-door", at_started_timeout, 15001, 0),
+            clock=_clock2,
+            sleep=lambda s: ticks2.__setitem__("t", ticks2["t"] + s),
+        )
+    assert started_timeout_exc.value.code == "depends_on_timeout"
+    assert started_timeout_exc.value.domain is pr.FailureDomain.INFRASTRUCTURE
+    assert started_timeout_exc.value.reason == FailureReason(
+        code=ReasonCode.DEPENDS_ON_TIMEOUT,
+        owner=RepairOwner.INFRASTRUCTURE,
+    )

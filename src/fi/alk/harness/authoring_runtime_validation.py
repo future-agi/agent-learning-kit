@@ -2698,13 +2698,19 @@ async def validate_once(
         from . import input_requests
 
         build_input_values = input_requests.sync_non_secret_build_inputs(job, authoring)
+        redactable_build_inputs = {
+            key: value
+            for key, value in build_input_values.items()
+            if len(value) >= outbound._SHORTEST_REDACTABLE_SECRET
+        }
         secrets = _prepare_runtime_work(
             job, work, secrets_path, local_runtime=local_runtime
         )
         raw_secrets = json.loads(secrets.read_text())
-        # Redact both secrets and non-secret build inputs from process evidence so user-supplied
-        # env values never leak into LLM repair prompts.
-        redaction_values = {**build_input_values, **raw_secrets}
+        # Redact both secrets and non-secret build inputs long enough not to be short config
+        # values (e.g. "3") so user-supplied values never leak into LLM repair prompts without
+        # mangling timestamps and ordinary log text. Real secrets remain unfiltered at any length.
+        redaction_values = {**redactable_build_inputs, **raw_secrets}
         process_logs = authoring / "generic-harness" / "process-logs"
         logs_before = set(process_logs.glob("*.log"))
         validation_error = None
@@ -2718,7 +2724,7 @@ async def validate_once(
             dict.fromkeys(
                 [
                     *(str(value) for value in raw_secrets.values()),
-                    *build_input_values.values(),
+                    *redactable_build_inputs.values(),
                 ]
             )
         )
