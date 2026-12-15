@@ -1,0 +1,111 @@
+{
+  "name": "repeat_after_d_grade",
+  "scenario_key": "repeat-after-d-grade",
+  "scenario_id": "",
+  "use_case": "Enrollment",
+  "branch": "Isaac got a D in DATA101; a course may be repeated after a grade below C",
+  "tests": "enrolls Isaac in DATA101-A to repeat it",
+  "instruction": "You got a D in Introduction to Data last spring and want to retake it in the spring, section DATA101-A. Confirm when offered.\n\nYour details:\n- Name: Isaac Mensah\n- Student ID: S-1009\n- Date of birth: 2005-02-11",
+  "keywords": [
+    "enroll",
+    "repeat_below_c"
+  ],
+  "persona": {
+    "name": "Isaac Mensah",
+    "gender": "male",
+    "age_group": "18-25",
+    "occupation": "Data science student and football player",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Rambling",
+    "initial_message": "Can I retake DATA101? Section A please.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1009",
+    "records": [
+      "DATA101-A"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "date_of_birth": "2005-02-11"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_transcript",
+      "arguments": {
+        "student_id": "S-1009"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "DATA101-A"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1009",
+        "section_id": "DATA101-A",
+        "request_key": "enr-s-1009-data101-a"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "enroll",
+    "disposition": "repeat_below_c",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "enrollment_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "record_checked_before_acting",
+    "confirmed_before_write"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

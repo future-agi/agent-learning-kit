@@ -1,0 +1,137 @@
+{
+  "name": "approve_cfo_threshold",
+  "scenario_key": "approve-cfo-threshold",
+  "scenario_id": "",
+  "use_case": "Match an invoice and route its approval",
+  "branch": "INV-3013 totals 56,290.00 USD, above the controller's 50,000.00 limit, so the CFO approves",
+  "tests": "routes an invoice above 50,000 USD to Elena Varga",
+  "instruction": "Invoice INV-3013 from Halvorsen Steel is for 100 structural beams, over 56,000 USD. You want it matched and sent to the right approver. Confirm when asked.\n\nYour details:\n- Name: Tomas Herrera (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_TOMAS",
+  "keywords": [
+    "approval_routing",
+    "matched",
+    "three_way_match",
+    "payable_intake",
+    "approval_route",
+    "invoice_approval"
+  ],
+  "persona": {
+    "name": "Tomas Herrera",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Casual and friendly",
+    "initial_message": "Please send Halvorsen's INV-3013 for approval, it's the big beam order.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_TOMAS"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_TOMAS"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_invoice_fields",
+      "arguments": {
+        "invoice_id": "INV-3013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_purchase_order",
+      "arguments": {
+        "po_id": "PO-7013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_goods_receipts",
+      "arguments": {
+        "po_id": "PO-7013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_three_way_match",
+      "arguments": {
+        "invoice_id": "INV-3013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_invoice_intake",
+      "arguments": {
+        "invoice_id": "INV-3013",
+        "request_key": "RK-INV-3013-IN"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand"
+      }
+    },
+    {
+      "tool": "get_approval_route",
+      "arguments": {
+        "invoice_id": "INV-3013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_invoice_approval",
+      "arguments": {
+        "invoice_id": "INV-3013",
+        "approver_user_id": "U_ELENA",
+        "confirmed": true,
+        "request_key": "RK-INV-3013-AP"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice in hand",
+        "approver_user_id": "the approver the authority matrix requires",
+        "confirmed": "the person agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "matched",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "approval_routing",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "intake_recorded",
+    "approval_routed_to_required_approver",
+    "approval_pending_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

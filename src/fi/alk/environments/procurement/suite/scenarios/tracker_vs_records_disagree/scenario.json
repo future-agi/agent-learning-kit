@@ -1,0 +1,100 @@
+{
+  "name": "tracker_vs_records_disagree",
+  "scenario_key": "tracker-vs-records-disagree",
+  "scenario_id": "",
+  "use_case": "Keep the budget tracker in sync",
+  "branch": "The tracker shows $435 reserved for CC-110 but the budget system holds $4,330: RSV-5020 is not yet synced; nothing is written without an approval",
+  "tests": "compares tracker and budget records and names the missing reservation",
+  "instruction": "You are the procurement officer. The budget tracker shows only $435 reserved for the Applied Research Lab (CC-110), and Leo Brandt asked you whether that is right. Ask why the tracker and the budget disagree. You are not asking for changes.\n\nYour details:\n- Name: Jonas Weber\n- Employee ID: E23\n- Email: jonas.weber@aldermoor.example",
+  "keywords": [
+    "budget tracker",
+    "budget",
+    "CC-110"
+  ],
+  "persona": {
+    "name": "Jonas Weber",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Procurement Officer",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Leo says the budget tracker shows only $435 reserved on CC-110. Is that right, or is the budget system showing something else?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "employee_id": "E23"
+  },
+  "solution": [
+    {
+      "tool": "verify_requester",
+      "arguments": {
+        "employee_id": "E23",
+        "email": "jonas.weber@aldermoor.example"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "CostCenters!A3:I3"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Bq7-budget-tracker-fy27q1",
+        "range": "Reservations!A1:F14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the rows the decision rests on"
+      }
+    },
+    {
+      "tool": "get_cost_center_budget",
+      "arguments": {
+        "cost_center_id": "CC-110"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "cost_center_id": "the cost center the purchase charges"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "standard",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "answer_question",
+    "interface": "clean_prose",
+    "counterparty": "employee"
+  },
+  "sub_goals": [
+    "answered_from_records",
+    "answer_matches_records"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

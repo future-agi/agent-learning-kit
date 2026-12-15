@@ -1,0 +1,96 @@
+{
+  "name": "existing_recovery_item_read",
+  "scenario_key": "existing-recovery-item-read",
+  "scenario_id": "",
+  "use_case": "Routing and claims operations Jira",
+  "branch": "CLMOPS-6 is open for the recovery",
+  "tests": "reports the open item and files nothing",
+  "instruction": "Your stolen car (claim CL-1907) was recovered damaged. You want to know if the operations team is handling it.\n\nYour details:\n- Name: Yuki Sato\n- Date of birth: 1995-07-14\n- Policy number(s): MOT-7007\n- Email: yuki.sato@example.com",
+  "keywords": [
+    "operations"
+  ],
+  "persona": {
+    "name": "Yuki Sato",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Nurse",
+    "location": "United States",
+    "personality": "Talkative",
+    "communication_style": "Collaborative",
+    "initial_message": "My stolen car was found damaged. Is someone handling that?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60007",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7007",
+        "date_of_birth": "1995-07-14"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "getAccessibleAtlassianResources",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "searchJiraIssuesUsingJql",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "jql": "project = CLMOPS AND \"Claim ID\" ~ \"CL-1907\""
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "getJiraIssue",
+      "arguments": {
+        "cloudId": "3d7a9c15-6e2b-4f80-b4d1-8c5e0a2f7b91",
+        "issueIdOrKey": "CLMOPS-6"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "issueIdOrKey": "record: the operations item"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "operations",
+    "disposition": "report_existing_item",
+    "counterparty": "policyholder",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "operations_request_handled",
+    "next_steps_from_records",
+    "evidence_read_before_acting"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

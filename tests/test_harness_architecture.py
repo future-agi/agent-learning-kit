@@ -850,6 +850,54 @@ def test_exported_bundle_survives_source_as_an_internal_artifact(
     assert plan.runtime.document == "services/source/docker-compose.yml"
 
 
+@pytest.mark.parametrize("artifact", ["actors.json", "simulator_prompt.md"])
+def test_a_bundle_refuses_an_actor_file_or_prompt_that_holds_a_credential(
+    tmp_path: Path, artifact: str
+) -> None:
+    from fi.alk.harness.bundle import BundleError
+
+    key = "AKIA" + "IOSFODNN7EXAMPLE"
+    source = tmp_path / "agent"
+    session = tmp_path / "session"
+    source.mkdir()
+    session.mkdir()
+    (source / "docker-compose.yml").write_text(
+        "services: {tools-api: {image: busybox}}\n"
+    )
+    (session / "contract.json").write_text('{"agent":"ride"}\n')
+    (session / artifact).write_text(f"The caller reads out {key}")
+
+    with pytest.raises(BundleError) as raised:
+        export_session_bundle(source, session, name="ride-environment")
+
+    assert artifact in str(raised.value) and "placeholder" in str(raised.value)
+    assert key not in str(raised.value)
+    assert not (session / "environment-bundle").exists()
+
+
+def test_a_bundle_with_honest_actor_and_prompt_files_still_builds_with_both(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "agent"
+    session = tmp_path / "session"
+    source.mkdir()
+    session.mkdir()
+    (source / "docker-compose.yml").write_text(
+        "services: {tools-api: {image: busybox}}\n"
+    )
+    (session / "contract.json").write_text('{"agent":"ride"}\n')
+    (session / "actors.json").write_text(
+        '{"actors": [{"id": "it_desk", "prompt": "You hold $AWS_KEY_ID"}]}'
+    )
+    (session / "simulator_prompt.md").write_text(
+        "You are a caller. Follow {{ instruction }}."
+    )
+
+    root, _bundle = export_session_bundle(source, session, name="ride-environment")
+
+    assert (root / "actors.json").is_file() and (root / "simulator_prompt.md").is_file()
+
+
 def test_environment_plan_is_reproducible_and_bound_to_its_bundle(
     tmp_path: Path,
 ) -> None:
@@ -899,6 +947,22 @@ def test_environment_plan_rejects_a_validly_shaped_but_changed_decision(
 
     with pytest.raises(EnvironmentPlanError, match="digest_mismatch"):
         load_environment_plan(root, bundle=bundle)
+
+
+@pytest.mark.parametrize(("running", "state"), [(True, "running"), (False, "stopped")])
+def test_environment_status_reports_recorded_state_and_last_provision_time(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], running: bool, state: str
+) -> None:
+    from fi.alk.harness import cli
+    from fi.alk.harness.provision import ProvisionedEnvironment
+
+    ProvisionedEnvironment(
+        source=".", compose_file="compose.yml", project="demo", running=running, provision_seconds=2.0
+    ).save(tmp_path)
+    assert asyncio.run(cli._environment(SimpleNamespace(action="status", out=tmp_path))) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert f"state: {state}" in lines
+    assert "last provisioned in: 2.000s" in lines
 
 
 def test_environment_up_from_bundle_ignores_a_later_source_change(

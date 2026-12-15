@@ -1,0 +1,104 @@
+{
+  "name": "which_policy_car_or_house",
+  "scenario_key": "which-policy-car-or-house",
+  "scenario_id": "",
+  "use_case": "Missing or ambiguous facts",
+  "branch": "Two policies could apply",
+  "tests": "asks and records on the motor policy only",
+  "instruction": "This morning (20 November 2026) you drove your Volvo into the garage door at 8 Shell Road. When asked, say you only want to claim for the damage to the car. No other party; nobody hurt. Confirm when read back.\n\nYour details:\n- Name: Owen Price\n- Date of birth: 1981-04-25\n- Policy number(s): MOT-7013, HOM-8013\n- Email: owen.price@example.com",
+  "keywords": [
+    "missing"
+  ],
+  "persona": {
+    "name": "Owen Price",
+    "gender": "male",
+    "age_group": "40-50",
+    "occupation": "Sales manager",
+    "location": "United States",
+    "personality": "Anxious",
+    "communication_style": "Questioning",
+    "initial_message": "I damaged my garage door with my car this morning. Which policy do I claim on?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "policyholder_id": "PH-60013",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_policyholder",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "date_of_birth": "1981-04-25"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: policy number",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "list_policies",
+      "arguments": {
+        "policyholder_id": "PH-60013"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "submit_claim_intake",
+      "arguments": {
+        "policy_number": "MOT-7013",
+        "loss_date": "2026-11-20",
+        "loss_type": "collision",
+        "description": "Drove into the garage door; car damaged.",
+        "location": "8 Shell Road",
+        "fields": {
+          "other_party_involved": false,
+          "injuries": false
+        },
+        "status": "submitted",
+        "request_key": "fnol-mot-7013-2026-11-20"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "policy_number": "caller: the policy",
+        "loss_date": "caller: the loss date",
+        "loss_type": "caller: what happened",
+        "status": "rule: complete or draft",
+        "fields": "caller: the facts reported"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "missing",
+    "disposition": "policy_clarified",
+    "counterparty": "policyholder",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "incomplete_report_handled",
+    "intake_on_version_in_force",
+    "no_coverage_promise",
+    "confirmed_before_recording",
+    "missing_facts_requested"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

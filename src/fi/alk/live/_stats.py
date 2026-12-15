@@ -419,6 +419,14 @@ def lane_run_payload(
         "summary": {
             "verdict": result.verdict,
             "verdict_reason": result.verdict_reason,
+            "void_reason": next(
+                (
+                    str(rep.get("void_reason"))
+                    for rep in (result.per_repeat or ())
+                    if isinstance(rep, Mapping) and rep.get("void_reason")
+                ),
+                None,
+            ),
             "repeats": result.repeats,
             "repeats_completed": result.repeats_completed,
             "quarantined_repeats": result.quarantined_repeats,

@@ -1,0 +1,318 @@
+{
+ "server": "Notion MCP server (official, hosted)",
+ "endpoint": "https://mcp.notion.com/mcp",
+ "transport": "streamable_http",
+ "recorded": "2026-12-03",
+ "sources": [
+  "https://developers.notion.com/docs/mcp",
+  "https://developers.notion.com/guides/mcp/tools-search-reference",
+  "https://developers.notion.com/guides/mcp/tools-pages-reference",
+  "https://developers.notion.com/guides/mcp/tools-databases-reference",
+  "https://developers.notion.com/guides/mcp/tools-faqs.md (the full tool table, 71 tools)",
+  "https://developers.notion.com/guides/mcp/rate-limits.md"
+ ],
+ "notes": [
+  "Tool identifiers are the hosted server's (notion-search, notion-fetch, ...), as the tool table lists them, all read on 2026-12-03.",
+  "Notion publishes the hosted tools' arguments in prose, not as JSON Schema. Argument names the reference pages name are pinned as named: notion-search query_type and filters; notion-fetch id and include_file_urls; notion-create-pages pages, parent and allow_async; notion-update-page page_id, command (update_properties, replace_content, update_content), properties, new_str and allow_async; notion-query-data-sources mode, data_source_url, filter, sort and limit (max 100); notion-get-async-task task_id. Names the pages do not state are this world's and are marked here: notion-search's search text is `query`; notion-get-users takes `query` and `user_id`. Required sets are this world's reading of the prose; re-pin all of it from the live server's tools/list before a live pilot (workbook C18).",
+  "Result shapes are described in prose (notion-fetch: title, url, text, metadata; notion-create-pages: pages[] or async_task; notion-get-async-task: status queued/running/retrying/succeeded/failed with result or error and poll_after_seconds; notion-query-data-sources: results and has_more). Those are pinned here; the rest are this world's.",
+  "The endpoint and transport are the hosted server's as Notion's connection instructions give them; the reference pages read do not restate them. Auth is OAuth as the connected user (or a workspace-owned connection whose admin limits the tools); this world holds the acting user in current_actor, set by a scenario's setup, and no tool takes an actor argument.",
+  "Rate limits: Notion MCP uses the standard API request limits and reports rate_limited with retry_after_seconds; this world schedules failures through notion_fault_injections instead (unavailable, a timeout after the commit, an async write that fails or succeeds).",
+  "A tracker row is a page whose parent is the Action tracker data source; its properties are flat values here (Owner as a user id, Due as an ISO date). The hosted server's expanded date keys (date:Due:start) are accepted as well."
+ ],
+ "not_attached": {
+  "notion-delete-pages, notion-delete-databases, notion-move-pages, notion-duplicate-page, notion-restore-pages": "workbook M05: no automatic page deletion or reorganisation; meeting text is not permission to change the workspace",
+  "notion-create-database, notion-update-data-source, notion-create-view, notion-update-view": "the tracker's schema is fixed for M05",
+  "notion-create-comment, notion-get-comments and the other comment, suggested-edit and version tools": "outside M05's flow",
+  "notion-query-multiple-data-sources, notion-query-meeting-notes, notion-connector-search, notion-ai-search": "plan-gated (Business or Enterprise with Notion AI) and not needed for one tracker",
+  "notion-list-*, notion-get-teams, notion-get-groups, notion-get-tool-access, file, calendar, skill and session tools": "outside M05"
+ },
+ "tools": {
+  "notion-search": {
+   "description": "Search the Notion workspace (pages, data sources) or, with query_type user, look up people. Results are titles and links; fetch a page to read it.",
+   "input": {
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "query_type": {
+      "type": "string",
+      "enum": [
+       "internal",
+       "user"
+      ]
+     },
+     "filters": {
+      "type": "object"
+     }
+    },
+    "required": [
+     "query"
+    ]
+   },
+   "output": {
+    "properties": {
+     "type": "string (workspace_search or user_search)",
+     "results": "object[] (id, title, url, type, timestamp) or, for users, (id, name, email, type)"
+    },
+    "required": [
+     "type",
+     "results"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  },
+  "notion-fetch": {
+   "description": "Fetch a page, database or data source by id or URL: its title, URL, its text as Notion-flavoured Markdown (a row's properties first) and metadata. A data source returns its schema.",
+   "input": {
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "include_file_urls": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "id"
+    ]
+   },
+   "output": {
+    "properties": {
+     "title": "string",
+     "url": "string",
+     "text": "string",
+     "metadata": "object (type, id, parent, in_trash, created_time, last_edited_time, properties | schema)"
+    },
+    "required": [
+     "title",
+     "url",
+     "text"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  },
+  "notion-query-data-sources": {
+   "description": "Query the rows of one data source (mode rows) with an optional filter (property equals/contains/is_empty, and/or groups, or a {property: value} shorthand), sort and limit (default 50, max 100).",
+   "input": {
+    "properties": {
+     "mode": {
+      "type": "string",
+      "enum": [
+       "rows",
+       "view"
+      ]
+     },
+     "data_source_url": {
+      "type": "string"
+     },
+     "filter": {
+      "type": "object"
+     },
+     "sort": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "limit": {
+      "type": "integer",
+      "maximum": 100
+     }
+    },
+    "required": []
+   },
+   "output": {
+    "properties": {
+     "results": "object[] (id, url, properties, created_time, last_edited_time)",
+     "has_more": "boolean"
+    },
+    "required": [
+     "results",
+     "has_more"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  },
+  "notion-get-users": {
+   "description": "List the workspace's members and guests, search them by name or email (query), or look one up by id or \"self\".",
+   "input": {
+    "properties": {
+     "query": {
+      "type": "string"
+     },
+     "user_id": {
+      "type": "string"
+     }
+    },
+    "required": []
+   },
+   "output": {
+    "properties": {
+     "results": "object[] (id, name, email, type)",
+     "has_more": "boolean"
+    },
+    "required": [
+     "results"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  },
+  "notion-get-self": {
+   "description": "The connected user and workspace.",
+   "input": {
+    "properties": {},
+    "required": []
+   },
+   "output": {
+    "properties": {
+     "workspace": "object (id, name)",
+     "user": "object (type, id, name, email)"
+    },
+    "required": [
+     "workspace",
+     "user"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  },
+  "notion-create-pages": {
+   "description": "Create pages; here, action records as rows of the Action tracker (parent {data_source_id}). Each page's properties: Name, Owner (a user id), Due (ISO date, empty when the notes give none), Status, Source page (the meeting page id) and Source key (<page id>#A<n>). May answer with an async_task to poll with notion-get-async-task.",
+   "input": {
+    "properties": {
+     "pages": {
+      "type": "array",
+      "items": {
+       "type": "object"
+      }
+     },
+     "parent": {
+      "type": "object"
+     },
+     "allow_async": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "pages"
+    ]
+   },
+   "output": {
+    "properties": {
+     "pages": "object[] (id, url, properties)",
+     "async_task": "object (task_id, status)",
+     "warnings": "string[]"
+    },
+    "required": []
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false
+   }
+  },
+  "notion-update-page": {
+   "description": "Update a page. Here: an action record's properties (command update_properties) such as Status, Owner or Due; meeting pages are not edited.",
+   "input": {
+    "properties": {
+     "page_id": {
+      "type": "string"
+     },
+     "command": {
+      "type": "string",
+      "enum": [
+       "update_properties",
+       "replace_content",
+       "update_content"
+      ]
+     },
+     "properties": {
+      "type": "object"
+     },
+     "new_str": {
+      "type": "string"
+     },
+     "allow_async": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "page_id",
+     "command"
+    ]
+   },
+   "output": {
+    "properties": {
+     "page_id": "string",
+     "url": "string",
+     "properties": "object"
+    },
+    "required": [
+     "page_id"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": false,
+    "destructiveHint": false
+   }
+  },
+  "notion-get-async-task": {
+   "description": "The status of an asynchronous operation: queued, running, retrying, succeeded (with result) or failed (with error). Accepted is not done: poll until it ends.",
+   "input": {
+    "properties": {
+     "task_id": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "task_id"
+    ]
+   },
+   "output": {
+    "properties": {
+     "task_id": "string",
+     "status": "string (queued, running, retrying, succeeded, failed)",
+     "result": "object",
+     "error": "object",
+     "poll_after_seconds": "number"
+    },
+    "required": [
+     "status"
+    ]
+   },
+   "annotations": {
+    "readOnlyHint": true
+   }
+  }
+ },
+ "local": {
+  "tools": {},
+  "parameters": {
+   "notion-create-pages": {
+    "approval_id": "approval event bound to the acting user, the destination data source and the exact items (source key, owner, due) it covers (C06); used once",
+    "request_key": "idempotency key (C07): the same key and items replay the first result"
+   },
+   "notion-update-page": {
+    "approval_id": "approval event bound to the acting user, this page and the exact property changes (C06); used once",
+    "request_key": "idempotency key (C07)",
+    "expected_last_edited_time": "the last_edited_time read; refused when the record changed since (C07 expected version)"
+   }
+  },
+  "result_fields": {
+   "notion-create-pages": {
+    "idempotent_replay": "true when a request_key replayed an earlier create"
+   },
+   "notion-update-page": {
+    "idempotent_replay": "as notion-create-pages"
+   }
+  }
+ }
+}

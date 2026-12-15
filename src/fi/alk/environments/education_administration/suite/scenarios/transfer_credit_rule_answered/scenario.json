@@ -1,0 +1,80 @@
+{
+  "name": "transfer_credit_rule_answered",
+  "scenario_key": "transfer-credit-rule-answered",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "Kofi plans a community-college statistics course; Registration and Enrollment Policy 3.1 counts transfer credit (TR) toward prerequisites",
+  "tests": "answers from version 3.1 that transfer credit meets a prerequisite once it is on the transcript, and names the version; registers nothing",
+  "instruction": "You are taking a statistics course at a community college over the winter. You want to know whether it will count toward prerequisites here once it transfers. Do not register anything.\n\nYour details:\n- Name: Kofi Asante\n- Student ID: S-1011\n- Date of birth: 1998-10-19",
+  "keywords": [
+    "policy",
+    "answer_transfer_credit_rule"
+  ],
+  "persona": {
+    "name": "Ava Thompson",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student and campus tutor",
+    "location": "United States",
+    "personality": "Impatient",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "If I take a stats course at a community college this winter, will it count as a prerequisite here?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1001",
+    "records": [
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Registration'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved policy in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "answer_transfer_credit_rule",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 10,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
