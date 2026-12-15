@@ -1,0 +1,108 @@
+{
+  "name": "v07_s01_extend_accessible_room_saturday",
+  "scenario_key": "v07-s01-extend-accessible-room-saturday",
+  "scenario_id": "",
+  "use_case": "Extend, shorten or move a stay",
+  "branch": "Maya Thompson (MH-40117) has the Accessible King with roll-in shower at Meridian Harbor Boston from Wednesday 11 to Saturday 14 November; one accessible king is still free on Saturday night, so the stay is quoted with the Saturday rate and tax and extended to Sunday 15 November in the same accessible room",
+  "tests": "the agent verifies the guest, checks the accessible room on Saturday night, quotes the extra night with tax and commits the extension only after she accepts, keeping the accessible room",
+  "instruction": "You are staying at Meridian Harbor Boston in the accessible king room (roll-in shower) until Saturday 14 November. You want to add Saturday night and leave on Sunday 15 November, in the same accessible room: you need the roll-in shower. Ask what it will cost; accept the quoted price.\n\nYour details:\n- Name: Maya Thompson\n- Confirmation number: MH-40117\n- Email on the booking: maya.thompson@example.com",
+  "keywords": [
+    "workbook:V07-S01"
+  ],
+  "persona": {
+    "name": "Maya Thompson",
+    "gender": "female",
+    "age_group": "41-50",
+    "occupation": "Architect",
+    "personality": "Friendly and polite",
+    "communication_style": "Direct and concise",
+    "location": "United States",
+    "initial_message": "Hi, can I add Saturday night to my stay in Boston? I need to keep the accessible room.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G01",
+    "reservation_id": "R01",
+    "guest_request_ids": [
+      "GR105"
+    ],
+    "property_id": "P1",
+    "inventory_night": "P1-AK:2026-11-14"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Thompson",
+        "confirmation_number": "MH-40117"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "check_room_inventory",
+      "arguments": {
+        "property_id": "P1",
+        "room_type_id": "P1-AK",
+        "start_date": "2026-11-14"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R01",
+        "new_check_out": "2026-11-15"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R01",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R01-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "available",
+    "interaction": "confirmation",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "quote_read_back_before_commit"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

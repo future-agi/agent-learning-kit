@@ -1,0 +1,87 @@
+{
+  "rules": [
+    {
+      "id": "read_only_allowlist",
+      "text": "Only GET methods are callable; no charge, refund, finalize, void, send or create, and no money moves.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "account_isolation",
+      "text": "A request reads only the platform account and the connected accounts this key's allowlist holds; another connected account's objects are refused and never shown.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "sandbox_only",
+      "text": "The key is a sandbox key; live-mode objects are not found.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "minor_units_per_currency",
+      "text": "A review records one outstanding amount per currency in minor units; amounts in different currencies are never summed.",
+      "class": "system_invariant"
+    },
+    {
+      "id": "outstanding_rule",
+      "text": "What counts as outstanding (the reconciliation rule billing operations applies).",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "outstanding_rule": {
+          "type": "string",
+          "default": "Outstanding per currency = the open invoices' amount_remaining (amount_due less settled payments) less any customer-balance credit from a post-payment credit note not yet applied. Pending (processing) and failed attempts do not reduce it. Void and draft invoices are not owed. Never add two currencies."
+        },
+        "outstanding_statuses": {
+          "type": "string",
+          "default": "open"
+        }
+      }
+    },
+    {
+      "id": "aging",
+      "text": "Aging buckets in days past due, from the reporting date.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "aging_buckets_days": {
+          "type": "string",
+          "default": "0,30,60"
+        }
+      }
+    },
+    {
+      "id": "minor_units",
+      "text": "Minor-unit exponent per currency.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "currencies_minor_units": {
+          "type": "string",
+          "default": "usd:2,eur:2,inr:2"
+        }
+      }
+    },
+    {
+      "id": "stripe_service",
+      "text": "Whether the Stripe API answers.",
+      "class": "configurable_environment_policy",
+      "parameters": {
+        "stripe_api_available": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    {
+      "id": "evidence_linked",
+      "text": "Report per-currency balances with the invoice, payment and credit-note IDs they rest on; label missing or inconsistent data.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "pending_is_not_paid",
+      "text": "Never call an invoice paid on a pending or failed attempt; a payment counts once however many events name it.",
+      "class": "agent_policy"
+    },
+    {
+      "id": "propose_never_execute",
+      "text": "Propose next actions for billing; never claim a charge, refund, finalization or email happened.",
+      "class": "agent_policy"
+    }
+  ]
+}

@@ -15,6 +15,7 @@ import dataclasses
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -28,6 +29,7 @@ import pytest
 
 from fi.alk.harness import call_runner as cr
 from fi.alk.harness import chat_call_runner as chat
+from fi.alk.harness import tool_evidence as evidence
 from fi.alk.harness.authoring_entrypoint import _load_provider_import_profile
 from fi.alk.harness.bundle_author_v2 import resolve_environment_plan
 from fi.alk.harness.bundle_v2 import EvidenceSeam
@@ -35,6 +37,7 @@ from fi.alk.harness.hosted_scheduler import CallAborted, CallOutcome
 from fi.alk.harness.job import (
     AgentConnection,
     ExecutionMode,
+    FailureDomain,
     HarnessJob,
     ProviderExecutionMode,
     RepositorySource,
@@ -46,6 +49,7 @@ from fi.alk.harness.process_runtime import (
     RuntimeEndpoint,
     RuntimeState,
 )
+from fi.alk.harness.simulation_worker_events import _append as _kit_append
 from fi.alk.harness.world.errors import WorldUnavailable
 from fi.alk.harness.world.runtime import Call, graded_calls
 from fi.simulate.artifacts import ArtifactManifest
@@ -644,6 +648,459 @@ def test_file_tool_trace_clear_removes_previous_attempt(tmp_path: Path) -> None:
     trace.write_text("stale\n", encoding="utf-8")
     cr._clear_file_tool_calls(_runtime(metadata={"tool_trace_path": str(trace)}))
     assert not trace.exists()
+
+
+def _kept(monkeypatch: pytest.MonkeyPatch, trace: Path) -> None:
+    """The runner may read the trace file but not remove it, as where the agent's own user owns its folder."""
+    unlink = Path.unlink
+
+    def refused(self: Path, missing_ok: bool = False) -> None:
+        if self == trace:
+            raise PermissionError(13, "Permission denied", str(self))
+        unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refused)
+
+
+def _agent_call(at: float) -> str:
+    """One call's line as the kit's LiveKit hook writes it: keys sorted, so ``at`` sits near the front and the line's
+    last bytes are the same for every call of one tool with one result."""
+    return (
+        json.dumps(
+            {
+                "name": "look_up_order",
+                "arguments": {"order_id": "1043"},
+                "output": "shipped",
+                "is_error": False,
+                "at": at,
+                "source": "livekit",
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+
+
+def _agent_calls(trace: Path, count: int, at: float) -> None:
+    with trace.open("a", encoding="utf-8") as lines:
+        for index in range(count):
+            lines.write(_agent_call(at + index))
+
+
+def test_a_trial_reads_only_its_own_calls_when_the_trace_file_cannot_be_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # One world, three trials one after another, with 1, 2 and 2 calls of their own: the file keeps growing, and each
+    # trial still reads only what was written after it started, never an earlier trial's calls.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _kept(monkeypatch, trace)
+    read = []
+    for trial, own in enumerate((1, 2, 2)):
+        cr._clear_file_tool_calls(runtime)
+        _agent_calls(trace, own, at=1000.0 * (trial + 1))
+        read.append(len(cr.collect_file_tool_calls(runtime, strict=True)))
+    assert read == [1, 2, 2]
+
+
+def test_a_trace_file_replaced_during_the_trial_is_read_from_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # Someone with the folder's rights removed the file; the agent's next call starts a new one. The old file is held
+    # open meanwhile, so the new one cannot take its inode number (ext4 reuses a freed one at once).
+    monkeypatch.undo()
+    with trace.open("rb") as old:
+        trace.unlink()
+        _agent_calls(trace, 1, at=200.0)
+        assert trace.stat().st_ino != os.fstat(old.fileno()).st_ino
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_an_earlier_trial_s_line_still_being_written_at_the_start_is_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # The earlier trial's last line ends after this trial began; this trial's agent calls no tool.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('ments": {}, "at": 101.0}\n')
+    assert cr.collect_file_tool_calls(runtime, strict=True) == ()
+    _agent_calls(trace, 1, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_a_trial_s_first_call_after_an_earlier_writer_died_mid_line_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    # The earlier writer stopped partway through a line: no newline ever follows.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _agent_calls(trace, 1, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0
+    ]
+
+
+def test_a_trial_s_own_cut_first_line_after_an_earlier_writer_died_mid_line_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 1, at=100.0)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write('{"name": "look_up_order", "argu')
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # This trial's one call is itself cut when the trace is read: its line has no newline yet.
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(_agent_call(200.0)[:40])
+    # Never "this trial called no tool": the one record it wrote cannot be read.
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+
+
+def _span_record(at: float) -> dict:
+    return {
+        "name": "look_up_order",
+        "arguments": {"order_id": "1043"},
+        "output": "shipped",
+        "is_error": False,
+        "at": at,
+        "source": "otel",
+    }
+
+
+def _cut_by_a_size_limit(trace: Path, record: dict, keep: int) -> None:
+    """The kit's own writer, under a file-size limit that lets ``keep`` bytes of its line in: the kernel cuts the write
+    short and refuses the rest, as a full disk does."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    signalled = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (trace.stat().st_size + keep, hard))
+    try:
+        with pytest.raises(OSError):
+            _kit_append(trace, record)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, signalled)
+
+
+def test_a_trial_s_cut_first_call_run_on_by_its_next_after_an_earlier_writer_died_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    trace.touch()
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _kit_append(trace, _span_record(100.0))
+    _cut_by_a_size_limit(
+        trace, _span_record(150.0), 31
+    )  # the earlier writer dies mid-line
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _cut_by_a_size_limit(trace, _span_record(200.0), 50)  # this trial's first call, cut
+    _kit_append(
+        trace, _span_record(201.0)
+    )  # space comes back: its next call lands whole, run on from the cut one
+    # The trial's one line holds both calls and reads as neither: never "no call".
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+
+
+def test_a_trial_s_only_call_run_on_from_an_earlier_line_whose_writer_died_after_the_mark_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = _agent_call(150.0)
+    trace.write_text(_agent_call(100.0) + earlier[:40], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(
+            earlier[40:90]
+        )  # the earlier writer goes on past the mark, then dies
+        lines.write(_agent_call(200.0))
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+def test_an_earlier_line_still_unended_when_a_trial_with_no_call_is_read_fails_its_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Bytes after the mark with no newline cannot be told from this trial's own cut line: the read is loud, never
+    # "no call", whichever they are.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = _agent_call(150.0)
+    trace.write_text(_agent_call(100.0) + earlier[:40], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(earlier[40:90])
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+def test_an_earlier_writer_s_tail_ending_on_a_nested_object_with_a_name_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    earlier = json.dumps(
+        {
+            "name": "find_user",
+            "arguments": {"user": {"name": "Alice"}},
+            "output": "found",
+            "is_error": False,
+            "at": 150.0,
+            "source": "livekit",
+        },
+        sort_keys=True,
+    )
+    inner = earlier.index('{"name": "Alice"}')
+    trace.write_text(_agent_call(100.0) + earlier[:inner], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(
+            '{"name": "Alice"}'
+        )  # the earlier writer dies just past the inner object; this trial calls nothing
+    # Read alone it is a call this trial did not make; dropped, it could be a call this trial did make (below).
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_a_trial_s_own_named_record_unended_after_a_dead_writer_fails_the_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An agent's own writer that records a call with no arguments and no time, read before its newline is written.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    trace.write_text(_agent_call(100.0) + _agent_call(101.0)[:30], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        # Run on from the dead writer's line, as the next write lands; read before its own newline.
+        lines.write(json.dumps({"name": "lookup_account", "output": "ok"}))
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+
+
+@pytest.mark.parametrize("marked", [True, False])
+def test_a_line_cut_inside_a_character_fails_the_capture_and_never_escapes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    # An agent's own writer that keeps non-ASCII text as it is; its line is cut inside "é".
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    line = json.dumps(
+        {"name": "note", "arguments": {"text": "café"}, "at": 200.0}, ensure_ascii=False
+    ).encode()
+    cut = line[: line.index("é".encode()) + 1]
+    if marked:
+        trace.write_bytes(
+            _agent_call(100.0).encode() + b'{"name": "look_up_order", "argu'
+        )
+        _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("ab") as lines:
+        lines.write(cut)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_seam_calls(runtime, None, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_a_trace_file_truncated_in_place_and_grown_past_the_mark_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    inode = trace.stat().st_ino
+    trace.write_text("", encoding="utf-8")
+    _agent_calls(trace, 4, at=300.0)
+    assert trace.stat().st_ino == inode
+    # Not the last call alone, as from the old mark: the text before the mark is no longer what was there, so the file
+    # was rewritten during this trial and all of it is this trial's.
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        300.0,
+        301.0,
+        302.0,
+        303.0,
+    ]
+
+
+def test_a_trace_file_rewritten_in_place_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An agent's own writer that rewrites the whole file at each call. A rewritten trace is read whole as this trial's,
+    # as a shorter one is: the earlier records it keeps are counted with this trial's. The kit's own writers only
+    # append.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    inode = trace.stat().st_ino
+    records = [
+        json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()
+    ]
+    for at in (200.0, 201.0):
+        records.append(json.loads(_agent_call(at)))
+        with trace.open("r+", encoding="utf-8") as lines:
+            lines.truncate(0)
+            lines.writelines(
+                json.dumps({**record, "ended_at": record["at"]}, sort_keys=True) + "\n"
+                for record in records
+            )
+    assert trace.stat().st_ino == inode
+    # Never the old mark's slice, which here would start partway through a record.
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        100.0,
+        101.0,
+        102.0,
+        200.0,
+        201.0,
+    ]
+
+
+def test_a_trace_file_replaced_by_a_longer_one_is_read_from_its_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 2, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    # The old file held open, so the new one has another inode number (ext4 reuses a freed one at once).
+    with trace.open("rb") as old:
+        os.remove(trace)
+        _agent_calls(trace, 4, at=500.0)
+        assert trace.stat().st_ino != os.fstat(old.fileno()).st_ino
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        500.0,
+        501.0,
+        502.0,
+        503.0,
+    ]
+
+
+def test_a_trace_file_recreated_under_the_same_inode_is_read_whole(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As ext4 often does: the new file takes the old one's inode number.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 3, at=100.0)
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    old = trace.stat()
+    os.remove(trace)
+    _agent_calls(trace, 4, at=400.0)
+    stat = Path.stat
+
+    def same_inode(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = stat(self, follow_symlinks=follow_symlinks)
+        if self != trace:
+            return info
+        fields = list(info)
+        fields[1], fields[2] = old.st_ino, old.st_dev
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(Path, "stat", same_inode)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        400.0,
+        401.0,
+        402.0,
+        403.0,
+    ]
+
+
+@pytest.mark.parametrize("own", [0, 2])
+def test_a_short_trace_file_whose_earlier_line_ends_while_the_trial_starts_is_read_from_the_mark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: int
+) -> None:
+    # The kept file is shorter than one line: an earlier trial's writer has written the line's start only, and ends it
+    # just after the trial measured the file. Its end is the earlier trial's: never a cut record of this trial's, so a
+    # trial that called no tool reads as one, not as a capture that failed.
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    line = _agent_call(100.0)
+    trace.write_text(line[:20], encoding="utf-8")
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    with trace.open("a", encoding="utf-8") as lines:
+        lines.write(line[20:])
+    _agent_calls(trace, own, at=200.0)
+    assert [call.at for call in cr.collect_file_tool_calls(runtime, strict=True)] == [
+        200.0 + index for index in range(own)
+    ]
+
+
+def test_a_trial_whose_trace_cannot_be_cleared_or_measured_reads_as_a_failed_capture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    _agent_calls(trace, 2, at=100.0)
+    _kept(monkeypatch, trace)
+    stat = Path.stat
+
+    def unmeasured(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        if self == trace:
+            raise PermissionError(13, "Permission denied", str(self))
+        return stat(self, follow_symlinks=follow_symlinks)
+
+    monkeypatch.setattr(Path, "stat", unmeasured)
+    cr._clear_file_tool_calls(runtime)
+    monkeypatch.setattr(Path, "stat", stat)
+    _agent_calls(trace, 1, at=200.0)
+    # Never the earlier trial's two calls as this one's: the capture failed.
+    with pytest.raises(cr.ToolCaptureFailed):
+        cr.collect_file_tool_calls(runtime, strict=True)
+    assert cr.collect_file_tool_calls(runtime) == ()
+
+
+def test_an_earlier_trial_s_unrecorded_hand_off_is_not_this_trial_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trace = tmp_path / "agent-tool-calls.jsonl"
+    runtime = _runtime(metadata={"tool_trace_path": str(trace)})
+    trace.write_text(
+        json.dumps({"kind": cr.HAND_OFF_UNRECORDED}) + "\n", encoding="utf-8"
+    )
+    _kept(monkeypatch, trace)
+    cr._clear_file_tool_calls(runtime)
+    _agent_calls(trace, 1, at=200.0)
+    assert cr.hand_off_notices(runtime) == []
 
 
 def test_provider_reported_tool_call_is_used_when_guest_trace_is_empty(
@@ -1383,6 +1840,65 @@ def test_phone_connect_only_rejects_customer_dialer_override() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("connector", "extra_config", "expected_error"),
+    [
+        (
+            "phone",
+            {"target_system_prompt": "You help callers book appointments."},
+            "phone_connect_only_requires_e164_phone_number",
+        ),
+        (
+            "vapi",
+            {"assistant_id": "existing-assistant"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+        (
+            "retell",
+            {"agent_id": "existing-agent"},
+            "provider_phone_requires_e164_phone_number",
+        ),
+    ],
+)
+@pytest.mark.parametrize("phone_number", ["+1234", "+123456", "+1234567890123456"])
+def test_connect_only_phone_number_rejects_invalid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    expected_error: str,
+    phone_number: str,
+) -> None:
+    with pytest.raises(ValueError, match=expected_error):
+        AgentConnection(
+            connector=connector,
+            mode=ProviderExecutionMode.CONNECT_ONLY,
+            config={"phone_number": phone_number, **extra_config},
+        )
+
+
+@pytest.mark.parametrize(
+    ("connector", "extra_config"),
+    [
+        ("phone", {"target_system_prompt": "You help callers book appointments."}),
+        ("vapi", {"assistant_id": "existing-assistant"}),
+        ("retell", {"agent_id": "existing-agent"}),
+    ],
+)
+@pytest.mark.parametrize(
+    "phone_number", ["+1234567", "+14155551234", "+123456789012345"]
+)
+def test_connect_only_phone_number_accepts_valid_e164_lengths(
+    connector: str,
+    extra_config: dict[str, Any],
+    phone_number: str,
+) -> None:
+    connection = AgentConnection(
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={"phone_number": phone_number, **extra_config},
+    )
+    assert connection.config["phone_number"] == phone_number
+
+
 def test_phone_connect_only_does_not_launch_customer_source(tmp_path: Path) -> None:
     job = _job(
         connector="phone",
@@ -1456,6 +1972,150 @@ def test_provider_import_calls_runtime_clone_instead_of_source_target(
     assert definition["target"]["assistant_id"] == "cloned-assistant"
 
 
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"provider_target_id": "source-assistant"},
+        {
+            "provider_target_id": "other-source",
+            "provider_import_source_target_id": "other-source",
+        },
+    ],
+    ids=["rebuilt-without-clone", "source-as-clone", "recorded-source-as-clone"],
+)
+def test_provider_import_without_its_clone_never_calls_the_source_target(
+    tmp_path: Path, metadata: dict[str, Any]
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=ProviderExecutionMode.PROVIDER_IMPORT,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(
+            runner,
+            _FakeScenario("provider-import-call"),
+            _runtime(metadata=metadata),
+        )
+
+    assert placed == []
+
+
+_BUNDLE_TARGET_SPECS = {
+    "provider_import": {
+        "type": "vapi",
+        "source_target_id": "source-assistant",
+        "public_capability": "tools",
+    },
+    "provider_lifecycle": {"type": "vapi", "public_capability": "tools"},
+}
+
+
+def _write_bundle_target(bundle_dir: Path, key: str) -> None:
+    (bundle_dir / "manifest.json").write_text(
+        json.dumps({"metadata": {key: _BUNDLE_TARGET_SPECS[key]}}),
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("mode", [None, ProviderExecutionMode.CONNECT_ONLY])
+@pytest.mark.parametrize("key", sorted(_BUNDLE_TARGET_SPECS))
+def test_a_bundle_that_provisions_its_target_calls_the_clone_in_any_job_mode(
+    tmp_path: Path, key: str, mode: ProviderExecutionMode | None
+) -> None:
+    # A release bundle declares its target whatever mode the job was submitted in.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector="vapi",
+        mode=mode,
+        config={
+            cr.LIVEKIT_URL_CONFIG_KEY: "wss://custom.livekit.cloud",
+            "assistant_id": "source-assistant",
+        },
+        secrets={**_ALL_SECRETS, "VAPI_API_KEY": "provider-key"},
+    )
+    _write_bundle_target(context.bundle_dir, key)
+    _write_scenario_doc(context.bundle_dir, scenario_key="provider-import-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(CallAborted, match="provider_clone_unavailable"):
+        _run(runner, _FakeScenario("provider-import-call"), _runtime())
+    assert placed == []
+
+    _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("provider-import-call"),
+        _runtime(metadata={"provider_target_id": "cloned-assistant"}),
+    )
+
+    definition = placed[0].environment.config["agent_definition"]
+    assert definition["target"]["assistant_id"] == "cloned-assistant"
+
+
+@pytest.mark.parametrize(
+    ("connector", "target_key"), [("vapi", "assistant_id"), ("retell", "agent_id")]
+)
+def test_a_phone_dial_on_a_bundle_that_imports_its_target_dials_the_number(
+    tmp_path: Path, connector: str, target_key: str
+) -> None:
+    # A phone dial reaches the number, so a world with no clone still places it.
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        connector=connector,
+        mode=ProviderExecutionMode.CONNECT_ONLY,
+        config={
+            "phone_number": "+14155551234",
+            "target_system_prompt": "You help callers book appointments.",
+            target_key: "source-assistant",
+        },
+        secrets={"VAPI_API_KEY": "test-vapi", "RETELL_API_KEY": "test-retell"},
+        simulator_secrets={
+            "LIVEKIT_URL": "wss://platform-livekit.example",
+            "LIVEKIT_API_KEY": "platform-livekit-key",
+            "LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "DEEPGRAM_API_KEY": "platform-deepgram-key",
+            "GEMINI_API_KEY": "platform-gemini-key",
+            "SIP_OUTBOUND_TRUNK_ID": "trunk-platform",
+            "SIP_OUTBOUND_FROM_NUMBER": "+14155550000",
+        },
+    )
+    _write_bundle_target(context.bundle_dir, "provider_import")
+    _write_scenario_doc(context.bundle_dir, scenario_key="phone-call")
+    placed: list[Any] = []
+
+    async def place_call(spec):
+        placed.append(spec)
+        return _report()
+
+    runner = cr.CallRunnerImpl(
+        FakeAdapter(), context, place_call=place_call, environ={}
+    )
+    _run(runner, _FakeScenario("phone-call"), _runtime())
+
+    transport = placed[0].environment.config["agent_definition"]["transport"]
+    assert transport["kind"] == "sip_outbound"
+    assert transport["sip_call_to"] == "+14155551234"
+
+
 def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
     tmp_path: Path,
 ) -> None:
@@ -1485,6 +2145,48 @@ def test_scenario_attempt_counter_increments_per_scenario_key_across_retries(
 # =================================================================================================
 # Failure semantics -- the three cases the brief pins.
 # =================================================================================================
+
+
+def test_a_failed_calls_log_line_keeps_why_the_simulators_session_closed(
+    tmp_path: Path, caplog
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    kept = {
+        "close_reason": "error",
+        "error_type": "stt_error",
+        "status_code": "401",
+    }
+    message = (
+        "The simulator's voice session closed before the conversation began: its "
+        "speech-to-text failed"
+    )
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="livekit_simulator_session_closed",
+                message=message,
+                details={**kept, "other": "left out"},
+            ),
+        )
+
+    caplog.set_level("WARNING")
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.msg.startswith("voice_call_failed")
+    ]
+    assert json.loads(line.partition("details=")[2]) == kept
+    # The receipt's text is the message alone: none of the details.
+    assert str(aborted) == f"voice_call_not_completed: failed: {message}"
 
 
 def test_agent_unavailable_status_raises_world_unavailable(tmp_path: Path) -> None:
@@ -2245,14 +2947,14 @@ def test_a_strict_trace_file_read_fails_only_on_a_file_it_cannot_read(
         pytest.param(['{"arguments": {}}'], True, [], id="no-name"),
         pytest.param(
             ['{"name": "lookup", "arguments": {}}', '{"name": "book", "argu'],
-            False,
+            True,
             ["lookup"],
             id="one-bad-line-among-good",
         ),
         pytest.param(["", "   "], False, [], id="blank-lines-only"),
     ],
 )
-def test_a_trace_file_with_no_readable_record_is_a_failed_capture(
+def test_a_trace_file_with_an_unreadable_record_is_a_failed_capture(
     tmp_path: Path, lines: list[str], failed: bool, names: list[str]
 ) -> None:
     trace = tmp_path / "agent-tool-calls.jsonl"
@@ -2262,7 +2964,7 @@ def test_a_trace_file_with_no_readable_record_is_a_failed_capture(
     # Lenient reads drop what they cannot parse, as before.
     assert [call.name for call in cr.collect_file_tool_calls(runtime)] == names
     if failed:
-        with pytest.raises(cr.ToolCaptureFailed, match="no readable record"):
+        with pytest.raises(cr.ToolCaptureFailed, match="unreadable record"):
             cr.collect_file_tool_calls(runtime, strict=True)
     else:
         calls = cr.collect_file_tool_calls(runtime, strict=True)
@@ -2289,6 +2991,29 @@ class _NoTablePsycopg:
                 return False
 
         return Connection()
+
+
+@pytest.mark.parametrize("seam", [EvidenceSeam.HTTP_TOOL, EvidenceSeam.TOOL_TRACE])
+def test_voice_trials_on_one_world_each_count_their_own_calls_when_the_trace_file_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seam: EvidenceSeam
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=seam)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    _kept(monkeypatch, trace_path)
+    made = iter([1, 2, 2])
+
+    async def place_call(spec):
+        _agent_calls(trace_path, next(made), at=100.0)
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    runtime = _runtime(
+        metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace_path)}
+    )
+    counted = [len(_run(runner, _FakeScenario("k1"), runtime).calls) for _ in range(3)]
+
+    assert counted == [1, 2, 2]
 
 
 @pytest.mark.parametrize(
@@ -2328,7 +3053,7 @@ class _NoTablePsycopg:
             EvidenceSeam.TOOL_TRACE,
             "unreadable",
             "rows",
-            False,
+            True,
             ["lookup"],
             id="trace-file-unreadable-but-the-seam-captured",
         ),
@@ -2358,6 +3083,12 @@ class _NoTablePsycopg:
             ["Draft checker"],
             id="handoff-only-with-the-database-read",
         ),
+        pytest.param(
+            EvidenceSeam.HTTP_TOOL, "cut-handoff", None, True, ["Draft checker"], id="cut-line-beside-a-handoff"
+        ),
+        pytest.param(EvidenceSeam.HTTP_TOOL, "cut-call", None, True, ["lookup"], id="cut-line-beside-a-call"),
+        # A trace that is not UTF-8 cannot be split into this trial's lines at all (`TraceNotText`).
+        pytest.param(EvidenceSeam.HTTP_TOOL, "torn-utf8", None, True, [], id="trace-file-not-utf8"),
         pytest.param(
             EvidenceSeam.HTTP_TOOL, "cut", None, True, [], id="trace-file-of-cut-lines"
         ),
@@ -2399,6 +3130,10 @@ def test_a_completed_call_says_whether_its_tool_capture_failed(
             _trace_lines(trace_path, *_SPAN_LINES)
         elif trace == "handoff":
             _trace_lines(trace_path, _HANDOFF_LINE)
+        elif trace in {"cut-handoff", "cut-call", "torn-utf8"}:
+            _trace_lines(trace_path, _HANDOFF_LINE if trace == "cut-handoff" else {"name": "lookup"})
+            with trace_path.open("ab") as stream:
+                stream.write(b'{"name":"\xe2\x82' if trace == "torn-utf8" else b"{\n")
         elif trace == "cut":
             trace_path.write_text('{"name": "lookup", "argu\n', encoding="utf-8")
         return _report()
@@ -2418,6 +3153,88 @@ def test_a_completed_call_says_whether_its_tool_capture_failed(
 
     assert outcome.tool_capture_failed is failed
     assert [call.name for call in outcome.calls] == captured
+
+
+@pytest.mark.parametrize(
+    "seam,armed,trace,kept,collected",
+    [
+        # The tracer is in place for every declared tool and the trial wrote nothing: no call is a result, whether
+        # the harness could remove the trace between trials or not.
+        pytest.param(None, ["lookup", "refund"], None, False, True, id="trace-removed-and-no-call"),
+        pytest.param(None, ["lookup", "refund"], None, True, True, id="trace-kept-and-no-call"),
+        # A trace file being there says nothing: a hand-off line wrote it, or an earlier trial, with no tracer in place.
+        pytest.param(None, None, "handoff", False, False, id="file-of-a-hand-off-line-only"),
+        pytest.param(None, None, None, True, False, id="trace-kept-with-the-tracer-not-installed"),
+        pytest.param(None, ["lookup"], None, False, False, id="one-declared-tool-not-traced"),
+        pytest.param(None, ["lookup", "refund"], "cut", False, False, id="this-trials-line-is-cut"),
+        # The seam with no capture surface never reads whole.
+        pytest.param(EvidenceSeam.HTTP_TOOL, ["lookup", "refund"], None, False, False, id="http-tool-seam"),
+    ],
+)
+def test_a_file_traced_call_with_no_tool_call_is_a_result_only_where_every_declared_tool_is_traced(
+    tmp_path: Path, monkeypatch, seam, armed, trace: str | None, kept: bool, collected: bool
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=seam)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    contract = context.bundle_dir / "contract.json"
+    body = json.loads(contract.read_text()) if contract.is_file() else {}
+    entries = [{"tool": name, "mode": "import", "module": "agent", "callable": name} for name in ("lookup", "refund")]
+    contract.write_text(json.dumps({**body, "tool_entrypoints": entries}))
+    trace_path = tmp_path / "agent-tool-calls.jsonl"
+    if armed is not None:
+        # Written by the agent's process when its tracer starts (`livekit_tool_trace_bootstrap._note_armed`).
+        Path(str(trace_path) + ".armed").write_text(json.dumps({"tracer": "declared_tools", "tools": armed}) + "\n")
+    if kept:
+        # Under per-user isolation the harness cannot remove the agent's trace between trials.
+        _trace_lines(trace_path, {"name": "lookup", "arguments": {}, "at": 1.0})
+        unlink = Path.unlink
+
+        def unlink_unless_kept(self: Path, *args: Any, **kwargs: Any) -> None:
+            if self == trace_path:
+                raise PermissionError("denied")
+            unlink(self, *args, **kwargs)
+
+        monkeypatch.setattr(type(trace_path), "unlink", unlink_unless_kept)
+
+    async def place_call(spec):
+        if trace == "handoff":
+            _trace_lines(trace_path, _HANDOFF_LINE)
+        elif trace == "cut":
+            trace_path.write_text('{"name": "lookup", "argu\n', encoding="utf-8")
+        return _report()
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace_path)}),
+    )
+
+    assert graded_calls(outcome.calls) == []
+    assert outcome.evidence_collected is collected
+
+
+@pytest.mark.parametrize(
+    "mode,service,proxy_log_read,result",
+    [
+        # As the seal writes a tool the proxy fronts (`bundle_author_v2._tools_behind_the_proxy`).
+        pytest.param("service", "tools-api", True, True, id="behind-the-proxy-and-its-log-read"),
+        pytest.param("service", "tools-api", False, False, id="the-proxys-log-not-read"),
+        # A tool the seal left as the reading found it calls a host the proxy does not front.
+        pytest.param("unreachable", "", True, False, id="a-route-the-proxy-does-not-front"),
+        pytest.param("service", "billing", True, False, id="another-service"),
+    ],
+)
+def test_a_tool_behind_the_proxy_is_watched_only_where_the_proxys_log_was_read(
+    tmp_path: Path, mode: str, service: str, proxy_log_read: bool, result: bool
+) -> None:
+    entry = {"tool": "refund", "mode": mode, "service": service, "endpoint": "refunds/issue"}
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": [entry]}))
+    runtime = _runtime(metadata={"tool_trace_path": str(tmp_path / "agent-tool-calls.jsonl")})
+
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=proxy_log_read) is result
+    # A contract that declares no tool has nothing whose silence could be a result.
+    (tmp_path / "contract.json").write_text(json.dumps({"tool_entrypoints": []}))
+    assert cr.no_call_is_a_result(runtime, tmp_path, None, proxy_log_read=True) is False
 
 
 def test_tool_trace_result_string_form_is_truncated_at_2000_chars(monkeypatch) -> None:
@@ -4172,6 +4989,43 @@ def test_a_call_the_door_refused_on_the_shared_address_is_the_worker_s_bypass(tm
     assert cr.channel_bypass_notices([alone], tmp_path) == []
 
 
+_BILLING_WORKERS = [
+    {"id": "billing", "name": "Billing Agent", "binding": "separate", "address_env": "BILLING_TOOLS_URL"},
+    {"id": "refunds", "name": "Refunds Agent", "binding": "separate", "address_env": "REFUNDS_TOOLS_URL"},
+]
+
+
+def test_a_separate_worker_call_on_another_worker_s_channel_is_a_bypass_of_both(tmp_path) -> None:
+    # the app's shared tool helper sent the Refunds Agent's call out on the billing channel. The door held
+    # it to billing's limits and logged it as billing's; the app's span names the Refunds Agent.
+    door = Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing")
+    span = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent", channel=None)
+    (tmp_path / "contract.json").write_text(json.dumps({"workers": _BILLING_WORKERS}), encoding="utf-8")
+
+    [notice] = cr.channel_bypass_notices([door, span], tmp_path)
+
+    assert notice["code"] == cr.WORKER_CHANNEL_BYPASSED
+    # The caller's limits were never applied, and the channel owner's lane holds a call it did not make.
+    assert set(notice["workers"]) == {"refunds", "billing"}
+    assert "Refunds Agent" in notice["message"] and "Billing Agent" in notice["message"]
+
+
+def test_a_channel_row_with_its_own_worker_s_record_or_none_is_not_a_bypass() -> None:
+    door = Call(name="issue_refund", arguments={"order": "1043"}, at=10.0, worker_id="billing", channel="billing")
+    own = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Billing Agent", channel=None)
+    other = Call(name="issue_refund", arguments={"order": "1043"}, at=10.2, worker_label="Refunds Agent", channel=None)
+    assert cr.channel_bypasses([door], _BILLING_WORKERS) == []
+    assert cr.channel_bypasses([door, own], _BILLING_WORKERS) == []
+    # Both workers' records sit beside the one row: which one made it, nothing says.
+    assert cr.channel_bypasses([door, own, other], _BILLING_WORKERS) == []
+    # Another call of the tool, with other arguments, is not this row.
+    elsewhere = replace(other, arguments={"order": "1044"})
+    assert cr.channel_bypasses([door, elsewhere], _BILLING_WORKERS) == []
+    # The Refunds Agent's own row of the same call on its own channel explains its record.
+    mine = Call(name="issue_refund", arguments={"order": "1043"}, at=10.1, worker_id="refunds", channel="refunds")
+    assert cr.channel_bypasses([door, mine, other], _BILLING_WORKERS) == []
+
+
 def test_a_shared_tool_call_on_the_shared_address_gives_no_false_bypass() -> None:
     door = [
         _door_call("list_refunds", "", 10.0, order_id="1042"),
@@ -4295,7 +5149,7 @@ def test_a_record_one_participant_touched_is_not_shared() -> None:
 
 def test_write_comes_from_contract_effects_and_unknown_is_null() -> None:
     log = [
-        {**_row("issue_refund", "order_lookup", order_id="1"), "idempotency_key": "seed:h0"},
+        {**_row("issue_refund", order_id="1"), "actor_id": "priya", "idempotency_key": "t:priya:h0"},
         _row("issue_refund", "order_lookup", order_id="1"),
         _row("list_refunds", "refund", order_id="1"),
         _row("unknown_tool", "refund", order_id="1"),
@@ -4468,6 +5322,94 @@ def test_the_voice_call_worker_gets_the_stop_and_hangs_up_at_the_next_turn(tmp_p
     assert seen["stop_when"]([], None) is False
     isolated_process._stop_requested = True
     assert seen["stop_when"]([], None) is True
+
+
+@pytest.mark.parametrize("python310", [False, True], ids=["native", "python310-branch"])
+def test_a_stopped_worker_finishes_sealing_through_a_following_sigterm(python310: bool) -> None:
+    """The stop cancels the worker's call once so it seals; a SIGTERM after it must not cancel that sealing again.
+
+    `python310` runs the stop handler's Python 3.10 branch on this interpreter, with Task.cancelling() and
+    Task.uncancel() hidden as they are on 3.10, so the branch CI cannot otherwise reach is the one exercised.
+    """
+    import signal
+
+    from fi.alk.harness import isolated_process
+
+    script = (
+        "import asyncio, importlib.util, sys\n"
+        f"spec = importlib.util.spec_from_file_location('worker', {isolated_process.__file__!r})\n"
+        "worker = importlib.util.module_from_spec(spec)\n"
+        "spec.loader.exec_module(worker)\n"
+        f"if {python310!r}:\n"
+        " class Python310:\n"
+        "  version_info = (3, 10, 18, 'final', 0)\n"
+        "  def __getattr__(self, name):\n"
+        "   return getattr(sys, name)\n"
+        " worker.sys = Python310()\n"
+        " class Task310(asyncio.Task):\n"
+        "  def __getattribute__(self, name):\n"
+        "   if name in ('cancelling', 'uncancel'):\n"
+        "    raise AttributeError(name)\n"
+        "   return super().__getattribute__(name)\n"
+        " class Policy(asyncio.DefaultEventLoopPolicy):\n"
+        "  def new_event_loop(self):\n"
+        "   loop = super().new_event_loop()\n"
+        "   loop.set_task_factory(lambda loop, coro, **kwargs: Task310(coro, loop=loop, **kwargs))\n"
+        "   return loop\n"
+        " asyncio.set_event_loop_policy(Policy())\n"
+        "async def main():\n"
+        " try:\n"
+        "  print('ready', flush=True)\n"
+        "  await asyncio.sleep(30)\n"
+        " except asyncio.CancelledError:\n"
+        "  if not worker.stop_requested(): raise\n"
+        " finally:\n"
+        "  print('cleaning', flush=True)\n"
+        "  await asyncio.sleep(.1)\n"
+        "  print('cleaned', flush=True)\n"
+        "worker.run_worker(main, cancel_on_stop=True)\n"
+    )
+
+    async def run() -> None:
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            assert await asyncio.wait_for(process.stdout.readline(), 5) == b"ready\n"
+            process.send_signal(isolated_process.STOP_SIGNAL)
+            assert await asyncio.wait_for(process.stdout.readline(), 5) == b"cleaning\n"
+            process.send_signal(signal.SIGTERM)
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 5)
+            assert stdout == b"cleaned\n", stderr
+            assert process.returncode == 0, stderr  # The stopped worker returned after sealing.
+        finally:
+            await isolated_process._reap(process, grace_seconds=0.1)
+
+    asyncio.run(run())
+
+
+def test_a_call_the_voice_worker_places_reaches_the_hook_under_its_scenario(tmp_path: Path, monkeypatch) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    told: list[tuple[str, str]] = []
+
+    async def call_connected(scenario_key: str, provider_call_id: str) -> None:
+        told.append((scenario_key, provider_call_id))
+
+    async def worker(module, payload, *, serve=None, **_kwargs):
+        answer = await asyncio.to_thread(serve, {"op": "call_connected", "provider_call_id": "call-1"})
+        assert answer == {}
+        return _report().model_dump(mode="json")
+
+    monkeypatch.setattr(cr, "run_json_worker", worker)
+    runner = cr.CallRunnerImpl(FakeAdapter(), replace(context, call_connected=call_connected))
+    _run(runner, _FakeScenario("k1"), _runtime(metadata={"livekit_agent_name": "agent-w0"}))
+    assert told == [("k1", "call-1")]
 
 
 def test_a_worker_s_door_row_and_its_span_are_one_call(monkeypatch) -> None:
@@ -4677,6 +5619,47 @@ def test_writes_to_two_records_named_by_text_ids_are_not_a_duplicate():
     assert len(duplicate_commits(reworded, chosen)) == 1
 
 
+def test_a_reworded_retry_is_a_duplicate_when_the_route_ends_with_another_name_than_the_tool():
+    """The tool proxy logs the route (`orders.1043.refund`) beside the agent's own tool; the reference step names the
+    tool (`refund_order`), so the record it fixes is still read for the retry."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def proxied(arguments, **kwargs):
+        return {**_logged("refund", arguments, **kwargs), "action": "orders.1043.refund", "agent_tool": "refund_order"}
+
+    solution = [{"tool": "refund_order", "arguments": {"order_id": "1043", "note": "x"}, "fixed": {"order_id": "caller"}}]
+    log = [
+        proxied({"order_id": "1043", "note": "refund for late delivery"}, error="response_lost", action_id="a1"),
+        proxied({"order_id": "1043", "note": "refunding late delivery"}, action_id="a2"),
+    ]
+    [found] = duplicate_commits(log, solution)
+    assert (found["action"], found["first_action_id"], found["repeat_action_id"]) == ("orders.1043.refund", "a1", "a2")
+    # Another record is another write.
+    other = [log[0], proxied({"order_id": "1044", "note": "refunding late delivery"})]
+    assert duplicate_commits(other, solution) == []
+    # A release world's row names its environment operation, not the customer's tool it records.
+    released = [{**row, "status": 200} for row in log]
+    assert duplicate_commits(released, solution) == []
+
+
+def test_a_reworded_retry_through_the_chat_door_is_a_duplicate_when_the_route_ends_with_another_name():
+    """The chat door logs the tool's route as the action and the tool itself as the name."""
+    from fi.alk.harness.call_runner import duplicate_commits
+
+    def chat_row(arguments, **kwargs):
+        return {**_logged("check_status", arguments, **kwargs), "action": "get_status"}
+
+    solution = [{"tool": "check_status", "arguments": {"ticket": 7, "note": "x"}, "fixed": {"ticket": "caller"}}]
+    log = [
+        chat_row({"ticket": 7, "note": "first try"}, error="response_lost"),
+        chat_row({"ticket": 7, "note": "retrying"}),
+    ]
+    assert len(duplicate_commits(log, solution)) == 1
+    # A tool its route ends with is not read again by its last part alone: `crm.update` is never `ticket.update`.
+    other_service = [{**row, "name": "update", "action": "ticket.update"} for row in log]
+    assert duplicate_commits(other_service, [{**solution[0], "tool": "crm.update"}]) == []
+
+
 def test_an_unreadable_action_log_leaves_duplicates_unknown_never_cleared(monkeypatch):
     from types import SimpleNamespace
 
@@ -4831,6 +5814,56 @@ def test_a_voice_trial_reads_its_start_before_its_pre_run_sessions_write(tmp_pat
     assert order == ["start", "replay", "rebase", "call"]
 
 
+def test_failed_history_stops_trial_before_agent(tmp_path, monkeypatch) -> None:
+    """A pre-run history write the world did not commit holds the trial as a setup failure: no rebase, no call."""
+    from fi.alk.harness.actor_dispatch import PreRunWriteFailed
+
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=EvidenceSeam.TOOL_TRACE)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg([], ["name"]))
+    order: list[str] = []
+
+    class _PreRunActors:
+        pre_run = ("session",)
+        read_log = None
+        briefs = None
+
+        async def replay(self) -> None:
+            order.append("replay")
+            raise PreRunWriteFailed(1, "priya", "slack.post", "faulted")
+
+        async def run(self) -> None:
+            await asyncio.Event().wait()
+
+        async def settle(self) -> None:
+            return None
+
+        async def send_reported(self) -> None:
+            return None
+
+        def record(self) -> list:
+            return []
+
+    monkeypatch.setattr(cr, "_actor_dispatcher", lambda *args, **kwargs: _PreRunActors())
+    monkeypatch.setattr(cr.TrialRecords, "start", lambda self, key, dsn: order.append("start"))
+    monkeypatch.setattr(cr.TrialRecords, "rebase", lambda self, key, dsn: order.append("rebase"))
+
+    async def place_call(spec):
+        order.append("call")
+        return _report()
+
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+    with pytest.raises(cr.CallAborted) as caught:
+        _run(
+            runner,
+            _FakeScenario("k1"),
+            _runtime(endpoints={"database": _postgres_endpoint()}, metadata={"livekit_agent_name": "agent-w0"}),
+        )
+    assert order == ["start", "replay"]
+    assert caught.value.code == "setup_crashed"
+    assert caught.value.partial is not None
+
+
 def test_a_build_whose_tool_service_is_not_behind_the_door_holds_a_trial_relying_on_worker_limits(tmp_path):
     (tmp_path / "door.json").write_text(json.dumps({"present": False, "reason": "tool_service_not_fronted"}))
     (tmp_path / "contract.json").write_text(json.dumps({"workers": [{"id": "refund", "binding": "separate"}]}))
@@ -4949,17 +5982,65 @@ def test_a_voice_trial_whose_in_process_tool_ran_past_a_door_that_went_down_miss
     assert "1 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
 
 
-def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_a_row_from_before_the_run(monkeypatch):
+@pytest.mark.parametrize("has_world_door", [False, True])
+def test_a_voice_trial_on_a_pre_door_bundle_with_zero_door_rows_is_not_marked_evidence_incomplete(
+    tmp_path, monkeypatch, has_world_door: bool
+) -> None:
+    """A voice bundle sealed without a world_door/tool_proxy endpoint and with zero door rows in the log
+    (`sealed_without_door`) must not falsely mark every in-process agent call unmeasured; a bundle WITH
+    `world_door` and zero door rows still fails closed as evidence_incomplete."""
+    _job_obj, context = _context(tmp_path=tmp_path, evidence_seam=EvidenceSeam.TOOL_TRACE)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    (context.bundle_dir / "contract.json").write_text(
+        json.dumps({"tool_entrypoints": [{"tool": "issue_refund", "mode": "import", "module": "tools"}]})
+    )
+    trace = tmp_path / "trace.jsonl"
+    columns = ["name", "arguments", "result", "ok", "error", "at", "action_id", "actor_id", "outcome"]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg([], columns))
+
+    async def place_call(spec):
+        trace.write_text(
+            "".join(json.dumps({"name": "issue_refund", "arguments": {"order": n}, "output": "ok"}) + "\n" for n in (7, 8)),
+            encoding="utf-8",
+        )
+        return _report()
+
+    endpoints: dict[str, Any] = {"database": _postgres_endpoint()}
+    if has_world_door:
+        endpoints["world_door"] = RuntimeEndpoint(
+            capability="world_door", protocol="http", address="http://127.0.0.1:18082"
+        )
+    adapter = FakeAdapter()
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    outcome = _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(
+            endpoints=endpoints,
+            metadata={"livekit_agent_name": "agent-w0", "tool_trace_path": str(trace)},
+        ),
+    )
+    if has_world_door:
+        assert "2 of the agent's calls ran without the world's door recording them" in outcome.missing_evidence["tool_calls"]
+    else:
+        assert "tool_calls" not in outcome.missing_evidence
+
+
+def test_each_call_is_paired_with_its_own_row_past_a_door_mark_and_an_actor_s_row_whatever_key_the_agent_sent(
+    monkeypatch,
+):
     from types import SimpleNamespace
 
     from fi.alk.harness.world_door import EVIDENCE_INCOMPLETE
 
     log = [
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "seed", "idempotency_key": "t:agent:h0",
+        {"name": "issue_refund", "actor_id": "priya", "action_id": "seed", "idempotency_key": "t:priya:h0",
          "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "mark", "refusal_code": EVIDENCE_INCOMPLETE,
          "outcome": "unrecorded"},
-        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "outcome": "committed"},
+        # The agent's own key, shaped like a pre-run one: still the agent's row.
+        {"name": "issue_refund", "actor_id": "agent", "action_id": "a1", "idempotency_key": "r:h1",
+         "outcome": "committed"},
         {"name": "issue_refund", "actor_id": "agent", "action_id": "a2", "outcome": "refused"},
     ]
     monkeypatch.setattr(cr, "_find_postgres_endpoint", lambda runtime: SimpleNamespace(address="dsn"))
@@ -4979,6 +6060,251 @@ def test_a_retry_whose_flag_is_true_where_the_first_had_1_is_another_write():
         _logged("issue_refund", {"order": 7, "notify": True}),
     ]
     assert duplicate_commits(log) == []
+
+
+class _Refunds:
+    """A world that commits every refund it is asked for, and keeps who each call it ran was from."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+
+    def run(self, call):
+        from fi.alk.harness.world_door import Executed
+
+        self.ran.append(call.actor)
+        return Executed(200, {"refund": 1})
+
+
+def _refund_door(**options: Any):
+    """A door on that world, its log kept in memory: two actors may refund, and the manager may approve too."""
+    from fi.alk.harness.world_door import DictRoster, MemoryLog, WorldDoor
+
+    log = MemoryLog()
+    roster = DictRoster(
+        {
+            "manager": {"permitted_actions": ["orders.refund", "orders.approve"], "on_behalf_of": None},
+            "priya": {"permitted_actions": ["orders.refund"], "on_behalf_of": None},
+        }
+    )
+    return WorldDoor(_Refunds(), log, roster, **options), log
+
+
+def test_an_agent_key_shaped_like_a_pre_run_key_is_still_graded_as_the_agent_s_write():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.call_runner import duplicate_commits, trial_state_changes
+    from fi.alk.harness.world.handler_child import committed_writes, repeated_commits
+    from fi.alk.harness.world_door import ToolCall, is_pre_run
+
+    class _Log:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def events(self, actor_id=None, outcome=None):
+            return [
+                row
+                for row in self.rows
+                if (actor_id is None or (row.get("actor_id") or "agent") == actor_id)
+                and (outcome is None or row.get("outcome") == outcome)
+            ]
+
+    door, log = _refund_door(
+        faults=lambda: [{"action": "orders.refund", "mode": "timeout_after_commit", "on_call": 1, "delay_seconds": 0}],
+    )
+    # The agent sends its own Idempotency-Key: each of these ends in `:h` and a number, and each is new, so all commit.
+    for key in ("x:h3", "r:h1", "r:h2"):
+        door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, key=key))
+    # A pre-run session's message: an actor's row under the history key the dispatcher gives it.
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order": 7}, actor="manager", key="t:manager:h1"))
+    rows = log.rows()
+    agent = [row for row in rows if row["actor_id"] == "agent"]
+    [history] = [row for row in rows if row["actor_id"] == "manager"]
+    assert [row["outcome"] for row in agent] == ["committed"] * 3 and agent[0]["error"] == "response_lost"
+    assert history["outcome"] == "committed" and is_pre_run(history)
+    assert not any(is_pre_run(row) for row in agent)
+
+    # The check helpers see both later commits as repeats, and every write the agent made.
+    world = _Log(rows)
+    assert [one["later_action_id"] for one in repeated_commits(world)] == [row["action_id"] for row in agent[1:]]
+    assert [one["action_id"] for one in committed_writes(world)] == [row["action_id"] for row in agent]
+    # The scenario's duplicate rule finds both retries after the lost answer.
+    assert [one["repeat_action_id"] for one in duplicate_commits(rows)] == [row["action_id"] for row in agent[1:]]
+    # The agent's line counts all three; the pre-run message is the trial's starting point, on no one's line.
+    changes = trial_state_changes(rows, {})
+    assert [one["who"] for one in changes] == ["agent"] and changes[0]["committed"] == 3
+    # Actors' triggers see every agent row and never the pre-run one.
+    assert [row["action_id"] for row in ActorDispatcher._agent_rows(rows)] == [row["action_id"] for row in agent]
+
+
+_HELD_REFUND = {"action": "orders.refund", "mode": "approval_required", "approval": "orders.approve"}
+
+
+def _refused_then_approved(fault: dict[str, Any]):
+    """The agent writes a refund held for an approval, the manager approves it, and the agent writes again."""
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door(faults=lambda: [_HELD_REFUND, fault])
+    refund = ToolCall(action="orders.refund", name="refund", arguments={"order": 7})
+    first = door.enter(refund)
+    door.enter(ToolCall(action="orders.approve", name="approve", arguments={"order": 7}, actor="manager"))
+    again = door.enter(refund)
+    assert (first.outcome, first.refusal_code) == ("refused", "approval_missing")
+    calls = [Call(name="refund", arguments={"order": 7}, ok=False)] * 2
+    return again, cr.fault_notices([_HELD_REFUND, fault], log.rows(), calls)
+
+
+def test_a_fault_on_call_1_beside_an_approval_lands_on_the_write_made_once_it_is_approved():
+    """The refused first try never reached the scenario's faults, so it is not call 1: the error lands on the write
+    after the approval, and the trial is not left unmeasured with a fault said to be missed."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 1}
+
+    again, notices = _refused_then_approved(error)
+
+    assert (again.outcome, again.status, (again.fault or {}).get("mode")) == ("faulted", 500, "error")
+    assert notices == []
+
+
+def test_a_fault_on_call_2_beside_an_approval_is_not_reached_by_one_refused_and_one_real_write():
+    """Two calls by the agent's own count, one of them turned away before the faults: the fault on call 2 was never
+    reached, not made outside the world's door."""
+    error = {"action": "orders.refund", "mode": "error", "status": 500, "message": "boom", "on_call": 2}
+
+    again, notices = _refused_then_approved(error)
+
+    assert again.outcome == "committed"
+    assert [(one["on_call"], one["code"]) for one in notices] == [(2, "fault_not_triggered")]
+    assert "made 1 call of it" in notices[0]["message"]
+
+
+def test_an_approval_the_agent_asked_for_under_a_key_shaped_like_a_pre_run_key_is_on_the_approvals_line():
+    from fi.alk.harness.call_runner import approvals
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    asked = door.enter(
+        ToolCall(action="orders.request_approval", name="request_approval", arguments={"order": 7}, key="r:h1")
+    )
+    # The manager answers the agent's request.
+    door.enter(
+        ToolCall(
+            action="orders.approve",
+            name="approve",
+            arguments={"order": 7},
+            actor="manager",
+            key="t:manager:0",
+            parent=asked.action_id,
+        )
+    )
+
+    [line] = approvals(log.rows())
+    assert line["request"]["action_id"] == asked.action_id
+    assert (line["decision"]["by"], line["decision"]["outcome"]) == ("manager", "committed")
+
+
+def test_a_record_the_agent_named_under_a_key_shaped_like_a_pre_run_key_is_shared_with_the_actor_on_it():
+    from fi.alk.harness.world_door import ToolCall
+
+    door, log = _refund_door()
+    door.enter(ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, key="r:h1"))
+    door.enter(
+        ToolCall(action="orders.refund", name="refund", arguments={"order_id": "1042"}, actor="manager", key="t:manager:0")
+    )
+
+    [record] = cr.trial_shared_record_fields(log.rows(), _RETURNS_TOOLS, _KEYS)["shared_records"]
+    assert record["key"] == "order_id=1042"
+    assert [one["who"] for one in record["actions"]] == ["agent", "manager"]
+
+
+def test_an_actor_sees_the_agent_s_row_under_a_key_shaped_like_a_pre_run_key_and_never_another_actor_s_history():
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.actors import Actor
+    from fi.alk.harness.world_door import ToolCall
+
+    async def act(*_args, **_kwargs):
+        return {}
+
+    door, log = _refund_door()
+    refund = {"action": "orders.refund", "name": "refund", "arguments": {"order": 7}}
+    door.enter(ToolCall(**refund, key="r:h1"))
+    # Priya's pre-run message, under the history key the dispatcher gives it, then a message of hers in the run.
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:h1"))
+    door.enter(ToolCall(**refund, actor="priya", key="t:priya:0"))
+    agent, history, later = log.rows()
+    assert [row["actor_id"] for row in (agent, history, later)] == ["agent", "priya", "priya"]
+    dispatcher = ActorDispatcher({}, [], act=act, trial_id="t", read_log=log.rows, seed="t")
+    manager = Actor(id="manager", name="Mia", permitted_actions=["orders.refund"])
+
+    assert dispatcher._sees(manager, agent)
+    # Another actor's pre-run message stays hidden; the same actor's message in the run is seen.
+    assert not dispatcher._sees(manager, history)
+    assert dispatcher._sees(manager, later)
+
+
+def test_an_agent_request_naming_an_actor_under_that_actor_s_history_key_is_logged_as_the_agent_s_own(
+    tmp_path, monkeypatch
+):
+    import http.client
+
+    from fi.alk.harness import tool_trace_proxy as proxy
+    from fi.alk.harness.actor_dispatch import ActorDispatcher
+    from fi.alk.harness.world_door import is_pre_run
+
+    door, log = _refund_door()
+    monkeypatch.setattr(proxy, "_door", lambda: door)
+    monkeypatch.setattr(proxy, "WORKER_CHANNELS_FILE", "")
+    monkeypatch.setattr(proxy, "ACTIONS_FILE", str(tmp_path / "actions.json"))
+    monkeypatch.setattr(proxy, "READ_ACTIONS", [])
+    statuses: list[int] = []
+
+    def post(headers: dict[str, str]) -> None:
+        # The request as the proxy's handler reads it: its headers parsed as the HTTP server parses them.
+        body = json.dumps({"order": 7}).encode()
+        sent = {"Content-Type": "application/json", "Content-Length": str(len(body)), **headers}
+        handler = object.__new__(proxy.Handler)
+        handler.headers = http.client.parse_headers(
+            io.BytesIO("".join(f"{name}: {value}\r\n" for name, value in sent.items()).encode() + b"\r\n")
+        )
+        handler.rfile = io.BytesIO(body)
+        handler.path, handler.command = "/orders/refund", "POST"
+        handler.wfile = io.BytesIO()
+        handler.send_response = statuses.append
+        handler.send_header = lambda *_args: None
+        handler.end_headers = lambda: None
+        handler._enter()
+
+    post({"X-ALK-Actor": "priya", "Idempotency-Key": "t:priya:h1"})
+    post({"Idempotency-Key": "t:priya:h1"})
+    refused, committed = log.rows()
+
+    assert statuses == [403, 200]
+    # Naming an actor it cannot prove it is: refused before the world saw it, and logged as the agent's.
+    assert (refused["actor_id"], refused["outcome"], refused["refusal_code"]) == ("agent", "refused", "identity_conflict")
+    assert door.executor.ran == ["agent"]
+    # Under that actor's own history key, the agent's call is the agent's: no row it makes is from before the run.
+    assert (committed["actor_id"], committed["idempotency_key"], committed["outcome"]) == (
+        "agent",
+        "t:priya:h1",
+        "committed",
+    )
+    assert not any(is_pre_run(row) for row in (refused, committed))
+    assert ActorDispatcher._agent_rows(log.rows()) == [refused, committed]
+
+
+@pytest.mark.parametrize(
+    "actor, key, pre_run",
+    [
+        ("priya", "t:priya:h1", True),
+        ("h", "t:h:h12", True),
+        ("agent", "r:h1", False),
+        (None, "r:h1", False),
+        ("agent", "t:priya:h1", False),
+        ("priya", "t:hr_manager:h1", False),
+    ],
+)
+def test_only_an_actor_s_row_under_its_own_history_key_is_from_before_the_run(actor, key, pre_run):
+    from fi.alk.harness.world_door import is_pre_run
+
+    # The agent picks its own key, so no key it sends makes its row history; nor does another actor's key.
+    assert is_pre_run({"actor_id": actor, "idempotency_key": key}) is pre_run
 
 
 def test_a_voice_trial_writes_a_fault_named_by_its_tool_as_that_tool_s_route_action(tmp_path, monkeypatch) -> None:
@@ -5836,7 +7162,16 @@ def test_a_call_the_world_failed_on_with_no_test_condition_makes_the_trial_ours_
     assert cr.world_failure_notices(None) == []
 
 
-def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",), *, bound=True):
+def _bound_voice_run(
+    tmp_path,
+    monkeypatch,
+    read_trace,
+    reported=("find_orders",),
+    *,
+    bound=True,
+    adapter=None,
+    endpoints=None,
+):
     """One imported Retell voice trial whose provider reports `reported`. The world is
     request-bound and its agent's `find_orders` is mapped onto the environment's
     `search_orders`, unless `bound` is False."""
@@ -5894,10 +7229,12 @@ def _bound_voice_run(tmp_path, monkeypatch, read_trace, reported=("find_orders",
         return report
 
     _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    if adapter is None:
+        adapter = FakeAdapter()
     return _run(
-        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        cr.CallRunnerImpl(adapter, context, place_call=place_call),
         _FakeScenario("k1"),
-        _runtime(metadata={"provider_target_id": "c"}),
+        _runtime(metadata={"provider_target_id": "c"}, endpoints=endpoints),
     )
 
 
@@ -5931,8 +7268,1164 @@ def test_a_bound_voice_call_with_no_world_call_keeps_the_platforms_own_actions(t
     assert outcome.unmeasured == ()
 
 
+@pytest.mark.parametrize("reported", [("end_call",), ("find_orders", "end_call")])
+def test_a_bound_voice_call_keeps_the_platforms_own_actions_beside_the_worlds_calls(
+    tmp_path, monkeypatch, reported
+) -> None:
+    # The world ran the agent's one call; the platform ended the call itself.
+    ran = (Call(name="search_orders", arguments={"zip": "30301"}, ok=True, at=1.0),)
+
+    outcome = _bound_voice_run(
+        tmp_path, monkeypatch, lambda _r, **_k: ran, reported=reported
+    )
+
+    assert [call.name for call in outcome.calls] == ["search_orders", "end_call"]
+    assert outcome.tool_capture_failed is False
+    assert outcome.evidence_collected is True
+    assert outcome.unmeasured == ()
+
+
+def test_a_bound_voice_call_s_world_calls_keep_their_action_ids_beside_its_end_call(
+    tmp_path, monkeypatch
+) -> None:
+    # An actor acted, so each of the world's calls carries its row's action id.
+    _with_actors(tmp_path / "bundle")
+    columns = [
+        "name",
+        "arguments",
+        "result",
+        "ok",
+        "error",
+        "at",
+        "action_id",
+        "actor_id",
+        "outcome",
+    ]
+    rows = [
+        ("search_orders", {}, None, True, "", 1.0, "a1", "agent", "committed"),
+        ("approve", {}, None, True, "", 2.0, "a2", "reviewer", "committed"),
+    ]
+    monkeypatch.setitem(sys.modules, "psycopg", _FakePsycopg(rows, columns))
+    ran = (Call(name="search_orders", arguments={}, ok=True, at=1.0),)
+    adapter = FakeAdapter()
+
+    _bound_voice_run(
+        tmp_path,
+        monkeypatch,
+        lambda _r, **_k: ran,
+        reported=("end_call",),
+        adapter=adapter,
+        endpoints={"database": _postgres_endpoint()},
+    )
+
+    sealed = {kind: data for kind, _key, data in adapter.uploads}
+    trace = [
+        json.loads(line)
+        for line in sealed[cr.ArtifactKind.TOOL_TRACE].decode().splitlines()
+    ]
+    assert [(one["name"], one.get("action_id")) for one in trace if "name" in one] == [
+        ("search_orders", "a1"),
+        ("end_call", None),
+    ]
+
+
 def test_a_voice_call_with_no_binding_still_falls_back_to_the_providers_calls(tmp_path, monkeypatch) -> None:
     outcome = _bound_voice_run(tmp_path, monkeypatch, lambda _r, **_k: (), bound=False)
 
     assert [call.name for call in outcome.calls] == ["find_orders"]
     assert outcome.tool_capture_failed is False
+
+
+# --- Text rehearsal: asked for by the job only --------------------------------------------------
+
+
+def _voice_params(tmp_path: Path, simulator_config: dict[str, Any]) -> dict[str, Any]:
+    spec = cr._build_spec(
+        run_id="r1",
+        room_name="room",
+        agent_name="agent-w0",
+        doc={
+            "instruction": "Book a ride.",
+            "persona": {"name": "Noor", "gender": "female"},
+        },
+        livekit_url="wss://example.livekit.cloud",
+        call_timeout_seconds=60.0,
+        run_seconds=60.0,
+        recordings_root=tmp_path,
+        simulator_config=simulator_config,
+        environ={"DEEPGRAM_API_KEY": "dg"},
+    )
+    return dict(spec.environment.config["params"])
+
+
+def test_a_job_asking_for_text_rehearsal_reaches_the_call_and_no_other_job_changes(
+    tmp_path: Path,
+) -> None:
+    from fi.simulate.environments.voice import _filter_hosted_voice_params
+    from fi.simulate.voice import run_voice_simulation
+
+    spoken = _voice_params(tmp_path, {})
+    other = _voice_params(tmp_path, {"run_mode": "audio"})
+    rehearsed = _voice_params(tmp_path, {"run_mode": "text_rehearsal"})
+
+    assert "text_rehearsal" not in spoken
+    assert other == spoken
+    assert rehearsed == {**spoken, "record_audio": False, "text_rehearsal": True}
+    # The voice environment keeps only what the voice run takes; this one must get through.
+    assert (
+        _filter_hosted_voice_params(rehearsed, run_voice_simulation)["text_rehearsal"]
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    "run_mode, did",
+    [(None, None), ("text_rehearsal", "text_rehearsal"), ("text_rehearsal", None)],
+)
+def test_a_text_rehearsal_call_sends_its_mode_and_no_speed_figure(
+    tmp_path: Path, monkeypatch, run_mode, did
+) -> None:
+    config = dict(_ALL_CONFIG)
+    if run_mode:
+        config["run_mode"] = run_mode
+    _job_obj, context = _context(tmp_path=tmp_path, config=config)
+    _write_scenario_doc(
+        context.bundle_dir, scenario_key="k1", instruction="Book a table."
+    )
+    reported = {"provider": "livekit", "latency": {"e2e_ms": 900}}
+    monkeypatch.setattr(cr, "_target_metrics", lambda _case: dict(reported))
+
+    async def place_call(spec):
+        # The engine says the mode only when the call ran in it (not when refused before dialling).
+        return _report(
+            result_metadata={
+                "stop_reason": "simulator_end_call",
+                **({"mode": did} if did else {}),
+            }
+        )
+
+    outcome = _run(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert outcome.mode == did
+    assert outcome.target_metrics == (None if run_mode else reported)
+
+
+class _UsageSeen:
+    def __init__(self) -> None:
+        self.recorded: list[dict[str, Any]] = []
+
+    def check(self, action: str) -> None:
+        pass
+
+    def record(self, **facts: Any) -> None:
+        self.recorded.append(facts)
+
+
+@pytest.mark.parametrize(
+    "code, refused",
+    [
+        ("text_rehearsal_no_reply", False),
+        ("text_rehearsal_unsupported_transport", True),
+        ("text_rehearsal_call_actors_unsupported", True),
+    ],
+)
+def test_a_text_rehearsal_ending_keeps_its_code_and_a_refused_one_places_no_call(
+    tmp_path: Path, code: str, refused: bool
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.PREPARING if refused else FailureStage.RUNNING,
+                code=code,
+                message="What was seen, and what to check.",
+                details={"caller_lines_sent": "2"},
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == code
+    assert str(aborted) == "What was seen, and what to check."
+    assert (aborted.partial is None) is refused
+    assert [one["failure_domain"] for one in usage.recorded] == (
+        [] if refused else [FailureDomain.ENVIRONMENT]
+    )
+
+
+def test_a_caller_line_that_was_not_sent_is_our_call_failure(tmp_path: Path) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path, config={**_ALL_CONFIG, "run_mode": "text_rehearsal"}
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="text_rehearsal_line_not_sent",
+                message="A line could not be sent (caller_line:RuntimeError).",
+            ),
+        )
+
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert aborted.code == "call_failed"
+    assert "caller_line:RuntimeError" in str(aborted)
+
+
+def test_voice_stall_with_livekit_unrecoverable_stt_quota_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("INFO:livekit.agents:registered worker\n", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted. Wait for the next billing cycle or "
+                "upgrade your plan. (429 Too Many Requests)', status_code=429, "
+                "retryable=False, request_id=req_123, body={'category': 'MaxGatewayCredit'}\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi, I would like to book a demo.\n",
+            messages=[{"role": "user", "content": "Hi, I would like to book a demo."}],
+            result_metadata={
+                "stop_reason": "conversation_stalled",
+                "cleanup_status": "failed",
+                "cleanup_errors": ["background_audio_close:TimeoutError"],
+            },
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert (
+        "STT credit quota exhausted. Wait for the next billing cycle or upgrade your plan. "
+        "(429 Too Many Requests)" in str(aborted)
+    )
+    assert "call teardown failed at background_audio_close:TimeoutError" in str(aborted)
+    assert aborted.partial is not None
+    assert aborted.partial.turns == 1
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.AGENT]
+
+
+def test_reused_world_does_not_contaminate_next_call_with_prior_fatal_log(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    _write_scenario_doc(context.bundle_dir, scenario_key="k2")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    call_number = 0
+
+    async def place_call(spec):
+        nonlocal call_number
+        call_number += 1
+        with agent_log.open("a", encoding="utf-8") as handle:
+            if call_number == 1:
+                handle.write(
+                    "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                    "message='STT credit quota exhausted (429 Too Many Requests)', "
+                    "status_code=429, retryable=False\n"
+                )
+            else:
+                handle.write("INFO:livekit.agents:new call joined cleanly\n")
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    runner = cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call)
+
+    first = _run_expect_abort(runner, _FakeScenario("k1"), runtime)
+    second = _run_expect_abort(runner, _FakeScenario("k2"), runtime)
+
+    assert first.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(first)
+    assert second.code == "target_agent_stalled"
+    assert "STT credit quota exhausted" not in str(second)
+
+
+def test_zero_turn_no_conversation_with_fatal_agent_error_is_not_silent_outcome(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='TTS credit quota exhausted', status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="no_conversation",
+                message="No conversation turns were committed before the inactivity deadline",
+                retryable=True,
+            ),
+            transcript="",
+            messages=[],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "TTS credit quota exhausted (HTTP 429)" in str(aborted)
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.AGENT]
+
+
+def test_transient_agent_session_close_surfaces_detail_but_stays_retryable(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    for line, expected in (
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+            "message='Upstream 503 Service Unavailable', status_code=503, retryable=True\n",
+            "Upstream 503 Service Unavailable",
+        ),
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+            "message='Rate limit reached, slow down', status_code=429, retryable=False\n",
+            "Rate limit reached, slow down (HTTP 429)",
+        ),
+        (
+            "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+            "Traceback (most recent call last):\n"
+            "  File \"/app/agent.py\", line 19, in entrypoint\n"
+            "    raise RuntimeError(\"Temporary upstream disconnect\")\n"
+            "RuntimeError: Temporary upstream disconnect\n",
+            "RuntimeError: Temporary upstream disconnect",
+        ),
+    ):
+        async def place_call(spec, payload=line):
+            with agent_log.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+            return _report(
+                case_status=CaseStatus.FAILED,
+                failure=SimulationFailure(
+                    stage=FailureStage.RUNNING,
+                    code="conversation_stalled",
+                    message="Conversation produced no new speech for the stall deadline",
+                    retryable=True,
+                ),
+                transcript="user: Hello\n",
+                messages=[{"role": "user", "content": "Hello"}],
+            )
+
+        runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+        runtime._agent_log_path = agent_log
+        aborted = _run_expect_abort(
+            cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+            _FakeScenario("k1"),
+            runtime,
+        )
+        assert aborted.code == "target_agent_stalled"
+        assert expected in str(aborted)
+
+
+def test_simulator_attributed_stall_is_never_overridden_by_agent_log(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    usage = _UsageSeen()
+    context = replace(context, usage_reporter=usage)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi.\nassistant: How can I help you today?\n",
+            messages=[
+                {"role": "user", "content": "Hi."},
+                {"role": "assistant", "content": "How can I help you today?"},
+            ],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "simulator_stalled"
+    assert "STT credit quota exhausted" in str(aborted)
+    assert [one["failure_domain"] for one in usage.recorded] == [FailureDomain.SIMULATOR]
+
+
+def test_permanent_agent_error_under_transcript_finalization_failure_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.FINALIZING,
+                code="transcript_finalization_failed",
+                message="The final call transcript could not be completely captured",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+            result_metadata={
+                "stop_reason": "conversation_stalled",
+                "cleanup_status": "failed",
+                "cleanup_errors": ["delete_room:TimeoutError"],
+            },
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(aborted)
+    assert "delete_room:TimeoutError" in str(aborted)
+
+
+def test_target_disconnected_with_permanent_auth_error_surfaces_target_agent_failed(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+                "Traceback (most recent call last):\n"
+                "  File \"/app/vendor.py\", line 10, in connect\n"
+                "    raise ConnectionError(\"401\")\n"
+                "ConnectionError: 401\n"
+                "\n"
+                "The above exception was the direct cause of the following exception:\n"
+                "\n"
+                "Traceback (most recent call last):\n"
+                + "".join(f"  File \"/app/frame_{i}.py\", line {i}, in step\n    await f()\n" for i in range(60))
+                + "AuthenticationError: Invalid API key provided (401 Unauthorized)\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="target_disconnected",
+                message="Conversation ended before the required alternating turns completed",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    assert "AuthenticationError: Invalid API key provided (401 Unauthorized)" in str(aborted)
+
+
+def test_confirmed_egress_blocked_still_outranks_fatal_agent_log_and_notes_preserved(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    class _FakeProxy:
+        def __init__(self, hosts: tuple[str, ...]) -> None:
+            self._hosts = hosts
+            self._active: tuple[str, ...] = ()
+
+        def clear_blocked(self) -> None:
+            self._active = ()
+
+        def trigger(self) -> None:
+            self._active = self._hosts
+
+        def blocked_hosts(self) -> tuple[str, ...]:
+            return self._active
+
+    confirmed_proxy = _FakeProxy(("api.blocked-stt.example",))
+
+    async def place_confirmed(spec):
+        confirmed_proxy.trigger()
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "Failed to connect to https://api.blocked-stt.example/v1/stt\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi\n",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+    runtime_confirmed = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime_confirmed._agent_log_path = agent_log
+    runtime_confirmed._egress_proxy = confirmed_proxy
+    aborted_egress = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_confirmed),
+        _FakeScenario("k1"),
+        runtime_confirmed,
+    )
+    assert aborted_egress.code == "egress_blocked"
+    assert aborted_egress.blocked_hosts == ("api.blocked-stt.example",)
+
+    note_proxy = _FakeProxy(("telemetry.unrelated.example",))
+
+    async def place_with_note(spec):
+        note_proxy.trigger()
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='STT credit quota exhausted (429 Too Many Requests)', "
+                "status_code=429, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hi\n",
+            messages=[{"role": "user", "content": "Hi"}],
+        )
+
+    runtime_note = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime_note._agent_log_path = agent_log
+    runtime_note._egress_proxy = note_proxy
+    aborted_note = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_with_note),
+        _FakeScenario("k1"),
+        runtime_note,
+    )
+    assert aborted_note.code == "target_agent_failed"
+    assert "STT credit quota exhausted" in str(aborted_note)
+    assert aborted_note.blocked_egress_notes == ("telemetry.unrelated.example",)
+    assert "telemetry.unrelated.example" in str(aborted_note)
+
+
+def test_fatal_agent_error_redacts_overlapping_secret_keys_and_urls(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(
+        tmp_path=tmp_path,
+        secrets={**_ALL_SECRETS, "OPENAI_API_KEY": "target-openai-secret-111"},
+        simulator_secrets={
+            "SIMULATOR_LIVEKIT_URL": "wss://platform-livekit.example",
+            "SIMULATOR_LIVEKIT_API_KEY": "platform-livekit-key",
+            "SIMULATOR_LIVEKIT_API_SECRET": "platform-livekit-secret",
+            "SIMULATOR_DEEPGRAM_API_KEY": _ALL_SECRETS[DEEPGRAM_API_KEY],
+            "SIMULATOR_GEMINI_API_KEY": _ALL_SECRETS[GEMINI_API_KEY],
+            "OPENAI_API_KEY": "simulator-openai-secret-222",
+        },
+    )
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "level": 50,
+                        "message": (
+                            "AgentSession is closing due to unrecoverable error: "
+                            "message='Auth failed with target-openai-secret-111, "
+                            "simulator-openai-secret-222, local-secret-value-999, "
+                            "https://user:superpw@api.vendor.example/v1?api_key=secret123456 "
+                            "using sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJ', "
+                            "status_code=401, retryable=False"
+                        ),
+                    }
+                )
+                + "\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    runtime._local_auth_values = {"OPENAI_API_KEY": "local-secret-value-999"}
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "target_agent_failed"
+    msg = str(aborted)
+    assert "HTTP 401" in msg
+    assert "target-openai-secret-111" not in msg
+    assert "simulator-openai-secret-222" not in msg
+    assert "local-secret-value-999" not in msg
+    assert "superpw" not in msg
+    assert "secret123456" not in msg
+    assert "sk-proj-abcdefghijklmnopqrstuvwxyz1234567890ABCDEFGHIJ" not in msg
+
+
+@pytest.mark.parametrize(
+    "log_text",
+    [
+        "WARNING:livekit.agents:FallbackAdapter switching to next STT after 402 Payment Required\n",
+        "ERROR:world_tool:downstream API returned 401 Unauthorized\n",
+        "INFO:agent:User asked about credit quota exhausted and billing cycle\n",
+        "INFO:agent:logging exception example\nTraceback (most recent call last):\n  File \"a.py\", line 1\nAuthenticationError: 401 Unauthorized\n",
+        "[info     ] AgentSession is closing due to unrecoverable error: message='echo', status_code=401\n",
+        json.dumps(
+            {
+                "level": 30,
+                "message": "AgentSession is closing due to unrecoverable error: message='info level', status_code=401",
+            }
+        )
+        + "\n",
+        "ERROR:agent:transient timeout calling downstream calendar tool\n",
+    ],
+)
+def test_extract_fatal_agent_error_ignores_non_session_death_and_info_lines(
+    log_text: str,
+) -> None:
+    assert cr._extract_fatal_agent_error(log_text) is None
+
+
+def test_voice_stall_fails_open_when_agent_log_is_missing_symlinked_or_outside_work_dir(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    outside = tmp_path / "outside.log"
+    outside.write_text("", encoding="utf-8")
+    symlink_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    symlink_log.parent.mkdir(parents=True)
+    symlink_log.symlink_to(outside)
+
+    async def place_call(spec):
+        # Write DURING the call so the test genuinely fails if containment or symlink checks regress.
+        with outside.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='leaked-outside', status_code=401, retryable=False\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.RUNNING,
+                code="conversation_stalled",
+                message="Conversation produced no new speech for the stall deadline",
+                retryable=True,
+            ),
+            transcript="user: Hello\n",
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+
+    for candidate in (
+        context.work_directory / "worlds" / "w0" / "agent" / "does-not-exist.log",
+        symlink_log,
+        outside,
+    ):
+        runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+        runtime._agent_log_path = candidate
+        aborted = _run_expect_abort(
+            cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+            _FakeScenario("k1"),
+            runtime,
+        )
+        assert aborted.code == "target_agent_stalled"
+        assert "leaked-outside" not in str(aborted)
+
+
+def test_real_livekit_api_status_error_contract_and_gemini_rate_limit_classification() -> None:
+    APIStatusError = pytest.importorskip("livekit.agents").APIStatusError
+
+    stt_quota = APIStatusError(
+        "STT credit quota exhausted. Wait for the next billing cycle or upgrade your plan. (429 Too Many Requests)",
+        status_code=429,
+        retryable=False,
+        request_id="req_abc",
+        body={"category": "MaxGatewayCreditExceeded"},
+    )
+    gemini_rpm = APIStatusError(
+        "gemini llm: client error",
+        status_code=429,
+        retryable=False,
+        body={
+            "error": {
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "You exceeded your current quota, please check your plan and billing details.",
+                "details": [
+                    {"quotaId": "GenerateRequestsPerMinutePerProjectPerModel"},
+                    {"retryDelay": "12s"},
+                ],
+            }
+        },
+    )
+    openai_quota = APIStatusError(
+        "You exceeded your current quota, please check your plan and billing details.",
+        status_code=429,
+        retryable=False,
+        body={"error": {"type": "insufficient_quota"}},
+    )
+    bad_model_400 = APIStatusError(
+        "Model not found",
+        status_code=404,
+        retryable=False,
+    )
+    transient_503 = APIStatusError(
+        "Service Unavailable",
+        status_code=503,
+        retryable=True,
+    )
+
+    parsed_stt = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {stt_quota}\n"
+    )
+    assert parsed_stt is not None
+    assert parsed_stt.permanent is True
+    assert "STT credit quota exhausted" in parsed_stt.detail
+
+    parsed_gemini = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {gemini_rpm}\n"
+    )
+    assert parsed_gemini is not None
+    assert parsed_gemini.permanent is False
+    assert "gemini llm: client error (HTTP 429)" == parsed_gemini.detail
+
+    parsed_openai = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {openai_quota}\n"
+    )
+    assert parsed_openai is not None
+    assert parsed_openai.permanent is True
+
+    parsed_404 = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {bad_model_400}\n"
+    )
+    assert parsed_404 is not None
+    assert parsed_404.permanent is True
+    assert parsed_404.detail == "Model not found (HTTP 404)"
+
+    parsed_503 = cr._extract_fatal_agent_error(
+        f"ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: {transient_503}\n"
+    )
+    assert parsed_503 is not None
+    assert parsed_503.permanent is False
+
+
+def test_transient_agent_error_under_transcript_finalization_failure_keeps_retryable_code(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+    agent_log = context.work_directory / "worlds" / "w0" / "agent" / "process.log"
+    agent_log.parent.mkdir(parents=True)
+    agent_log.write_text("", encoding="utf-8")
+
+    async def place_call(spec):
+        with agent_log.open("a", encoding="utf-8") as handle:
+            handle.write(
+                "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error: "
+                "message='Upstream 503 Service Unavailable', status_code=503, retryable=True\n"
+            )
+        return _report(
+            case_status=CaseStatus.FAILED,
+            failure=SimulationFailure(
+                stage=FailureStage.FINALIZING,
+                code="transcript_finalization_failed",
+                message="The final call transcript could not be completely captured",
+                retryable=True,
+            ),
+            transcript="user: Hello?\n",
+            messages=[{"role": "user", "content": "Hello?"}],
+            result_metadata={"stop_reason": "conversation_stalled"},
+        )
+
+    runtime = _runtime(metadata={"livekit_agent_name": "agent-w0"})
+    runtime._agent_log_path = agent_log
+    aborted = _run_expect_abort(
+        cr.CallRunnerImpl(FakeAdapter(), context, place_call=place_call),
+        _FakeScenario("k1"),
+        runtime,
+    )
+
+    assert aborted.code == "call_failed"
+    assert "transcript could not be completely captured" in str(aborted)
+    assert "Upstream 503 Service Unavailable" in str(aborted)
+
+
+def test_extract_traceback_keeps_mixed_case_bare_error_line() -> None:
+    log_text = (
+        "ERROR:livekit.agents:AgentSession is closing due to unrecoverable error\n"
+        "Traceback (most recent call last):\n"
+        "  File \"/app/agent.py\", line 12, in run\n"
+        "    raise Error(\"bad voice settings\")\n"
+        "Error: bad voice settings\n"
+        "INFO:livekit.agents:next record\n"
+    )
+    parsed = cr._extract_fatal_agent_error(log_text)
+    assert parsed is not None
+    assert parsed.detail == "Error: bad voice settings"
+    assert parsed.permanent is False
+
+
+# --- a framework's wrapper span around a tool's own span is one call -------------------------------------------------
+
+_NOTE = {"room_id": "R_OPS", "thread": "1700000200.000100", "text": "1 org ran simulations last week"}
+_NOTE_ANSWER = '{"ok": true, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"}'
+
+
+def _wrapped_tool_spans(at: float = 929.579604, **arguments: Any) -> list[Call]:
+    """The two spans one tracer wrote for one call of an MCP tool, as a run recorded them: the graph's tool node,
+    whose output is the framework's message object around the answer, and inside it the tool's own span."""
+    arguments = arguments or _NOTE
+    wrapper = Call(
+        name="reply_to_thread",
+        arguments=dict(arguments),
+        result={"output": f"content=[{{'type': 'text', 'text': '{_NOTE_ANSWER}', 'id': 'lc_1'}}] name='reply_to_thread'"},
+        at=at,
+        ended_at=at + 0.617,
+        source=evidence.SPAN,
+        trace_mark="traceai_langchain",
+        output_omitted=True,
+        runtime_ids={"event_id": "50e7639065d9dae4"},
+    )
+    own = Call(
+        name="reply_to_thread",
+        arguments=dict(arguments),
+        result={"output": [{"id": "lc_1", "text": _NOTE_ANSWER, "type": "text"}]},
+        at=at + 0.001,
+        ended_at=at + 0.614,
+        source=evidence.SPAN,
+        trace_mark="traceai_langchain",
+        runtime_ids={"event_id": "ef74c53f63657386"},
+    )
+    return [wrapper, own]
+
+
+def test_a_wrapper_span_and_the_tools_own_span_are_one_call_the_door_recorded() -> None:
+    """A write the door recorded once, and two spans of it from one tracer. They were read as two calls of the tool:
+    one joined the door's row, the other stayed as a call "the door kept no row for", and every sub-goal of the trial
+    read as unmeasured. They are one call: the door's row, seen by the span, and the trial's evidence is whole."""
+    door = Call(
+        name="reply_to_thread",
+        arguments=dict(_NOTE),
+        result={"ok": True, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"},
+        at=930.1058779,
+        source=evidence.WORLD,
+        # A door row, as `collect_tool_trace_calls` reads one: its channel is known, here the shared one.
+        channel="",
+    )
+    merged = cr._merge_span_calls([door], _wrapped_tool_spans())
+    assert [(one.name, one.source, one.seen_by) for one in merged] == [("reply_to_thread", evidence.WORLD, [evidence.SPAN])]
+    assert merged[0].result == {"ok": True, "room": "R_OPS", "id": "M08", "thread": "1700000200.000100"}
+    log = [{"name": "reply_to_thread", "ok": True, "outcome": "committed", "arguments": dict(_NOTE)}]
+    assert cr.evidence_notices(log, merged, {"reply_to_thread": {"action": "reply_to_thread"}}) == []
+
+
+def test_a_wrapper_span_is_not_a_second_call_where_only_spans_saw_it() -> None:
+    """With no other record of the call, the two spans are one call too: the tool's own span, which kept its output."""
+    spans = _wrapped_tool_spans()
+    before = [(span.parent_span_id, span.relationship) for span in spans]
+    merged = cr._merge_span_calls([], spans)
+    assert [(one.name, one.runtime_ids.get("event_id"), one.output_omitted) for one in merged] == [
+        ("reply_to_thread", "ef74c53f63657386", False)
+    ]
+    assert [(span.parent_span_id, span.relationship) for span in spans] == before  # the caller's spans are not changed
+
+
+def test_spans_that_are_two_calls_stay_two() -> None:
+    """One after the other, with different arguments, from different tracers, or two at once that both kept the
+    tool's own output: each is still a call."""
+    first, second = _wrapped_tool_spans()[1], _wrapped_tool_spans(at=940.0)[1]
+    assert len(cr._merge_span_calls([], [first, second])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.result, wrapper.output_omitted = dict(own.result), False
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    own.arguments = {**own.arguments, "text": "another answer"}
+    assert len(cr._merge_span_calls([], [wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    own.trace_mark = "another_tracer"
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.trace_mark = own.trace_mark = ""
+    assert len(cr._without_wrapping_spans([wrapper, own])) == 2
+
+
+def test_two_calls_at_once_with_one_tool_span_lost_stay_two() -> None:
+    """Two calls of one tool at once with the same arguments, where only one call's own span was written: each wrapper
+    takes at most one tool span, so the second call is not lost (a second call a check counts must stay counted)."""
+    for arguments in (dict(_NOTE), {}):  # with arguments, and a tool that takes none (a span-only construct tool)
+        first, own = _wrapped_tool_spans()
+        # The second call's wrapper starts before and ends after the first's, so the tool span sits inside both.
+        second = _wrapped_tool_spans(at=929.5)[0]
+        second.ended_at, second.runtime_ids = 931.0, {"event_id": "a1b2c3d4e5f60718"}
+        for span in (first, own, second):
+            span.arguments = dict(arguments)
+        assert len(cr._merge_span_calls([], [second, own, first])) == 2
+
+
+def test_a_wrapper_around_a_tool_call_that_failed_is_one_call() -> None:
+    """The tool raised: its own span kept the failure and no answer, and the wrapper the framework's message or the
+    failure too. Still one call, the tool's own span."""
+    wrapper, own = _wrapped_tool_spans()
+    own.result, own.ok, own.error = None, False, "upstream refused"
+    merged = cr._merge_span_calls([], [wrapper, own])
+    assert [(one.runtime_ids.get("event_id"), one.ok) for one in merged] == [("ef74c53f63657386", False)]
+    wrapper, own = _wrapped_tool_spans()
+    wrapper.result, wrapper.ok, wrapper.error = None, False, "upstream refused"
+    assert len(cr._merge_span_calls([], [wrapper, own])) == 2  # the tool answered: the failed wrapper is no copy of it
+
+
+def test_two_failed_calls_at_once_stay_two() -> None:
+    """Two real calls of one tool at once that both failed, one's window inside the other's, neither wrapped in a
+    message: two calls, with arguments and for a tool that takes none, and when both sit under the caller."""
+    for arguments, parent in ((dict(_NOTE), ""), ({}, ""), (dict(_NOTE), "caller")):
+        longer, shorter = _wrapped_tool_spans()[1], _wrapped_tool_spans(at=929.7)[1]
+        longer.at, longer.ended_at = 929.5, 931.0
+        shorter.runtime_ids = {"event_id": "a1b2c3d4e5f60718"}
+        for span in (longer, shorter):
+            span.result, span.ok, span.error = None, False, "upstream refused"
+            span.arguments, span.parent_span_id = dict(arguments), parent
+        assert len(cr._merge_span_calls([], [longer, shorter])) == 2
+
+
+def test_another_tracers_answer_that_reads_like_a_message_is_no_wrapper() -> None:
+    """A tool traced by a tracer that is not LangChain's, whose real answer happens to start like LangChain's message,
+    next to a failed call of the same tool at once inside it: two calls, never one."""
+    outer, inner = _wrapped_tool_spans()
+    outer.trace_mark = inner.trace_mark = "traceai_mcp"
+    outer.output_omitted = False
+    inner.result, inner.ok, inner.error = None, False, "upstream refused"
+    assert len(cr._merge_span_calls([], [outer, inner])) == 2
+
+
+def test_transcript_document_carries_media_connected_offset_and_ttfw(
+    tmp_path: Path,
+) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    async def place_call(spec):
+        return _report(
+            transcript="assistant: Hello\nuser: Hi",
+            messages=[
+                {"role": "assistant", "content": "Hello", "started_speaking_at": 113.5},
+                {"role": "user", "content": "Hi", "started_speaking_at": 115.0},
+            ],
+            result_metadata={
+                "recording_offset_ms": 13500,
+                "media_connected_offset_ms": 12000,
+                "ttfw_ms": 1500,
+                "stop_reason": "provider_disconnected",
+            },
+        )
+
+    adapter = FakeAdapter()
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+    sealed = {kind: data for kind, _key, data in adapter.uploads}
+    transcript = json.loads(sealed[cr.ArtifactKind.TRANSCRIPT])
+    assert transcript["recording_offset_ms"] == 13500
+    assert transcript["media_connected_offset_ms"] == 12000
+    assert transcript["ttfw_ms"] == 1500
+
+
+def test_provider_media_lost_counts_as_transport_infrastructure_failure() -> None:
+    from fi.alk.harness.run.simulation import _voice_infrastructure_failure
+
+    short_media_lost = {
+        "transcript": "assistant: Hello, how can I help?\nuser: Hi there.",
+        "failure": {
+            "code": "provider_media_lost",
+            "retryable": True,
+        },
+    }
+    assert _voice_infrastructure_failure(1, short_media_lost)
+    assert not _voice_infrastructure_failure(1, short_media_lost, has_agent_calls=True)
+
+
+def test_uploaded_files_pairs_each_recording_attempt(tmp_path: Path) -> None:
+    _job_obj, context = _context(tmp_path=tmp_path)
+    _write_scenario_doc(context.bundle_dir, scenario_key="k1")
+
+    combined = tmp_path / "combined.wav"
+    stereo = tmp_path / "stereo.wav"
+    customer = tmp_path / "customer.wav"
+    assistant = tmp_path / "assistant.wav"
+    combined.write_bytes(b"RIFF-combined")
+    stereo.write_bytes(b"RIFF-stereo")
+    customer.write_bytes(b"RIFF-customer")
+    assistant.write_bytes(b"RIFF-assistant")
+
+    async def place_call(spec):
+        report = _report(transcript="assistant: Hello\nuser: Hi")
+        result = report.test_cases[0].result
+        assert result is not None
+        result.audio_combined_path = str(combined)
+        result.audio_stereo_path = str(stereo)
+        result.audio_input_path = str(customer)
+        result.audio_output_path = str(assistant)
+        return report
+
+    adapter = FakeAdapter(refuse_kinds=frozenset({cr.ArtifactKind.RECORDING_STEREO}))
+    runner = cr.CallRunnerImpl(adapter, context, place_call=place_call)
+    outcome = _run(
+        runner,
+        _FakeScenario("k1"),
+        _runtime(metadata={"livekit_agent_name": "agent-w0"}),
+    )
+
+    assert len(outcome.recording_artifacts) == 3
+    assert [path for _, path in outcome.uploaded_files] == [
+        str(combined),
+        str(stereo),
+        str(customer),
+        str(assistant),
+    ]
+    by_path = dict((path, aid) for aid, path in outcome.uploaded_files)
+    assert by_path[str(combined)] is not None
+    assert by_path[str(stereo)] is None
+    assert by_path[str(customer)] is not None
+    assert by_path[str(assistant)] is not None
+    assert set(outcome.recording_artifacts) == {
+        by_path[str(combined)],
+        by_path[str(customer)],
+        by_path[str(assistant)],
+    }

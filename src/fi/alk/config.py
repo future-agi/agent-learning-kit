@@ -72,8 +72,15 @@ def configure(
     api_url: Optional[str] = None,
     project_id: Optional[str] = None,
     workspace_id: Optional[str] = None,
+    execution: Optional[str] = None,
+    telemetry: Optional[str] = None,
 ) -> AgentLearningConfig:
     """Configure the shared SDK context for all agent-learning modules."""
+
+    from . import _mode
+
+    if execution is not None or telemetry is not None:
+        _mode.export(_mode.resolve(execution=execution, telemetry=telemetry))
 
     global _CONFIG
     updates = {}
@@ -102,6 +109,14 @@ def get_api_key(required: bool = False) -> Optional[str]:
     if required and not key:
         names = ", ".join(API_KEY_ENV_NAMES)
         raise RuntimeError(f"Missing Future AGI API key. Set one of: {names}.")
+    return key
+
+
+def get_secret_key(required: bool = False) -> Optional[str]:
+    key = _CONFIG.secret_key or AgentLearningConfig.from_env().secret_key
+    if required and not key:
+        names = ", ".join(SECRET_KEY_ENV_NAMES)
+        raise RuntimeError(f"Missing Future AGI secret key. Set one of: {names}.")
     return key
 
 

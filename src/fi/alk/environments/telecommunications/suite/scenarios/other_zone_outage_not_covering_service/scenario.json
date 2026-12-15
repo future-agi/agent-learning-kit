@@ -1,0 +1,89 @@
+{
+  "name": "other_zone_outage_not_covering_service",
+  "scenario_key": "other-zone-outage-not-covering-service",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-306 is a Lakeshore mobile outage; the subscriber has only a Hillcrest home phone",
+  "tests": "declines because the incident does not cover the subscriber's service",
+  "instruction": "You heard about a mobile outage in Lakeshore and want a credit on your account. Your only service is a home phone in Hillcrest, and you are not asking about the home phone outage. Accept the explanation.\n\nYour details:\n- Name: Ethan Walker\n- Account number: BW-40014\n- PIN: 7702\n- Email: ethan.walker@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Ethan Walker",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired",
+    "location": "United States",
+    "personality": "Confident",
+    "communication_style": "Technical",
+    "initial_message": "I heard there's a mobile outage in Lakeshore. Can I get a credit on my account?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40014",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40014",
+        "pin": "7702"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "get_account",
+      "arguments": {
+        "account_number": "BW-40014"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-118",
+        "incident_id": "INC-306"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_incident_in_other_zone",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

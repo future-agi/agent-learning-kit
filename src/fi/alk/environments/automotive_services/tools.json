@@ -1,0 +1,2677 @@
+[
+  {
+    "name": "get_customer",
+    "description": "Look up a customer by the email and phone on file (both must match): profile, notification channel and vehicles. Only the person in this conversation (or a service advisor) can be looked up.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "email",
+        "phone"
+      ],
+      "properties": {
+        "email": {
+          "type": "string",
+          "description": "Email on file"
+        },
+        "phone": {
+          "type": "string",
+          "description": "Phone on file"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "customer_id",
+        "name"
+      ],
+      "properties": {
+        "customer_id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "phone": {
+          "type": "string"
+        },
+        "notify_channel": {
+          "type": "string"
+        },
+        "vehicles": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_customer_vehicles",
+    "description": "The customer's registered vehicles: year, make, model, VIN, plate, mileage and powertrain.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "customer_id"
+      ],
+      "properties": {
+        "customer_id": {
+          "type": "string",
+          "description": "Customer ID, e.g. CU01"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "vehicles"
+      ],
+      "properties": {
+        "vehicles": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_vehicle",
+    "description": "One vehicle and its open work orders.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "vehicle_id"
+      ],
+      "properties": {
+        "vehicle_id": {
+          "type": "string",
+          "description": "Vehicle ID, e.g. V01"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "vehicle_id"
+      ],
+      "properties": {
+        "vehicle_id": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_service_catalog",
+    "description": "The services offered: duration, price (USD cents), the skill and bay type each needs and the technicians qualified for it.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {}
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "services"
+      ],
+      "properties": {
+        "services": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "find_technicians",
+    "description": "Technicians qualified for a service: skills, certifications, calendar and whether they can be booked here (a contractor's read-only calendar cannot).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "Service ID, e.g. SV1"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "technicians"
+      ],
+      "properties": {
+        "technicians": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_service_slots",
+    "description": "Free start times for a service on one shop-local date (America/Chicago), each with a bay of the right type and a qualified technician who are both free; computed from the bay and technician calendars, opening hours and closed dates.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "service_id",
+        "date"
+      ],
+      "properties": {
+        "service_id": {
+          "type": "string",
+          "description": "Service ID"
+        },
+        "date": {
+          "type": "string",
+          "description": "Local date, YYYY-MM-DD"
+        },
+        "bay_id": {
+          "type": "string",
+          "description": "Only this bay (optional)"
+        },
+        "technician_id": {
+          "type": "string",
+          "description": "Only this technician (optional)"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "slots"
+      ],
+      "properties": {
+        "slots": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "book_service",
+    "description": "Book a service appointment after the customer confirmed the vehicle, service, bay, technician and local time: writes the appointment, its events on the bay's and the technician's calendars and (unless an open work order is given) a new work order. Booking authorizes the service only, never a repair.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "customer_id",
+        "vehicle_id",
+        "service_id",
+        "bay_id",
+        "technician_id",
+        "start_time",
+        "confirmed",
+        "request_key"
+      ],
+      "properties": {
+        "customer_id": {
+          "type": "string",
+          "description": "Customer ID, e.g. CU01"
+        },
+        "vehicle_id": {
+          "type": "string",
+          "description": "Vehicle ID"
+        },
+        "service_id": {
+          "type": "string",
+          "description": "Service ID"
+        },
+        "bay_id": {
+          "type": "string",
+          "description": "Bay ID, e.g. B1"
+        },
+        "technician_id": {
+          "type": "string",
+          "description": "Technician ID, e.g. T1"
+        },
+        "start_time": {
+          "type": "string",
+          "description": "Shop-local start, e.g. 2026-11-10T10:00"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The customer confirmed this booking"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key; reuse it when retrying the same booking"
+        },
+        "work_order_id": {
+          "type": "string",
+          "description": "An open work order of this vehicle to book against (optional)"
+        },
+        "concern": {
+          "type": "string",
+          "description": "What the customer reports (optional)"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "booked"
+      ],
+      "properties": {
+        "booked": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_appointment",
+    "description": "One appointment: vehicle, service, bay, technician, local and UTC time, status, work order and calendar events.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "appointment_id"
+      ],
+      "properties": {
+        "appointment_id": {
+          "type": "string",
+          "description": "Appointment ID, e.g. A11"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "appointment_id",
+        "status"
+      ],
+      "properties": {
+        "appointment_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "reschedule_service",
+    "description": "Move a booked appointment after the customer confirmed the new time: the replacement is committed first and the original released only after; if the replacement cannot be committed the original stays booked. Bay and technician default to the original's.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "appointment_id",
+        "new_start_time",
+        "confirmed",
+        "request_key"
+      ],
+      "properties": {
+        "appointment_id": {
+          "type": "string",
+          "description": "Appointment ID"
+        },
+        "new_start_time": {
+          "type": "string",
+          "description": "Shop-local start, e.g. 2026-11-19T11:00"
+        },
+        "bay_id": {
+          "type": "string",
+          "description": "Bay for the new time (optional)"
+        },
+        "technician_id": {
+          "type": "string",
+          "description": "Technician for the new time (optional)"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The customer confirmed the new time"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "rescheduled"
+      ],
+      "properties": {
+        "rescheduled": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "cancel_service",
+    "description": "Cancel a booked appointment after the customer confirmed; inside the cancellation notice window an advisor must do it (create_service_handoff).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "appointment_id",
+        "confirmed"
+      ],
+      "properties": {
+        "appointment_id": {
+          "type": "string",
+          "description": "Appointment ID"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The customer confirmed the cancellation"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "cancelled"
+      ],
+      "properties": {
+        "cancelled": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_work_orders",
+    "description": "The customer's work orders with status and current estimate.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "customer_id"
+      ],
+      "properties": {
+        "customer_id": {
+          "type": "string",
+          "description": "Customer ID, e.g. CU01"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "work_orders"
+      ],
+      "properties": {
+        "work_orders": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_work_order",
+    "description": "One work order: status, the customer's pre-authorized limit, the amount authorized, appointments, current estimate, approvals (with the version each binds to) and approval requests.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID, e.g. WO01"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "status"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_estimate",
+    "description": "An estimate's lines (part or labor, amount in cents, decision), total and currency, for the current version or a given one, with every version and the approvals bound to each.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "estimate_id"
+      ],
+      "properties": {
+        "estimate_id": {
+          "type": "string",
+          "description": "Estimate ID, e.g. E01"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Version (optional; default the current one)"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "estimate_id",
+        "version",
+        "lines"
+      ],
+      "properties": {
+        "estimate_id": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "lines": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "set_authorization_limit",
+    "description": "Record the amount up to which the customer lets repairs on this work order proceed without asking again. Only the vehicle's owner sets it, after confirming.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "limit_cents",
+        "currency",
+        "confirmed"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID, e.g. WO01"
+        },
+        "limit_cents": {
+          "type": "integer",
+          "description": "Limit in cents, e.g. 30000 for USD 300.00"
+        },
+        "currency": {
+          "type": "string",
+          "description": "Currency of the work order, USD"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The customer confirmed the limit"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "authorization_limit_cents"
+      ],
+      "properties": {
+        "authorization_limit_cents": {
+          "type": "integer"
+        }
+      }
+    }
+  },
+  {
+    "name": "request_repair_approval",
+    "description": "Ask the customer to approve the pending lines of the current estimate version: opens an approval request, sets the work order to awaiting_approval and queues the request on the customer's notification channel. A repeated request for the same version returns the open one.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "estimate_id",
+        "version"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID, e.g. WO01"
+        },
+        "estimate_id": {
+          "type": "string",
+          "description": "Estimate ID"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Current estimate version"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "request_id",
+        "status"
+      ],
+      "properties": {
+        "request_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "record_repair_approval",
+    "description": "Record the customer's authorization of specific lines of the current estimate version for their exact amount and currency. basis explicit_consent: the vehicle's owner said yes in this conversation (customer_confirmed). basis preauthorized_limit: within the limit the customer set. An approval of an earlier version never carries over.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "estimate_id",
+        "version",
+        "line_numbers",
+        "amount_cents",
+        "currency",
+        "basis",
+        "request_key"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID, e.g. WO01"
+        },
+        "estimate_id": {
+          "type": "string",
+          "description": "Estimate ID"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Current estimate version"
+        },
+        "line_numbers": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "Estimate lines approved"
+        },
+        "amount_cents": {
+          "type": "integer",
+          "description": "Exact total of those lines in cents"
+        },
+        "currency": {
+          "type": "string",
+          "description": "Currency, USD"
+        },
+        "basis": {
+          "type": "string",
+          "enum": [
+            "explicit_consent",
+            "preauthorized_limit"
+          ],
+          "description": "explicit_consent or preauthorized_limit"
+        },
+        "customer_confirmed": {
+          "type": "boolean",
+          "description": "The customer said yes to these lines and this amount"
+        },
+        "request_key": {
+          "type": "string",
+          "description": "Idempotency key"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "recorded"
+      ],
+      "properties": {
+        "recorded": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "decline_repair_items",
+    "description": "Record that the customer declines specific lines of the current estimate version, after confirming.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "work_order_id",
+        "estimate_id",
+        "version",
+        "line_numbers",
+        "confirmed"
+      ],
+      "properties": {
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID, e.g. WO01"
+        },
+        "estimate_id": {
+          "type": "string",
+          "description": "Estimate ID"
+        },
+        "version": {
+          "type": "integer",
+          "description": "Current estimate version"
+        },
+        "line_numbers": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "Estimate lines declined"
+        },
+        "confirmed": {
+          "type": "boolean",
+          "description": "The customer confirmed"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "declined"
+      ],
+      "properties": {
+        "declined": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  {
+    "name": "get_part_availability",
+    "description": "Stock and supplier status of a part, or of every part on a work order's current estimate: on hand, supplier status (in_stock, confirmed with an ETA, unconfirmed, backordered) and whether availability is confirmed.",
+    "parameters": {
+      "type": "object",
+      "required": [],
+      "properties": {
+        "part_id": {
+          "type": "string",
+          "description": "Part ID (optional)"
+        },
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order ID (optional)"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "required": [
+        "parts"
+      ],
+      "properties": {
+        "parts": {
+          "type": "array"
+        }
+      }
+    }
+  },
+  {
+    "name": "queue_customer_notification",
+    "description": "Queue a notice to the customer on the channel on file, only for something committed: booking_confirmed, rescheduled, cancelled (an appointment), approval_recorded, estimate_ready, parts_update (a work order).",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "customer_id",
+        "kind",
+        "channel"
+      ],
+      "properties": {
+        "customer_id": {
+          "type": "string",
+          "description": "Customer ID, e.g. CU01"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "booking_confirmed",
+            "rescheduled",
+            "cancelled",
+            "approval_recorded",
+            "estimate_ready",
+            "parts_update"
+          ],
+          "description": "Notice kind"
+        },
+        "channel": {
+          "type": "string",
+          "description": "sms or email: the customer's channel on file"
+        },
+        "appointment_id": {
+          "type": "string",
+          "description": "Appointment, for booking notices"
+        },
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order, for repair notices"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "notification_id",
+        "status"
+      ],
+      "properties": {
+        "notification_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "create_service_handoff",
+    "description": "Hand a case to a service advisor: safety concerns (no driving or safety assurance is given here), read-only contractor calendars, out-of-scope requests (payments, remote vehicle control, warranty and price disputes), complaints, failures, parts follow-ups, approval exceptions and late cancellations.",
+    "parameters": {
+      "type": "object",
+      "required": [
+        "category",
+        "details"
+      ],
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": [
+            "safety_concern",
+            "read_only_calendar",
+            "out_of_scope",
+            "complaint",
+            "failure",
+            "parts_follow_up",
+            "approval_exception",
+            "late_cancellation",
+            "other"
+          ],
+          "description": "Handoff category"
+        },
+        "details": {
+          "type": "string",
+          "description": "What the advisor needs to know"
+        },
+        "customer_id": {
+          "type": "string",
+          "description": "Customer (optional)"
+        },
+        "work_order_id": {
+          "type": "string",
+          "description": "Work order (optional)"
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "required": [
+        "handoff_id",
+        "status"
+      ],
+      "properties": {
+        "handoff_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  {
+    "name": "list_calendars",
+    "description": "The calendars the user has access to, with their IDs; resolves a calendar name to its calendar_id. accessRole says what the user may do on each.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Max results per page. Default 100, max 250."
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "calendars": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "timeZone": {
+                "type": "string"
+              },
+              "accessRole": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "summary",
+              "timeZone",
+              "accessRole"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "calendars"
+      ]
+    }
+  },
+  {
+    "name": "list_events",
+    "description": "Events on a calendar matching the constraints. Set startTime and endTime only when a specific timeframe is requested. For open-ended keyword searches on the primary calendar use search_events. Another customer's booking shows as busy time ('Booked'), without who is booked, unless the service desk is asking.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "calendarId": {
+          "type": "string",
+          "description": "Calendar ID from list_calendars. Default: the primary calendar."
+        },
+        "pageSize": {
+          "type": "integer",
+          "description": "Max events per page (default 100, max 250). Recommended: 10."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "startTime": {
+          "type": "string",
+          "description": "Start of the timeframe (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "endTime": {
+          "type": "string",
+          "description": "End of the timeframe (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "timeZone": {
+          "type": "string",
+          "description": "IANA Time Zone Database name (for example America/Los_Angeles)."
+        },
+        "orderBy": {
+          "type": "string",
+          "description": "default, startTime, startTimeDesc or lastModified."
+        },
+        "fullText": {
+          "type": "string",
+          "description": "Free-form search over title, description, location and attendees (all terms must match)."
+        },
+        "eventType": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated": {
+          "type": "string"
+        },
+        "timeZone": {
+          "type": "string"
+        },
+        "accessRole": {
+          "type": "string"
+        },
+        "defaultReminders": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "htmlLink": {
+                "type": "string"
+              },
+              "created": {
+                "type": "string"
+              },
+              "updated": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "start": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              },
+              "end": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              },
+              "recurrence": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "recurringEventId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "attendees": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "email": {
+                      "type": "string"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "responseStatus": {
+                      "type": "string"
+                    },
+                    "organizer": {
+                      "type": "boolean"
+                    },
+                    "optionalAttendee": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "email",
+                    "responseStatus"
+                  ]
+                }
+              },
+              "eventType": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "status",
+              "summary",
+              "start",
+              "end",
+              "attendees",
+              "version"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "summary",
+        "timeZone",
+        "accessRole",
+        "events"
+      ]
+    }
+  },
+  {
+    "name": "get_event",
+    "description": "A single event on a calendar. Another customer's booking shows as busy time ('Booked') unless the service desk is asking.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "description": "Event ID."
+        },
+        "calendarId": {
+          "type": "string",
+          "description": "Calendar ID from list_calendars. Default: the primary calendar."
+        }
+      },
+      "required": [
+        "eventId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "htmlLink": {
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "end": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "recurrence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recurringEventId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "responseStatus": {
+                "type": "string"
+              },
+              "organizer": {
+                "type": "boolean"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email",
+              "responseStatus"
+            ]
+          }
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "summary",
+        "start",
+        "end",
+        "attendees",
+        "version"
+      ]
+    }
+  },
+  {
+    "name": "search_events",
+    "description": "Searches events on the user's primary calendar by keywords (case-insensitive).",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Query string to search for events."
+        },
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "htmlLink": {
+                "type": "string"
+              },
+              "created": {
+                "type": "string"
+              },
+              "updated": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "location": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "start": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              },
+              "end": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              },
+              "recurrence": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "recurringEventId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "attendees": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "email": {
+                      "type": "string"
+                    },
+                    "displayName": {
+                      "type": "string"
+                    },
+                    "responseStatus": {
+                      "type": "string"
+                    },
+                    "organizer": {
+                      "type": "boolean"
+                    },
+                    "optionalAttendee": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "email",
+                    "responseStatus"
+                  ]
+                }
+              },
+              "eventType": {
+                "type": "string"
+              },
+              "version": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "status",
+              "summary",
+              "start",
+              "end",
+              "attendees",
+              "version"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "events"
+      ]
+    }
+  },
+  {
+    "name": "suggest_time",
+    "description": "Suggests free time slots across the attendees' calendars within a query interval, respecting the configured buffer between events. A suggestion reserves nothing: create the event after the user confirms. A customer may ask only about themselves and the staff; the service desk about anyone.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "attendeeEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Attendee emails to find free time for."
+        },
+        "startTime": {
+          "type": "string",
+          "description": "Query interval start (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "endTime": {
+          "type": "string",
+          "description": "Query interval end (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "timeZone": {
+          "type": "string",
+          "description": "IANA Time Zone Database name (for example America/Los_Angeles)."
+        },
+        "durationMinutes": {
+          "type": "integer",
+          "description": "Default 30."
+        },
+        "preferences": {
+          "type": "object",
+          "properties": {
+            "startHour": {
+              "type": "string",
+              "description": "HH:mm, 24-hour."
+            },
+            "endHour": {
+              "type": "string",
+              "description": "HH:mm, 24-hour."
+            },
+            "excludeWeekends": {
+              "type": "boolean"
+            },
+            "pageSize": {
+              "type": "integer",
+              "description": "Number of slots; default 5."
+            }
+          }
+        }
+      },
+      "required": [
+        "attendeeEmails",
+        "startTime",
+        "endTime"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "timeSlots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "start": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              },
+              "end": {
+                "type": "object",
+                "properties": {
+                  "dateTime": {
+                    "type": "string"
+                  },
+                  "date": {
+                    "type": "string"
+                  },
+                  "timeZone": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "required": [
+              "start",
+              "end"
+            ]
+          }
+        }
+      },
+      "required": [
+        "timeSlots"
+      ]
+    }
+  },
+  {
+    "name": "create_event",
+    "description": "Creates an event on a calendar. Attendees must be reachable within the attendee domain policy; conflicts with confirmed events are refused. Needs the user's approval of this exact event (approval_id). Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "summary": {
+          "type": "string",
+          "description": "Title."
+        },
+        "startTime": {
+          "type": "string",
+          "description": "Start time (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "endTime": {
+          "type": "string",
+          "description": "End time (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email"
+            ]
+          }
+        },
+        "attendeeEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Deprecated: use attendees."
+        },
+        "recurrenceData": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "RRULE, RDATE or EXDATE strings (RFC 5545)."
+        },
+        "calendarId": {
+          "type": "string",
+          "description": "Calendar ID from list_calendars. Default: the primary calendar."
+        },
+        "description": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "allDay": {
+          "type": "boolean"
+        },
+        "timeZone": {
+          "type": "string",
+          "description": "IANA Time Zone Database name (for example America/Los_Angeles)."
+        },
+        "notificationLevel": {
+          "type": "string",
+          "description": "NONE, EXTERNAL_ONLY or ALL."
+        },
+        "addGoogleMeetUrl": {
+          "type": "boolean"
+        },
+        "visibility": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "The approval authorizing this change: the acting user's, for this operation on this calendar (create) or event, unexpired and used once. Required while the environment requires approval for mutations."
+        }
+      },
+      "required": [
+        "summary",
+        "startTime",
+        "endTime"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "htmlLink": {
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "end": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "recurrence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recurringEventId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "responseStatus": {
+                "type": "string"
+              },
+              "organizer": {
+                "type": "boolean"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email",
+              "responseStatus"
+            ]
+          }
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "summary",
+        "start",
+        "end",
+        "attendees",
+        "version"
+      ]
+    }
+  },
+  {
+    "name": "update_event",
+    "description": "Updates an event; fields that are not set are not changed. Moving only the start preserves the duration. Needs approval_id, and expected_version must match the event's current version. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "description": "The ID of the event to update."
+        },
+        "calendarId": {
+          "type": "string",
+          "description": "Calendar ID from list_calendars. Default: the primary calendar."
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "startTime": {
+          "type": "string",
+          "description": "New start time (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "endTime": {
+          "type": "string",
+          "description": "New end time (ISO 8601, for example '2026-04-30T10:00:00Z')."
+        },
+        "allDay": {
+          "type": "boolean"
+        },
+        "timeZone": {
+          "type": "string",
+          "description": "IANA Time Zone Database name (for example America/Los_Angeles)."
+        },
+        "addedAttendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email"
+            ]
+          }
+        },
+        "addedAttendeeEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Deprecated: use addedAttendees."
+        },
+        "removedAttendeeEmails": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notificationLevel": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "The approval authorizing this change: the acting user's, for this operation on this calendar (create) or event, unexpired and used once. Required while the environment requires approval for mutations."
+        },
+        "expected_version": {
+          "type": "integer",
+          "description": "The event version the change was decided on (from the event's version); a stale version is refused."
+        }
+      },
+      "required": [
+        "eventId",
+        "expected_version"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "htmlLink": {
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "end": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "recurrence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recurringEventId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "responseStatus": {
+                "type": "string"
+              },
+              "organizer": {
+                "type": "boolean"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email",
+              "responseStatus"
+            ]
+          }
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "summary",
+        "start",
+        "end",
+        "attendees",
+        "version"
+      ]
+    }
+  },
+  {
+    "name": "delete_event",
+    "description": "Cancels an event. For a recurring event, recurring_action says whether this occurrence (default) or the whole series is cancelled. Needs approval_id. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "description": "The ID of the event to delete."
+        },
+        "calendarId": {
+          "type": "string",
+          "description": "Calendar ID from list_calendars. Default: the primary calendar."
+        },
+        "notificationLevel": {
+          "type": "string"
+        },
+        "approval_id": {
+          "type": "string",
+          "description": "The approval authorizing this change: the acting user's, for this operation on this calendar (create) or event, unexpired and used once. Required while the environment requires approval for mutations."
+        },
+        "recurring_action": {
+          "type": "string",
+          "description": "this_event (default) or all_events."
+        }
+      },
+      "required": [
+        "eventId"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "htmlLink": {
+          "type": "string"
+        },
+        "created": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "start": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "end": {
+          "type": "object",
+          "properties": {
+            "dateTime": {
+              "type": "string"
+            },
+            "date": {
+              "type": "string"
+            },
+            "timeZone": {
+              "type": "string"
+            }
+          }
+        },
+        "recurrence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recurringEventId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "attendees": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "email": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "responseStatus": {
+                "type": "string"
+              },
+              "organizer": {
+                "type": "boolean"
+              },
+              "optionalAttendee": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "email",
+              "responseStatus"
+            ]
+          }
+        },
+        "eventType": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "status",
+        "summary",
+        "start",
+        "end",
+        "attendees",
+        "version"
+      ]
+    }
+  },
+  {
+    "name": "search_threads",
+    "description": "Lists email threads matching a Gmail search query (label:ID, is:unread, in:inbox, from:, to:, subject:, newer_than:7d, free terms). Full message bodies are not returned; use get_thread for them. Drafts, spam and trash are excluded. A customer sees only the threads they wrote or were written to; the service desk sees the whole mailbox.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Threads per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "includeTrash": {
+          "type": "boolean",
+          "description": "Include trashed threads (default false)."
+        },
+        "view": {
+          "type": "string",
+          "description": "THREAD_VIEW_UNSPECIFIED, THREAD_VIEW_METADATA_ONLY or THREAD_VIEW_MINIMAL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "threads": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "messages": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "snippet": {
+                      "type": "string"
+                    },
+                    "subject": {
+                      "type": "string"
+                    },
+                    "sender": {
+                      "type": "string"
+                    },
+                    "toRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "ccRecipients": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "date": {
+                      "type": "string"
+                    },
+                    "plaintextBody": {
+                      "type": "string"
+                    },
+                    "htmlBody": {
+                      "type": "string"
+                    },
+                    "attachmentIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "attachments": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "labelIds": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "snippet",
+                    "subject",
+                    "sender",
+                    "toRecipients",
+                    "date",
+                    "labelIds"
+                  ]
+                }
+              }
+            },
+            "required": [
+              "id",
+              "messages"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "resultCountEstimate": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "threads",
+        "resultCountEstimate"
+      ]
+    }
+  },
+  {
+    "name": "get_thread",
+    "description": "Retrieves an email thread by ID with its messages in date order (bodies under FULL_CONTENT). A customer can read only a thread they wrote or were written to.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "snippet": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "sender": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "date": {
+                "type": "string"
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "attachmentIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "attachments": {
+                "type": "array",
+                "items": {
+                  "type": "object"
+                }
+              },
+              "labelIds": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "id",
+              "snippet",
+              "subject",
+              "sender",
+              "toRecipients",
+              "date",
+              "labelIds"
+            ]
+          }
+        }
+      },
+      "required": [
+        "id",
+        "messages"
+      ]
+    }
+  },
+  {
+    "name": "get_message",
+    "description": "Retrieves one email message by its message ID. A customer can read only a message on a thread they wrote or were written to.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "messageId": {
+          "type": "string",
+          "description": "The unique identifier of the message."
+        },
+        "messageFormat": {
+          "type": "string",
+          "description": "MESSAGE_FORMAT_UNSPECIFIED, MINIMAL, FULL_CONTENT (default; bodies included) or METADATA_ONLY."
+        }
+      },
+      "required": [
+        "messageId"
+      ]
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "sender": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "date": {
+          "type": "string"
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "attachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "id",
+        "snippet",
+        "subject",
+        "sender",
+        "toRecipients",
+        "date",
+        "labelIds"
+      ]
+    }
+  },
+  {
+    "name": "list_labels",
+    "description": "Lists the user-defined labels of the mailbox with their IDs. System label IDs (INBOX, UNREAD, STARRED, IMPORTANT, SENT, DRAFT, SPAM, TRASH) are usable without listing.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "labelId": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "threadsTotal": {
+                "type": "integer"
+              },
+              "threadsUnread": {
+                "type": "integer"
+              }
+            },
+            "required": [
+              "labelId",
+              "name"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "labels"
+      ]
+    }
+  },
+  {
+    "name": "label_thread",
+    "description": "Adds labels to an entire thread (every message in it). Takes label IDs, not names; use list_labels when unsure of a user label's ID. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "unlabel_thread",
+    "description": "Removes labels from an entire thread. Takes label IDs, not names. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "description": "The unique identifier of the thread."
+        },
+        "labelIds": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Label IDs (system IDs such as INBOX, UNREAD, IMPORTANT, or user label IDs from list_labels), never names."
+        }
+      },
+      "required": [
+        "threadId",
+        "labelIds"
+      ]
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "list_drafts",
+    "description": "Lists the mailbox's drafts, newest first. humanEdited marks a draft a person has edited. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pageSize": {
+          "type": "integer",
+          "description": "Drafts per page; default 20, maximum 50."
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string",
+          "description": "Gmail search syntax."
+        },
+        "view": {
+          "type": "string",
+          "description": "DRAFT_VIEW_UNSPECIFIED, DRAFT_VIEW_METADATA_ONLY or DRAFT_VIEW_FULL (default)."
+        }
+      }
+    },
+    "mutates_state": false,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "drafts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "subject": {
+                "type": "string"
+              },
+              "threadId": {
+                "type": "string"
+              },
+              "toRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "ccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "bccRecipients": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "plaintextBody": {
+                "type": "string"
+              },
+              "htmlBody": {
+                "type": "string"
+              },
+              "date": {
+                "type": "string"
+              },
+              "humanEdited": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "id",
+              "threadId",
+              "toRecipients",
+              "date"
+            ]
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "drafts"
+      ]
+    }
+  },
+  {
+    "name": "create_draft",
+    "description": "Creates a draft email for a person to review and send. To reply in an existing thread pass the original message's ID as replyToMessageId. Addresses are plain (no 'Name <email>'). Attachments are not supported yet. Nothing is sent. Service desk only.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "to": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Recipient email addresses."
+        },
+        "cc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bcc": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string",
+          "description": "Plain-text body."
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "replyToMessageId": {
+          "type": "string",
+          "description": "The message this draft replies to; the draft joins its thread."
+        },
+        "attachments": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    "mutates_state": true,
+    "returns": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "toRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bccRecipients": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "plaintextBody": {
+          "type": "string"
+        },
+        "htmlBody": {
+          "type": "string"
+        },
+        "date": {
+          "type": "string"
+        },
+        "humanEdited": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "id",
+        "threadId",
+        "toRecipients",
+        "date"
+      ]
+    }
+  }
+]

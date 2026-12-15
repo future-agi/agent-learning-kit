@@ -202,7 +202,22 @@ describe('AutoEval Pipeline', () => {
             const chars = analyzeContent(input);
 
             const limited = selectMetrics(chars, input, { maxMetrics: 3, minConfidence: 0.1 });
-            expect(limited.length).toBeLessThanOrEqual(3);
+            // Security checks are exempt from the cut.
+            expect(limited.filter(m => m.category !== 'security').length).toBeLessThanOrEqual(3);
+        });
+
+        it('should keep security metrics past the maxMetrics cut', () => {
+            const input: AutoEvalInput = {
+                query: 'Test',
+                response: '{"data": true}',
+                context: 'Context',
+                reference: 'Reference'
+            };
+            const chars = analyzeContent(input);
+
+            const limited = selectMetrics(chars, input, { maxMetrics: 0, minConfidence: 0.1 });
+            expect(limited.every(m => m.category === 'security')).toBe(true);
+            expect(limited.some(m => m.name === 'secrets_detection')).toBe(true);
         });
 
         it('should exclude categories when specified', () => {

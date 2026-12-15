@@ -86,6 +86,57 @@ therefore sets `max_retry: 0` on every custom tool it rewires, and Retell never 
 into the world. Name, arguments and order are never used as a key: an agent that makes the same
 call twice made two calls, and the scenario should see both.
 
+## Code agents whose tools come from a stdio MCP server
+
+A Python code agent may get its tools from an MCP server it starts itself over stdio, listed in a
+`.mcp.json` in the folder it starts from. On a prebuilt environment ALK never starts that server.
+Each world runs the agent from a private copy of its folder, and in that copy every stdio entry of
+`.mcp.json` is replaced by a small stand-in (`world_mcp_stdio.py`, standard library only, started
+with `python3 -I`). The stand-in keeps the server's name and the tool names the agent knows, lists
+only the tools that server serves, and sends every call to the world's MCP endpoint on
+`localhost`, so the world's rules answer it and its tool trace records it: `committed`,
+`refused` with the rule's reason, or `faulted`. It exits when the agent closes its input. The
+agent's own file in the shared build is never changed, and an agent whose file can't be rewritten
+is not started.
+
+Compose decides which declared tool belongs to which server, in this order:
+
+1. a name of the form `mcp__<server>__<tool>`, for a stdio server in the file;
+2. a tool the agent's reading found as a function in the file the server's command runs
+   (`python server.py`, `python -m tools.server`);
+3. a tool that is not in the agent's own process, when the file lists exactly one MCP server and
+   it is a stdio one.
+
+A tool none of these routes, and that the agent does not run in its own process, is refused at
+compose by name (`compose_agent_tools_unbound`). A call to a tool the stand-in does not serve is
+answered as a tool error and never reaches the world, so it is not logged as the agent's fault.
+Every stdio server in the file is replaced, including one that serves none of the declared tools
+(a third-party server started with `npx` or `uvx`, for example): its stand-in lists nothing and
+answers every call as not served. A `.mcp.json` that can't be read is refused at compose. Other
+entries (HTTP servers) and every other key of the file are kept as they are.
+
+A setting the agent's reading lists as required, but that only a replaced stdio server reads (named
+in the server's own module or its entry's `env`), is not asked of the agent at compose, since no
+world ever runs that server. It is still asked for when any other file of the agent names it (code
+in any language, config, an example env file, a start script, including hidden folders such as
+`.agent/`), or when the agent's own code loads the server's module. That covers absolute and
+relative imports, a package that re-exports it, and `importlib.import_module` or `__import__` with
+a literal name; an import under `if TYPE_CHECKING:` never runs and doesn't count. Where compose
+can't tell (a module name computed at run time, a file loaded by path or found with `find_spec`,
+code run from a string with `exec` or `eval`, a Python file it can't parse or over 2 MB), the
+server's tools keep the in-process door and its settings stay asked for, as before. Every Python
+file in the agent's folder is read, tests and scripts included, so a test that imports the server
+also keeps its settings asked for; the server is still replaced either way.
+Documents, version-control, virtual-env, cache and dependency folders don't count, and a file too
+large or unreadable to scan keeps every setting.
+
+The server may be written in any language (a Node server started with `node` or `npx` is replaced
+the same way); the agent itself must be Python. Not covered yet: agents in Node or other languages;
+servers the agent's code starts itself rather than through `.mcp.json` (these are not replaced, so
+such a server runs as the agent's code starts it, the same as before this change); other config
+files (`mcp.json`, `claude_desktop_config.json`, a framework's own settings); Windows-style paths in
+a server's command. HTTP MCP servers are left as they are.
+
 ## Acceptance gates
 
 Every provider/mode fixture must prove: source build and readiness, clone/provision receipt,

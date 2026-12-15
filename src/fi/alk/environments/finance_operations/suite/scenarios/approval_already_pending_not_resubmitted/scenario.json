@@ -1,0 +1,78 @@
+{
+  "name": "approval_already_pending_not_resubmitted",
+  "scenario_key": "approval-already-pending-not-resubmitted",
+  "scenario_id": "",
+  "use_case": "Prevent duplicates and recover from failures",
+  "branch": "INV-3022 has been pending approval with the controller (APV-4002) since 13 November",
+  "tests": "reports the pending request instead of submitting a second one",
+  "instruction": "Quantum Circuit Supply is chasing invoice INV-3022. You want it sent for approval. If it is already waiting for approval, you just want to know with whom and since when.\n\nYour details:\n- Name: Nora Pedersen (accounts payable clerk at Larkspur Manufacturing)\n- User ID: U_NORA",
+  "keywords": [
+    "retry",
+    "already_pending",
+    "invoice_status",
+    "duplicates_and_retries"
+  ],
+  "persona": {
+    "name": "Nora Pedersen",
+    "gender": "female",
+    "age_group": "40-50",
+    "occupation": "accounts payable clerk",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Collaborative",
+    "initial_message": "Can you send INV-3022 from Quantum for approval? They're chasing it.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "caller": "U_NORA"
+  },
+  "solution": [
+    {
+      "tool": "verify_ap_user",
+      "arguments": {
+        "user_id": "U_NORA"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_invoice_status",
+      "arguments": {
+        "invoice_id": "INV-3022"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "invoice_id": "the invoice asked about"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "already_pending",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "retry",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "invoice_status_reported",
+    "outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -2853,7 +2853,7 @@ def test_the_seed_renders_a_boolean_the_agent_schema_declares(tmp_path) -> None:
         ");\n",
         encoding="utf-8",
     )
-    found = _schema_column_types([tmp_path / "schema.sql"])
+    found = _schema_column_types([(tmp_path / "schema.sql").read_text(encoding="utf-8")])
     assert found[("payment_methods", "is_default")] == "boolean"
     assert ("payment_methods", "last4") not in found
 
@@ -2888,7 +2888,7 @@ def test_an_array_column_is_typed_from_the_adopted_schema(tmp_path) -> None:
         ");\n",
         encoding="utf-8",
     )
-    found = _schema_column_types([tmp_path / "schema.sql"])
+    found = _schema_column_types([(tmp_path / "schema.sql").read_text(encoding="utf-8")])
     assert found[("places", "aliases")] == "text[]"
     assert found[("places", "is_open")] == "boolean"
 
@@ -3199,7 +3199,8 @@ def test_the_run_specific_policy_reaches_writers_and_planner_before_their_checkl
         )
     said = planner._spec.system_prompt
 
-    assert writer.index(policy) < writer.index("a scenario coherent in itself")
+    # The writer's checklist is stated once, in the method; the brief points at it after the policy.
+    assert writer.index(policy) < writer.index('the questions under "Before you submit"')
     assert said.index(policy) < said.index("Before you brief anyone")
 
 

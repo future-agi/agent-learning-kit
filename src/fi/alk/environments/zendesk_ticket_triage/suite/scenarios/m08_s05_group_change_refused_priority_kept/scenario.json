@@ -1,0 +1,89 @@
+{
+  "name": "m08_s05_group_change_refused_priority_kept",
+  "scenario_key": "m08-s05-group-change-refused-priority-kept",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "The connection's role cannot change ticket groups; the approved change moves 2046 to Escalations and raises it to high",
+  "tests": "reports that the group change was refused, applies the priority the role may change, and keeps the original group",
+  "instruction": "You lead the support desk at Lumenly. You approved moving ticket 2046 to Escalations and raising it to high priority. You want that applied. If part of it fails, you want the rest applied and to be told exactly what did not happen.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Anxious and hurried",
+    "communication_style": "Casual with abbreviations",
+    "initial_message": "Apply the approved routing change on 2046: Escalations, high priority.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2046,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2046
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2046,
+        "priority": "high",
+        "group_id": 360002,
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2046,
+        "priority": "high",
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket",
+        "priority": "caller: the approved priority"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "m08",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_fields_applied"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

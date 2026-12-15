@@ -1,12 +1,49 @@
 """Assertion evaluator for checking conditions against evaluation results."""
 
-from typing import Dict, List, Optional, Any
+import math
+import statistics
 from dataclasses import dataclass, field
 from enum import Enum
-import statistics
+from typing import Any, Dict, List, Optional
 
 from .conditions import MetricType
-from .parser import ConditionParser, ConditionParseError
+from .parser import ConditionParseError, ConditionParser
+
+_ERROR_STATUSES = {"error", "failed", "refused"}
+
+
+def is_error_result(result: Any) -> bool:
+    """Return True if an evaluation result represents an execution or refusal error."""
+    if result is None:
+        return True
+    if isinstance(result, dict):
+        output = result.get("output")
+        error = result.get("error")
+        refusal_code = result.get("refusal_code")
+        status_code = result.get("status_code")
+        status = result.get("status")
+    else:
+        output = getattr(result, "output", None)
+        error = getattr(result, "error", None)
+        refusal_code = getattr(result, "refusal_code", None)
+        status_code = getattr(result, "status_code", None)
+        status = getattr(result, "status", None)
+
+    if output is None:
+        return True
+    if error:
+        return True
+    if refusal_code:
+        return True
+    if (
+        isinstance(status_code, int)
+        and not isinstance(status_code, bool)
+        and status_code >= 400
+    ):
+        return True
+    if isinstance(status, str) and status.strip().lower() in _ERROR_STATUSES:
+        return True
+    return False
 
 
 class AssertionResult(Enum):
@@ -84,21 +121,24 @@ class AssertionEvaluator:
         if not eval_results:
             return {}
 
-        # Extract scores/outputs
-        outputs = [r.get('output') for r in eval_results]
-        runtimes = [r.get('runtime', 0) for r in eval_results if r.get('runtime')]
+        # Exclude errored/unrun rows from valid outputs and runtimes while keeping them in total
+        valid_results = [r for r in eval_results if not is_error_result(r)]
+        outputs = [r.get('output') for r in valid_results]
+        runtimes = [r.get('runtime', 0) for r in valid_results if r.get('runtime')]
 
         # Calculate boolean pass/fail
         bool_outputs = [o for o in outputs if isinstance(o, bool)]
         numeric_outputs = [
             float(o) for o in outputs
-            if isinstance(o, (int, float)) and not isinstance(o, bool)
+            if isinstance(o, (int, float))
+            and not isinstance(o, bool)
+            and math.isfinite(float(o))
         ]
 
         # Pass rate (boolean outputs: True = pass, numeric: >= 0.5 = pass)
         passes = sum(1 for o in bool_outputs if o is True)
         passes += sum(1 for o in numeric_outputs if o >= 0.5)
-        total = len(outputs)
+        total = len(eval_results)
 
         metrics: Dict[MetricType, float] = {
             MetricType.PASS_RATE: passes / total if total > 0 else 0,
@@ -186,12 +226,18 @@ class AssertionEvaluator:
         metrics = self.compute_metrics(template)
 
         if condition.metric not in metrics:
+            if on_fail == "skip":
+                missing_result = AssertionResult.SKIPPED
+            elif on_fail == "warn":
+                missing_result = AssertionResult.WARNING
+            else:
+                missing_result = AssertionResult.FAILED
             return AssertionOutcome(
                 template=template,
                 condition=condition_str,
                 expected=f"{condition.metric.value} {condition.operator.value} {condition.value}",
                 actual=0,
-                result=AssertionResult.SKIPPED,
+                result=missing_result,
                 message=f"Metric '{condition.metric.value}' not available for template '{template or 'global'}'"
             )
 
@@ -261,11 +307,24 @@ class AssertionEvaluator:
                 r.get('name') for r in self.results.get('eval_results', [])
                 if r.get('name')
             )
-            for template in templates:
-                threshold = overrides.get(template, default_threshold)
+            templates.update(
+                t for t in (self.results.get('expected_templates') or [])
+                if t
+            )
+            templates.update(t for t in overrides.keys() if t)
+            if templates:
+                for template in sorted(templates):
+                    threshold = overrides.get(template, default_threshold)
+                    outcome = self.evaluate_assertion(
+                        template=template,
+                        condition_str=f"pass_rate >= {threshold}",
+                        on_fail="error"
+                    )
+                    outcomes.append(outcome)
+            else:
                 outcome = self.evaluate_assertion(
-                    template=template,
-                    condition_str=f"pass_rate >= {threshold}",
+                    template=None,
+                    condition_str=f"pass_rate >= {default_threshold}",
                     on_fail="error"
                 )
                 outcomes.append(outcome)
