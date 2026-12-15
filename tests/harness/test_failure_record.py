@@ -253,3 +253,46 @@ def test_a_record_from_an_earlier_attempt_never_speaks_for_a_later_failure(
         )
 
     assert not path.exists()
+
+
+def test_untyped_failure_records_nearest_diagnostic_code_or_cause(tmp_path):
+    from fi.alk.harness.job import FailureCause
+
+    diag_exc = RuntimeValidationError(
+        "runtime",
+        "Chat returned no text or tool calls",
+        diagnostics=_diagnostics("chat_ingress_failed", "chat_ingress_timeout"),
+        failure=None,
+    )
+    diag_body = _written(tmp_path, "runtime", diag_exc)
+    assert (diag_body["domain"], diag_body["code"]) == ("agent", "chat_ingress_failed")
+
+    # Walks __cause__ when the outer exception carries no diagnostics of its own.
+    inner = RuntimeValidationError(
+        "runtime",
+        "inner failure",
+        diagnostics=_diagnostics(
+            "chat_ingress_configuration_invalid", "chat_ingress_failed"
+        ),
+    )
+    try:
+        raise RuntimeValidationError("runtime", "outer wrapper") from inner
+    except RuntimeValidationError as wrapped_exc:
+        wrapped_body = _written(tmp_path, "runtime", wrapped_exc)
+    assert (wrapped_body["domain"], wrapped_body["code"]) == (
+        "agent",
+        "chat_ingress_configuration_invalid",
+    )
+
+    # Falls back to exc.cause.value when no diagnostics are carried.
+    cause_exc = RuntimeValidationError(
+        "runtime",
+        "target timed out",
+        cause=FailureCause.CHAT_TARGET_TIMEOUT,
+        failure=None,
+    )
+    cause_body = _written(tmp_path, "runtime", cause_exc)
+    assert (cause_body["domain"], cause_body["code"]) == (
+        "agent",
+        "chat_target_timeout",
+    )
