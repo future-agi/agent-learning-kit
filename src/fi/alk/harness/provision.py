@@ -895,11 +895,11 @@ def _declared_env_file_services(
 
     Reads the file, the override and every local file named by ``include`` or ``extends``,
     recursively. A file that cannot be parsed but contains the text ``env_file`` counts as
-    naming one for every service (``*``); one that cannot be read at all contributes nothing,
-    because Compose could not read it either.
+    naming one for every service (``*``); one that is not there contributes nothing, because
+    Compose could not read it either, and one that is not UTF-8 is refused.
 
     ``read`` collects those files and their ``.env``; ``refused`` what no project may do: a file
-    that is not readable YAML, an ``include``, ``extends`` or ``.env`` that leads out of the job,
+    that is not readable text or YAML, an ``include``, ``extends`` or ``.env`` that leads out of the job,
     or an ``include`` with its own ``env_file``.
     """
     read = set() if read is None else read
@@ -914,7 +914,12 @@ def _declared_env_file_services(
             documents[path] = []
             try:
                 text = Path(path).read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError, ValueError):
+            except UnicodeDecodeError:
+                # Compose reads a file saved as UTF-16 with a byte-order mark; this reads UTF-8
+                # only, so what such a file names is not known and the job is refused.
+                refused.add("Compose file is not readable text")
+                return []
+            except (OSError, ValueError):
                 return []
             try:
                 loaded = list(yaml.load_all(text, Loader=_TagLoader))
