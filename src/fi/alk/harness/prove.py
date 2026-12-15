@@ -59,6 +59,7 @@ from .controls import (
 )
 from .folder import EMPTY_READY, EMPTY_SETUP, apply_setup, check_ready, saved_document
 from .grounding import agent_source_root, policy_conflicts, resolve_sources, unresolved
+from .handler_child import source_isolation_active
 from .leaks import TextIndex, leaks
 from .proof_records import ControlResult, LeakRecord, PolicyCheck, SourceResult
 from .scenario import SOURCE_FIXTURE, Scenario
@@ -775,6 +776,8 @@ def _clone_sqlite_world(source_conn: sqlite3.Connection, template: GeneratedWorl
     world.refusals = copy.deepcopy(template.refusals)
     world.source_root = template.source_root
     world.source_subfolder = template.source_subfolder
+    if template.source_isolated:
+        world.enable_source_isolation()
     if template.session:
         world.session = copy.deepcopy(template.session)
     return world
@@ -3101,6 +3104,8 @@ class _WorldProofCache:
             self.template.refusal_signature = str(self.manifest.get("refusal_signature") or "")
             self.template.isolated = self.manifest.get("tool_implementation") == "environment"
             self.template.refusals = copy.deepcopy(self.refusals)
+            if source_isolation_active():
+                self.template.enable_source_isolation()
             reached = str(self.manifest.get("source_root") or "")
             if reached:
                 self.template.reach(reached, str(self.manifest.get("source_subfolder") or ""))

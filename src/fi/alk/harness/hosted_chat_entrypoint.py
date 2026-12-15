@@ -46,6 +46,7 @@ from .reviewed_build import PIN_FILE, ReviewedBuild, prepare_reviewed_build
 from .chat_policy import EffectiveChatPolicy, apply_chat_policy, load_chat_policy
 from .dropped import restore_note
 from .failure_file import FAILURE_FILE, write_failure_file, write_retryable_timeout_failure
+from .handler_child import source_isolation_scope
 from .hosted_conversation import (
     _UNAVAILABLE_BUDGET_SECONDS,
     ConversationClient,
@@ -57,6 +58,7 @@ from .hosted_conversation import (
     load_conversation_capabilities,
 )
 from .proofs import load_proofs, proof_counts, proof_key
+from .privilege import IsolationUnavailable, establish_isolation
 from .progress import (
     AsyncProgressBridge,
     StepAbandonedError,
@@ -1470,6 +1472,7 @@ class HostedChatRuntime:
             source_root=str(self.source if self.source.is_dir() else ""),
             deferred_runtime=True,
             catalogue=catalogue,
+            isolate_source=True,
         )
         return dict(stage.spec.servers)
 
@@ -2727,6 +2730,10 @@ class HostedChatRuntime:
                 continue
 
     async def run(self) -> None:
+        with source_isolation_scope():
+            await self._run_loop()
+
+    async def _run_loop(self) -> None:
         await self._restore_provider_sessions()
         if self._control_only():
             await self._restore_coordinator_state()
@@ -4573,13 +4580,19 @@ async def _run(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        establish_isolation()
+    except IsolationUnavailable as exc:
+        print(f"IsolationUnavailable: {exc}", file=sys.stderr, flush=True)
+        return 2
     args = _parser().parse_args(argv)
     from .grounding import publish_source_root
 
     # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
     publish_source_root(args.source)
     try:
-        asyncio.run(_run(args))
+        with source_isolation_scope():
+            asyncio.run(_run(args))
     except (ConversationTransportError, ReleaseError, ValueError, OSError) as exc:
         print(f"hosted conversation stopped: {type(exc).__name__}: {exc}")
         return 1

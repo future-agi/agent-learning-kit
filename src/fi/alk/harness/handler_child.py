@@ -14,7 +14,11 @@ harness. Whether an outcome is a refusal or a crash, and recording it, stay with
 
 from __future__ import annotations
 
+import atexit
+import contextlib
+import contextvars
 import json
+import logging
 import os
 import selectors
 import shutil
@@ -22,7 +26,11 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import weakref
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -33,13 +41,16 @@ from .hosted_scheduler import CallAborted
 from .privilege import IsolationMode, isolation_mode
 from .process_runtime import (
     AgentProcess,
+    ProcessRuntimeError,
     _as_declared_user,
     default_user_resolver,
     world_scratch_dir,
 )
 from .world.handler_child import decode, encode
-from .world.handler_host import _CHILD, _answer, _rebuild
+from .world.handler_host import _CHILD, HandlerHostError, _answer, _rebuild
 from .world.runtime import Db, GeneratedWorld, ToolError, import_paths
+
+logger = logging.getLogger(__name__)
 
 # The declared user a handler child runs as under per-user isolation: the agent's own, since the agent's code is what it
 # runs.
@@ -69,9 +80,17 @@ def _write_init(fd: int, payload: bytes) -> None:
 class HandlerChannel:
     """The world's end of a handler child's socket: one handler run there, its database requests answered here."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        *,
+        process: subprocess.Popen | None = None,
+        timeout: float = CALL_TIMEOUT_SECONDS,
+    ) -> None:
         self._sock = sock
-        self._sock.settimeout(CALL_TIMEOUT_SECONDS)
+        self._process = process
+        self._timeout = timeout
+        self._sock.settimeout(timeout)
         # Read straight off the socket, never through a file object of its own: one would keep the descriptor open
         # after whoever owns the socket closes it.
         self._pending = bytearray()
@@ -80,20 +99,38 @@ class HandlerChannel:
 
     def run(self, source: str, name: str, arguments: dict[str, Any], db: Db) -> Any:
         """`handle(arguments, db)` of `source`, run in the child: its value, or what it raised (`handler_host._rebuild`).
-        `db.session` comes back as the handler left it."""
-        request = _line({"call": {"source": source, "name": name, "args": encode(arguments), "session": encode(db.session)}})
-        if len(request) > MAX_MESSAGE_BYTES:
+        `db.session` and `db.state` come back as the handler left them."""
+        encoded_args = encode(arguments)
+        if len(_line({"args": encoded_args})) > MAX_MESSAGE_BYTES:
             # Arguments that large are the agent's own doing; the world did not fail.
             raise ToolError("tool arguments exceed the handler message limit", category="invalid_input")
+        payload: dict[str, Any] = {
+            "source": source,
+            "name": name,
+            "args": encoded_args,
+            "session": encode(db.session),
+        }
+        if db.state is not None:
+            payload["state"] = encode(db.state)
+        request = _line({"call": payload})
+        if len(request) > MAX_MESSAGE_BYTES:
+            # Adopted state or the handler envelope exceeded the limit — never a tool refusal.
+            raise CallAborted(
+                "handler_message_limit: world state or handler exceeds the handler message limit",
+                code="call_failed",
+            )
         if self._broken:
             raise CallAborted(self._broken, code="call_failed")
+        deadline = time.monotonic() + self._timeout
         try:
-            self._sock.sendall(request)
-            while "db" in (message := self._receive()):
-                self._sock.sendall(_line(_answer(db, message["db"])))
+            self._send_all(request, deadline)
+            while "db" in (message := self._receive(deadline)):
+                self._send_all(_line(_answer(db, message["db"])), deadline)
             if "session" in message:
                 db.session.clear()
                 db.session.update(decode(message["session"]))
+            if "state" in message:
+                db.state = decode(message["state"])
             if "result" in message:
                 return decode(message["result"])
             raised = _rebuild(message["raised"])
@@ -103,12 +140,52 @@ class HandlerChannel:
             raise CallAborted(self._broken, code="call_failed") from exc
         raise raised
 
-    def _receive(self) -> dict[str, Any]:
+    def _send_all(self, data: bytes, deadline: float) -> None:
+        pending = memoryview(data)
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("handler child call timed out")
+            wait = min(remaining, 0.25) if self._process is not None else remaining
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._sock, selectors.EVENT_WRITE)
+                ready = selector.select(wait)
+            if not ready:
+                if self._process is not None and self._process.poll() is not None:
+                    raise BrokenPipeError("the handler child exited")
+                continue
+            self._sock.settimeout(max(0.001, deadline - time.monotonic()))
+            written = self._sock.send(pending)
+            if written <= 0:
+                raise BrokenPipeError("the handler child closed its socket")
+            pending = pending[written:]
+
+    def _receive(self, deadline: float) -> dict[str, Any]:
         searched = 0
         while (end := self._pending.find(b"\n", searched)) < 0:
             if len(self._pending) > MAX_MESSAGE_BYTES:
                 raise ValueError("the handler child sent an oversized message")
             searched = len(self._pending)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("handler child call timed out")
+            wait = min(remaining, 0.25) if self._process is not None else remaining
+            with selectors.DefaultSelector() as selector:
+                selector.register(self._sock, selectors.EVENT_READ)
+                ready = selector.select(wait)
+            if not ready:
+                if self._process is not None and self._process.poll() is not None:
+                    # Drain any reply buffered right before exit before failing as EOF.
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(self._sock, selectors.EVENT_READ)
+                        if selector.select(0):
+                            chunk = self._sock.recv(65536)
+                            if chunk:
+                                self._pending += chunk
+                                continue
+                    raise EOFError("the handler child exited")
+                continue
+            self._sock.settimeout(max(0.001, deadline - time.monotonic()))
             chunk = self._sock.recv(65536)
             if not chunk:
                 raise EOFError("the handler child closed its socket")
@@ -178,18 +255,35 @@ class HandlerChild:
         try:
             self.sock.close()
         finally:
-            _stop(self.process)
-            if self.leaf is not None:
-                self.leaf.close()
+            try:
+                _stop(self.process)
+            finally:
+                if self.leaf is not None:
+                    try:
+                        self.leaf.close()
+                    finally:
+                        if getattr(self.process, "returncode", None) is None and callable(
+                            getattr(self.process, "wait", None)
+                        ):
+                            try:
+                                self.process.wait(timeout=5)
+                            except subprocess.TimeoutExpired:
+                                pass
 
 
 def _stop(process: subprocess.Popen) -> None:
     # The handlers keep nothing worth a graceful exit, and a child that ignored SIGTERM would
     # hold up the conversation's event loop.
+    if getattr(process, "returncode", None) is not None:
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # On macOS, killpg on an already-exited zombie session leader raises EPERM instead of ESRCH.
+        if process.poll() is None:
+            raise
     try:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
@@ -303,3 +397,190 @@ def start_handler_child(
         HandlerChild(process, parent_end, leaf).close()
         raise
     return HandlerChild(process, parent_end, leaf)
+
+
+class HandlerChildError(HandlerHostError):
+    """The handler child failed or exited during a builder/authoring call, never a tool refusal."""
+
+
+_SOURCE_ISOLATION: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "alk_source_isolation", default=False
+)
+
+_STATE_LOADER_HANDLER = (
+    "def handle(args, db):\n"
+    "    module = str(args['module'])\n"
+    "    called = str(args['callable'])\n"
+    "    loaded = __import__(module, fromlist=[called])\n"
+    "    factory = getattr(loaded, called)\n"
+    "    value = factory()\n"
+    "    try:\n"
+    "        frozen = json.dumps(value, allow_nan=False)\n"
+    "    except (TypeError, ValueError) as exc:\n"
+    "        raise ValueError(\n"
+    "            f'adopted state must be plain JSON (got {type(value).__name__}): {exc}'\n"
+    "        ) from None\n"
+    "    if json.loads(frozen) != value:\n"
+    "        raise ValueError(\n"
+    "            'adopted state does not survive a plain JSON round-trip '\n"
+    "            '(for example tuples or non-string dict keys)'\n"
+    "        )\n"
+    "    return value\n"
+)
+
+
+def source_isolation_active() -> bool:
+    """Whether customer modules must run in the handler child instead of in-process."""
+    return _SOURCE_ISOLATION.get() or isolation_mode() is IsolationMode.PER_USER
+
+
+@contextlib.contextmanager
+def source_isolation_scope(enabled: bool = True) -> Iterator[None]:
+    """Force customer module imports and handler calls in this context into the handler child."""
+    token = _SOURCE_ISOLATION.set(enabled)
+    try:
+        yield
+    finally:
+        _SOURCE_ISOLATION.reset(token)
+
+
+class _SessionResources:
+    """Mutable resource holder kept separate from `HandlerSession` so `weakref.finalize` can clean it up."""
+
+    def __init__(self) -> None:
+        self.child: HandlerChild | None = None
+        self.channel: HandlerChannel | None = None
+        self.started_for: tuple[str, str] | None = None
+        self.work_dir: Path | None = None
+
+    def stop_child(self) -> None:
+        child = self.child
+        self.child = None
+        self.channel = None
+        self.started_for = None
+        if child is not None:
+            child.close()
+
+    def close(self) -> None:
+        try:
+            self.stop_child()
+        finally:
+            work_dir = self.work_dir
+            self.work_dir = None
+            if work_dir is not None:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+
+_LIVE_SESSIONS: weakref.WeakSet[HandlerSession] = weakref.WeakSet()
+
+
+@atexit.register
+def _close_live_sessions() -> None:
+    for session in list(_LIVE_SESSIONS):
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001 - best-effort shutdown cleanup across remaining sessions
+            logger.warning("failed to close handler session during shutdown", exc_info=True)
+
+
+class HandlerSession:
+    """Lazy, restartable handler child for builder and authoring worlds.
+
+    Keeps customer modules out of the service process's `sys.path` and `sys.modules`:
+    `start_handler_child` runs on first execution, reuses the live child across calls for the
+    same `(source_root, subfolder)`, and restarts cleanly if a customer module crashes it.
+    """
+
+    def __init__(
+        self,
+        source_root: str = "",
+        subfolder: str = "",
+        *,
+        timeout: float = CALL_TIMEOUT_SECONDS,
+    ) -> None:
+        self._source_root = str(source_root or "")
+        self._subfolder = str(subfolder or "")
+        self._timeout = timeout
+        self._lock = threading.RLock()
+        self._resources = _SessionResources()
+        self._finalizer = weakref.finalize(self, self._resources.close)
+        _LIVE_SESSIONS.add(self)
+
+    def configure(self, source_root: str, subfolder: str = "") -> None:
+        with self._lock:
+            new_root = str(source_root or "")
+            new_sub = str(subfolder or "")
+            if (new_root, new_sub) != (self._source_root, self._subfolder):
+                self._source_root = new_root
+                self._subfolder = new_sub
+                if self._resources.started_for is not None:
+                    self._resources.stop_child()
+
+    def _ensure_work_dir(self) -> Path:
+        work_dir = self._resources.work_dir
+        if work_dir is None or not work_dir.is_dir():
+            base = "/tmp" if isolation_mode() is IsolationMode.PER_USER and Path("/tmp").is_dir() else None
+            work_dir = Path(tempfile.mkdtemp(prefix="alk-handler-", dir=base))
+            self._resources.work_dir = work_dir
+        if isolation_mode() is IsolationMode.PER_USER:
+            # Traverse-only ancestors so svc-agent reaches worlds/w0/_handlers while _handlers.log stays private.
+            work_dir.chmod(0o711)
+            worlds_dir = work_dir / "worlds"
+            world_dir = worlds_dir / "w0"
+            world_dir.mkdir(parents=True, exist_ok=True)
+            worlds_dir.chmod(0o711)
+            world_dir.chmod(0o711)
+        return work_dir
+
+    def _ensure_channel(self) -> HandlerChannel:
+        target = (self._source_root, self._subfolder)
+        if self._resources.channel is not None and self._resources.started_for == target:
+            return self._resources.channel
+        self._resources.stop_child()
+        try:
+            work_dir = self._ensure_work_dir()
+            candidate = Path(self._source_root) if self._source_root else None
+            source = candidate if candidate is not None and candidate.is_dir() else None
+            child = start_handler_child(
+                source=source,
+                work_directory=work_dir,
+                world_index=0,
+                subfolder=self._subfolder,
+            )
+        except (CallAborted, OSError, TimeoutError, ProcessRuntimeError) as exc:
+            raise HandlerChildError(str(exc)) from exc
+        try:
+            channel = HandlerChannel(child.sock, process=child.process, timeout=self._timeout)
+        except OSError as exc:
+            child.close()
+            raise HandlerChildError(str(exc)) from exc
+        except BaseException:
+            child.close()
+            raise
+        self._resources.child = child
+        self._resources.channel = channel
+        self._resources.started_for = target
+        return channel
+
+    def run(self, source: str, name: str, arguments: dict[str, Any], db: Db) -> Any:
+        with self._lock:
+            channel = self._ensure_channel()
+            try:
+                return channel.run(source, name, arguments, db)
+            except CallAborted as exc:
+                if channel._broken:
+                    self._resources.stop_child()
+                raise HandlerChildError(str(exc)) from exc
+
+    def load_state(self, module: str, called: str) -> Any:
+        return self.run(
+            _STATE_LOADER_HANDLER,
+            "adopt_state",
+            {"module": module, "callable": called},
+            Db(store=None),
+        )
+
+    def close(self) -> None:
+        with self._lock:
+            self._resources.close()
+            self._finalizer.detach()

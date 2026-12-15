@@ -1244,8 +1244,8 @@ def evaluate_authored(
 class _Db:
     """The handler's `db`: the same methods as the world's, each answered by the parent."""
 
-    def __init__(self, session: dict[str, Any] | None = None) -> None:
-        self.state = None
+    def __init__(self, session: dict[str, Any] | None = None, state: Any = None) -> None:
+        self.state = state
         # The world's per-episode session (ADK's `tool_context.state`), sent with each call and sent back after it.
         self.session = {} if session is None else session
 
@@ -1414,6 +1414,8 @@ def _serve_agent(descriptor: int) -> None:
     sys.path[:0] = [path for path in init.get("import_paths") or [] if path not in sys.path]
     # A sealed handler imports `call_agent_tool` and `settled` from the world's runtime; they are defined here.
     sys.modules["fi.alk.harness.world.runtime"] = sys.modules[__name__]
+    # Restore close-on-exec so subprocesses spawned by customer code never inherit the RPC socket.
+    os.set_inheritable(descriptor, False)
     channel = socket.socket(fileno=descriptor)
     _PROTOCOL_IN = channel.makefile("r", encoding="utf-8")
     _PROTOCOL_OUT = channel.makefile("w", encoding="utf-8")
@@ -1451,7 +1453,10 @@ def main() -> None:
                 _send({"outcome": result})
                 continue
             call = request["call"]
-            db = _Db(decode(call["session"]) if "session" in call else None)
+            db = _Db(
+                decode(call["session"]) if "session" in call else None,
+                state=decode(call["state"]) if "state" in call else None,
+            )
             with track_interrupt() as interrupted:
                 try:
                     with open(os.devnull, "w", encoding="utf-8") as discarded, contextlib.redirect_stdout(discarded):
@@ -1470,10 +1475,16 @@ def main() -> None:
 
 
 def _reply(answer: dict[str, Any], call: dict[str, Any], db: _Db) -> None:
-    """The call's answer, with the session as the handler left it for a call that brought one; an answer over the
-    parent's limit fails as this call's alone."""
+    """The call's answer, with the session and adopted state as the handler left them for a call that brought them;
+    an answer over the parent's limit fails as this call's alone."""
     try:
-        _send({**answer, **({"session": encode(db.session)} if "session" in call else {})})
+        _send(
+            {
+                **answer,
+                **({"session": encode(db.session)} if "session" in call else {}),
+                **({"state": encode(db.state)} if "state" in call else {}),
+            }
+        )
     except MessageTooLarge as exc:
         _send({"raised": _raised(exc)})
 

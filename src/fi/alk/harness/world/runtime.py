@@ -21,12 +21,15 @@ import sqlite3
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Collection, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Collection, Mapping, Sequence
 
 from ..environment import EnvironmentAdapter, EnvironmentSnapshot, ToolExecutionResult
 # Defined beside the handler child, which runs them in the agent's own interpreter with nothing of ALK installed.
 from .handler_child import agent_instance, call_agent_tool, settled  # noqa: F401  # the sealed handlers import them from here
 from .handler_host import HandlerHostError
+
+if TYPE_CHECKING:
+    from ..handler_child import HandlerSession
 
 # The stable refusal categories an agent can act on: a blocked policy is not an outage, and a
 # timeout with an unknown outcome is not a failure to retry blindly.
@@ -538,7 +541,9 @@ class GeneratedWorld(EnvironmentAdapter):
         self.answered_by_record = []
         self.state_object = copy.deepcopy(type(self).state_object)
         self.session: dict[str, Any] = {}
+        self.source_root = type(self).source_root
         self.source_subfolder = ""
+        self._source_child: HandlerSession | None = None
         self.database = str(database)
         # Where this agent's records live. Given rather than assumed, because the harness
         # writes statements in whatever the agent's own store speaks and they have to reach
@@ -572,6 +577,29 @@ class GeneratedWorld(EnvironmentAdapter):
             )
         return found
 
+    @property
+    def source_isolated(self) -> bool:
+        """Whether customer module imports and handlers run in the handler child."""
+        return self._source_child is not None
+
+    def enable_source_isolation(self) -> None:
+        """Route customer module imports, `adopt_state`, and bound handlers into the handler child."""
+        if self._source_child is None:
+            # Lazy import: handler_child imports world.runtime.
+            from ..handler_child import HandlerSession
+
+            self._source_child = HandlerSession(self.source_root, self.source_subfolder)
+        else:
+            self._source_child.configure(self.source_root, self.source_subfolder)
+
+    def load_state(self, module: str, called: str) -> Any:
+        """Load the agent's in-memory state object, via the handler child when source-isolated."""
+        if self._source_child is not None:
+            return self._source_child.load_state(module, called)
+        loaded = __import__(module, fromlist=[called])
+        factory = getattr(loaded, called)
+        return factory()
+
     def reach(self, source_root: str, subfolder: str = "") -> None:
         """Make the agent's own code importable, so a binding can call it rather than copy it.
 
@@ -596,6 +624,10 @@ class GeneratedWorld(EnvironmentAdapter):
         self.source_root = str(source_root or "")
         if subfolder:
             self.source_subfolder = subfolder
+        if self._source_child is not None:
+            # Customer import roots belong only to the handler child, never the service process's sys.path.
+            self._source_child.configure(self.source_root, self.source_subfolder)
+            return
         for path in reversed(import_paths(self.source_root, self.source_subfolder)):
             if path not in sys.path:
                 sys.path.insert(0, path)
@@ -791,6 +823,12 @@ class GeneratedWorld(EnvironmentAdapter):
         mode = isolation_mode() if self.isolated else None
         if mode is not None:
             return run_handler(self.handlers[name], name, args, db, mode=mode)
+        if self._source_child is not None:
+            try:
+                return self._source_child.run(self.handlers[name], name, args, db)
+            finally:
+                if self.state_object is not None or db.state is not None:
+                    self.state_object = db.state
         return run_in_process(self.handlers[name], name, args, db, refusal=ToolError)
 
     def _refused_by_value(self, value: Any) -> bool:
@@ -1040,7 +1078,11 @@ class GeneratedWorld(EnvironmentAdapter):
         return "This world holds:\n" + ("\n".join(lines) or "  nothing yet")
 
     def close(self) -> None:
-        self.store.close()
+        try:
+            if self._source_child is not None:
+                self._source_child.close()
+        finally:
+            self.store.close()
 
 
 @dataclass

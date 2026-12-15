@@ -314,7 +314,12 @@ def save(
     return root
 
 
-def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWorld:
+def restore(
+    path: str | Path,
+    *,
+    into: str | Path | None = None,
+    isolate_source: bool | None = None,
+) -> GeneratedWorld:
     """A fresh, independent copy of the frozen world.
 
     In memory by default, because a scenario should not be able to write back into the snapshot
@@ -325,6 +330,10 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     if not (root / MANIFEST).exists():
         raise FileNotFoundError(f"no world snapshot at {root}")
 
+    # Lazy import: world.__init__ imports snapshot while handler_child imports world.runtime.
+    from ..handler_child import source_isolation_active
+
+    use_isolation = source_isolation_active() if isolate_source is None else bool(isolate_source)
     manifest = read_manifest(root)
     provisioned_http = False
     if (root / "environment.json").exists():
@@ -358,6 +367,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
         world.store.load_from(root)
         world.tools = manifest.get("tool_specs", [])
         world.refusal_signature = str(manifest.get("refusal_signature") or "")
+        if use_isolation:
+            world.enable_source_isolation()
         return world
     handlers = {
         name: (root / HANDLERS / f"{name}.py").read_text(encoding="utf-8")
@@ -398,6 +409,8 @@ def restore(path: str | Path, *, into: str | Path | None = None) -> GeneratedWor
     world.refusals = record_refusals(root)
     # A world whose handlers bind to the agent's own code cannot run them unless that code
     # is importable again, and the frozen state is what those tools act on.
+    if use_isolation:
+        world.enable_source_isolation()
     reached = str(manifest.get("source_root") or "")
     if reached:
         world.reach(reached, str(manifest.get("source_subfolder") or ""))
