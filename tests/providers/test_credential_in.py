@@ -579,3 +579,47 @@ def test_unbounded_padding_is_cleaned_in_linear_time(shape: str) -> None:
         text = build(kib * 1024)
         times[kib] = _median_seconds(agent._redact, text)
     assert times[1024] < 32 * times[64] + 0.5, times
+
+
+# A value is a reference only when the whole of it is one. A literal that merely opens like one is
+# a literal, in check code and in the values a credential-named argument lists.
+@pytest.mark.parametrize(
+    "value",
+    [
+        "$ecretP4ss",
+        "$hunter2",
+        "<x>tail9",
+        "<hunter2",
+        "{{a}}tail9",
+        "{{hunter2",
+        "{hunter2}",
+        "${A:-hunter2}",
+    ],
+)
+def test_a_literal_that_only_opens_like_a_reference_is_refused(value: str) -> None:
+    assert secret_shapes.credential_in_check_code(f'password = "{value}"\n')
+    assert secret_shapes.credential_named_arg_values_refusal("password", [value])
+    assert secret_shapes.credential_named_arg_values_refusal(
+        "password", [value], made_up=()
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "$PASSWORD",
+        "${DB_PASSWORD}",
+        "${db_password}",
+        "${DB_PASSWORD:-}",
+        "${DB_PASSWORD:?set it first}",
+        "<db password>",
+        "{{password}}",
+        "{{ customer.password }}",
+        "${USER_PART}${PASS_PART}",
+        " ${DB_PASSWORD}\t",
+    ],
+)
+def test_a_value_that_is_wholly_a_reference_is_accepted(value: str) -> None:
+    code = f"password = '{value}'\n"
+    assert not secret_shapes.credential_in_check_code(code)
+    assert not secret_shapes.credential_named_arg_values_refusal("password", [value])
