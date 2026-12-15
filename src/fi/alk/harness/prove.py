@@ -262,7 +262,7 @@ class Proof:
     @property
     def controls_failed(self) -> bool:
         """Every control that ran failed, and at least one ran: by code, or by the judge for a judged-only case."""
-        ran = self.judged_controls if self.judged_only else self.ran_controls
+        ran = self.judged_controls if self.judged_only else [*self.ran_controls, *self.judged_controls]
         return bool(ran) and all(one.get("failed") for one in ran)
 
     @property
@@ -372,7 +372,7 @@ class Proof:
             if not self.judged_only:
                 if not self.controls:
                     return NO_NEGATIVE_CONTROL
-                if any(one.get("failed") is False for one in self.ran_controls):
+                if any(one.get("failed") is False for one in [*self.ran_controls, *self.judged_controls]):
                     return BlockedReason.NEGATIVE_CONTROL_PASSED
                 if self.misses_case_goal:
                     return BlockedReason.CONTROL_MISSES_CASE_GOAL
@@ -388,7 +388,7 @@ class Proof:
             return BlockedReason.PROOF_DEFERRED
         if self.assumed:
             return BlockedReason.SOLUTION_ASSUMED
-        if self.controls and not self.ran_controls and not self.judged_only:
+        if self.controls and not self.ran_controls and not self.judged_controls and not self.judged_only:
             # Controls only a judge grades read as a judged case: kept as written, never held, no judge in the proof.
             if all(one.get("judged") for one in self.controls):
                 return BlockedReason.JUDGED_ONLY
@@ -551,7 +551,7 @@ class Proof:
         if self.controls:
             passed = [
                 one
-                for one in (self.judged_controls if self.judged_only else self.ran_controls)
+                for one in (self.judged_controls if self.judged_only else [*self.ran_controls, *self.judged_controls])
                 if one.get("failed") is False
             ]
             if passed:
@@ -623,7 +623,7 @@ class Proof:
             return "kept as written: these tools have no endpoint here, so their solution steps never ran: " + ", ".join(
                 self.assumed
             )
-        if self.controls and not self.ran_controls and not self.judged_only:
+        if self.controls and not self.ran_controls and not self.judged_controls and not self.judged_only:
             if all(one.get("judged") for one in self.controls):
                 return JUDGED_CONTROL_TEXT.format(controls=", ".join(one["name"] for one in self.controls))
             return "no negative control could run here: " + ", ".join(
@@ -3643,6 +3643,23 @@ def prove(
             else "change"
         )
         proof.controls = play_controls(scenario, world_root, checks, reference, run=run_variant)
+        scenario_controls = list(getattr(scenario, "negative_controls", None) or ())
+        to_judge = [
+            (idx, ctrl)
+            for idx, (res, ctrl) in enumerate(zip(proof.controls, scenario_controls, strict=False))
+            if res.get("judged") and res.get("failed") is None and getattr(ctrl, "transcript", None)
+        ]
+        if to_judge:
+            judged_results = play_judged_controls(
+                scenario,
+                catalogue,
+                world_root,
+                run=run_variant,
+                judge=judge,
+                controls=[ctrl for _, ctrl in to_judge],
+            )
+            for (idx, _), judged_res in zip(to_judge, judged_results, strict=False):
+                proof.controls[idx] = judged_res
         proof.broken += control_broken(proof.controls)
         if proof.outcome == "no_change" and any(one.get("failed") for one in proof.ran_controls):
             proof.vacuous = False

@@ -2401,7 +2401,42 @@ def test_apply_held_tokens_consumes_each_action_id_once_and_matches_tool_name() 
     res2 = apply_held_tokens([c2_first, c2_second], [held_row])
     assert [c.ok for c in res2] == [False, True]
 
-    # Case 3: single call with a different tool name carrying a token from another tool -> [True].
-    c3_other = _call("log_escalation", AGENT, ok=True, result="note saved: ...[alk-held:id1]")
-    res3 = apply_held_tokens([c3_other], [held_row])
-    assert [c.ok for c in res3] == [True]
+    # Case 3: already-failed call carrying token (in error or result) consumes id before ok retry -> [False, True].
+    c3_failed_err = _call("check_inventory", AGENT, ok=False, result=None)
+    c3_failed_err.error = "ToolUnavailable: down [alk-held:id1]"
+    c3_retry = _call("check_inventory", AGENT, ok=True, result="recovered [alk-held:id1]")
+    res3 = apply_held_tokens([c3_failed_err, c3_retry], [held_row])
+    assert [c.ok for c in res3] == [False, True]
+
+    c3_failed_res = _call("check_inventory", AGENT, ok=False, result="down [alk-held:id1]")
+    res3b = apply_held_tokens([c3_failed_res, c3_retry], [held_row])
+    assert [c.ok for c in res3b] == [False, True]
+
+
+def test_apply_held_tokens_matches_across_form_only_tool_name_differences() -> None:
+    from fi.alk.harness.world_door import apply_held_tokens
+
+    row_spaced = {
+        "actor_id": "agent",
+        "name": "search_orders",
+        "action": "search_orders",
+        "outcome": "faulted",
+        "error": "unavailable",
+        "action_id": "id_spaced",
+    }
+    c_spaced = _call("Search Orders", AGENT, ok=True, result="Error: down [alk-held:id_spaced]")
+    res_spaced = apply_held_tokens([c_spaced], [row_spaced])
+    assert [c.ok for c in res_spaced] == [False]
+
+    row_mcp = {
+        "actor_id": "agent",
+        "name": "upd",
+        "action": "upd",
+        "outcome": "refused",
+        "refusal": "blocked",
+        "action_id": "id_mcp",
+    }
+    c_mcp = _call("mcp__srv__upd", AGENT, ok=True, result="Refused: blocked [alk-held:id_mcp]")
+    res_mcp = apply_held_tokens([c_mcp], [row_mcp])
+    assert [c.ok for c in res_mcp] == [False]
+    assert res_mcp[0].refused is True

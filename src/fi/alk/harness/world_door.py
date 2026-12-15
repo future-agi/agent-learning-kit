@@ -188,48 +188,44 @@ def apply_held_tokens(
     }
     if not held_rows:
         return list(calls)
-    try:
-        from .failure_reasons import NO_ERROR_GIVEN
-    except ImportError:
-        NO_ERROR_GIVEN = "no error given"
+    from .failure_reasons import NO_ERROR_GIVEN
+
     consumed: set[str] = set()
     out: list[Any] = []
     for call in calls:
-        if getattr(call, "source", "") == AGENT and getattr(call, "ok", False):
-            call_name = str(getattr(call, "name", "") or "")
+        if getattr(call, "source", "") == AGENT:
+            token_ids = [
+                *held_token_ids(getattr(call, "result", None)),
+                *held_token_ids(getattr(call, "error", None)),
+            ]
             matched_id = next(
-                (
-                    tid
-                    for tid in held_token_ids(getattr(call, "result", None))
-                    if tid in held_rows
-                    and tid not in consumed
-                    and named_alike(str(held_rows[tid].get("name") or ""), call_name)
-                ),
+                (tid for tid in token_ids if tid in held_rows and tid not in consumed),
                 None,
             )
             if matched_id is not None:
                 consumed.add(matched_id)
-                matched = held_rows[matched_id]
-                err = (
-                    str(
-                        matched.get("error")
-                        or matched.get("refusal")
-                        or matched.get("refusal_code")
+                if getattr(call, "ok", False):
+                    matched = held_rows[matched_id]
+                    err = (
+                        str(
+                            matched.get("error")
+                            or matched.get("refusal")
+                            or matched.get("refusal_code")
+                            or NO_ERROR_GIVEN
+                        ).strip()[:2000]
                         or NO_ERROR_GIVEN
-                    ).strip()[:2000]
-                    or NO_ERROR_GIVEN
-                )
-                out.append(
-                    replace(
-                        call,
-                        ok=False,
-                        result=None,
-                        error=err,
-                        refused=bool(getattr(call, "refused", False))
-                        or matched.get("outcome") == "refused",
                     )
-                )
-                continue
+                    out.append(
+                        replace(
+                            call,
+                            ok=False,
+                            result=None,
+                            error=err,
+                            refused=bool(getattr(call, "refused", False))
+                            or matched.get("outcome") == "refused",
+                        )
+                    )
+                    continue
         out.append(call)
     return out
 

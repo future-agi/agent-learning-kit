@@ -1009,6 +1009,9 @@ def check_downgrade_advisory(
         return ""
     if updated.deterministic() or not updated.judged.strip():
         return ""
+    overlays = {previous.overlay.strip().lower(), updated.overlay.strip().lower()}
+    if not previous.both and (overlays & _TEXT_LEAK_OVERLAYS):
+        return ""
     affected = [name for name in case_names if name]
     if not affected:
         return ""

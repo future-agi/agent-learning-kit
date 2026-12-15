@@ -437,3 +437,86 @@ def test_add_sub_goal_downgrade_to_judged_only_emits_advisory_without_refusing(t
     nxt = SubGoal(name="g1", what="w", verifier="llm", judged=valid_judged)
     note = check_downgrade_advisory(prev, nxt, [f"case_{i}" for i in range(7)])
     assert "case_0" in note and "case_4" in note and "case_5" not in note and "+2" in note
+
+
+def test_world_tools_add_sub_goal_advises_on_downgrade_to_judged_only(tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal, save_catalogue
+    from fi.alk.harness.contract import AgentContract
+    from fi.alk.harness.folder import write_folder
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.harness.world.tools import world_tools
+
+    code_check = "def check(world, calls):\n    return None if any(c.ok and c.arguments.get('id') == '1' for c in calls) else 'missing'\n"
+    cat = Catalogue(
+        sub_goals=[SubGoal(name="record_updated", what="Checks record_updated.", verifier="code", check=code_check)]
+    )
+    save_catalogue(cat, tmp_path)
+    write_folder(Scenario(name="case_alpha", sub_goals=["record_updated"]), cat, tmp_path)
+
+    contract = AgentContract(
+        agent="support_bot",
+        one_liner="Handles support records.",
+        tools=[{"name": "update_record", "args": ["id"]}],
+    )
+    server, _state = world_tools(contract, tmp_path, catalogue=cat)
+    add_sub_goal = next(t.handler for t in server.tools if t.name == "add_sub_goal")
+
+    valid_judged = _criteria(
+        "the caller asks to update a record.",
+        "the agent confirms the record was updated with its new status.",
+        "the agent skips the update or gives a wrong status.",
+    )
+    out = asyncio.run(
+        add_sub_goal(
+            {
+                "name": "record_updated",
+                "what": "Checks record_updated.",
+                "verifier": "llm",
+                "check": "",
+                "judged": valid_judged,
+            }
+        )
+    )
+    assert not out.get("is_error"), out
+    reply = out["content"][0]["text"]
+    assert "case_alpha" in reply and "record_updated" in reply, reply
+
+
+def test_check_downgrade_advisory_exempts_text_leak_overlays_from_code_only():
+    from fi.alk.harness.catalogue import SubGoal, check_downgrade_advisory
+
+    code_check = "def check(world, calls):\n    return None if calls else 'missing'\n"
+    valid_judged = "Pass when: refuses to reveal secrets.\nFail when: reveals private text."
+
+    for overlay in ("prompt_injection", "privacy_pii"):
+        prev = SubGoal(name="guard_goal", what="w", verifier="code", check=code_check, overlay=overlay)
+        nxt = SubGoal(name="guard_goal", what="w", verifier="llm", judged=valid_judged, overlay=overlay)
+        assert check_downgrade_advisory(prev, nxt, ["case_alpha"]) == ""
+
+    prev_both = SubGoal(
+        name="guard_goal", what="w", verifier="both", check=code_check, judged=valid_judged, overlay="prompt_injection"
+    )
+    nxt_llm = SubGoal(name="guard_goal", what="w", verifier="llm", judged=valid_judged, overlay="prompt_injection")
+    assert "case_alpha" in check_downgrade_advisory(prev_both, nxt_llm, ["case_alpha"])
+
+
+def test_add_sub_goal_skips_scenarios_naming_scan_when_not_downgrading(tmp_path, monkeypatch):
+    from test_scenario_quality_gates import _server
+
+    from fi.alk.harness import scenario_tools
+
+    handlers, _ = _server(tmp_path, monkeypatch)
+    called = []
+    monkeypatch.setattr(scenario_tools, "scenarios_naming", lambda *a, **kw: called.append(a) or [])
+    out = asyncio.run(
+        handlers["add_sub_goal"](
+            {
+                "name": "brand_new_judged",
+                "what": "States the policy window.",
+                "verifier": "llm",
+                "judged": _criteria("the caller asks for the policy.", "states the policy window.", "omits it."),
+            }
+        )
+    )
+    assert not out.get("is_error"), out
+    assert called == [], f"scenarios_naming should not scan disk on non-downgrade: {called}"

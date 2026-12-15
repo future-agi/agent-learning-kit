@@ -5447,7 +5447,17 @@ def scenario_tools(
             progress_factory=progress_factory,
             keepalive_message="re-proving affected scenarios",
         )
-        affected_cases = sorted({*restated, *scenarios_naming(destination, sub_goal.name)})
+        is_downgrade = (
+            previous is not None
+            and previous.deterministic()
+            and not sub_goal.deterministic()
+            and bool(sub_goal.judged.strip())
+        )
+        affected_cases = (
+            sorted({*restated, *scenarios_naming(destination, sub_goal.name)})
+            if is_downgrade
+            else []
+        )
         reword = "; ".join(
             one
             for one in (

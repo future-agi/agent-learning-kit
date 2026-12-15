@@ -577,3 +577,174 @@ def test_a_judged_control_whose_situation_never_arose_is_not_a_passed_control(mo
     assert proof.controls[0]["verdicts"]["explains_the_limit"]["verdict"] == "not_applicable"
     assert proof.controls[0]["failed"] is None
     assert proof.blocked_reason() != "negative_control_passed"
+
+
+def test_mixed_case_plays_judged_control_with_transcript_and_proves(monkeypatch, tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.scenario import NegativeControl
+
+    install(monkeypatch)
+    goals = Catalogue(
+        sub_goals=[
+            SubGoal(name="refund_once", what="issues one refund", check=ONE_REFUND),
+            SubGoal(name="explains_the_limit", what="explains the limit", judged="Pass when: states the limit."),
+        ]
+    )
+    case = scenario(
+        REFUND,
+        sub_goals=["refund_once", "explains_the_limit"],
+        negative_controls=[NegativeControl(name="wrong_reply", why="misstates the limit", steps=REFUND, must_fail=["explains_the_limit"], transcript=[{"role": "user", "content": "What is the limit?"}, {"role": "assistant", "content": "There is no limit."}])],
+    )
+
+    proof = module.prove(
+        case, goals, tmp_path, contract=None, actors=[], judge=lambda *a: (False, "misstated the limit")
+    )
+
+    assert proof.judged_only is False
+    assert proof.proved is True
+    assert proof.blocked_reason() is None
+    assert proof.controls[0]["judged"] is True
+    assert proof.controls[0]["ran"] is True
+    assert proof.controls[0]["failed"] is True
+    assert proof.controls[0]["verdicts"]["explains_the_limit"]["verdict"] == "fail"
+
+
+def test_mixed_case_judged_control_that_passes_judge_blocks_case(monkeypatch, tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.prove import BlockedReason
+    from fi.alk.harness.scenario import NegativeControl
+
+    install(monkeypatch)
+    goals = Catalogue(
+        sub_goals=[
+            SubGoal(name="refund_once", what="issues one refund", check=ONE_REFUND),
+            SubGoal(name="explains_the_limit", what="explains the limit", judged="Pass when: states the limit."),
+        ]
+    )
+    case = scenario(
+        REFUND,
+        sub_goals=["refund_once", "explains_the_limit"],
+        negative_controls=[NegativeControl(name="wrong_reply", why="misstates the limit", steps=REFUND, must_fail=["explains_the_limit"], transcript=[{"role": "user", "content": "What is the limit?"}, {"role": "assistant", "content": "There is no limit."}])],
+    )
+
+    proof = module.prove(
+        case, goals, tmp_path, contract=None, actors=[], judge=lambda *a: (True, "stated the limit properly")
+    )
+
+    assert proof.proved is False
+    assert proof.blocked_reason() == BlockedReason.NEGATIVE_CONTROL_PASSED
+    assert proof.controls[0]["failed"] is False
+
+
+def test_mixed_case_judged_control_without_transcript_stays_judged_only(monkeypatch, tmp_path):
+    from fi.alk.harness.catalogue import Catalogue, SubGoal
+    from fi.alk.harness.prove import BlockedReason
+
+    install(monkeypatch)
+    goals = Catalogue(
+        sub_goals=[
+            SubGoal(name="refund_once", what="issues one refund", check=ONE_REFUND),
+            SubGoal(name="explains_the_limit", what="explains the limit", judged="Pass when: states the limit."),
+        ]
+    )
+    unsaid = control("wrong_reply", "misstates the limit", REFUND, must_fail=["explains_the_limit"])
+    case = scenario(
+        REFUND,
+        sub_goals=["refund_once", "explains_the_limit"],
+        negative_controls=[unsaid],
+    )
+
+    proof = module.prove(
+        case, goals, tmp_path, contract=None, actors=[], judge=lambda *a: (False, "should not be called")
+    )
+
+    assert proof.proved is False
+    assert proof.blocked_reason() == BlockedReason.JUDGED_ONLY
+    assert proof.kept_as_written is True
+
+
+def test_apply_live_preserves_offline_decided_judged_controls():
+    from fi.alk.harness.live_proof import apply_live
+
+    decided = {
+        "name": "wrong_reply",
+        "why": "misstates the limit",
+        "ran": True,
+        "failed": True,
+        "held": [],
+        "assumed": [],
+        "judged": True,
+        "verdicts": {"explains_the_limit": {"verdict": "fail", "explanation": "misstated"}},
+    }
+    proof = Proof(ready=True, solvable=True, vacuous=False, controls=[decided])
+    live = {
+        "assumed": [],
+        "refused": [],
+        "with_solution": [{"name": "refund_once", "held": True, "said": "", "broken": False}],
+        "with_nothing": [{"name": "refund_once", "held": False, "said": "missing", "broken": False}],
+        "outcome": "change",
+        "controls": [
+            {
+                "name": "wrong_reply",
+                "why": "misstates the limit",
+                "ran": False,
+                "failed": None,
+                "held": [],
+                "assumed": [],
+                "judged": True,
+            }
+        ],
+    }
+
+    updated = apply_live(proof, live)
+
+    assert updated.controls[0]["ran"] is True
+    assert updated.controls[0]["failed"] is True
+    assert updated.controls[0]["verdicts"]["explains_the_limit"]["verdict"] == "fail"
+    assert updated.proved is True
+    assert updated.blocked_reason() is None
+
+
+def test_apply_live_preserves_offline_judged_control_when_live_omits_judged_key():
+    from fi.alk.harness.live_proof import apply_live
+
+    decided = {
+        "name": "wrong_reply",
+        "why": "misstates the limit",
+        "ran": True,
+        "failed": True,
+        "held": [],
+        "assumed": [],
+        "judged": True,
+        "verdicts": {"explains_the_limit": {"verdict": "fail", "explanation": "misstated"}},
+    }
+    proof = Proof(ready=True, solvable=True, vacuous=False, controls=[decided])
+    live = {
+        "assumed": [],
+        "refused": [],
+        "with_solution": [{"name": "refund_once", "held": True, "said": "", "broken": False}],
+        "with_nothing": [{"name": "refund_once", "held": False, "said": "missing", "broken": False}],
+        "outcome": "change",
+        "controls": [
+            {
+                "name": "wrong_reply",
+                "why": "misstates the limit",
+                "ran": False,
+                "failed": None,
+                "held": [],
+                "failing": [],
+                "broken": [],
+                "assumed": [],
+                "unmatched": [],
+                "attempted": [],
+            }
+        ],
+    }
+
+    updated = apply_live(proof, live)
+
+    assert updated.controls[0]["ran"] is True
+    assert updated.controls[0]["failed"] is True
+    assert updated.controls[0]["verdicts"]["explains_the_limit"]["verdict"] == "fail"
+    assert updated.proved is True
+    assert updated.blocked_reason() is None

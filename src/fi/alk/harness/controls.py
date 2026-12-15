@@ -171,6 +171,7 @@ def play_judged_controls(
     *,
     run: StepRunner,
     judge: ControlJudge | None = None,
+    controls: Sequence[NegativeControl] | None = None,
 ) -> list[ControlResult]:
     """Play each control of a judged-only case through the judge: its steps on a set-up world and its
     transcript as what was said. It fails when the judge fails a sub-goal it names. A control with no
@@ -182,7 +183,7 @@ def play_judged_controls(
         if (goal := catalogue.named(name)) is not None and not goal.deterministic()
     }
     played: list[ControlResult] = []
-    for control in getattr(scenario, "negative_controls", None) or []:
+    for control in (controls if controls is not None else getattr(scenario, "negative_controls", None) or []):
         entry: ControlResult = {
             "name": control.name,
             "why": control.why,
