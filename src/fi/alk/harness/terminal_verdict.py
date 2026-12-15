@@ -81,6 +81,8 @@ class Decision:
     # Set only when `status` is ERRORED: the operational fault's code, as ReceiptFailure uses.
     failure_code: str | None = None
     failure_detail: str | None = None
+    # Operator-only diagnostic detail for platform receipts/logs; never sent to external trainers.
+    operator_detail: str | None = None
     # What was scored: the releases by digest, the task and its split. Set by a grader that knows
     # them; the hosted scheduler's receipt carries the same facts by its own route and leaves it unset.
     provenance: Mapping[str, Any] | None = None
@@ -166,6 +168,18 @@ def off_script_view(
     return view
 
 
+def _unmeasured_details(undecided: Sequence[SubGoalLike]) -> str:
+    """Operator-only diagnostic details for sub-goals whose reason carries the UNMEASURED prefix."""
+    parts: list[str] = []
+    for result in undecided:
+        reason = result.reason or ""
+        if not reason.startswith(UNMEASURED):
+            continue
+        why = reason.removeprefix(UNMEASURED).strip()
+        parts.append(f"{result.name}: {why}" if why else result.name)
+    return ", ".join(parts)
+
+
 def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) -> Decision:
     """Which fault an unsettled task sub-goal is: unreadable evidence, or an undecided judge.
 
@@ -178,16 +192,23 @@ def _undecided_fault(undecided: Sequence[SubGoalLike], lacking: frozenset[str]) 
         for result in undecided
     )
     names = ", ".join(result.name for result in undecided)
+    details = _unmeasured_details(undecided)
     if unmeasured:
         return Decision(
             status=Status.ERRORED,
             failure_code="evidence_unmeasured",
             failure_detail=f"a sub-goal's evidence could not be read: {names}",
+            operator_detail=(
+                f"a sub-goal's evidence could not be read: {details}" if details else None
+            ),
         )
     return Decision(
         status=Status.ERRORED,
         failure_code="judge_undecided",
         failure_detail="a judged sub-goal was not decided",
+        operator_detail=(
+            f"a judged sub-goal was not decided (unmeasured: {details})" if details else None
+        ),
     )
 
 
