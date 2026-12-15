@@ -243,6 +243,9 @@ def provider_env(model: str | None = None) -> dict[str, str]:
             "must be configured together"
         )
     if gateway_url:
+        # The same gateway, on the scoped authoring key where this process authors; the
+        # run phase's customer and judge keep ALK_CLAUDE_GATEWAY_API_KEY.
+        gateway_key = agentcc.authoring_api_key() or gateway_key
         wire = gateway_wire_model(chosen)
         return {
             "ANTHROPIC_MODEL": wire,

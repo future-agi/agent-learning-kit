@@ -246,7 +246,6 @@ _SIMULATOR_SECRET_ALIASES = frozenset(
         "ALK_HARNESS_THINKING_LEVEL",
         "ALK_JUDGE_MODE",
         "AGENTCC_API_KEY",
-        "ALK_AUTHORING_GATEWAY_API_KEY",
         "AGENTCC_BASE_URL",
         "ALK_VERTEX_LOCATION",
         "CARTESIA_API_KEY",
@@ -3616,8 +3615,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output", required=True, type=Path, help="/work/artifacts")
     args = parser.parse_args(argv)
+    from fi import agentcc
+
     from .grounding import publish_source_root
 
+    # The run phase authors nothing. The platform's step chain shares one environment with
+    # the authoring steps before it, so the scoped authoring key is dropped here: the
+    # simulated customer and the judge run on the simulator key, billed as text usage.
+    agentcc.drop_authoring_identity()
     # A `file:` source may cite the agent's own source: every proof this process runs reads it from here.
     publish_source_root(args.source)
     try:
