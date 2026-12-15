@@ -6696,7 +6696,8 @@ def _rewrite_sql_lines(
     if file.suffix.lower() != ".sql":
         return file, 0
     try:
-        lines = file.read_text(encoding="utf-8").splitlines(keepends=True)
+        with file.open(encoding="utf-8-sig") as source:
+            lines = source.readlines()
     except (OSError, UnicodeDecodeError):
         return file, 0
     kept: list[str] = []
@@ -6713,7 +6714,6 @@ def _rewrite_sql_lines(
     descriptor, name = tempfile.mkstemp(prefix=prefix, suffix=".sql")
     with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
         handle.writelines(kept)
-    # The store's own user runs psql on it.
     os.chmod(name, 0o644)
     return Path(name), changed
 
@@ -10267,6 +10267,14 @@ def _clone_or_reset_world(
         )
         and _stores_reset_in_place(manifest)
         and _surface_reset_in_place(manifest, context, world_index)
+        and all(
+            process.name in job_shared_handles
+            for process in manifest.processes
+            if isinstance(process, ManagedProcess)
+        )
+        and not any(
+            isinstance(p, SourceProcess) and p.workspaces for p in manifest.processes
+        )
     )
     existing_browser = context.browsers.get(world_index)
     browser_has_live_reset = (
