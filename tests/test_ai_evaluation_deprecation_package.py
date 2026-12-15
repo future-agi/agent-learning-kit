@@ -15,6 +15,8 @@ from packaging.version import Version
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 PKG_DIR = REPO_ROOT / "packages" / "ai-evaluation"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def _build_package(out_dir: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:

@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           uv build packages/ai-evaluation --out-dir dist/ai-evaluation
           uv run --frozen --python 3.12 --with pytest --with hatchling --with packaging \
-            pytest -q tests/test_ai_evaluation_deprecation_package.py
+            python -m pytest -q tests/test_ai_evaluation_deprecation_package.py
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ai-evaluation-dist
