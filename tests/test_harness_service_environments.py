@@ -4017,9 +4017,7 @@ def test_a_file_outside_the_job_that_a_service_extends_is_not_read(
     (tmp_path / "other-job" / "base.yml").write_bytes(
         codecs.BOM_UTF16_LE + _PLAIN.encode("utf-16-le")
     )
-    config = _env_config(
-        source, monkeypatch, _EXTENDS.format("../other-job/base.yml")
-    )
+    config = _env_config(source, monkeypatch, _EXTENDS.format("../other-job/base.yml"))
     with pytest.raises(ProvisionError, match="extends outside the project") as error:
         _validate_compose_security(config, source=source)
     assert "not readable text" not in str(error.value)
