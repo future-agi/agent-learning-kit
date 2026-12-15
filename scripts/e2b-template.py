@@ -3,12 +3,14 @@
 # requires-python = ">=3.10"
 # dependencies = ["e2b==2.37.1"]
 # ///
-"""Build, publish, and certify the complete hosted ALK E2B template.
+"""Build, publish, and certify the unified hosted ALK E2B template.
 
-E2B's Dockerfile parser does not support the multi-stage Dockerfile.hosted.
-This publisher therefore lets Docker BuildKit build the authoritative image,
-pushes that image by immutable digest, imports the digest into E2B, and then
-certifies every capability declared by hosted-snapshot/catalog.json.
+One template (`Dockerfile.hosted`) serves every hosted surface: chat, voice,
+DB/MCP, Browser CUA, and Desktop CUA. E2B's Dockerfile parser does not support
+the multi-stage Dockerfile.hosted, so this publisher lets Docker BuildKit build
+the authoritative image, pushes that image by immutable digest, imports the
+digest into E2B, and certifies every capability declared by
+hosted-snapshot/catalog.json alongside the browser and desktop toolchains.
 
 Usage from a clean ALK checkout:
 
@@ -73,6 +75,7 @@ HOSTED_RUNTIME_ENV = {
     "PIP_CERT": "/etc/ssl/certs/ca-certificates.crt",
     "PYTHONDONTWRITEBYTECODE": "1",
     "XDG_RUNTIME_DIR": "/run/user/2000",
+    "ALK_HANDLER_ISOLATION": "namespace",
 }
 
 
@@ -201,6 +204,66 @@ def _parse_image_digest(metadata_path: Path) -> str:
     return digest
 
 
+def _desktop_checks() -> list[tuple[str, str]]:
+    """Certification checks for the Desktop CUA runtime in the unified hosted template."""
+    return [
+        (
+            "desktop-runtime-marker",
+            (
+                "test -f /opt/alk/desktop-runtime && "
+                "test ! -L /opt/alk/desktop-runtime && "
+                "test \"$(stat -c '%a:%U' /opt/alk/desktop-runtime)\" = 444:root"
+            ),
+        ),
+        (
+            "desktop-x11-tools",
+            (
+                "command -v Xvfb >/dev/null && command -v openbox >/dev/null && "
+                "command -v xdotool >/dev/null && command -v xauth >/dev/null && "
+                "command -v scrot >/dev/null && command -v wmctrl >/dev/null && "
+                "command -v xclip >/dev/null && command -v ffmpeg >/dev/null && "
+                "command -v alk-chromium >/dev/null"
+            ),
+        ),
+        (
+            "desktop-atspi-dbus",
+            (
+                "command -v dbus-daemon >/dev/null && "
+                "/usr/bin/python3 -c \"import gi; gi.require_version('Atspi', '2.0'); from gi.repository import Atspi\""
+            ),
+        ),
+        (
+            "desktop-app-inventory",
+            (
+                '/opt/alk-venv/bin/python -c "import shutil,sys; '
+                "from fi.alk.harness.desktop_apps import DESKTOP_APPS; "
+                "m=[a.binary for a in DESKTOP_APPS if shutil.which(a.binary) is None]; "
+                "sys.exit('missing desktop apps: '+' '.join(m)) if m else None\""
+            ),
+        ),
+        (
+            "desktop-no-utmp-setgid",
+            "! find /usr/lib -path '*/utempter/utempter' -perm -2000 | grep -q .",
+        ),
+        (
+            "desktop-session-live",
+            """/opt/alk-venv/bin/python - <<'PY'
+import pathlib, tempfile
+from fi.alk.harness.desktop_door import DesktopSession
+
+with tempfile.TemporaryDirectory() as d:
+    session = DesktopSession(pathlib.Path(d), start_browser=False)
+    try:
+        session.start()
+        assert session.screenshot()[:8] == b"\\x89PNG\\r\\n\\x1a\\n"
+        assert session.dbus_address
+    finally:
+        session.close()
+PY""",
+        ),
+    ]
+
+
 def build_and_push_image(
     *,
     repo: Path,
@@ -209,6 +272,9 @@ def build_and_push_image(
     source_revision: str,
     no_cache: bool,
 ) -> PublishedImage:
+    dockerfile = repo / "Dockerfile.hosted"
+    if not dockerfile.is_file():
+        raise SystemExit(f"missing {dockerfile}")
     tag = f"{repository}:{image_tag}"
     with tempfile.TemporaryDirectory(prefix="alk-e2b-image-") as temporary:
         metadata_path = Path(temporary) / "metadata.json"
@@ -219,7 +285,7 @@ def build_and_push_image(
             "--platform",
             "linux/amd64",
             "--file",
-            str(repo / "Dockerfile.hosted"),
+            str(dockerfile),
             "--build-arg",
             f"ALK_HOSTED_SOURCE_REVISION={source_revision}",
             "--tag",
@@ -276,6 +342,7 @@ def publish_e2b_template(
         Template()
         .from_image(image_reference, **image_kwargs)
         .set_envs(_template_envs(image_revision))
+        .run_cmd(_root_lock_and_setuid_strip_command(), user="root")
         .set_user("svc-control")
         .set_workdir("/work")
     )
@@ -318,6 +385,28 @@ def _sandbox_command(
     return stdout
 
 
+# Exits 0 only when `passwd -S root` printed a status line and it reads locked. As a non-root user `passwd -S root`
+# writes nothing to stdout, so an empty input must fail rather than pass.
+ROOT_LOCK_AWK = '{seen = 1; bad = ($2 != "L" && $2 != "LK")} END {exit (!seen || bad)}'
+
+# Base checks that must run as a user other than svc-control: only root can read root's password status.
+BASE_CHECK_USERS = {"root-locked-and-no-su-setuid": "root"}
+
+# Every binary Dockerfile.hosted strips setuid from; the certification checks each one.
+SETUID_STRIPPED = ("/bin/su", "/usr/bin/newgrp", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/gpasswd")
+
+
+def _root_lock_and_setuid_strip_command() -> str:
+    # E2B's base provisioning resets root's password state (NP) and reinstalls /bin/su with setuid
+    # after importing the Docker image, so re-apply Dockerfile.hosted's hardening in the builder.
+    paths = " ".join(SETUID_STRIPPED)
+    return f'passwd -l root && for f in {paths}; do if [ -e "$f" ]; then chmod u-s "$f" || exit 1; fi; done'
+
+
+def _base_check_user(label: str) -> str:
+    return BASE_CHECK_USERS.get(label, "svc-control")
+
+
 def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> list[tuple[str, str]]:
     checks: list[tuple[str, str]] = [
         (
@@ -338,8 +427,29 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             # this user under fixed_user and must not be able to rewrite it.
             "harness-source-read-only",
             (
-                "python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
+                "/opt/alk-venv/bin/python -c 'import sys; from fi.alk.harness.privilege import writable_harness_source as w; "
                 "found = w(); print(*found[:20], sep=chr(10)); sys.exit(1 if found else 0)'"
+            ),
+        ),
+        (
+            # The marker that tells the platform this image runs each customer process as its own
+            # OS user (Dockerfile.hosted). A template without it would be started without that
+            # isolation, so its absence fails certification instead of passing silently.
+            "process-isolation-marker",
+            (
+                "test -f /opt/alk/process-isolation && "
+                "test ! -L /opt/alk/process-isolation && "
+                "test \"$(stat -c '%a:%U' /opt/alk/process-isolation)\" = 444:root"
+            ),
+        ),
+        (
+            # Image-baked build id read by seed_contract._build_id() when command sessions do not
+            # inherit the image's Dockerfile ENV.
+            "build-id-file",
+            (
+                "test -f /opt/alk/build-id && "
+                "test ! -L /opt/alk/build-id && "
+                "test \"$(stat -c '%a:%U' /opt/alk/build-id)\" = 444:root"
             ),
         ),
         (
@@ -353,9 +463,20 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            "subordinate-id-ranges",
+            '/opt/alk-venv/bin/python -c "from fi.alk.harness.world.handler_host import check_subordinate_ranges; check_subordinate_ranges()"',
+        ),
+        (
+            "root-locked-and-no-su-setuid",
+            (
+                f"passwd -S root | awk '{ROOT_LOCK_AWK}' && "
+                + " && ".join(f"test ! -u {path}" for path in SETUID_STRIPPED)
+            ),
+        ),
+        (
             "alk-import",
             (
-                "python -c 'import fi.alk.harness.hosted_entrypoint, "
+                "/opt/alk-venv/bin/python -c 'import fi.alk.harness.hosted_entrypoint, "
                 "fi.alk.harness.bundle_author_v2'"
             ),
         ),
@@ -417,6 +538,7 @@ PY""",
             ),
         )
     )
+    checks.extend(_desktop_checks())
     for version in catalog["runtimes"].get("python", []):
         token = re.sub(r"[^0-9.]", "", str(version))
         if not re.fullmatch(r"\d+\.\d+", token):
@@ -644,8 +766,40 @@ def certify_template(
         checks.append("binary-uv")
 
         for label, command in _base_checks(catalog, compose_profile=compose_profile):
-            _sandbox_command(sandbox, command, label=label)
+            _sandbox_command(sandbox, command, label=label, user=_base_check_user(label))
             checks.append(label)
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.privilege import set_no_new_privs; "
+                "set_no_new_privs(); "
+                "s = open(\"/proc/self/status\").read(); "
+                "assert next(l.split(\":\", 1)[1].strip() for l in s.splitlines() "
+                "if l.startswith(\"NoNewPrivs:\")) == \"1\"'"
+            ),
+            label="svc-agent-no-new-privs",
+            user="svc-agent",
+        )
+        checks.append("svc-agent-no-new-privs")
+        _sandbox_command(
+            sandbox,
+            (
+                "/opt/alk-venv/bin/python -c 'from fi.alk.harness.world.handler_host import run_handler; "
+                "from fi.alk.harness.world.runtime import Db, GeneratedWorld; "
+                "w = GeneratedWorld(\":memory:\", kind=\"sqlite\"); "
+                "out = run_handler("
+                "\"def handle(a, d): "
+                "s = open(\\\"/proc/self/status\\\").read(); "
+                "return {\\\"uid\\\": __import__(\\\"os\\\").getuid(), "
+                "\\\"nnp\\\": next((l.split(\\\":\\\", 1)[1].strip() "
+                "for l in s.splitlines() if l.startswith(\\\"NoNewPrivs:\\\")), \\\"\\\")}\", "
+                "\"probe\", {}, Db(w.store), mode=\"namespace\"); "
+                "assert out == {\"uid\": 0, \"nnp\": \"1\"}, out'"
+            ),
+            label="svc-tools-handler-namespace",
+            user="svc-tools",
+        )
+        checks.append("svc-tools-handler-namespace")
 
         engine_checks = {
             "postgres": _postgres_check,
@@ -743,7 +897,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--template-name",
-        default=os.environ.get("E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME),
+        default=None,
+        help="E2B template name (defaults to E2B_TEMPLATE_NAME / alk-hosted-production)",
     )
     parser.add_argument(
         "--template-alias", default=os.environ.get("E2B_TEMPLATE_ALIAS")
@@ -775,6 +930,9 @@ def main() -> int:
     catalog_path = repo / "hosted-snapshot" / "catalog.json"
     if not dockerfile.is_file():
         raise SystemExit(f"missing {dockerfile}")
+    template_name_arg = args.template_name or os.environ.get(
+        "E2B_TEMPLATE_NAME", DEFAULT_TEMPLATE_NAME
+    )
     catalog = _load_catalog(catalog_path)
     if args.env_file:
         _load_selected_env(args.env_file.expanduser().resolve())
@@ -789,7 +947,7 @@ def main() -> int:
     print(f"CATALOG={catalog_path}")
     print(f"IMAGE_REPOSITORY={args.image_repository}")
     print(f"IMAGE_TAG={image_tag}")
-    print(f"E2B_TEMPLATE_NAME={args.template_name}")
+    print(f"E2B_TEMPLATE_NAME={template_name_arg}")
     print(f"E2B_CPU_COUNT={args.cpu_count}")
     print(f"E2B_MEMORY_MB={args.memory_mb}")
     print(f"REQUIRED_DISK_GB={args.required_disk_gb}")
@@ -844,7 +1002,7 @@ def main() -> int:
     else:
         build, template_reference = publish_e2b_template(
             image_reference=image_reference,
-            template_name=args.template_name,
+            template_name=template_name_arg,
             template_alias=args.template_alias,
             cpu_count=args.cpu_count,
             memory_mb=args.memory_mb,

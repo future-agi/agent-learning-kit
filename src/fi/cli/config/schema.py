@@ -72,7 +72,22 @@ class AssertionConfig(BaseModel):
         description="If true, assertion applies globally across all templates"
     )
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    @field_validator("conditions")
+    @classmethod
+    def validate_conditions(cls, v):
+        """Ensure assertions declare at least one valid condition."""
+        if not v:
+            raise ValueError("Assertion must specify at least one condition")
+        from fi.cli.assertions.parser import ConditionParseError, ConditionParser
+
+        for condition in v:
+            try:
+                ConditionParser.parse(condition)
+            except ConditionParseError as exc:
+                raise ValueError(f"Invalid assertion condition {condition!r}: {exc}") from exc
+        return v
 
     @field_validator("on_fail")
     @classmethod

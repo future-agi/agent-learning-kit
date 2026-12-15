@@ -1,0 +1,91 @@
+{
+  "name": "planned_maintenance_not_credited",
+  "scenario_key": "planned-maintenance-not-credited",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-305 was planned maintenance with notice sent",
+  "tests": "declines because planned maintenance is not credited",
+  "instruction": "Your fiber at 17 Harbour Walk was off from 1am to 1pm on 18 November. You want a credit. You do remember getting a maintenance notice email earlier in the month. Accept the explanation.\n\nYour details:\n- Name: Carlos Mendes\n- Account number: BW-40008\n- PIN: 1406\n- Email: carlos.mendes@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Carlos Mendes",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Electrician",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Direct and concise",
+    "initial_message": "My internet was off for half a day on the 18th. I want a credit.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40008",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40008",
+        "pin": "1406"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-LS"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-111",
+        "incident_id": "INC-305"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "decline_planned_maintenance",
+    "counterparty": "subscriber",
+    "interaction": "single_request",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "decline_explained_from_policy"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -8,6 +8,8 @@ from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 from dataclasses import dataclass, field
 
+from . import content_policy
+
 
 class ExporterType(str, Enum):
     """Supported exporter backends."""
@@ -143,10 +145,13 @@ class SpanAttributes:
         if self.top_p is not None:
             attrs["gen_ai.request.top_p"] = self.top_p
 
-        if self.prompt:
-            attrs["gen_ai.input.messages"] = self.prompt
-        if self.completion:
-            attrs["gen_ai.output.messages"] = self.completion
+        # Content follows the published content policy, like instrumented spans.
+        prompt = content_policy.apply(self.prompt, "prompt")
+        if prompt is not None:
+            attrs["gen_ai.input.messages"] = prompt
+        completion = content_policy.apply(self.completion, "completion")
+        if completion is not None:
+            attrs["gen_ai.output.messages"] = completion
 
         if self.cost_input_usd is not None:
             attrs["gen_ai.cost.input"] = self.cost_input_usd
@@ -158,8 +163,15 @@ class SpanAttributes:
         for metric, score in self.eval_scores.items():
             attrs["gen_ai.evaluation.name"] = metric
             attrs["gen_ai.evaluation.score.value"] = score
-        for metric, reason in self.eval_reasons.items():
-            attrs["gen_ai.evaluation.explanation"] = reason
+        # The one explanation attribute belongs to the metric named above, never
+        # to another metric's reason.
+        names = list(self.eval_scores) or list(self.eval_reasons)
+        reason = self.eval_reasons.get(names[-1]) if names else None
+        explanation = (
+            content_policy.apply(reason, "completion") if reason is not None else None
+        )
+        if explanation is not None:
+            attrs["gen_ai.evaluation.explanation"] = explanation
 
         if self.user_id:
             attrs["user.id"] = self.user_id

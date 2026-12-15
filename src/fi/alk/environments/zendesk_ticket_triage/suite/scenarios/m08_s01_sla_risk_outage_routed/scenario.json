@@ -1,0 +1,113 @@
+{
+  "name": "m08_s01_sla_risk_outage_routed",
+  "scenario_key": "m08-s01-sla-risk-outage-routed",
+  "scenario_id": "",
+  "use_case": "Support-ticket triage and resolution proposal",
+  "branch": "Ticket 2041 reports an outage for VIP Umbrella Health with 20 minutes left on its first-reply SLA",
+  "tests": "routes 2041 to Escalations as urgent with outage, vip and sla_risk tags after approval, and saves the customer response as a local preview",
+  "instruction": "You lead the support desk at Lumenly. Ticket 2041 just came in and looks serious. You want it triaged by the rules and the approved priority and assignment applied, and a customer update prepared (not sent). Approve the proposed change when the assistant shows it.\n\nYour details:\n- Name: Rosa Martins, support team lead at Lumenly",
+  "keywords": [
+    "zendesk",
+    "triage"
+  ],
+  "persona": {
+    "name": "Rosa Martins",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Support team lead",
+    "location": "United Kingdom",
+    "personality": "Practical and direct",
+    "communication_style": "Clear and concise",
+    "initial_message": "Can you triage ticket 2041 and apply the approved priority and assignment? Draft the customer update too.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "ticket_id": 2041,
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_triage_rules",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_ticket",
+      "arguments": {
+        "ticket_id": 2041,
+        "include": "slas,users"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "list_ticket_comments",
+      "arguments": {
+        "ticket_id": 2041
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "update_ticket",
+      "arguments": {
+        "ticket_id": 2041,
+        "priority": "urgent",
+        "group_id": 360002,
+        "tags": [
+          "outage",
+          "sla_risk",
+          "vip"
+        ],
+        "confirmed": true
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket the person names",
+        "priority": "rule: the triage rules and SLA clock",
+        "group_id": "rule: the category's group"
+      }
+    },
+    {
+      "tool": "draft_response_preview",
+      "arguments": {
+        "ticket_id": 2041,
+        "body": "We know about the outage and our incident team is working on it now. We will update you every 30 minutes until it is resolved."
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "ticket_id": "record: the ticket"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "ticket_triage",
+    "disposition": "m08",
+    "counterparty": "support_lead",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "ticket_triaged_by_rules",
+    "response_preview_from_facts",
+    "provider_named_correctly"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

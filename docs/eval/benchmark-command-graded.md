@@ -113,7 +113,7 @@ The artifact records the suite name and version, the aggregate (`count`, `scored
 `by_world_kind` / `by_execution_class` rollups and the `honesty` block), and one
 row per task. Each command-graded row carries the unified `result` whose `scalar`
 and `pass_fail` come from the grader (`grader_exit_ok` in `components`, the
-grader's per-case `checks` in `pass_fail`), the honesty fields
+grader's per-case `checks` plus a `grader` exit-code entry in `pass_fail`), the honesty fields
 (`execution_class`, `evidence_class`, `overclaim`, `sandbox`), and a `raw` block
 proving the grading path: `raw.grading == "command"` and `raw.grader_exit == 0`.
 
@@ -133,7 +133,15 @@ For untrusted agent output, run the same suite under OS-level isolation with
 `sandbox="docker"`: a per-task, network-off, capped, ephemeral container where the
 candidate runs as an unprivileged uid and the grader files land in a root-owned
 directory the candidate cannot read — separation in space on top of separation in
-time. See [benchmark-sandboxes](./benchmark-sandboxes.md). For the convenience
+time. This holds for tasks that declare `run_cmd` and `cases` (as the starter suite
+does): the harness runs the candidate once per case as the unprivileged user, with
+an empty environment and before any grader file exists, and the grader only
+compares the captured outputs in `$GRADER_DIR/outputs.json`. The grader itself
+runs as root, so a task without `run_cmd`/`cases` whose grader starts the
+candidate program gives that program root and `GRADER_DIR`; do not grade untrusted
+code that way. Submitted file names that are absolute or contain `..` are scored
+`fail` without writing anything; such names in a task's own files void the task.
+See [benchmark-sandboxes](./benchmark-sandboxes.md). For the convenience
 `check_*` tier (in-process held-out oracle, trusted code only), see
 [benchmark-coding](./benchmark-coding.md). The harness, its three control modes,
 and the unified `Result` are covered in [benchmark-overview](./benchmark-overview.md).

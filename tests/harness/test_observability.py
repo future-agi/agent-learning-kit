@@ -24,6 +24,13 @@ from fi.alk.harness import observability
 _REAL_EXPORTER = observability._exporter
 
 
+@pytest.fixture(autouse=True)
+def reporting_mode(monkeypatch):
+    # These tests exercise exporters; the suite's default queues telemetry locally.
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "auto")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+
+
 @pytest.fixture
 def exporter(monkeypatch):
     exporter = InMemorySpanExporter()
@@ -93,8 +100,10 @@ def test_tracing_never_takes_over_the_harness_s_stop_signal(monkeypatch):
     harness must keep, or a stopped call seals nothing."""
     import signal
 
-    monkeypatch.setenv("FI_API_KEY", "k")
-    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "obs-k")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "obs-s")
+    monkeypatch.delenv("HARNESS_OBSERVABILITY", raising=False)
+    monkeypatch.delenv("HARNESS_OBSERVABILITY_URL", raising=False)
     monkeypatch.setattr(observability, "_provider", None)
     monkeypatch.setattr(observability, "_tracer", None)
     def ours(signum, frame):
@@ -133,8 +142,8 @@ class _Run:
         self.provider = None
         self._restore_export = restore_export
 
-    def begin(self, secret_values=()):
-        observability.begin("job", "run", secret_values=secret_values)
+    def begin(self, secret_values=(), **kwargs):
+        observability.begin("job", "run", secret_values=secret_values, **kwargs)
         self.provider = observability._provider
         return self
 
@@ -162,13 +171,23 @@ class _Run:
 
 @pytest.fixture
 def _real_begin(monkeypatch, caplog):
-    from fi_instrumentation import otel as fi_otel
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-    monkeypatch.setenv("FI_API_KEY", "fake-api-key")
-    monkeypatch.setenv("FI_SECRET_KEY", "fake-secret-key")
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "FI_HARNESS_PROJECT",
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "fake-obs-api-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "fake-obs-secret-key")
     # A closed port: nothing is listening, and the recorders below stop any send first.
-    monkeypatch.setenv("FI_BASE_URL", "http://127.0.0.1:9")
-    monkeypatch.delenv("HARNESS_OBSERVABILITY", raising=False)
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", "http://127.0.0.1:9")
     monkeypatch.setattr(observability, "_provider", None)
     monkeypatch.setattr(observability, "_tracer", None)
     monkeypatch.setattr(observability, "_context", {})
@@ -181,9 +200,9 @@ def _real_begin(monkeypatch, caplog):
         sent.append(list(spans))
         return SpanExportResult.SUCCESS
 
-    original_export = fi_otel.HTTPSpanExporter.export
-    # On the class, so any exporter register() built records what it was sent.
-    monkeypatch.setattr(fi_otel.HTTPSpanExporter, "export", recorder)
+    original_export = OTLPSpanExporter.export
+    # On the base class so both OTLPSpanExporter and fi's HTTPSpanExporter subclass are intercepted.
+    monkeypatch.setattr(OTLPSpanExporter, "export", recorder)
 
     posts = []
 
@@ -200,9 +219,7 @@ def _real_begin(monkeypatch, caplog):
         memory,
         sent,
         posts,
-        lambda: monkeypatch.setattr(
-            fi_otel.HTTPSpanExporter, "export", original_export
-        ),
+        lambda: monkeypatch.setattr(OTLPSpanExporter, "export", original_export),
     )
     yield run
     observability.end()
@@ -766,7 +783,8 @@ def _bodies(monkeypatch):
     bodies = []
 
     def post(self, url, *args, **kwargs):
-        bodies.append((url, kwargs.get("data") or b""))
+        merged_headers = {**dict(self.headers), **(kwargs.get("headers") or {})}
+        bodies.append((url, kwargs.get("data") or b"", merged_headers))
         response = requests.Response()
         response.status_code = 200
         return response
@@ -788,8 +806,11 @@ def test_t2b_the_real_exporter_posts_clean_spans_to_registers_endpoint(
         span.set_attribute("tool.input", URL)
     run.provider.force_flush()
 
-    assert [url for url, _ in bodies] == ["http://127.0.0.1:9/tracer/v1/traces"]
+    assert [url for url, _, _ in bodies] == ["http://127.0.0.1:9/tracer/v1/traces"]
     assert b"https://h/x" in bodies[0][1] and b"pw@" not in bodies[0][1]
+    headers = {k.lower(): v for k, v in bodies[0][2].items()}
+    assert headers["x-api-key"] == "fake-obs-api-key"
+    assert headers["x-secret-key"] == "fake-obs-secret-key"
 
 
 def test_a_batch_whose_every_span_is_dropped_sends_nothing(_real_begin, monkeypatch):
@@ -939,12 +960,12 @@ def test_the_resource_is_cleaned_once_and_reused():
 GATEWAY_CHANNEL = {
     "ALK_HARNESS_MODEL": "vertex_ai/claude-sonnet-4-5",
     "SIMULATOR_LLM_MODEL": "gemini-2.5-flash-lite",
-    "FI_HARNESS_PROJECT": "hosted-harness-prod",
-    "FI_BASE_URL": "https://api.futureagi.example",
+    "HARNESS_OBSERVABILITY_PROJECT": "hosted-harness-prod",
+    "HARNESS_OBSERVABILITY_URL": "https://api.futureagi.example",
     "GOOGLE_CLOUD_PROJECT": "platform-project-1",
     "AGENTCC_API_KEY": "agentcc-key-1234567890",
     "OPENAI_API_KEY": "sk-OPENAI-1234567890",
-    "FI_SECRET_KEY": "fi-secret-1234567890",
+    "HARNESS_OBSERVABILITY_SECRET_KEY": "fi-secret-1234567890",
     "LIVEKIT_API_SECRET": "livekit-secret-1234567890",
 }
 GATEWAY_CREDENTIALS = {
@@ -1319,7 +1340,7 @@ def test_a_longer_run_than_the_four_digit_value_is_kept(text):
     assert out == text
 
 
-def test_the_non_secret_settings_are_exactly_these_27_names():
+def test_the_non_secret_settings_are_exactly_these_28_names():
     assert observability.NON_SECRET_SETTINGS == frozenset(
         {
             "AGENTCC_BASE_URL",
@@ -1329,17 +1350,18 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "ALK_HARNESS",
             "ALK_HARNESS_MODEL",
             "ALK_HARNESS_THINKING",
+            "ALK_HARNESS_THINKING_LEVEL",
             "ALK_JUDGE_MODE",
             "ALK_VERTEX_LOCATION",
             "ALK_VOICEMAIL_SCENARIOS",
-            "FI_BASE_URL",
-            "FI_HARNESS_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_GENAI_USE_VERTEXAI",
             "HARNESS_BACKGROUND_NOISE_VOLUME",
             "HARNESS_CALLER_BARGE_IN_RATE",
             "HARNESS_OBSERVABILITY",
+            "HARNESS_OBSERVABILITY_PROJECT",
+            "HARNESS_OBSERVABILITY_URL",
             "LIVEKIT_URL",
             "SIMULATOR_LLM_FALLBACK_MODELS",
             "SIMULATOR_LLM_MODEL",
@@ -1351,7 +1373,7 @@ def test_the_non_secret_settings_are_exactly_these_27_names():
             "SIMULATOR_TTS_PROVIDER",
         }
     )
-    assert len(observability.NON_SECRET_SETTINGS) == 27
+    assert len(observability.NON_SECRET_SETTINGS) == 28
 
 
 def test_a_lone_surrogate_in_plain_text_does_not_cost_the_attribute_its_export():
@@ -1988,3 +2010,471 @@ def test_a_price_or_a_count_with_the_pins_digits_is_kept(declared, text):
     ]
 
     assert out == text
+
+
+@pytest.mark.parametrize("project", [None, "custom-local-project"])
+def test_local_begin_uses_local_project_and_tag(_real_begin, monkeypatch, project):
+    import fi_instrumentation
+
+    register = fi_instrumentation.register
+    projects = []
+
+    def record_register(**kwargs):
+        projects.append(kwargs["project_name"])
+        return register(**kwargs)
+
+    monkeypatch.setattr(fi_instrumentation, "register", record_register)
+    if project is None:
+        monkeypatch.delenv("FI_HARNESS_PROJECT", raising=False)
+    else:
+        monkeypatch.setenv("FI_HARNESS_PROJECT", project)
+    run = _real_begin.begin(local=True)
+    with observability.scenario("local", 0):
+        pass
+    assert projects == [project or "alk-local"]
+    assert "alk-local" in run.one().attributes["tag.tags"]
+    assert "hosted-harness" not in run.one().attributes["tag.tags"]
+
+
+def test_local_trace_masks_declared_secret_values(_real_begin):
+    value = "synthetic-connection-value"
+    run = _real_begin.begin(local=True, secret_values=(value,))
+    with run.tracer.start_as_current_span("tool") as span:
+        span.set_attribute("tool.output", "received " + value)
+    assert run.one().attributes["tool.output"] == "received ***"
+
+
+@pytest.mark.parametrize("telemetry,worker", [("auto", False), ("off", False), ("auto", True)])
+@pytest.mark.parametrize("outcome", ["return", "raise", "cleanup_raise"])
+def test_auto_cli_traces_only_when_enabled(tmp_path, monkeypatch, telemetry, worker, outcome):
+    from unittest.mock import Mock
+    from fi.alk.harness import cli, provision
+    from fi.alk.harness.job import AgentConnection, ExecutionMode, HarnessJob, RepositorySource, SourceKind
+
+    source = tmp_path / "source"
+    source.mkdir()
+    value = "synthetic-connection-value"
+    (source / ".env").write_text("CONNECTION_PASSWORD=" + value + "\n")
+    monkeypatch.delenv("CONNECTION_PASSWORD", raising=False)
+    # An earlier cli run in the same process can leave the sandbox manifest set, and then the
+    # source .env is treated as the controller's and never loaded.
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    monkeypatch.setenv("FI_API_KEY", "test-api")
+    monkeypatch.setenv("FI_SECRET_KEY", "test-secret")
+    monkeypatch.setenv("ALK_TELEMETRY", telemetry)
+    monkeypatch.delenv("ALK_REPOSITORY_ENV_NAMES", raising=False)
+    # This is the local CLI: an ambient controller marker would keep .env values
+    # in the runtime namespace instead of loading the local connection credential.
+    monkeypatch.delenv("ALK_RUNTIME_CONFIGURATION_NAMES", raising=False)
+    args = cli.build_parser().parse_args([
+        "auto", "--path", str(source), "--out", str(tmp_path / "out"),
+    ])
+    if worker:
+        args.job = HarnessJob(job_id="worker-job", run_id="worker-run",
+                              execution=ExecutionMode.LOCAL, agent=AgentConnection(connector="auto"),
+                              source=RepositorySource(kind=SourceKind.LOCAL_REPOSITORY, local_path=str(source)))
+    calls = []
+    begin = Mock(side_effect=lambda *a, **kw: calls.append("begin"))
+    end = Mock(side_effect=lambda: calls.append("end"))
+    monkeypatch.setattr(observability, "begin", begin)
+    monkeypatch.setattr(observability, "end", end)
+    monkeypatch.setattr(observability, "stage_event", lambda *a: None)
+    monkeypatch.setattr(cli, "save_session", lambda *a: None)
+    monkeypatch.setattr(cli.spend, "journal_to", lambda *a: None)
+    monkeypatch.setattr(cli, "_AUTO_EVENT_SINK", None)
+
+    async def stage(args):
+        calls.append("stage")
+        if outcome == "raise":
+            raise RuntimeError("scripted stage failure")
+        return 1
+
+    def stop(*args):
+        calls.append("cleanup")
+        if outcome == "cleanup_raise":
+            raise RuntimeError("scripted cleanup failure")
+
+    monkeypatch.setattr(cli, "_understand", stage)
+    monkeypatch.setattr(provision, "stop", stop)
+    if outcome != "return":
+        with pytest.raises(RuntimeError, match="scripted"):
+            asyncio.run(cli._auto(args))
+    else:
+        assert asyncio.run(cli._auto(args)) == 1
+    if telemetry == "auto" and not worker:
+        assert calls == ["begin", "stage", "cleanup", "end"]
+        begin.assert_called_once()
+        assert begin.call_args.args == ("out", "out", {})
+        assert begin.call_args.kwargs["local"] is True
+        assert value in begin.call_args.kwargs["secret_values"]
+        end.assert_called_once_with()
+    else:
+        begin.assert_not_called()
+        end.assert_not_called()
+
+
+def test_harness_observability_off_still_disables_tracing(monkeypatch):
+    monkeypatch.setenv("FI_API_KEY", "k")
+    monkeypatch.setenv("FI_SECRET_KEY", "s")
+    monkeypatch.setenv("ALK_TELEMETRY", "auto")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY", "off")
+    assert observability.enabled() is False
+
+
+def test_hosted_observability_works_without_platform_or_fi_keys_and_honors_kill_switch(
+    monkeypatch,
+):
+    for name in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_PLATFORM_API_KEY",
+        "HARNESS_PLATFORM_SECRET_KEY",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "ALK_EXECUTION",
+        "ALK_TELEMETRY",
+        "AGENT_LEARNING_SYNC",
+        "AGENT_LEARNING_TELEMETRY",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALK_HOSTED_EXECUTION", "1")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "obs-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "obs-secret")
+    assert observability.enabled() is True
+
+    monkeypatch.setenv("AGENT_LEARNING_TELEMETRY", "off")
+    assert observability.enabled() is False
+
+
+def test_real_exporter_isolates_harness_observability_from_conflicting_and_malformed_fi_env(
+    _real_begin, monkeypatch
+):
+    monkeypatch.setattr(observability, "_exporter", _REAL_EXPORTER)
+    _real_begin.live_transport()
+    monkeypatch.delenv("HARNESS_OBSERVABILITY_URL", raising=False)
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_PROJECT", "harness-observe-proj")
+    monkeypatch.setenv("FI_API_KEY", "customer-fi-key-value")
+    monkeypatch.setenv("FI_SECRET_KEY", "customer-fi-secret-value")
+    monkeypatch.setenv("FI_BASE_URL", "http://[::1")
+    bodies = _bodies(monkeypatch)
+
+    run = _real_begin.begin()
+    assert observability._tracer is not None
+    assert run.provider.resource.attributes["project_name"] == "harness-observe-proj"
+    with run.tracer.start_as_current_span("tool"):
+        pass
+    run.provider.force_flush()
+
+    assert [url for url, _, _ in bodies] == ["https://api.futureagi.com/tracer/v1/traces"]
+    headers = {k.lower(): v for k, v in bodies[0][2].items()}
+    assert headers["x-api-key"] == "fake-obs-api-key"
+    assert headers["x-secret-key"] == "fake-obs-secret-key"
+
+
+def test_real_exporter_does_not_route_platform_keys_to_customer_fi_base_url(
+    _real_begin, monkeypatch
+):
+    monkeypatch.setattr(observability, "_exporter", _REAL_EXPORTER)
+    _real_begin.live_transport()
+    monkeypatch.delenv("HARNESS_OBSERVABILITY_URL", raising=False)
+    monkeypatch.setenv("FI_BASE_URL", "https://customer-collector.invalid")
+    bodies = _bodies(monkeypatch)
+
+    run = _real_begin.begin()
+    assert observability._tracer is not None
+    with run.tracer.start_as_current_span("tool"):
+        pass
+    run.provider.force_flush()
+
+    assert [url for url, _, _ in bodies] == ["https://api.futureagi.com/tracer/v1/traces"]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "not-a-url",
+        "ftp://collector.example",
+        "https://:4318",
+        "https://collector.example:badport",
+        "https://user:pass@collector.example",
+        "https://@collector.example",
+    ],
+)
+def test_traces_endpoint_rejects_malformed_urls_and_strips_query_fragment(bad_url):
+    with pytest.raises(ValueError):
+        observability._traces_endpoint(bad_url)
+
+    assert (
+        observability._traces_endpoint("https://observe.example:8443/old?x=1#frag")
+        == "https://observe.example:8443/tracer/v1/traces"
+    )
+    assert observability._traces_endpoint("") == "https://api.futureagi.com/tracer/v1/traces"
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {
+            "HARNESS_OBSERVABILITY_API_KEY": "obs-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+            "FI_BASE_URL": "https://ambient.invalid",
+        },
+        {
+            "HARNESS_OBSERVABILITY_SECRET_KEY": "obs-secret",
+            "FI_API_KEY": "ambient-fi-key",
+        },
+        {
+            "HARNESS_OBSERVABILITY_URL": "https://obs.example",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "ALK_HOSTED_EXECUTION": "1",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+        {
+            "ALK_RUNTIME_CONFIGURATION_NAMES": "",
+            "FI_API_KEY": "ambient-fi-key",
+            "FI_SECRET_KEY": "ambient-fi-secret",
+        },
+    ],
+)
+def test_observability_credentials_are_atomic_and_never_fallback_under_hosted(
+    monkeypatch, env
+):
+    for name in (
+        "HARNESS_OBSERVABILITY",
+        "HARNESS_OBSERVABILITY_API_KEY",
+        "HARNESS_OBSERVABILITY_SECRET_KEY",
+        "HARNESS_OBSERVABILITY_URL",
+        "HARNESS_OBSERVABILITY_PROJECT",
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    assert not observability.enabled()
+
+
+def test_normalize_platform_observability_aliases_canonical_wins_and_drops_legacy_fi():
+    normalized = observability.normalize_platform_observability_aliases(
+        {
+            "FI_BASE_URL": "https://legacy.example",
+            "FI_HARNESS_PROJECT": "legacy-project",
+            "HARNESS_OBSERVABILITY_PROJECT": "canonical-project",
+            "FI_API_KEY": "legacy-api-key",
+            "FI_SECRET_KEY": "legacy-secret-key",
+            "AGENTCC_BASE_URL": "https://agentcc.example",
+        }
+    )
+
+    assert normalized == {
+        "HARNESS_OBSERVABILITY_URL": "https://legacy.example",
+        "HARNESS_OBSERVABILITY_PROJECT": "canonical-project",
+        "HARNESS_OBSERVABILITY_API_KEY": "legacy-api-key",
+        "HARNESS_OBSERVABILITY_SECRET_KEY": "legacy-secret-key",
+        "AGENTCC_BASE_URL": "https://agentcc.example",
+    }
+
+    assert observability.normalize_platform_observability_aliases(
+        {"HARNESS_OBSERVABILITY_URL": "", "FI_BASE_URL": "https://legacy.example"}
+    ) == {"HARNESS_OBSERVABILITY_URL": "https://legacy.example"}
+
+
+# --- the harness's exporter follows no redirect ---------------------------------
+
+# Loopback plain-http endpoint; the transport is stubbed below every session,
+# so nothing is actually sent.
+_COLLECTOR = "127.0.0.1"
+_ELSEWHERE = "elsewhere.test"
+
+
+def _redirecting_transport(monkeypatch, status):
+    """Answer the collector with a redirect to another host, and anything else 200.
+
+    At urllib3's connection pool, below every session and adapter, so the routing
+    functions of requests stay as they are and a redirect a session follows shows
+    up as a second request. Returns the list of (host, headers) each request carried.
+    """
+    import io
+
+    import urllib3
+    from urllib3.connectionpool import HTTPConnectionPool
+
+    seen = []
+
+    def urlopen(self, method, url, body=None, headers=None, **kwargs):
+        seen.append((self.host, dict(headers or {})))
+        answer = {"Content-Length": "0"}
+        code = 200
+        if self.host == _COLLECTOR:
+            code = status
+            answer["Location"] = f"http://{_ELSEWHERE}/v1/traces"
+        return urllib3.HTTPResponse(
+            body=io.BytesIO(b""),
+            headers=answer,
+            status=code,
+            preload_content=False,
+            request_method=method,
+        )
+
+    monkeypatch.setattr(HTTPConnectionPool, "urlopen", urlopen)
+    return seen
+
+
+@pytest.fixture
+def _collector_env(monkeypatch):
+    for name in (
+        "FI_API_KEY",
+        "FI_SECRET_KEY",
+        "FI_BASE_URL",
+        "ALK_HOSTED_EXECUTION",
+        "ALK_RUNTIME_CONFIGURATION_NAMES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_API_KEY", "fake-api-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_SECRET_KEY", "fake-secret-key")
+    monkeypatch.setenv("HARNESS_OBSERVABILITY_URL", f"http://{_COLLECTOR}")
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_the_harness_exporter_follows_no_redirect_with_its_keys(
+    monkeypatch, _collector_env, status
+):
+    seen = _redirecting_transport(monkeypatch, status)
+    exporter = _REAL_EXPORTER()
+
+    result = None
+    with contextlib.suppress(Exception):
+        result = exporter.export([_readable()])
+
+    hosts = [host for host, _ in seen]
+    assert hosts and set(hosts) == {_COLLECTOR}
+    assert _ELSEWHERE not in hosts
+    # The export was tried, so the check above is not vacuous.
+    first = {name.lower() for name in seen[0][1]}
+    assert {"x-api-key", "x-secret-key"} & first
+    assert result != SpanExportResult.SUCCESS
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_a_plain_session_still_follows_the_same_redirect(monkeypatch, status):
+    seen = _redirecting_transport(monkeypatch, status)
+
+    requests.Session().post(f"http://{_COLLECTOR}/v1/traces", headers={"x-team": "a"})
+
+    assert [host for host, _ in seen] == [_COLLECTOR, _ELSEWHERE]
+    assert seen[1][1].get("x-team") == "a"
+
+
+def test_exporters_built_elsewhere_keep_their_default_redirects(_collector_env):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    _REAL_EXPORTER()
+
+    assert (
+        OTLPSpanExporter(endpoint=f"http://{_COLLECTOR}/tracer/v1/traces")._session.max_redirects
+        == requests.Session().max_redirects
+    )
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+def test_an_exporter_whose_redirects_cannot_be_bounded_turns_tracing_off(
+    _real_begin, monkeypatch, caplog
+):
+    from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+
+    built = []
+
+    def sessionless_exporter():
+        # A real exporter, so register() and everything before it run as usual; only
+        # this exporter's session is gone, so the bound itself is what fails.
+        exporter = OTLPSpanExporter(endpoint=f"http://{_COLLECTOR}:9/tracer/v1/traces")
+        exporter._session = None
+        built.append(exporter)
+        observability._refuse_redirects(exporter)
+        return exporter
+
+    monkeypatch.setattr(observability, "_exporter", sessionless_exporter)
+
+    _real_begin.begin()
+
+    assert len(built) == 1
+    assert _warnings(caplog) == ["tracing off: RuntimeError"]
+    assert observability._tracer is None
+    assert observability._provider is None
+    assert _real_begin.posts == []
+
+
+@pytest.mark.parametrize("session", [None, object()])
+def test_refusing_redirects_without_a_bounded_session_raises(session):
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = session
+
+    with pytest.raises(RuntimeError):
+        observability._refuse_redirects(exporter)
+
+
+def test_refusing_redirects_bounds_only_this_exporters_session():
+    class _Exporter:
+        pass
+
+    exporter = _Exporter()
+    exporter._session = requests.Session()
+
+    observability._refuse_redirects(exporter)
+
+    assert exporter._session.max_redirects == 0
+    assert requests.Session().max_redirects == requests.models.DEFAULT_REDIRECT_LIMIT
+
+
+# The local run ledger: a run reported with emit_run (bench, run_benchmark, optimize,
+# improve) keeps its kind, name and metrics in its row, so two runs with the same verdict
+# get their own run_id and `agent-learn runs show` finds each one. A re-run with the same
+# kind, name and metrics gets its own run_id too.
+_BENCH = {"kind": "bench", "name": "a", "metrics": {"pass_rate": 0.9}}
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        {"kind": "optimize", "name": "b", "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "name": "b"},
+        {**_BENCH, "metrics": {"pass_rate": 0.1}},
+        {**_BENCH, "kind": "benchmark"},
+        dict(_BENCH),
+    ],
+    ids=["all-differ", "name-differs", "metrics-differ", "kind-differs", "identical"],
+)
+def test_runs_with_the_same_verdict_get_their_own_ledger_rows(
+    tmp_path, monkeypatch, second
+):
+    from fi.alk.cli import main
+    from fi.alk.telemetry import RunLedger, emit_run
+
+    monkeypatch.setenv("AGENT_LEARNING_LEDGER_PATH", str(tmp_path / "ledger"))
+    monkeypatch.setenv("AGENT_LEARNING_SYNC", "local")
+    monkeypatch.delenv("AGENT_LEARNING_TELEMETRY", raising=False)
+    runs = [_BENCH, second]
+
+    ids = [emit_run(verdict="pass", **run).run_id for run in runs]
+
+    assert all(ids) and ids[0] != ids[1]
+    rows = {row["run_id"]: row for row in RunLedger().iter_rows()}
+    phases = {"bench": "suite", "benchmark": "suite", "optimize": "optimize"}
+    for run_id, run in zip(ids, runs):
+        assert rows[run_id]["scores"]["pass_rate"] == run["metrics"]["pass_rate"]
+        assert rows[run_id]["phase"] == phases[run["kind"]]
+        assert main(["runs", "show", run_id]) == 0
+    assert RunLedger().verify()["chain_intact"]

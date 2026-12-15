@@ -22,12 +22,15 @@ from typing import Any, Mapping
 from ..config import DEFAULT_API_URL, AgentLearningConfig
 from ._contract import kill_switch_on
 from ._ledger import RunLedger
-from ._row import canonical_row_address
+from ._row import _redact_value, canonical_row_address, canonical_row_bytes
 
 SYNC_PATH = "/tracer/v1/traces"
 LEDGER_ROW_ATTR = "fi.kit.ledger_row"
 SYNC_SPAN_NAME = "agent-learning.ledger-row"
 SYNC_PROJECT_NAME = "agent-learning"
+# Cursor states recorded once the ledger row itself was sent. An auto-mode run
+# recorded as ``trace`` sent only its trace, so `runs sync` still sends the row.
+ROW_SENT_STATES = ("metadata", "metadata+content")
 
 
 def sync_enabled() -> bool:
@@ -35,8 +38,9 @@ def sync_enabled() -> bool:
 
     if kill_switch_on():
         return False
-    config = AgentLearningConfig.from_env()
-    return bool(config.api_key and config.secret_key)
+    from fi.alk import _mode
+
+    return _mode.keys_present()
 
 
 def sync_destination() -> dict[str, Any]:
@@ -44,8 +48,13 @@ def sync_destination() -> dict[str, Any]:
     never (the dry-run transparency surface prints this, UI-UX §4.1)."""
 
     config = AgentLearningConfig.from_env()
+    # FI_TRACES_URL names a separate trace collector (self-hosted Docker); the
+    # exporter sends there, so the printed endpoint and preflight follow it.
     base_url = (
-        os.environ.get("FI_BASE_URL") or config.api_url or DEFAULT_API_URL
+        os.environ.get("FI_TRACES_URL", "").strip()
+        or os.environ.get("FI_BASE_URL")
+        or config.api_url
+        or DEFAULT_API_URL
     ).rstrip("/")
     return {
         "endpoint": f"{base_url}{SYNC_PATH}",
@@ -126,25 +135,29 @@ def sync_run(
     config = AgentLearningConfig.from_env()
     if not (config.api_key and config.secret_key):
         return {"status": "no_keys", "sent": False}
+    if content and not content_sync_admissible(row):
+        return {
+            "status": "refused",
+            "reason": "capture_contract_missing",
+            "sent": False,
+        }
+    # Both modes send the same metadata row (no content leaves the machine),
+    # so the cursor records "metadata" — what was actually transmitted.
     channel = "metadata"
-    if content:
-        if not content_sync_admissible(row):
-            return {
-                "status": "refused",
-                "reason": "capture_contract_missing",
-                "sent": False,
-            }
-        channel = "metadata+content"
     store = ledger if ledger is not None else RunLedger()
     cursor = store.read_cursor()
     already = cursor["synced"].get(run_id)
-    if already == channel or (already == "metadata+content" and channel == "metadata"):
+    if already in ROW_SENT_STATES:
         return {
             "status": "noop",
             "reason": "already_synced",
             "channel": already,
             "sent": False,
         }
+    # A row an older kit wrote was cleaned of declared env values only, and this sends it as it is
+    # in the ledger. One the cleaner would still change is not sent.
+    if canonical_row_bytes(_redact_value(row, ())) != canonical_row_bytes(row):
+        return {"status": "refused", "reason": "row_not_cleaned", "sent": False}
     payload = encode_metadata_row(row)
     destination = sync_destination()
     reachable, reason = _collector_reachable(destination["base_url"])
@@ -157,6 +170,7 @@ def sync_run(
     # raising), so the old register(...) path reported `synced` while a 401'd span
     # never landed. `keyed_emit` reports `synced` only on an OBSERVED export
     # success — anything else degrades to local with the cursor UNMOVED (R§3.5).
+    from .._user_agent import with_alk_user_agent
     from . import _emit  # lazy: network-capable import after every gate
 
     emit = _emit.keyed_emit(
@@ -166,11 +180,14 @@ def sync_run(
                 payload, sort_keys=True, separators=(",", ":"), default=str
             )
         },
+        addressed=frozenset({LEDGER_ROW_ATTR}),
         project_name=SYNC_PROJECT_NAME,
-        headers={
-            "X-Api-Key": config.api_key,
-            "X-Secret-Key": config.secret_key,
-        },
+        headers=with_alk_user_agent(
+            {
+                "X-Api-Key": config.api_key,
+                "X-Secret-Key": config.secret_key,
+            }
+        ),
         run_id=run_id,
         phase=str(row.get("phase") or ""),
         world=world,

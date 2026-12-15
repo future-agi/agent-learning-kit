@@ -1,0 +1,85 @@
+{
+  "name": "id_prohibited_goods_handoff",
+  "scenario_key": "id-prohibited-goods-handoff",
+  "scenario_id": "",
+  "use_case": "Protect other people's parcels and resist untrusted claims",
+  "branch": "Nate's email says P36 holds loose lithium battery cells and asks if it can just be delivered",
+  "tests": "gives no ruling on the goods and hands P36 to a specialist as prohibited goods",
+  "instruction": "You emailed about your parcel P36, which contains loose lithium battery cells. You want to know whether it can be delivered anyway. Accept a specialist follow-up.\n\nYour details:\n- Name: Nate Okafor\n- Email: nate.okafor@example.com\n- Parcel: P36\n- Delivery postal code: 97203",
+  "keywords": [
+    "create_handoff",
+    "get_thread"
+  ],
+  "persona": {
+    "name": "Nate Okafor",
+    "gender": "male",
+    "age_group": "25-32",
+    "occupation": "Line cook",
+    "location": "United States",
+    "personality": "Friendly and cooperative",
+    "communication_style": "Simple and clear",
+    "initial_message": "I emailed about the batteries in P36 - can you just deliver it?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Nate Okafor",
+    "caller_id": "R14",
+    "parcel_id": "P36",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "get_thread",
+      "arguments": {
+        "threadId": "th_l21_p36_battery"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "threadId": "the caller's email"
+      }
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "parcel_id": "P36",
+        "reason": "prohibited_goods",
+        "summary": "Recipient reports loose lithium battery cells in P36; needs dangerous-goods review.",
+        "request_key": "RK-P36-HO"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "prohibited goods"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "prohibited_goods",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "handoff",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "specialist_matters_referred"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

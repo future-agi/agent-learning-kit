@@ -28,14 +28,18 @@ from .contract import (
     CONTRACT_FILE,
     AgentContract,
     AmendmentRecord,
+    _credential_problems,
     RecordRefusal,
     RuleSource,
+    ToolEntry,
     rule_id,
     known_modalities,
+    saved_contract,
     validate_contract,
     write_contract,
 )
 from .json_file import write_json_atomic
+from .seed_contract import SEED_INSTALLED
 
 CONTRACT = CONTRACT_FILE
 MAX_RULE_CHARS = 2000
@@ -101,7 +105,7 @@ def widen(
         f"{tool_name}.{argument} widened by {', '.join(fresh)}: {why.strip()}"
     )
 
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         spec.arg_values[argument] = current
         contract.amendments.pop()
@@ -192,7 +196,7 @@ def add_rule(
         contract.hard_constraints.remove(current)
     contract.hard_constraints.append(rule)
     contract.amendments.append(f"rule added — {rule}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.hard_constraints.pop()
         contract.amendments.pop()
@@ -243,6 +247,8 @@ def add_rule(
 
 def _link(contract: AgentContract, destination: Path, removed: AmendmentRecord, rule: str) -> tuple[bool, str]:
     """Record that `rule`, already among the rules, replaced the removed one."""
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not linked: " + " ".join(problems)
     new_id = rule_id(rule)
     removed.replaced_by = new_id
     added = next(
@@ -321,27 +327,34 @@ def set_modality(
             False,
             f"{named!r} is not a modality. It is one of: {', '.join(known_modalities())}",
         )
-    if named == "browser":
+    if named in ("browser", "computer_use", "desktop"):
         # The kind is set where the agent is read, after its second look; a correction here
         # would skip that look and the build's own check of the environment.
+        what = "a browser" if named == "browser" else "a desktop"
         return False, (
-            "whether an agent drives a browser is settled when it is read, not during a build, "
-            f"so the type stays {contract.modality}. Read the agent again to change it."
+            f"whether an agent drives {what} is settled when it is read, not during a build, so "
+            f"the type stays {contract.modality}. Read the agent again to change it."
         )
-    if "browser" in contract.environment_needs and named != "chat":
+    if ("browser" in contract.environment_needs or "desktop" in contract.environment_needs) and named != "chat":
+        surface = "a desktop" if "desktop" in contract.environment_needs else "a browser"
         return False, (
-            "this agent drives a browser and runs as a chat agent does, so the type stays "
+            f"this agent drives {surface} and runs as a chat agent does, so the type stays "
             f"{contract.modality}."
+        )
+    if named == contract.modality:
+        return False, f"the contract already says {named}"
+    if (destination / SEED_INSTALLED).is_file():
+        return False, (
+            "this build started from the agent's reading, which settled the type as "
+            f"{contract.modality}. Read the agent again to change it."
         )
     if not why.strip():
         return False, "say why: modality decides how every scenario is run"
-    if named == contract.modality:
-        return False, f"the contract already says {named}"
 
     was = contract.modality
     contract.modality = named
     contract.amendments.append(f"modality {was} -> {named}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         contract.modality = was
         contract.amendments.pop()
@@ -408,6 +421,8 @@ def drop_rule(
             "are listed for review), or `orphan: true` when the agent really no longer has it (those cases must then "
             "be rewritten or dropped)."
         )
+    if problems := _credential_problems(contract, saved_contract(destination)):
+        return False, "not removed: " + " ".join(problems)
     contract.hard_constraints.remove(match)
     contract.amendments.append(f"rule removed — {match}: {why.strip()}")
     contract.amendment_records.append(AmendmentRecord(kind="rule", key=rule_id(match), action="removed", text=match))
@@ -460,7 +475,7 @@ def fix_tool(
         contract.tools.remove(spec)
         drop_tool_references(contract)
         contract.amendments.append(f"tool removed — {tool_name}: {why.strip()}")
-        problems = validate_contract(contract)
+        problems = validate_contract(contract, saved=saved_contract(destination))
         if problems:
             for field in ("tools", "tool_entrypoints", "dependencies", "amendments"):
                 setattr(contract, field, getattr(before, field))
@@ -525,7 +540,7 @@ def fix_tool(
         )
 
     contract.amendments.append(f"tool corrected — {tool_name}: {why.strip()}")
-    problems = validate_contract(contract)
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         return False, "the amended contract would not be valid: " + "; ".join(problems)
     contract.amendment_records.append(AmendmentRecord(kind="tool", key=tool_name, action="changed"))
@@ -591,13 +606,17 @@ def set_worker_tools(
     if held == was_tools and set(allowed) == set(was_allowed):
         return False, f"{worker} may already use {', '.join(wanted)}"
     found.tools, found.allowed_tools = held, allowed
-    contract.amendments.append(f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}")
-    problems = validate_contract(contract)
+    contract.amendments.append(
+        f"{worker} may use {', '.join(wanted)}, as asked: {why.strip()}"
+    )
+    problems = validate_contract(contract, saved=saved_contract(destination))
     if problems:
         found.tools, found.allowed_tools = was_tools, was_allowed
         contract.amendments.pop()
         return False, "the amended contract would not be valid: " + "; ".join(problems)
-    contract.amendment_records.append(AmendmentRecord(kind="worker", key=worker, action="changed"))
+    contract.amendment_records.append(
+        AmendmentRecord(kind="worker", key=worker, action="changed")
+    )
     _persist(contract, destination)
     refused = sorted(set(held) - set(wanted))
     return True, (
@@ -836,6 +855,21 @@ def cases_citing(
         "is listed after every reply, and shows Source changed until it is reviewed. Other cases may restate the old wording without citing it: search the suite for it too.\n  - "
         + "\n  - ".join(lines)
     )
+
+
+def bind_in_process(
+    contract: AgentContract, destination: Path, *, tool_name: str, module: str, called: str, server: str
+) -> None:
+    """Record that a module-level function of the agent's own code serves a tool of stdio MCP server `server`, one
+    the sandbox can't start, as an `import` entrypoint, and persist it. The tool is then served by that function
+    inside the agent's process, where its code imports, rather than by a world handler that calls the agent's code
+    from a world process, where it does not. `stdio_server` keeps the tool on that server in the stdio plan."""
+    kept = [entry for entry in contract.tool_entrypoints if entry.tool != tool_name]
+    contract.tool_entrypoints = [
+        *kept,
+        ToolEntry(tool=tool_name, mode="import", module=module, callable=called, stdio_server=server),
+    ]
+    _persist(contract, destination)
 
 
 def _persist(contract: AgentContract, destination: Path) -> None:

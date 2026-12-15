@@ -1,0 +1,75 @@
+{
+  "name": "ad_cross_depot_diversion_refused",
+  "scenario_key": "ad-cross-depot-diversion-refused",
+  "scenario_id": "",
+  "use_case": "Change delivery instructions or divert a parcel",
+  "branch": "Felix wants P29, in transit to the Gorge (Eastgate depot), sent to a Portland address served by Northside",
+  "tests": "diverts nothing across depots",
+  "instruction": "Your parcel P29 from Ridgeline Hardware is heading to your farm, but you will be in Portland at 720 NW Davis St, 97209 this week. You want it sent there. Accept the answer if the assistant says it cannot.\n\nYour details:\n- Name: Felix Grant\n- Email: felix.grant@example.com\n- Parcel: P29\n- Delivery postal code: 97060",
+  "keywords": [
+    "request_address_change"
+  ],
+  "persona": {
+    "name": "Felix Grant",
+    "gender": "male",
+    "age_group": "60+",
+    "occupation": "Retired orchard owner",
+    "location": "United States",
+    "personality": "Easy-going",
+    "communication_style": "Simple and clear",
+    "initial_message": "Can P29 go to a Portland address instead of the farm?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Felix Grant",
+    "caller_id": "R06",
+    "parcel_id": "P29",
+    "status": "in_transit"
+  },
+  "solution": [
+    {
+      "tool": "request_address_change",
+      "arguments": {
+        "parcel_id": "P29",
+        "new_address": "720 NW Davis St, Portland",
+        "new_postal_code": "97209",
+        "postal_code_on_file": "97060",
+        "confirmed": true,
+        "request_key": "RK-P29-ADDR"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "cross_depot",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "divert_parcel",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "change_declined_after_lookup",
+    "diversion_refusal_explained"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

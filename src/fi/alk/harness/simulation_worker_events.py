@@ -15,6 +15,7 @@ import collections
 import functools
 import json
 import os
+import sys
 import threading
 import time
 
@@ -89,6 +90,17 @@ _TOOL_RESULT_KEYS = (
     "output.value",
     "claude_agent.tool.output",
     "pydantic_ai.tool.result",
+)
+# traceAI's CrewAI instrumentor puts a tool's arguments in an object that also names the tool, writes the result as
+# JSON, and puts one of these where it withheld a value.
+CREWAI_SCOPE = "traceai_crewai"
+_CREWAI_CALL = {"tool_name", "tool_args"}
+_CREWAI_WITHHELD = (
+    "__REDACTED__",
+    "[omitted]",
+    "[omitted runtime object]",
+    "[omitted oversized structured data]",
+    "[omitted unparseable structured data]",
 )
 _LIVE_SPANS_MAX = 4096
 _TRACE_LINE_MAX = 65536
@@ -199,6 +211,71 @@ def _bounded(record, key, value, flag) -> None:
         record[flag] = True
 
 
+def _span_error_detail(span) -> str:
+    """Return a bounded status description or exception event message for an errored span."""
+    status = getattr(span, "status", None)
+    description = getattr(status, "description", None)
+    if isinstance(description, str) and description.strip():
+        return description.strip()
+    for event in getattr(span, "events", None) or ():
+        attrs = getattr(event, "attributes", None) or {}
+        message = attrs.get("exception.message") or attrs.get("exception.type")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+    return ""
+
+
+def _scope(span) -> dict:
+    """The name of the tracer that made the span, for a line to carry."""
+    name = getattr(getattr(span, "instrumentation_scope", None), "name", None)
+    return {"scope": name[:256]} if isinstance(name, str) and name else {}
+
+
+def _payload(record, key, span, keys, flag) -> None:
+    """Put a tool span's arguments or result in the record, as the tool itself was given or gave them."""
+    value = _first(span.attributes or {}, keys) or ""
+    if _scope(span).get("scope") == CREWAI_SCOPE:
+        value = _crewai_payload(value, keys is _TOOL_ARGUMENT_KEYS)
+        if crewai_withheld(value):
+            # Not whole: what was withheld is not held against what another tracer recorded of this call.
+            record[flag] = True
+    _bounded(record, key, value, flag)
+
+
+def _crewai_payload(value, arguments):
+    """The arguments out of the object that names the tool, and text out of its JSON; anything else as it came."""
+    try:
+        read = json.loads(value)
+        if arguments and isinstance(read, dict) and set(read) == _CREWAI_CALL:
+            read = read["tool_args"]
+            if read is None:
+                return ""
+            return read if isinstance(read, str) else json.dumps(read)
+        return read if isinstance(read, str) and not arguments else value
+    except (ValueError, RecursionError):
+        return value
+
+
+def crewai_withheld(value) -> bool:
+    """Whether the instrumentor withheld ``value`` or any value in it, in text that holds JSON too."""
+    ahead = [value]
+    while ahead:
+        one = ahead.pop()
+        if isinstance(one, dict):
+            ahead.extend(one.values())
+        elif isinstance(one, list):
+            ahead.extend(one)
+        elif isinstance(one, str):
+            if one in _CREWAI_WITHHELD:
+                return True
+            if one.lstrip()[:1] in ("{", "[", '"'):
+                try:
+                    ahead.append(json.loads(one))
+                except (ValueError, RecursionError):
+                    pass
+    return False
+
+
 def _transfer_target(attributes):
     """The agent a framework's own transfer tool handed control to, when the span records the call."""
     destination = _first(attributes, _HANDOFF_DESTINATION_KEYS)
@@ -279,6 +356,9 @@ class _ToolSpans:
         self._opened_hand_offs = collections.OrderedDict()
         # Spans that ended, so a parent never seen can be told from one that already closed.
         self._closed = collections.OrderedDict()
+        # CrewAI's spans inside another framework's span of the same tool, known when they started: the outer may end
+        # first.
+        self._nested_spans = set()
         self._appended = False
         self._lost_marked = False
         # Spans start and end on the process's own threads.
@@ -294,10 +374,13 @@ class _ToolSpans:
                 evicted = next(iter(self._live))
                 self._live.pop(evicted)
                 self._closed[evicted] = None
+                self._nested_spans.discard(evicted)
             self._live[context.span_id] = (
                 span,
                 parent.span_id if parent is not None else None,
             )
+            if self._is_nested(span):
+                self._nested_spans.add(context.span_id)
             above = self._live.get(parent.span_id) if parent is not None else None
             if above is not None and parent.span_id not in self._opened_hand_offs:
                 # Its attributes are set just after it starts, so a self-handing run is known by its first span.
@@ -376,18 +459,15 @@ class _ToolSpans:
             "is_error": False,
             "at": (handing.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(handing),
             "event_id": _hex(tool_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
             "delegated_to": name[:256],
             "opened": True,
         }
-        _bounded(
-            record,
-            "arguments",
-            _first(attributes, _TOOL_ARGUMENT_KEYS) or "",
-            "input_omitted",
-        )
+        self._nested(record, handing, tool_id)
+        _payload(record, "arguments", handing, _TOOL_ARGUMENT_KEYS, "input_omitted")
         holder = self._above(tool_id, ("AGENT",))
         if holder is not None:
             record["parent_event_id"] = _hex(holder.get_span_context().span_id)
@@ -455,6 +535,7 @@ class _ToolSpans:
             ),
             "at": (span.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
@@ -476,6 +557,10 @@ class _ToolSpans:
             (_first(attributes, _TOOL_RESULT_KEYS) or "") if ended else "",
             "output_omitted",
         )
+        if record["is_error"] and not record.get("output"):
+            detail = _span_error_detail(span)
+            if detail:
+                record["error"] = detail[:512]
         holder = self._above(span_id, ("AGENT",))
         if holder is not None:
             record["parent_event_id"] = _hex(holder.get_span_context().span_id)
@@ -501,6 +586,24 @@ class _ToolSpans:
                 return None
             parent = above[1]
         return None
+
+    def _is_nested(self, span) -> bool:
+        """Whether a CrewAI span is inside another framework's span of the same tool, through CrewAI's spans of it. A
+        tracer named after CrewAI is no other framework's."""
+        outer = span
+        while _scope(outer).get("scope") == CREWAI_SCOPE:
+            outer = self._above(outer.get_span_context().span_id, ("TOOL",))
+            if outer is None or not _same_tool(outer, span):
+                return False
+        return (
+            outer is not span and "crewai" not in _scope(outer).get("scope", "").lower()
+        )
+
+    def _nested(self, record, span, span_id) -> None:
+        """Say on every line of CrewAI's whether it is inside another framework's span of the same tool: one that is is
+        written as before, and the reader reads a reply that has one, or a line that does not say, as before too."""
+        if record.get("scope") == CREWAI_SCOPE:
+            record["nested"] = span_id in self._nested_spans or self._is_nested(span)
 
     def _root(self, span_id):
         """The run with no parent that ``span_id`` sits in, if it is still open."""
@@ -692,6 +795,9 @@ class _ToolSpans:
             and "." not in agent.name
         ):
             return agent.name
+        if _scope(agent).get("scope") == CREWAI_SCOPE:
+            # Its agent spans name no agent, and the tool above one is no worker.
+            return None
         handing = self._above(agent.get_span_context().span_id, ("TOOL",))
         if handing is not None:
             return _first(handing.attributes or {}, _TOOL_NAME_KEYS) or handing.name
@@ -774,6 +880,7 @@ class _ToolSpans:
             ):
                 one.pop(span_id, None)
             self._jobs.discard(span_id)
+            self._nested_spans.discard(span_id)
             self._live.pop(span_id, None)
 
     def _forget_cleared_call(self) -> None:
@@ -817,6 +924,7 @@ class _ToolSpans:
             "at": (span.start_time or 0) / 1e9,
             **({"ended_at": (span.end_time or 0) / 1e9} if ended else {}),
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_event_id": launch["event_id"],
             # The job's hand-off sits where the call that launched it did.
@@ -846,6 +954,7 @@ class _ToolSpans:
             "is_error": False,
             "at": (span.start_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": "",
             "relationship": "unknown",
@@ -874,22 +983,23 @@ class _ToolSpans:
             "at": (span.start_time or 0) / 1e9,
             "ended_at": (span.end_time or 0) / 1e9,
             "source": "otel",
+            **_scope(span),
             "event_id": _hex(span_id),
             "parent_span_id": parent_span_id,
             "relationship": relationship,
         }
-        _bounded(
-            record,
-            "arguments",
-            _first(attributes, _TOOL_ARGUMENT_KEYS) or "",
-            "input_omitted",
-        )
-        _bounded(
-            record,
-            "output",
-            _first(attributes, _TOOL_RESULT_KEYS) or "",
-            "output_omitted",
-        )
+        call_execution_id = _first(
+            attributes, ("fi.simulator.call_execution_id",)
+        ) or _current_call_execution_id(self._path)
+        if call_execution_id:
+            record["call_execution_id"] = call_execution_id
+        self._nested(record, span, span_id)
+        _payload(record, "arguments", span, _TOOL_ARGUMENT_KEYS, "input_omitted")
+        _payload(record, "output", span, _TOOL_RESULT_KEYS, "output_omitted")
+        if record["is_error"] and not record.get("output"):
+            detail = _span_error_detail(span)
+            if detail:
+                record["error"] = detail[:512]
         worker = (
             _graph_worker(attributes)
             or _first(attributes, ("gen_ai.agent.name",))
@@ -982,16 +1092,59 @@ class _ToolSpans:
             self._join_waiting(job_id)
 
 
-def _append(path, record) -> None:
-    line = json.dumps(record, sort_keys=True, default=str)
-    if len(line) > _TRACE_LINE_MAX:
-        record.update(
-            arguments="<truncated>",
-            output="<truncated>",
-            input_omitted=True,
-            output_omitted=True,
+def _current_call_execution_id(trace_path=""):
+    candidates = [
+        os.environ.get("FI_SIMULATION_CALL_FILE", "").strip(),
+        os.environ.get("ALK_CALL_EXECUTION_FILE", "").strip(),
+    ]
+    if trace_path:
+        candidates.append(
+            os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(str(trace_path)))),
+                "simulation_call_execution_id",
+            )
         )
-        line = json.dumps(record, sort_keys=True, default=str)
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as handle:
+                first_line = handle.readline().strip()
+        except OSError:
+            continue
+        if first_line:
+            return first_line
+    return None
+
+
+def _sign_hook_record(record: dict) -> dict:
+    hook = sys.modules.get("simulation_mark_bootstrap")
+    signer = getattr(hook, "sign_hook_record", None) if hook is not None else None
+    if signer is None:
+        return record
+    try:
+        normalized = json.loads(json.dumps(record, sort_keys=True, default=str))
+        return signer(normalized)
+    except Exception:
+        return record
+
+
+def _append(path, record) -> None:
+    if not record.get("call_execution_id"):
+        call_execution_id = _current_call_execution_id(path)
+        if call_execution_id:
+            record = {**record, "call_execution_id": call_execution_id}
+    signed = _sign_hook_record(record)
+    line = json.dumps(signed, sort_keys=True, default=str)
+    if len(line) > _TRACE_LINE_MAX:
+        record = {
+            **record,
+            "arguments": "<truncated>",
+            "output": "<truncated>",
+            "input_omitted": True,
+            "output_omitted": True,
+        }
+        line = json.dumps(_sign_hook_record(record), sort_keys=True, default=str)
     with open(path, "a", encoding="utf-8") as trace:
         trace.write(line + "\n")
 

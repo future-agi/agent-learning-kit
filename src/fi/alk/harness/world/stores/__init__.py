@@ -67,6 +67,8 @@ class Snapshot:
     catalog: dict[str, str] = field(default_factory=dict)
     # Disk rows have JSON values rather than the driver's native types.
     from_disk: bool = field(default=False, compare=False, repr=False)
+    # Optional Postgres CoW template database name for O(1) CREATE DATABASE ... WITH TEMPLATE restores/forks.
+    template_db: str | None = None
 
     def counts(self) -> dict[str, int]:
         return {name: len(rows) for name, rows in self.rows.items()}
