@@ -22,7 +22,7 @@ import asyncio
 import json
 import sqlite3
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -37,6 +37,7 @@ from fi.alk.harness.chat import Conversation  # noqa: E402
 from fi.alk.harness.config import chosen_model, credentials_hint  # noqa: E402
 from fi.alk.harness.run import run_suite  # noqa: E402
 from fi.alk.harness.scenarios import load as load_scenarios  # noqa: E402
+from fi.alk.harness.session import Event  # noqa: E402
 from fi.alk.harness.understand import load as load_contract  # noqa: E402
 
 app = FastAPI(title="harness")
@@ -56,10 +57,15 @@ sessions.SESSIONS = SESSIONS
 conversation: Conversation | None = None
 current: sessions.Session | None = None
 
-# The task doing work, so it can be stopped. A stage that has started thrashing costs money
-# every turn, and watching it without being able to intervene is the worst seat in the house.
-running: asyncio.Task | None = None
-busy = asyncio.Lock()
+
+@dataclass
+class _Turn:
+    task: asyncio.Task
+    stopping: bool = False
+
+
+# Reserved in the request handler and released when work (including stage cleanup) finishes.
+running: _Turn | None = None
 
 
 def _remember_open() -> None:
@@ -109,7 +115,7 @@ def _status() -> dict:
             "spent_usd": 0.0,
             "have": {},
             "out": None,
-            "busy": busy.locked(),
+            "busy": running is not None,
         }
     return {
         "session": current.meta(),
@@ -129,52 +135,45 @@ def _status() -> dict:
         "out": str(current.path),
         # A refresh must be able to tell that work is still going on. Without this the page comes
         # back looking idle, and the next thing typed is rejected for no visible reason.
-        "busy": busy.locked(),
+        "busy": running is not None,
     }
 
 
-async def _stream_turn(coro_factory):
-    """Run one piece of work and stream its events, ending with the fresh status."""
+def _stream_turn(coro_factory):
+    """Reserve one turn now; streaming its events does not own the reservation."""
     global running
     queue: asyncio.Queue = asyncio.Queue()
+    owner = conversation
 
     async def work():
         try:
             await coro_factory(lambda event: queue.put_nowait(_payload(event)))
         except asyncio.CancelledError:
-            queue.put_nowait(
-                _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "stopped",
-                        "error": "stopped. The stage is closed; say something to start it again."}})()
-                )
-            )
+            if owner is not None:
+                await owner.close()
             raise
-        except Exception as failed:
-            queue.put_nowait(
-                _payload(
-                    type("E", (), {"kind": "done", "text": "", "tool": "", "detail": {
-                        "outcome": "failed", "error": f"{type(failed).__name__}: {failed}"}})()
-                )
-            )
-        finally:
-            queue.put_nowait(None)
 
-    task = asyncio.create_task(work())
-    running = task
-    while True:
-        item = await queue.get()
-        if item is None:
-            break
-        yield item
-    running = None
-    try:
-        await task
-    except asyncio.CancelledError:
-        # Whatever the stage was in the middle of is not resumable, so it is closed and the
-        # next message opens it again. Everything already saved to disk is untouched.
-        await conversation.close()
-    yield f"data: {json.dumps({'kind': 'status', 'detail': _status()}, default=str)}\n\n"
+    def finished(task):
+        global running
+        if running is turn:
+            running = None
+        if task.cancelled():
+            detail = {"outcome": "stopped", "error": "stopped. Say something to start again."}
+            queue.put_nowait(_payload(Event("done", detail=detail)))
+        elif (failed := task.exception()) is not None:
+            detail = {"outcome": "failed", "error": f"{type(failed).__name__}: {failed}"}
+            queue.put_nowait(_payload(Event("done", detail=detail)))
+        queue.put_nowait(None)
+
+    async def events():
+        while (item := await queue.get()) is not None:
+            yield item
+        yield f"data: {json.dumps({'kind': 'status', 'detail': _status()}, default=str)}\n\n"
+
+    turn = _Turn(asyncio.create_task(work()))
+    running = turn
+    turn.task.add_done_callback(finished)
+    return events()
 
 
 @app.on_event("startup")
@@ -214,7 +213,7 @@ class Started(BaseModel):
 @app.post("/api/sessions")
 async def start_session(started: Started):
     """Begin a new conversation, with its own folder."""
-    if busy.locked():
+    if running is not None:
         return JSONResponse({"error": "still working on the last thing"}, status_code=409)
     if conversation is not None:
         await conversation.close()
@@ -229,7 +228,7 @@ class Opened(BaseModel):
 @app.post("/api/sessions/open")
 async def open_session(opened: Opened):
     """Reopen a conversation. Everything about it is read back from its folder."""
-    if busy.locked():
+    if running is not None:
         return JSONResponse({"error": "still working on the last thing"}, status_code=409)
     session = sessions.load(opened.id, SESSIONS)
     if session is None:
@@ -244,7 +243,7 @@ async def open_session(opened: Opened):
 async def delete_session(identifier: str):
     """Delete a conversation and everything in it."""
     global conversation, current
-    if busy.locked():
+    if running is not None:
         return JSONResponse({"error": "still working on the last thing"}, status_code=409)
     if not sessions.remove(identifier, SESSIONS):
         return JSONResponse({"error": f"no session {identifier}"}, status_code=404)
@@ -279,7 +278,7 @@ async def choose_stage(chosen: Chosen):
     Opening is not starting: the stage is made current and its tools become available, but it is
     not told to begin, because choosing to look at a stage is not asking it to spend anything.
     """
-    if busy.locked():
+    if running is not None:
         return JSONResponse({"error": "still working on the last thing"}, status_code=409)
     if conversation is None or current is None:
         return JSONResponse({"error": "no session open"}, status_code=404)
@@ -295,9 +294,11 @@ async def choose_stage(chosen: Chosen):
 @app.post("/api/stop")
 async def stop():
     """Interrupt whatever is running. Anything already written to disk stays written."""
-    if running is None or running.done():
+    if running is None or running.task.done():
         return {"stopped": False, "why": "nothing is running"}
-    running.cancel()
+    if not running.stopping:
+        running.stopping = True
+        running.task.cancel()
     return {"stopped": True}
 
 
@@ -310,7 +311,7 @@ async def status():
 async def say(said: Said):
     if conversation is None or current is None:
         return JSONResponse({"error": "no session open"}, status_code=404)
-    if busy.locked():
+    if running is not None:
         return JSONResponse(
             {"error": f"still working on the {conversation.stage_name} stage — one moment"},
             status_code=409,
@@ -344,13 +345,12 @@ async def say(said: Said):
                 tools[-1]["failed"] = bool((event.detail or {}).get("is_error"))
             on_event(event)
 
-        async with busy:
-            if not text:
-                entered = await conversation.advance(on_event=watch)
-                if entered is None and conversation.stage is None:
-                    await conversation.start(on_event=watch)
-            else:
-                await conversation.say(text, on_event=watch)
+        if not text:
+            entered = await conversation.advance(on_event=watch)
+            if entered is None and conversation.stage is None:
+                await conversation.start(on_event=watch)
+        else:
+            await conversation.say(text, on_event=watch)
 
         sessions.remember(
             current.path,
@@ -380,7 +380,7 @@ async def say(said: Said):
 @app.post("/api/run")
 async def run_scenarios(said: Said):
     """Run the written scenarios against the world, streaming the conversations as they happen."""
-    if busy.locked():
+    if running is not None:
         return JSONResponse({"error": "still working on the last thing"}, status_code=409)
     out = current.path if current else None
     contract = load_contract(out) if out else None
@@ -408,8 +408,7 @@ async def run_scenarios(said: Said):
                     "transcript": one.transcript, "actions": one.actions,
                 }})())
 
-        async with busy:
-            await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
+        await run_suite(chosen, contract, out, on_result=result, on_exchange=exchange)
 
     return StreamingResponse(_stream_turn(run), media_type="text/event-stream")
 

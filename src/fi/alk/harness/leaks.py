@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .actors import evaluator_only_paths
+from .actors import actor_brief, brief_value, evaluator_only_paths
 from .catalogue import Catalogue
 from .contract import AgentContract
 from .proof_records import LeakRecord
@@ -223,13 +223,30 @@ def _field(record: Any, name: str) -> Any:
     return record.get(name) if isinstance(record, Mapping) else getattr(record, name, None)
 
 
-def _takes_part(scenario: Scenario, actor: Mapping[str, Any]) -> bool:
-    actor_id = actor.get("id")
-    if not actor_id:
-        return False
-    if _field(getattr(scenario, "starts_with", None), "actor") == actor_id:
-        return True
-    return any(_field(one, "id") == actor_id for one in getattr(scenario, "actors", None) or [])
+def _actor_fields(scenario: Scenario, actors: Sequence[Mapping[str, Any]]) -> Iterable[tuple[str, str, str]]:
+    """The visible fields of the actors in the scenario, including the actor that starts it."""
+    listed = {actor["id"]: actor for actor in actors if isinstance(actor, Mapping) and actor.get("id")}
+    if not listed:
+        return
+    cast = [one if isinstance(one, dict) else one.model_dump() for one in getattr(scenario, "actors", None) or []]
+    start = getattr(scenario, "starts_with", None)
+    starter = _field(start, "actor")
+    if starter and not any(entry.get("id") == starter for entry in cast):
+        cast.append({"id": starter})
+    for entry in cast:
+        actor_id = entry.get("id")
+        actor = listed.get(actor_id)
+        if actor is None:
+            continue
+        for item in actor_brief(dict(actor), entry=entry):
+            # Who the actor is and where it can be reached are its own facts.
+            if item["input"] in ("actor.identities", "actor.name", "actor.surface"):
+                continue
+            field_name = item["input"].removeprefix("actor.")
+            yield "actor", f"{actor_id}.{field_name}", brief_value(item)
+        for key in ("instructions", "instruction", "brief", "prompt"):
+            for text in _strings(actor.get(key)):
+                yield "actor", f"{actor_id}.{key}", text
 
 
 def leaks(
@@ -315,13 +332,7 @@ def leaks(
     elif not conversational:
         agent_fields.append(("instruction", instruction))
     visible += [("tested agent", field_name, text) for field_name, text in agent_fields]
-    for actor in actors or []:
-        if not isinstance(actor, dict) or not _takes_part(scenario, actor):
-            continue
-        label = str(actor.get("name") or actor.get("id") or "actor")
-        for key in ("instructions", "instruction", "brief", "prompt", "knowledge"):
-            for text in _strings(actor.get(key)):
-                visible.append(("actor", f"{label}.{key}", text))
+    visible.extend(_actor_fields(scenario, actors or []))
 
     found: list[Leak] = []
     seen: set[tuple[str, str, str]] = set()
