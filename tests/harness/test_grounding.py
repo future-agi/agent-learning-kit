@@ -87,6 +87,25 @@ def test_30_days_against_a_14_day_rule_conflicts(monkeypatch, tmp_path):
     assert no_conflict.blocked_reason() is None
 
 
+def test_undecided_cited_rule_is_reported_until_the_judge_clears_it(monkeypatch, tmp_path):
+    from fi.alk.harness.proofs import proof_entry
+
+    install(monkeypatch)
+    case = refund_case(sources=[ScenarioSource(kind="rule", ref="rule:0", quote="older than 14 days")])
+    goals = catalogue(**REFUND_CATALOGUE)
+
+    def unavailable(expected, rule):
+        raise RuntimeError("unavailable")
+
+    unchecked = module.prove(case, goals, tmp_path, contract=CONTRACT, conflict_judge=unavailable)
+    cleared = module.prove(case, goals, tmp_path, contract=CONTRACT, conflict_judge=lambda *_: (False, "consistent"))
+
+    assert unchecked.proved and cleared.proved
+    assert "rule conflict not checked" in unchecked.advice() and "rule:0" in unchecked.advice()
+    assert proof_entry(unchecked, 2)["why"] == unchecked.advice()
+    assert cleared.advice() == proof_entry(cleared, 2)["why"] == ""
+
+
 def test_cache_hit_makes_no_call(tmp_path):
     from fi.alk.harness.grounding import POLICY_CHECKS, policy_conflicts
 

@@ -33,3 +33,30 @@ class LLMProvider(ABC):
             str: The content of the generated message.
         """
         raise NotImplementedError
+
+    def clear_last_usage(self) -> None:
+        """Reset any tracked token usage from the previous completion."""
+        if hasattr(self, "last_usage"):
+            self.last_usage = None
+
+    def get_last_usage(self) -> Optional[Dict[str, Any]]:
+        """Return normalized usage from the most recent completion, if tracked."""
+        usage = getattr(self, "last_usage", None)
+        return dict(usage) if isinstance(usage, dict) else None
+
+    def get_completion_with_usage(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        response_format: Optional[Type[BaseModel] | Dict[str, str]] = None,
+        **kwargs: Any,
+    ) -> tuple[str, Optional[Dict[str, Any]]]:
+        """Generate a completion and return ``(content, usage)``."""
+        self.clear_last_usage()
+        content = self.get_completion(
+            model=model,
+            messages=messages,
+            response_format=response_format,
+            **kwargs,
+        )
+        return content, self.get_last_usage()

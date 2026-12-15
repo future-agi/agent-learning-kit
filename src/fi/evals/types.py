@@ -137,6 +137,7 @@ class EvalResult(BaseModel):
     status_code: Optional[int] = None  # HTTP status of a refused request
     status: Optional[str] = None
     error: Optional[str] = None
+    usage: Optional[Dict[str, Any]] = None
 
 
 class BatchRunResult(BaseModel):
