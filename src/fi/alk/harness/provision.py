@@ -896,7 +896,8 @@ def _declared_env_file_services(
     Reads the file, the override and every local file named by ``include`` or ``extends``,
     recursively. A file that cannot be parsed but contains the text ``env_file`` counts as
     naming one for every service (``*``); one that is not there contributes nothing, because
-    Compose could not read it either, and one that is not UTF-8 is refused.
+    Compose could not read it either; one that is not UTF-8, starts with two byte-order marks or
+    fails to read for any other reason is refused.
 
     ``read`` collects those files and their ``.env``; ``refused`` what no project may do: a file
     that is not readable text or YAML, an ``include``, ``extends`` or ``.env`` that leads out of the job,
@@ -919,7 +920,16 @@ def _declared_env_file_services(
                 # only, so what such a file names is not known and the job is refused.
                 refused.add("Compose file is not readable text")
                 return []
+            except (FileNotFoundError, NotADirectoryError):
+                return []
             except (OSError, ValueError):
+                # Compose got past this file, so a failure here is not "it is not there".
+                refused.add("Compose file could not be read")
+                return []
+            if text.startswith("\ufeff\ufeff"):
+                # Compose drops two leading marks and the reader below one, so the first key of
+                # such a file is another name there and what it names goes unchecked.
+                refused.add("Compose file is not readable text")
                 return []
             try:
                 loaded = list(yaml.load_all(text, Loader=_TagLoader))
@@ -940,8 +950,12 @@ def _declared_env_file_services(
             if isinstance(service, dict)
         ]
 
-    def has_env_file(path: str, name: str, trail: frozenset[tuple[str, str]]) -> bool:
-        """True when service ``name`` of ``path`` has an env_file itself or through extends."""
+    def has_env_file(
+        path: str, name: str, trail: frozenset[tuple[str, str]], folder: str
+    ) -> bool:
+        """True when service ``name`` of ``path`` has an env_file itself or through extends.
+        ``folder`` is where Compose reads this file's relative paths from, and a file outside
+        the job is not read."""
         if (path, name) in trail:
             return False
         for candidate, service in services_of(path):
@@ -954,12 +968,15 @@ def _declared_env_file_services(
                 extends = {"service": extends}
             if not isinstance(extends, dict) or not extends.get("service"):
                 continue
-            target = path
+            target, where = path, folder
             if extends.get("file"):
-                target = os.path.normpath(
-                    os.path.join(os.path.dirname(path), str(extends["file"]))
-                )
-            if has_env_file(target, str(extends["service"]), trail | {(path, name)}):
+                if not _inside_source(str(extends["file"]), roots, base=folder):
+                    continue
+                target = os.path.normpath(os.path.join(folder, str(extends["file"])))
+                where = os.path.dirname(target)
+            if has_env_file(
+                target, str(extends["service"]), trail | {(path, name)}, where
+            ):
                 return True
         return False
 
@@ -980,7 +997,7 @@ def _declared_env_file_services(
         seen.add((path, folder))
         read.add(path)
         for name, service in services_of(path):
-            if has_env_file(path, name, frozenset()):
+            if has_env_file(path, name, frozenset(), folder):
                 found.add(name)
             extends = service.get("extends")
             if isinstance(extends, dict) and extends.get("file"):
