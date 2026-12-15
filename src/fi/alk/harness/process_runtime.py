@@ -7636,12 +7636,24 @@ def _wait_for_store_ready(
 # --- N2, p6-review-r2 (BLOCKER): poll the promote-path health check, don't sample it once -------
 
 
+def _control_handle_exited(control_handle: Any) -> bool:
+    if control_handle is None:
+        return False
+    target = (
+        control_handle.handle
+        if isinstance(control_handle, SpawnedWorldProcess)
+        else control_handle
+    )
+    is_running = getattr(target, "is_running", None)
+    return callable(is_running) and not is_running()
+
+
 def _poll_runtime_health(
     manifest: EnvironmentBundleV2,
     runtime: EnvironmentRuntime,
     *,
     prober: CapabilityProber,
-    control_handle: ProcessHandle | None = None,
+    control_handle: Any = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
@@ -7670,7 +7682,7 @@ def _poll_runtime_health(
     runtime.unhealthy_cause = None
     deadline = clock() + timeout
     while True:
-        if control_handle is not None and not control_handle.is_running():
+        if _control_handle_exited(control_handle):
             runtime.unhealthy_cause = FailureCause.AGENT_EXITED_BEFORE_READY
             return False
         if probe_runtime_health(manifest, runtime, prober=prober):
@@ -12113,13 +12125,16 @@ class ProcessRuntimeProvider:
 
         return [self._runtimes[index] for index in range(effective)]
 
-    def _control_handle_for(self, world_index: int) -> ProcessHandle | None:
+    def _control_handle_for(self, world_index: int) -> Any:
         if self._manifest is None or self._manifest.runtime.control_service is None:
             return None
         handles = self._world_handles.get(world_index)
         if not handles:
             return None
-        return handles.get(self._manifest.runtime.control_service)
+        spawned = handles.get(self._manifest.runtime.control_service)
+        if spawned is None:
+            return None
+        return spawned.handle if isinstance(spawned, SpawnedWorldProcess) else spawned
 
     def _provider_spec(self) -> ProviderLifecycleSpec | None:
         if self._manifest is None:

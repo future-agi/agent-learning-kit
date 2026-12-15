@@ -135,6 +135,11 @@ def test_harness_failure_and_terminal_event_failure_carry_optional_closed_cause(
         cause=cause,
     )
     assert failure.cause is cause
+    dumped = failure.model_dump(mode="json")
+    if cause is None:
+        assert "cause" not in dumped
+    else:
+        assert dumped["cause"] == cause.value
 
     wire: dict[str, object] = {
         "domain": failure.domain.value,

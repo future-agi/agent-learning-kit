@@ -26,6 +26,7 @@ from pydantic import (
     JsonValue,
     ValidationInfo,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -1168,6 +1169,13 @@ class HarnessFailure(BaseModel):
     retryable: bool = False
     details: dict[str, JsonValue] = Field(default_factory=dict)
     cause: FailureCause | None = None
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if self.cause is None:
+            data.pop("cause", None)
+        return data
 
     @property
     def owner(self) -> FailureOwner:
