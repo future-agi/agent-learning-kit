@@ -2797,3 +2797,86 @@ def test_the_checkpoint_copy_answers_a_tool_call_the_restart_cut_off(tmp_path):
     assert answer.id == "c9" and answer.name == "submit_scenario"
     assert "cut off" in answer.response["error"]
     assert asyncio.run(read(database)) == []
+
+
+@pytest.mark.parametrize("gap", [0.5, 0.0004])
+def test_each_cut_off_call_is_answered_beside_its_own_call(tmp_path, gap):
+    """Two calls made in separate events can both be open at a restart. Each gets its own
+    response, right after its call, so the model's next request pairs them."""
+    from google.adk.events import Event
+    from google.adk.flows.llm_flows.contents import _get_contents
+    from google.adk.sessions import DatabaseSessionService
+    from google.genai import types
+
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+
+    def service(path):
+        return DatabaseSessionService(db_url=f"sqlite+aiosqlite:///{path.as_posix()}")
+
+    database = tmp_path / ".futureagi-adk.db"
+    asked = 1_700_000_000.0
+
+    def called(call_id, invocation, at, branch=None):
+        call = types.FunctionCall(name=f"tool_{call_id}", args={}, id=call_id)
+        return Event(
+            author="model",
+            invocation_id=invocation,
+            branch=branch,
+            timestamp=at,
+            content=types.Content(role="model", parts=[types.Part(function_call=call)]),
+        )
+
+    async def write():
+        live = service(database)
+        session = await live.create_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
+        await live.append_event(session, called("c1", "i1", asked))
+        await live.append_event(
+            session, called("c2", "i2", asked + gap, branch="root.worker")
+        )
+        if hasattr(live, "close"):
+            await live.close()
+
+    async def read(path):
+        opened = service(path)
+        session = await opened.get_session(
+            app_name="app", user_id="u", session_id="conv-builder"
+        )
+        if hasattr(opened, "close"):
+            await opened.close()
+        return session.events
+
+    asyncio.run(write())
+    restored = tmp_path / "restored.db"
+    restored.write_bytes(_members(_workspace_archive(tmp_path))[".futureagi-adk.db"])
+    events = asyncio.run(read(restored))
+
+    assert [
+        (
+            [call.id for call in event.get_function_calls()],
+            [answer.id for answer in event.get_function_responses()],
+            event.invocation_id,
+            event.branch,
+        )
+        for event in events
+    ] == [
+        (["c1"], [], "i1", None),
+        ([], ["c1"], "i1", None),
+        (["c2"], [], "i2", "root.worker"),
+        ([], ["c2"], "i2", "root.worker"),
+    ]
+    following = Event(
+        author="user",
+        invocation_id="i3",
+        content=types.Content(role="user", parts=[types.Part(text="go on")]),
+    )
+    sent = [
+        [
+            (part.function_call or part.function_response).id
+            for part in content.parts
+            if part.function_call or part.function_response
+        ]
+        for content in _get_contents(None, [*events, following], "model")
+    ]
+    assert [ids for ids in sent if ids] == [["c1"], ["c1"], ["c2"], ["c2"]]
