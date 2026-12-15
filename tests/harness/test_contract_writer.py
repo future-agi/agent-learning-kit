@@ -2724,6 +2724,11 @@ ALLOWED: dict[tuple[str, str, str], tuple[int, str]] = {
         "copies the judge's source verdicts into the output for the platform's reseal",
     ),
     (
+        "fi.alk.harness.http_chat_call_runner",
+        "HttpChatCallRunner._run",
+        "_drive_conversation",
+    ): (1, _TRACE),
+    (
         "fi.alk.harness.retell_chat_call_runner",
         "RetellChatCallRunner._run",
         "_drive_conversation",

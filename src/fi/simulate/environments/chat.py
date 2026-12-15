@@ -306,15 +306,21 @@ class ChatEnvironment:
                     )
                 )
             if response.state:
-                memory.setdefault("state", {}).update(response.state)
-                _deep_merge(environment_state, response.state)
-                events.append(
-                    SimulationEvent(
-                        type="state_update",
-                        name="agent_state_update",
-                        payload=response.state,
+                agent_state = {
+                    key: value
+                    for key, value in response.state.items()
+                    if key != "world_contract"
+                }
+                if agent_state:
+                    memory.setdefault("state", {}).update(agent_state)
+                    _deep_merge(environment_state, agent_state)
+                    events.append(
+                        SimulationEvent(
+                            type="state_update",
+                            name="agent_state_update",
+                            payload=agent_state,
+                        )
                     )
-                )
 
             for adapter in environment_adapters:
                 snapshot = adapter.observe(
