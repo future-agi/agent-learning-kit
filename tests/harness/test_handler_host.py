@@ -755,3 +755,32 @@ def test_world_door_stdin_write_uses_call_deadline_and_closes_hanging_child(monk
     elapsed = time.monotonic() - started
     assert elapsed < 3.0
     handler_host._close_all()
+
+
+def test_slow_starting_child_over_2s_succeeds_with_default_startup_timeout(monkeypatch):
+    import sys
+    import time
+
+    from fi.alk.harness.world import handler_host
+
+    handler_host._close_all()
+    slow_child = (
+        "import json, sys, time\n"
+        "time.sleep(2.2)\n"
+        "payload = json.loads(sys.stdin.buffer.readline())\n"
+        "assert len(payload['world_door']) > 1000000\n"
+        "sys.stdout.write(json.dumps({'ok': True}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+    )
+    monkeypatch.setattr(
+        handler_host,
+        "_command",
+        lambda mode: [sys.executable, "-I", "-c", slow_child],
+    )
+    monkeypatch.setattr(handler_host, "_WORLD_DOOR", "x" * (2 * 1024 * 1024))
+    child = handler_host._Child("process")
+    try:
+        assert child.receive(deadline=time.monotonic() + 10.0) == {"ok": True}
+    finally:
+        child.close()
+        handler_host._close_all()

@@ -136,55 +136,99 @@ def test_claude_and_stage_propagate_delegate_writer_id() -> None:
     assert stage.tool_calls[f"loop:{_TOOL}"] == 1
 
 
-def test_stuck_writer_after_finished_writers_stalls_at_limit() -> None:
-    """Four earlier writers that failed once and stopped must not inflate a stuck writer's cap to 30."""
+def test_stuck_writer_after_finished_writers_stalls_at_twice_limit() -> None:
+    """Four earlier writers on the same text cap a single stuck writer at exactly 2 * LIMIT (12 own, 16 total)."""
     revision = 0
     watch = ValidationStall(lambda: revision)
     for idx, finished in enumerate(("w1", "w2", "w3", "w4"), start=1):
         assert _emit_failure(watch, f"early-{idx}", writer_id=finished) == ""
 
-    for attempt in range(1, ValidationStall.LIMIT + 1):
+    cap = 2 * ValidationStall.LIMIT
+    for attempt in range(1, cap + 1):
         blocker = _emit_failure(watch, f"stuck-{attempt}", writer_id="stuck")
-        if attempt < ValidationStall.LIMIT:
+        if attempt < cap:
             assert blocker == ""
         else:
             assert "repeated failures" in blocker
             assert _ERROR in blocker
 
 
-@pytest.mark.parametrize("n_writers", [8, 10])
-def test_many_parallel_writers_round_robin_stop_only_when_each_reaches_limit(n_writers: int) -> None:
-    """Eight or ten active parallel writers failing round-robin must not stop before LIMIT each."""
+@pytest.mark.parametrize(("n_writers", "expected_stop"), [(8, 48), (10, 60)])
+def test_many_parallel_writers_round_robin_stop_at_exact_limit_per_writer(
+    n_writers: int, expected_stop: int
+) -> None:
+    """Eight or ten active parallel writers stop at exactly LIMIT * n_writers (48 / 60)."""
     revision = 0
     watch = ValidationStall(lambda: revision)
     writers = [f"w{i}" for i in range(1, n_writers + 1)]
     idx = 0
-    for _round in range(ValidationStall.LIMIT - 1):
+    stopped_at = 0
+    for _round in range(ValidationStall.LIMIT):
         for writer in writers:
             idx += 1
             blocker = _emit_failure(watch, f"rr-{n_writers}-{idx}", writer_id=writer)
-            assert blocker == "", f"stopped early at {idx} before any writer hit LIMIT for {n_writers} writers"
-    stopped_at = 0
-    for writer in writers:
-        idx += 1
-        blocker = _emit_failure(watch, f"rr-{n_writers}-{idx}", writer_id=writer)
-        if blocker:
-            assert "repeated failures" in blocker
-            assert _ERROR in blocker
-            stopped_at = idx
+            if blocker:
+                assert "repeated failures" in blocker
+                assert _ERROR in blocker
+                stopped_at = idx
+                break
+        if stopped_at:
             break
-    assert stopped_at > (ValidationStall.LIMIT - 1) * n_writers
+    assert stopped_at == expected_stop
 
 
-def test_stuck_writer_after_nine_dead_writers_stalls_at_limit() -> None:
-    """Nine dead writers failing once must not inflate one stuck writer past LIMIT."""
+def test_stuck_writer_after_nine_dead_writers_stalls_at_twice_limit() -> None:
+    """Nine dead writers on the same text cap a single stuck writer at exactly 2 * LIMIT (12 own, 21 total)."""
     revision = 0
     watch = ValidationStall(lambda: revision)
     for i in range(1, 10):
         assert _emit_failure(watch, f"dead-{i}", writer_id=f"dead-{i}") == ""
+    cap = 2 * ValidationStall.LIMIT
+    for attempt in range(1, cap + 1):
+        blocker = _emit_failure(watch, f"stuck-{attempt}", writer_id="stuck")
+        if attempt < cap:
+            assert blocker == ""
+        else:
+            assert "repeated failures" in blocker
+
+
+def test_stuck_writer_interleaved_with_other_error_sibling_stalls_at_limit() -> None:
+    """A sibling failing with different error text must not keep a stuck writer running past LIMIT."""
+    revision = 0
+    watch = ValidationStall(lambda: revision)
     for attempt in range(1, ValidationStall.LIMIT + 1):
+        assert (
+            _emit_failure(
+                watch,
+                f"other-{attempt}",
+                writer_id="sibling",
+                text=f"other error #{attempt}",
+            )
+            == ""
+        )
         blocker = _emit_failure(watch, f"stuck-{attempt}", writer_id="stuck")
         if attempt < ValidationStall.LIMIT:
             assert blocker == ""
         else:
             assert "repeated failures" in blocker
+            assert _ERROR in blocker
+
+
+def test_stuck_writer_with_intermittent_same_text_sibling_capped_at_twice_limit() -> None:
+    """A same-text sibling firing every 5th failure must not let a stuck writer exceed 2 * LIMIT."""
+    revision = 0
+    watch = ValidationStall(lambda: revision)
+    stuck_tries = 0
+    stopped = False
+    for step in range(1, 20):
+        if step % 5 == 0:
+            blocker = _emit_failure(watch, f"sib-{step}", writer_id="sibling")
+        else:
+            stuck_tries += 1
+            blocker = _emit_failure(watch, f"stuck-{step}", writer_id="stuck")
+        if blocker:
+            assert "repeated failures" in blocker
+            assert _ERROR in blocker
+            stopped = True
+            break
+    assert stopped and stuck_tries == 10
