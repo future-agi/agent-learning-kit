@@ -1324,15 +1324,3 @@ def refuse_saved_contract(folder: Path, metadata: Mapping[str, Any] | None) -> s
         return None
     write_failure_file(failure, folder)
     return failure.code
-
-
-DEFAULT_E2B_BROWSER_TEMPLATE = "alk-hosted"
-DEFAULT_E2B_DESKTOP_TEMPLATE = "alk-hosted-desktop"
-
-
-def e2b_template_for_needs(environment_needs: tuple[str, ...] | list[str] | frozenset[str] | set[str] | None) -> str:
-    """Select the E2B sandbox template matching the contract's ``environment_needs`` (P1-7)."""
-    needs = {str(n).lower() for n in (environment_needs or ())}
-    if "desktop" in needs:
-        return os.environ.get("ALK_E2B_DESKTOP_TEMPLATE") or DEFAULT_E2B_DESKTOP_TEMPLATE
-    return os.environ.get("ALK_E2B_TEMPLATE") or DEFAULT_E2B_BROWSER_TEMPLATE

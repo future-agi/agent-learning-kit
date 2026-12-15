@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class DesktopApp:
-    """One desktop application available in ``Dockerfile.hosted.desktop``."""
+    """One desktop application available in ``Dockerfile.hosted``."""
 
     label: str
     binary: str
