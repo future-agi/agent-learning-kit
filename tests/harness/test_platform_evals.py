@@ -39,7 +39,8 @@ def test_ensure_updates_only_changed_instructions(monkeypatch, matches):
     manager.get_template.return_value = TemplateDetailResponse(
         id="t", name=name, instructions=wanted if matches else "old instructions", model="custom"
     )
-    monkeypatch.setattr("fi.evals.EvalTemplateManager", lambda: manager)
+    monkeypatch.setattr(platform_evals, "_client_kwargs", lambda: {})
+    monkeypatch.setattr("fi.evals.EvalTemplateManager", lambda **_: manager)
 
     assert platform_evals.ensure(name, claim, agent, rules)
     manager.get_template.assert_called_once_with("t")
