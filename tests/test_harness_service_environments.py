@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import os
 import shutil
@@ -3384,7 +3385,10 @@ def _env_config(tmp_path, monkeypatch, text, extra=None, override=None):
     for name, content in (extra or {}).items():
         target = tmp_path / name
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content)
     environment = _env_environment(tmp_path)
     if override is not None:
         (tmp_path / "o.yml").write_text(override)
@@ -3837,6 +3841,51 @@ def test_extends_is_read_from_the_folder_compose_reads_it_from(
         "extends outside the project",
         extra={"sub/inner.yml": _EXTENDS.format("../base.yml")},
     )
+
+
+# Compose reads a file saved as UTF-16 with a byte-order mark, so one it names cannot be passed
+# over because this reads UTF-8 only.
+_UTF16 = {
+    "little-endian": lambda text: codecs.BOM_UTF16_LE + text.encode("utf-16-le"),
+    "big-endian": lambda text: codecs.BOM_UTF16_BE + text.encode("utf-16-be"),
+}
+
+
+@pytest.mark.parametrize("order", sorted(_UTF16))
+@pytest.mark.parametrize(
+    ("compose", "inner"),
+    [
+        ("include:\n  - inner.yml\n", _EXTENDS.format("../other-job/base.yml")),
+        (
+            "services:\n  agent:\n    extends: {file: inner.yml, service: db}\n",
+            _EXTENDS.format("../other-job/base.yml"),
+        ),
+        ("include:\n  - inner.yml\n", "include:\n  - ../other-job/base.yml\n"),
+        (
+            "include:\n  - inner.yml\n",
+            "services:\n  db:\n    image: y\n    env_file: /etc/hostname\n",
+        ),
+    ],
+    ids=["extends-in-included", "extends-in-extended", "include-in-included", "env-file"],
+)
+def test_a_part_file_saved_as_utf_16_is_refused_not_passed_over(
+    tmp_path, monkeypatch, order, compose, inner
+):
+    source = _job_folder(tmp_path)
+    (tmp_path / "other-job" / "base.yml").write_text(_PLAIN)
+    _refused_project(
+        source,
+        monkeypatch,
+        compose,
+        "Compose file is not readable text",
+        extra={"inner.yml": _UTF16[order](inner)},
+    )
+
+
+def test_a_part_file_that_is_not_there_is_still_left_to_compose(tmp_path, monkeypatch):
+    source = _job_folder(tmp_path)
+    config = _env_config(source, monkeypatch, "include:\n  - gone.yml\n")
+    _validate_compose_security(config, source=source)
 
 
 def test_extends_in_an_override_file_is_read_from_the_project_folder(
