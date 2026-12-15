@@ -2826,7 +2826,7 @@ def _without_unsent_fields(body: dict[str, Any], draft: "ResultReceiptDraft") ->
     if "benchmark_verdict" not in draft.model_fields_set:
         body.pop("benchmark_verdict", None)
     if draft.failure is not None:
-        for name in ("retryable", "details"):
+        for name in ("retryable", "details", "cause"):
             if name not in draft.failure.model_fields_set:
                 body["failure"].pop(name, None)
 
