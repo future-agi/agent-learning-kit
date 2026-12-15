@@ -168,12 +168,17 @@ def make_handler(
 
     try:
         call_params = inspect.signature(world.call).parameters
-        pass_call_execution_id = "call_execution_id" in call_params or any(
+        has_var_keyword = any(
             param.kind is inspect.Parameter.VAR_KEYWORD
             for param in call_params.values()
         )
+        pass_call_execution_id = (
+            "call_execution_id" in call_params or has_var_keyword
+        )
+        pass_result_limit = "result_limit" in call_params or has_var_keyword
     except (TypeError, ValueError):
         pass_call_execution_id = False
+        pass_result_limit = False
 
     def call(
         name: str,
@@ -190,7 +195,7 @@ def make_handler(
             if pass_call_execution_id
             else {}
         )
-        if result_limit is not None:
+        if result_limit is not None and pass_result_limit:
             extra["result_limit"] = result_limit
         return world.call(
             name,
