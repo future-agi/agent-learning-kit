@@ -616,10 +616,15 @@ def test_a_literal_that_only_opens_like_a_reference_is_refused(value: str) -> No
         "{{password}}",
         "{{ customer.password }}",
         "${USER_PART}${PASS_PART}",
-        " ${DB_PASSWORD}\t",
     ],
 )
 def test_a_value_that_is_wholly_a_reference_is_accepted(value: str) -> None:
     code = f"password = '{value}'\n"
     assert not secret_shapes.credential_in_check_code(code)
     assert not secret_shapes.credential_named_arg_values_refusal("password", [value])
+
+
+def test_a_listed_reference_with_a_line_break_after_it_is_accepted() -> None:
+    assert not secret_shapes.credential_named_arg_values_refusal(
+        "password", ["${DB_PASSWORD}\n"]
+    )

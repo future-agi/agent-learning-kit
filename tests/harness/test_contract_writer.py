@@ -3478,9 +3478,11 @@ def test_a_runtime_repair_whose_command_holds_a_key_is_refused_and_saves_nothing
                     command=["python", "app.py", "--token", key],
                     interface=RuntimeInterface(kind="http", port=8080, path="/chat"),
                 ),
-                evidence_paths=["service/pyproject.toml", "service/app.py"],
+                evidence_paths=("service/pyproject.toml", "service/app.py"),
+                diagnostic_codes=("generated_runtime_plan_invalid",),
                 summary="Run the HTTP service declared by the submitted component.",
             ),
+            allowed_diagnostic_codes={"generated_runtime_plan_invalid"},
         )
 
     assert "runtime.command" in str(refused.value)
