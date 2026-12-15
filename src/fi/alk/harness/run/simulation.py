@@ -215,6 +215,13 @@ async def simulate(
             concurrency,
         )
         concurrency = 1
+    elif spoken_to(contract) and concurrency != 1:
+        logger.warning(
+            "voice scenarios share process environment and remote assistant routing; "
+            "forcing concurrency from %s to 1",
+            concurrency,
+        )
+        concurrency = 1
     run_id = run_id or new_run_id()
     root = run_root(destination, run_id)
     root.mkdir(parents=True, exist_ok=True)
