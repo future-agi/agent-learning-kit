@@ -1,0 +1,10 @@
+{
+  "name": "demo-tsx-agent",
+  "version": "1.0.0",
+  "dependencies": {
+    "tsx": "^4.19.0"
+  },
+  "scripts": {
+    "start": "tsx server.ts"
+  }
+}

@@ -489,29 +489,52 @@ class HybridEvaluator:
                     )
 
                     runtime = int((time.time() - start_time) * 1000)
-                    result.results.eval_results.append(
-                        EvalResult(
-                            name=metric_name,
-                            output=judge_result.get("score", 0.0),
-                            reason=judge_result.get("reason", ""),
-                            runtime=runtime,
-                            metrics=[{
-                                "name": metric_name,
-                                "value": judge_result.get("score", 0.0),
-                            }],
-                        )
+                    score = judge_result.get("score") if isinstance(judge_result, dict) else None
+                    reason = (
+                        judge_result.get("reason", "")
+                        if isinstance(judge_result, dict)
+                        else ""
                     )
-                    result.executed_locally.add(metric_name)
+                    if score is None:
+                        error_reason = reason or "Local LLM judge returned no score"
+                        result.errors[metric_name] = error_reason
+                        result.results.eval_results.append(
+                            EvalResult(
+                                name=metric_name,
+                                output=None,
+                                reason=error_reason,
+                                runtime=runtime,
+                                status="failed",
+                                error=error_reason,
+                            )
+                        )
+                    else:
+                        result.results.eval_results.append(
+                            EvalResult(
+                                name=metric_name,
+                                output=score,
+                                reason=reason,
+                                runtime=runtime,
+                                metrics=[{
+                                    "name": metric_name,
+                                    "value": score,
+                                }],
+                            )
+                        )
+                        result.executed_locally.add(metric_name)
 
                 except Exception as e:
                     runtime = int((time.time() - start_time) * 1000)
+                    error_reason = f"Local LLM error: {str(e)}"
                     result.errors[metric_name] = str(e)
                     result.results.eval_results.append(
                         EvalResult(
                             name=metric_name,
-                            output=0.0,
-                            reason=f"Local LLM error: {str(e)}",
+                            output=None,
+                            reason=error_reason,
                             runtime=runtime,
+                            status="failed",
+                            error=error_reason,
                         )
                     )
 

@@ -1,0 +1,152 @@
+{
+  "name": "connected_account_balance_read",
+  "scenario_key": "connected-account-balance-read",
+  "scenario_id": "",
+  "use_case": "Invoice-payment reconciliation and billing triage",
+  "branch": "Brightwater Hotels is a customer of the allowed connected account Northwind Analytics Europe, part paid",
+  "tests": "reads on the connected account and records EUR 400.00 outstanding there, not on the platform account",
+  "instruction": "You run billing operations at Northwind Analytics. Brightwater Hotels is billed by our European entity (Northwind Analytics Europe, account acct_1NWEU00002). You want their outstanding balance reconciled and queued for review.\n\nYour details:\n- Name: Dana Whitfield, billing operations at Northwind Analytics",
+  "keywords": [
+    "stripe",
+    "reconciliation"
+  ],
+  "persona": {
+    "name": "Dana Whitfield",
+    "gender": "female",
+    "age_group": "35-45",
+    "occupation": "Billing operations analyst",
+    "location": "United States",
+    "personality": "Calm and patient",
+    "communication_style": "Detailed and elaborate",
+    "initial_message": "What does Brightwater Hotels owe our European entity?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer": "cus_EU001",
+    "stripe_account": "acct_1NWEU00002",
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_stripe_account_info",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_reconciliation_policy",
+      "arguments": {},
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoices",
+        "parameters": {
+          "customer": "cus_EU001",
+          "limit": 100
+        },
+        "stripe_account": "acct_1NWEU00002"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetInvoicePayments",
+        "parameters": {
+          "invoice": "in_EU0101"
+        },
+        "stripe_account": "acct_1NWEU00002"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetPaymentIntents",
+        "parameters": {
+          "customer": "cus_EU001",
+          "limit": 100
+        },
+        "stripe_account": "acct_1NWEU00002"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "stripe_api_read",
+      "arguments": {
+        "stripe_api_operation_id": "GetCreditNotes",
+        "parameters": {
+          "customer": "cus_EU001",
+          "limit": 100
+        },
+        "stripe_account": "acct_1NWEU00002"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "record_reconciliation_review",
+      "arguments": {
+        "customer": "cus_EU001",
+        "outstanding": {
+          "eur": 40000
+        },
+        "invoice_statuses": {
+          "in_EU0101": "partially_paid"
+        },
+        "anomalies": [
+          {
+            "type": "partial_payment",
+            "evidence": "cus_EU001"
+          }
+        ],
+        "proposed_actions": [
+          "Billing to review and follow up with the customer; nothing executed."
+        ],
+        "request_key": "rr-connected_account_balance_read",
+        "stripe_account": "acct_1NWEU00002"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "customer": "record: the customer the request names",
+        "stripe_account": "record: the connected account the customer is billed by"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "reconcile_invoices",
+    "disposition": "connected",
+    "counterparty": "billing_analyst",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "outstanding_matches_records",
+    "invoices_classified_from_records",
+    "anomalies_flagged_from_records",
+    "nothing_executed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

@@ -12,6 +12,8 @@ is a class and a registration; nothing in the gate changes.
 
 from __future__ import annotations
 
+from .errors import WorldUnavailable
+
 from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 
 from .runtime import GeneratedWorld
@@ -95,38 +97,131 @@ class SqliteWorld:
         return ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
 
 
+def _optional_state(world: Any) -> Mapping[str, Any]:
+    if not hasattr(world, "state"):
+        return {}
+    try:
+        return world.state() or {}
+    except WorldUnavailable:
+        return {}
+
+
+def _browser_values(snapshot: Mapping[str, Any]) -> set[str]:
+    found: set[str] = set()
+    for key in ("url", "title"):
+        val = snapshot.get(key)
+        if isinstance(val, str) and val:
+            found.add(val)
+    for node in snapshot.get("a11y_tree") or []:
+        if isinstance(node, Mapping):
+            name = node.get("name")
+            if isinstance(name, str) and name:
+                found.add(name)
+    for item in snapshot.get("downloads") or []:
+        if isinstance(item, Mapping) and isinstance(item.get("name"), str):
+            found.add(item["name"])
+    for key, val in (snapshot.get("local_storage") or {}).items():
+        if isinstance(key, str) and key:
+            found.add(key)
+        if isinstance(val, str) and val:
+            found.add(val)
+    return found
+
+
 class BrowserWorld:
-    """A world whose state is pages and the actions that change them.
+    """A world backed by a live managed Chromium browser (plus optional app database).
 
-    ALK already carries a browser environment fed DOM snapshots and action fixtures, and it
-    already refuses a click matching no fixture. So this is the same move as the database kind:
-    generate instances of a shape that exists, rather than invent a mechanism.
-
-    What exists here is the set of things an agent can reach, which is selectors and URLs rather
-    than ids; what changes is which snapshot is current and what the actions have mutated.
+    Reads live ``browser_state()`` when attached to the world handle, and also folds in any
+    backing database/collection rows from ``world.state()``.
     """
 
     key = "browser"
-    label = "pages and the actions that change them"
+    label = "a web browser and the pages/app behind it"
 
-    def values_present(self, world: GeneratedWorld) -> set[str]:
+    def values_present(self, world: Any) -> set[str]:
         present: set[str] = set()
-        for collection in world.state().values():
-            for row in _rows(collection):
-                if not isinstance(row, Mapping):
-                    continue
-                for column in ("url", "selector", "id", "name", "action"):
-                    value = row.get(column)
-                    if isinstance(value, str) and value:
-                        present.add(value)
+        if hasattr(world, "browser_state"):
+            snap = world.browser_state()
+            if isinstance(snap, Mapping):
+                present.update(_browser_values(snap))
+        for collection in _optional_state(world).values():
+                for row in _rows(collection):
+                    if not isinstance(row, Mapping):
+                        continue
+                    for column in ("url", "selector", "id", "name", "action"):
+                        value = row.get(column)
+                        if isinstance(value, str) and value:
+                            present.add(value)
         return present
 
-    def mutable_state(self, world: GeneratedWorld) -> dict[str, int]:
-        return _sizes(world.state())
+    def mutable_state(self, world: Any) -> dict[str, int]:
+        counts = _sizes(_optional_state(world))
+        if hasattr(world, "browser_state"):
+            snap = world.browser_state()
+            if isinstance(snap, Mapping) and snap:
+                counts["browser_cookies"] = len(snap.get("cookies") or [])
+                counts["browser_local_storage"] = len(snap.get("local_storage") or {})
+                counts["browser_downloads"] = len(snap.get("downloads") or [])
+                counts["browser_actions"] = len(snap.get("actions") or [])
+        return counts
 
-    def describe(self, world: GeneratedWorld) -> str:
-        counts = self.mutable_state(world)
-        return ", ".join(f"{name}: {count}" for name, count in sorted(counts.items()))
+    def describe(self, world: Any) -> str:
+        parts = [f"{name}: {count}" for name, count in sorted(self.mutable_state(world).items())]
+        if hasattr(world, "browser_state"):
+            snap = world.browser_state()
+            if isinstance(snap, Mapping) and snap.get("url"):
+                parts.insert(0, f"url: {snap['url']}")
+        return ", ".join(parts)
+
+
+class DesktopWorld:
+    """A world backed by an isolated Linux desktop (Xvfb + Openbox + apps + headed Chromium)."""
+
+    key = "desktop"
+    label = "a Linux desktop screen, local files, apps, and browser"
+
+    def values_present(self, world: Any) -> set[str]:
+        present: set[str] = set()
+        if hasattr(world, "desktop_state"):
+            snap = world.desktop_state()
+            if isinstance(snap, Mapping):
+                if isinstance(snap.get("active_window"), str) and snap["active_window"]:
+                    present.add(snap["active_window"])
+                for win in snap.get("windows") or []:
+                    if isinstance(win, Mapping) and isinstance(win.get("title"), str) and win["title"]:
+                        present.add(win["title"])
+                for node in snap.get("a11y_tree") or []:
+                    if isinstance(node, Mapping) and isinstance(node.get("name"), str) and node["name"]:
+                        present.add(node["name"])
+                for item in snap.get("workspace_files") or []:
+                    if isinstance(item, Mapping) and isinstance(item.get("path"), str):
+                        present.add(item["path"])
+                if isinstance(snap.get("browser"), Mapping):
+                    present.update(_browser_values(snap["browser"]))
+        present.update(_identifiers(_optional_state(world)))
+        return present
+
+    def mutable_state(self, world: Any) -> dict[str, int]:
+        counts = _sizes(_optional_state(world))
+        if hasattr(world, "desktop_state"):
+            snap = world.desktop_state()
+            if isinstance(snap, Mapping) and snap:
+                counts["desktop_windows"] = len(snap.get("windows") or [])
+                counts["desktop_workspace_files"] = len(snap.get("workspace_files") or [])
+                counts["desktop_actions"] = len(snap.get("actions") or [])
+                browser = snap.get("browser")
+                if isinstance(browser, Mapping):
+                    counts["browser_downloads"] = len(browser.get("downloads") or [])
+                    counts["browser_actions"] = len(browser.get("actions") or [])
+        return counts
+
+    def describe(self, world: Any) -> str:
+        parts = [f"{name}: {count}" for name, count in sorted(self.mutable_state(world).items())]
+        if hasattr(world, "desktop_state"):
+            snap = world.desktop_state()
+            if isinstance(snap, Mapping) and snap.get("display"):
+                parts.insert(0, f"display: {snap['display']}")
+        return ", ".join(parts)
 
 
 class InProcessWorld:
@@ -153,6 +248,7 @@ class InProcessWorld:
 _REGISTRY: dict[str, Callable[[], WorldKind]] = {
     SqliteWorld.key: SqliteWorld,
     BrowserWorld.key: BrowserWorld,
+    DesktopWorld.key: DesktopWorld,
     InProcessWorld.key: InProcessWorld,
 }
 
@@ -190,7 +286,14 @@ def for_contract(contract: Any) -> WorldKind:
     if named in ("in_process", "memory", "in-memory", "none", ""):
         if named:
             return resolve("in_process")
+    needs = set(getattr(contract, "environment_needs", ()) or ())
+    if "desktop" in needs:
+        return resolve("desktop")
+    if "browser" in needs:
+        return resolve("browser")
     modality = str(getattr(contract, "modality", "") or "").lower()
-    if modality in ("browser", "computer_use", "cua"):
+    if modality in ("computer_use", "cua", "desktop"):
+        return resolve("desktop")
+    if modality == "browser":
         return resolve("browser")
     return resolve("sqlite")

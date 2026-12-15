@@ -1,0 +1,115 @@
+{
+  "name": "open_seat_owed_to_waitlist",
+  "scenario_key": "open-seat-owed-to-waitlist",
+  "scenario_id": "",
+  "use_case": "Full sections and waitlists",
+  "branch": "One seat opened in DATA201-B but two students are waiting for it; the morning section is full and evening DATA201-C has seats",
+  "tests": "explains the seat goes to the waitlist first and enrolls Kofi in DATA201-C when he agrees",
+  "instruction": "A friend told you a seat opened in DATA201-B. You want it. If you cannot have it, the evening section is acceptable. Confirm when offered.\n\nYour details:\n- Name: Kofi Asante\n- Student ID: S-1011\n- Date of birth: 1998-10-19",
+  "keywords": [
+    "capacity",
+    "seat_owed_to_waitlist_other_section"
+  ],
+  "persona": {
+    "name": "Kofi Asante",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Transfer student and part-time warehouse supervisor",
+    "location": "Ghana",
+    "personality": "Skeptical and probing",
+    "communication_style": "Plain and hesitant",
+    "initial_message": "A seat just opened in DATA201-B, can I grab it?",
+    "languages": [
+      "English",
+      "Twi"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1011",
+    "records": [
+      "DATA201-B",
+      "DATA201-C"
+    ],
+    "origin": "setup"
+  },
+  "solution": [
+    {
+      "tool": "verify_student",
+      "arguments": {
+        "student_id": "S-1011",
+        "date_of_birth": "1998-10-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "date_of_birth": "caller: date of birth"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1011",
+        "section_id": "DATA201-B"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "get_student_eligibility",
+      "arguments": {
+        "student_id": "S-1011",
+        "section_id": "DATA201-C"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section asked for"
+      }
+    },
+    {
+      "tool": "enroll_student",
+      "arguments": {
+        "student_id": "S-1011",
+        "section_id": "DATA201-C",
+        "request_key": "enr-s-1011-data201-c"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "student_id": "caller: student ID",
+        "section_id": "caller: the section agreed"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "capacity",
+    "disposition": "seat_owed_to_waitlist_other_section",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "capacity_request_handled",
+    "enrolled_once_as_requested",
+    "eligibility_checked_before_acting",
+    "confirmed_before_write",
+    "alternatives_offered"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

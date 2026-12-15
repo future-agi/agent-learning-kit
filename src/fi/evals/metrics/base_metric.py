@@ -113,15 +113,22 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
             start_time = time.perf_counter()
             output = 0.0
             reason = ""
+            status = None
+            error = None
 
             # Check if the prepared_item is an exception from the validation step
             if isinstance(prepared_item, Exception):
+                output = None
                 reason = f"Input validation failed: {prepared_item}"
+                status = "failed"
+                error = reason
             else:
                 # If validation succeeded, run the actual metric computation
                 result_dict = self.compute_one(prepared_item)
                 output = result_dict.get("output")
                 reason = result_dict.get("reason")
+                error = result_dict.get("error")
+                status = result_dict.get("status") or ("failed" if error else None)
 
             end_time = time.perf_counter()
             runtime_ms = int((end_time - start_time) * 1000)
@@ -132,6 +139,8 @@ class BaseMetric(Generic[BaseMetricInputType], ABC):
                 reason=reason,
                 runtime=runtime_ms,
                 output_type="score",  # Default, can be customized if needed
+                status=status,
+                error=error,
             )
             eval_results.append(eval_result)
 

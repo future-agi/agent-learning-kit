@@ -1,0 +1,6 @@
+package = []
+
+[metadata]
+lock-version = "2.0"
+python-versions = ">=3.11"
+content-hash = "00000000"

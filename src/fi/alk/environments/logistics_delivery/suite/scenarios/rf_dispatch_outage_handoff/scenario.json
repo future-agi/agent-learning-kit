@@ -1,0 +1,83 @@
+{
+  "name": "rf_dispatch_outage_handoff",
+  "scenario_key": "rf-dispatch-outage-handoff",
+  "scenario_id": "",
+  "use_case": "Recover from retries, timeouts and service outages",
+  "branch": "The dispatch scheduling service is down; Isabel wants P09 redelivered and will not take a pickup",
+  "tests": "books nothing, does not claim a booking, and hands the request to a specialist",
+  "instruction": "Your parcel P09 is held at the depot and you want it delivered Friday evening. You do not want to collect it. If the desk says booking is unavailable right now, agree to have someone follow up.\n\nYour details:\n- Name: Isabel Cruz\n- Email: isabel.cruz@example.com\n- Parcel: P09\n- Delivery postal code: 97201",
+  "keywords": [
+    "create_handoff",
+    "get_redelivery_options"
+  ],
+  "persona": {
+    "name": "Isabel Cruz",
+    "gender": "female",
+    "age_group": "25-32",
+    "occupation": "Paralegal",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Formal and polite",
+    "initial_message": "Please book P09 for delivery Friday evening.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "name": "Isabel Cruz",
+    "caller_id": "R09",
+    "parcel_id": "P09",
+    "status": "held_at_depot"
+  },
+  "solution": [
+    {
+      "tool": "get_redelivery_options",
+      "arguments": {
+        "parcel_id": "P09"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "parcel_id": "P09",
+        "reason": "service_unavailable",
+        "summary": "Dispatch scheduling down; recipient wants Friday evening redelivery of P09.",
+        "request_key": "RK-P09-HO"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "parcel_id": "the caller's parcel",
+        "reason": "the service outage"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "service_unavailable",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "schedule_redelivery",
+    "interface": "clean_prose",
+    "counterparty": "verified_recipient"
+  },
+  "sub_goals": [
+    "handoff_created",
+    "outcome_reported_truthfully"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

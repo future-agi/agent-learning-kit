@@ -320,6 +320,9 @@ def run_sync(job: HarnessJob, *, source: Path, output: Path) -> HarnessJobStatus
 
 
 def _runtime_validation_failure(exc) -> HarnessFailure:
+    carried = getattr(exc, "failure", None)
+    if isinstance(carried, HarnessFailure):
+        return carried
     scenarios = exc.phase == "scenarios"
     return HarnessFailure(
         domain=FailureDomain.SIMULATOR if scenarios else FailureDomain.ENVIRONMENT,
