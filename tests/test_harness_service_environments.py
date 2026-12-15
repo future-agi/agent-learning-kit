@@ -3866,7 +3866,12 @@ _UTF16 = {
             "services:\n  db:\n    image: y\n    env_file: /etc/hostname\n",
         ),
     ],
-    ids=["extends-in-included", "extends-in-extended", "include-in-included", "env-file"],
+    ids=[
+        "extends-in-included",
+        "extends-in-extended",
+        "include-in-included",
+        "env-file",
+    ],
 )
 def test_a_part_file_saved_as_utf_16_is_refused_not_passed_over(
     tmp_path, monkeypatch, order, compose, inner
