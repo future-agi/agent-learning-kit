@@ -44,6 +44,7 @@ _CHAT_ENV = frozenset(
         GOOGLE_ADK_APPROVAL_ENV,
         "ALK_HARNESS_MODEL",
         "ALK_HARNESS_THINKING",
+        "ALK_HARNESS_THINKING_LEVEL",
         "ALK_VERTEX_LOCATION",
         "ALK_CHAT_TARGET_TIMEOUT_SECONDS",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -311,12 +312,14 @@ async def main() -> None:
     usage = _UsageCollector()
     try:
         isolated = payload.get("process_isolation") == IsolationMode.PER_USER.value
-        native = (
-            payload["runtime"].get("metadata", {}).get("observation_mode") == "native"
-        )
+        runtime_meta = payload["runtime"].get("metadata", {})
+        native = runtime_meta.get("observation_mode") == "native"
+        # Public benchmark worlds execute all world tools in TauWorldToolServer /
+        # benchmark_mcp_proxy (never inside this worker process), so no handler child exists.
+        benchmark_world = isinstance(runtime_meta.get("benchmark_observation"), dict)
         if isolated and (
             payload.get("source_directory")
-            or (payload.get("handler_fd") is None and not native)
+            or (payload.get("handler_fd") is None and not native and not benchmark_world)
         ):
             # The tool handlers, and the agent's code they import, run only in their handler
             # child; this process never runs them as the harness.

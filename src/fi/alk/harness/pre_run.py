@@ -156,8 +156,10 @@ async def generate(
     write: Write,
 ) -> PreRunSession:
     """The session with its thread written by its actors, and the fingerprint it was written from. A mocked actor
-    writes nothing of its own: only the messages the writer gave it stay. Never raises: an actor whose turn fails
-    passes."""
+    writes nothing of its own: only the messages the writer gave it stay. For a stored session a turn whose writer
+    fails (the actor's model erred, timed out or was rate limited) raises that error: a thread cut short by an outage
+    is never stamped as written, so it stays stale and is written again. A per-trial session is written inside its
+    trial, where an actor whose turn fails passes."""
     cap = session.max_messages or LIMIT_DEFAULTS["max_messages"]
     where = session.where or {}
     action = str(where.get("action") or "")
@@ -184,7 +186,9 @@ async def generate(
                 )
                 if inspect.isawaitable(raw):
                     raw = await raw
-            except Exception:  # noqa: BLE001 - one actor's failed turn is a pass, never a failed scenario
+            except Exception:  # noqa: BLE001 - inside a trial, one actor's failed turn is a pass
+                if not session.per_trial:
+                    raise
                 continue
             said = _read(raw)
             if not said or not str(said.get("text") or "").strip():
@@ -288,7 +292,9 @@ def _model_writer(default_model: str | None) -> Write:
 async def refresh_stale(authoring: Any, write: Write | None = None) -> list[str]:
     """Before sealing: every scenario whose pre-run session is stale (never written, or written from an actor record
     or situation that has since changed) gets that session written again, so nothing stale is ever sealed. Returns the
-    scenarios rewritten. A scenario that cannot be read is left for the seal's own checks."""
+    scenarios rewritten. A scenario that cannot be read is left for the seal's own checks. When an actor's model fails
+    while a session is written, its error is raised before that scenario's file is touched: the scenario keeps its
+    last thread and fingerprint, stays stale, and the seal that called this stops instead of sealing it."""
     from pathlib import Path
 
     from .actors import load_actors

@@ -348,6 +348,35 @@ def _redact_benchmark_artifacts(
     return value
 
 
+def _redact_failure_details(
+    value: Any,
+    extra_secret_values: tuple[str, ...] = (),
+) -> Any:
+    from .artifact_masking import mask_call_content
+
+    return mask_call_content(value, extra_secret_values)
+
+
+# Here, beside the redaction it feeds, and not in hosted_entrypoint (which re-exports it): a reading's
+# log filter reads the secrets on its first record, and importing that module then -- compiling
+# it and building its models, holding the interpreter -- stalled the conversation it was logging.
+def peek_secret_values(secrets_path: Path) -> tuple[str, ...]:
+    """A non-destructive read of `/run/futureagi/secrets.json`'s VALUES ONLY, for outbound
+    redaction (`extra_secret_values` — outbound.py's `redact_outbound_text`). §0.3's lifetime rule
+    ("the provisioner loads this file into memory at startup and deletes it") is honored by
+    `ProcessRuntimeProvider` itself; this is an additional, side-effect-free read (no unlink) done
+    once at boot so free-text event/log/failure fields can be scrubbed of every resolved secret
+    value, not just URL userinfo. Never fatal: a missing/malformed file just means no extra values
+    to scrub, matching `redact_outbound_text`'s own `extra_secret_values=()` default."""
+    try:
+        raw = json.loads(secrets_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(raw, dict):
+        return ()
+    return tuple(str(value) for value in raw.values() if value)
+
+
 def redact_outbound_text(
     value: str,
     extra_secret_values: tuple[str, ...] = (),
@@ -1076,6 +1105,10 @@ def build_event_record(
             if isinstance(failure.get("message"), str):
                 redacted_failure["message"] = _masked(
                     failure["message"], extra_secret_values
+                )
+            if failure.get("details") is not None:
+                redacted_failure["details"] = _redact_failure_details(
+                    failure["details"], extra_secret_values
                 )
             payload["failure"] = redacted_failure
     payload = _storable(payload)
@@ -2708,6 +2741,8 @@ class CallSummary(BaseModel):
     duplicate_commits: int = Field(default=0, ge=0)
     # RL path B: the agent's model calls the trainer's relay forwarded in this episode; sent only on such a run.
     policy_calls: int | None = Field(default=None, ge=0)
+    policy_attempted_calls: int | None = Field(default=None, ge=0)
+    attempt_id: str | None = Field(default=None, min_length=1)
     # RL path B: the rules the trainer's reward is computed by (`terminal_verdict.REWARD_DEFINITION`), so Platform
     # can refuse to label a reward scored by rules it does not know.
     reward_definition: str | None = None
@@ -2765,6 +2800,8 @@ _LATER_CALL_FIELDS = frozenset(
         "skill_usage",
         "duplicate_commits",
         "policy_calls",
+        "policy_attempted_calls",
+        "attempt_id",
         "reward_definition",
         "mode",
     }
@@ -2919,11 +2956,15 @@ def build_result_receipt(
         for item in evaluations
     ]
     if isinstance(failure, dict):
-        updates = {
+        updates: dict[str, Any] = {
             key: _redact(failure[key])
             for key in ("code", "message")
             if isinstance(failure.get(key), str)
         }
+        if failure.get("details") is not None:
+            updates["details"] = _redact_failure_details(
+                failure["details"], extra_secret_values
+            )
         if updates:
             failure = {**failure, **updates}
 
@@ -3077,6 +3118,11 @@ class ArtifactKind(str, Enum):
     RECORDING_STEREO = "recording_stereo"
     RECORDING_CUSTOMER = "recording_customer"
     RECORDING_ASSISTANT = "recording_assistant"
+    RECORDING_VIDEO = "recording_video"
+    VISUAL_TIMELINE = "visual_timeline"
+    SCREENSHOT = "screenshot"
+    CUA_GUARDS = "cua_guards"
+    RLDS_TRAJECTORY = "rlds_trajectory"
     TRANSCRIPT = "transcript"
     TOOL_TRACE = "tool_trace"
     # The world's records at a trial's end, with its action log: kept so a fixed check can grade the trial again.
@@ -3117,6 +3163,7 @@ _RECORDING_ARTIFACT_KINDS = frozenset(
         ArtifactKind.RECORDING_STEREO,
         ArtifactKind.RECORDING_CUSTOMER,
         ArtifactKind.RECORDING_ASSISTANT,
+        ArtifactKind.RECORDING_VIDEO,
     }
 )
 
@@ -3134,28 +3181,39 @@ def priority_class(kind: ArtifactKind) -> int:
 
 class ArtifactBudgetTracker:
     """Client-side mirror of "budget = upload admission ... the guest enforces it first": a
-    per-job cumulative cap across attempts, deduplicated by digest. `would_admit` is a pure check a
-    caller makes before calling `ArtifactsClient.upload` for a non-reserved kind; when it returns
-    `False` the upload is skipped (and named in a `log` event -- the caller's job, not this
-    tracker's). This class does not sequence "refused newest-first" itself -- it has no visibility
-    into candidate ordering across scenarios, which only the scheduler (P9) has; it supplies the
-    admission arithmetic that policy is built on.
+    per-attempt cap (each attempt's guest starts at 0, matching the platform), deduplicated by
+    digest. `would_admit` is a pure check a caller makes before calling `ArtifactsClient.upload`
+    for a non-reserved kind; when it returns `False` the upload is skipped (and named in a `log`
+    event -- the caller's job, not this tracker's). This class does not sequence "refused
+    newest-first" itself -- it has no visibility into candidate ordering across scenarios, which
+    only the scheduler (P9) has; it supplies the admission arithmetic that policy is built on.
+
+    `protected_evidence_bytes` (default 0 -- matches older platforms that do not send it): bytes
+    of `max_artifact_bytes` reserved exclusively for tier-0 evidence kinds (`build`, `transcript`,
+    `tool_trace`, `world_state`, `result`, `log`), subtracted (clamped to `max_artifact_bytes`)
+    from what non-reserved media candidates (tiers 1 and 2) may consume. Tier-0 kinds remain
+    always admitted on the guest side; the platform's per-attempt cap is the hard ceiling.
 
     `recording_headroom_bytes` (N16, default 0 -- no behavior change unless a caller opts in):
     bytes of the remaining budget reserved for recordings not yet seen, subtracted from what a
-    `trace`/`log`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
+    `trace`/`other` (priority class 2) candidate is allowed to consume. This tracker has no
     visibility into how many recording bytes are still coming (only the scheduler does), so it
     cannot give a perfect answer -- reserving a caller-supplied headroom is the honest, testable
-    subset of "recordings next; trace/log/other last" this class alone can enforce.
+    subset of "recordings next; trace/other last" this class alone can enforce.
     """
 
     def __init__(
-        self, max_artifact_bytes: int, *, recording_headroom_bytes: int = 0
+        self,
+        max_artifact_bytes: int,
+        *,
+        recording_headroom_bytes: int = 0,
+        protected_evidence_bytes: int = 0,
     ) -> None:
         self._max_bytes = max_artifact_bytes
         self._admitted_bytes = 0
         self._seen_digests: set[str] = set()
         self._recording_headroom_bytes = recording_headroom_bytes
+        self._protected_evidence_bytes = max(0, protected_evidence_bytes)
 
     def would_admit(self, kind: ArtifactKind, size: int, *, digest: str) -> bool:
         if digest in self._seen_digests:
@@ -3164,6 +3222,7 @@ class ArtifactBudgetTracker:
         if tier == 0:
             return True
         remaining = self._max_bytes - self._admitted_bytes
+        remaining -= min(self._protected_evidence_bytes, self._max_bytes)
         if tier == 2:
             remaining -= self._recording_headroom_bytes
         return size <= remaining
@@ -3266,6 +3325,11 @@ _DEFAULT_ARTIFACT_CONTENT_TYPES: dict[ArtifactKind, str] = {
     ArtifactKind.RECORDING_STEREO: "video/mp4",
     ArtifactKind.RECORDING_CUSTOMER: "video/mp4",
     ArtifactKind.RECORDING_ASSISTANT: "video/mp4",
+    ArtifactKind.RECORDING_VIDEO: "video/webm",
+    ArtifactKind.VISUAL_TIMELINE: "application/json",
+    ArtifactKind.CUA_GUARDS: "application/json",
+    ArtifactKind.RLDS_TRAJECTORY: "application/jsonl",
+    ArtifactKind.SCREENSHOT: "image/png",
     ArtifactKind.TRANSCRIPT: "application/json",
     ArtifactKind.RESULT: "application/json",
 }
@@ -3296,6 +3360,20 @@ def _artifact_content_type(kind: ArtifactKind, data: bytes) -> str:
             return "audio/wav"
         if len(data) >= 12 and data[4:8] == b"ftyp":
             return "video/mp4"
+    if kind is ArtifactKind.RECORDING_VIDEO:
+        if data.startswith(b"\x1a\x45\xdf\xa3"):
+            return "video/webm"
+        if len(data) >= 12 and data[4:8] == b"ftyp":
+            return "video/mp4"
+        return "video/webm"
+    if kind is ArtifactKind.SCREENSHOT:
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            return "image/webp"
+        if data.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        return "image/png"
     return _default_content_type(kind)
 
 

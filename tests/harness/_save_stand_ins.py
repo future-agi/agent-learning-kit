@@ -16,7 +16,8 @@ child swaps these in after its trial. Each one runs the real check unless told o
   ``{"value": <str>}``, or
   ``{"first": <n>, "how": "raise" | "exit"}``, which does that in its first ``n`` calls and then
   reads for real (the count is kept in ``.instrumentation-calls`` at the root, since each
-  restarted child is a new process).
+  restarted child is a new process); with ``"after": <file name>`` it first waits for that file
+  beside the session file, so a test decides when the first answer lands.
 """
 
 from __future__ import annotations
@@ -113,6 +114,12 @@ def instrumentation(source_root, reached=(), *, manifests=True):
     if said == "raise":
         raise OSError("stand-in instrumentation raised")
     if isinstance(said, dict) and "first" in said and source_root is not None:
+        if "after" in said:
+            # Beside the session file, which may be above the folder this part is given.
+            gos = [folder / said["after"] for folder in [Path(source_root), *Path(source_root).parents][:4]]
+            until = time.monotonic() + _LONGEST_WAIT
+            while not any(go.exists() for go in gos) and time.monotonic() < until:
+                time.sleep(0.005)
         calls = Path(source_root) / ".instrumentation-calls"
         with open(calls, "a", encoding="utf-8") as log:
             log.write("x")
@@ -143,8 +150,8 @@ def tool_evidence(contract, source, subfolder=None):
     return problems
 
 
-def copy_prompt(contract, source_root):
-    problems = _real_copy(contract, source_root)
+def copy_prompt(contract, source_root, **options):
+    problems = _real_copy(contract, source_root, **options)
     if _act("prompt_copy", Path(source_root)) == "refuse":
         problems.append("stand-in: prompt_copy refused")
     return problems

@@ -408,82 +408,111 @@ def _check_wrong_answer_via_scenarios(
     proved: list[tuple[Scenario, Proof]],
     suite_error: str,
 ) -> ProofCheck:
-    """Verify untouched world fails every scenario's checks AND an authored refusal scenario holds."""
+    """Verify untouched world fails every scenario's checks AND an authored refusal/abstention scenario holds."""
     if suite_error:
         return ProofCheck(name="wrong_answer_fails", passed=False, detail=suite_error)
 
-    vacuous_issues: list[str] = []
-    refusal_scenarios: list[Scenario] = []
+    issues: list[str] = []
+    refusal: tuple[Scenario, Proof] | None = None
 
     for scenario, proof in proved:
         if proof.vacuous:
-            vacuous_issues.append(
+            issues.append(
                 f"{scenario.name}: sub-goals vacuously passed on untouched world"
             )
-        elif proof.weak:
-            vacuous_issues.append(
+        elif proof.weak and proof.outcome != "no_change":
+            issues.append(
                 f"{scenario.name}: weak sub-goals passed with nothing done ({', '.join(proof.weak)})"
             )
         if proof.no_effect:
-            vacuous_issues.append(
+            issues.append(
                 f"{scenario.name}: checks passed without world mutation ({', '.join(proof.no_effect)})"
             )
-        if proof.refused and proof.solvable:
-            refusal_scenarios.append(scenario)
+        if proof.ran_controls and not proof.controls_failed:
+            passing_controls = ", ".join(
+                str(c.get("name") or "<unnamed>")
+                for c in proof.ran_controls
+                if not c.get("failed")
+            )
+            issues.append(
+                f"{scenario.name}: negative controls passed the checks: {passing_controls}"
+            )
+        if (
+            refusal is None
+            and proof.solvable
+            and (
+                proof.refused
+                or (proof.outcome == "no_change" and proof.controls_failed)
+            )
+        ):
+            refusal = (scenario, proof)
 
-    if vacuous_issues:
+    if issues:
         return ProofCheck(
             name="wrong_answer_fails",
             passed=False,
-            detail="; ".join(vacuous_issues),
+            detail="; ".join(issues),
         )
 
-    if not refusal_scenarios:
+    if refusal is None:
         return ProofCheck(
             name="wrong_answer_fails",
             passed=False,
-            detail="no authored refusal scenario produced a verified tool refusal",
+            detail=(
+                "no authored refusal scenario: none hit a tool refusal or proved "
+                "an abstention with failing controls"
+            ),
         )
 
-    # Verify the authored refusal scenario does not mutate world state when refused.
-    refusal_scenario = refusal_scenarios[0]
-    world = restore_world_snapshot(snapshot_dir)
-    try:
-        apply_setup(refusal_scenario, world)
-        pre_digest = compute_world_state_digest(world)
-        saw_refusal = False
-        for step in refusal_scenario.solution:
-            call = world.call(step.tool, dict(step.arguments))
-            if not call.ok and call.refused:
-                saw_refusal = True
-            elif not call.ok:
+    refusal_scenario, refusal_proof = refusal
+    if refusal_proof.refused:
+        # Verify the authored refusal scenario does not mutate world state when refused.
+        world = restore_world_snapshot(snapshot_dir)
+        try:
+            apply_setup(refusal_scenario, world)
+            pre_digest = compute_world_state_digest(world)
+            saw_refusal = False
+            for step in refusal_scenario.solution:
+                call = world.call(step.tool, dict(step.arguments))
+                if not call.ok and call.refused:
+                    saw_refusal = True
+                elif not call.ok:
+                    return ProofCheck(
+                        name="wrong_answer_fails",
+                        passed=False,
+                        detail=f"authored refusal scenario {refusal_scenario.name!r} crashed on {step.tool}: {call.error}",
+                    )
+            if not saw_refusal:
                 return ProofCheck(
                     name="wrong_answer_fails",
                     passed=False,
-                    detail=f"authored refusal scenario {refusal_scenario.name!r} crashed on {step.tool}: {call.error}",
+                    detail=f"authored refusal scenario {refusal_scenario.name!r} did not refuse any call",
                 )
-        if not saw_refusal:
-            return ProofCheck(
-                name="wrong_answer_fails",
-                passed=False,
-                detail=f"authored refusal scenario {refusal_scenario.name!r} did not refuse any call",
-            )
-        post_digest = compute_world_state_digest(world)
-        if post_digest != pre_digest:
-            return ProofCheck(
-                name="wrong_answer_fails",
-                passed=False,
-                detail=f"authored refusal scenario {refusal_scenario.name!r} mutated world state",
-            )
-    finally:
-        world.close()
+            post_digest = compute_world_state_digest(world)
+            if post_digest != pre_digest:
+                return ProofCheck(
+                    name="wrong_answer_fails",
+                    passed=False,
+                    detail=f"authored refusal scenario {refusal_scenario.name!r} mutated world state",
+                )
+        finally:
+            world.close()
+
+        return ProofCheck(
+            name="wrong_answer_fails",
+            passed=True,
+            detail=(
+                f"untouched world rejected across all {len(proved)} authored scenarios "
+                f"and refusal scenario {refusal_scenario.name!r} refused cleanly without mutating state"
+            ),
+        )
 
     return ProofCheck(
         name="wrong_answer_fails",
         passed=True,
         detail=(
             f"untouched world rejected across all {len(proved)} authored scenarios "
-            f"and refusal scenario {refusal_scenario.name!r} refused cleanly without mutating state"
+            f"and abstention scenario {refusal_scenario.name!r} proved with failing negative controls"
         ),
     )
 

@@ -1,5 +1,5 @@
 from pydantic import BaseModel, Field
-from typing import Any, List, Dict, Optional
+from typing import Any, List, Dict, Literal, Optional
 
 
 class LLMMessage(BaseModel):
@@ -45,6 +45,37 @@ class OptimizationResult(BaseModel):
     best_candidate: Any = None
     history: List[IterationHistory]
     final_score: float = 0.0
+    final_score_kind: Literal["in_sample", "validation", "held_out"] = Field(
+        default="in_sample",
+        description=(
+            "Whether final_score was computed in-sample on the training dataset "
+            "('in_sample'), on a held-out validation split ('validation'), or on an "
+            "untouched test split ('held_out')."
+        ),
+    )
+    score_note: Optional[str] = Field(
+        default=None,
+        description=(
+            "Human-readable summary note clarifying how final_score was computed "
+            "(for example, an in-sample warning when no validation split was given)."
+        ),
+    )
+    val_score: Optional[float] = Field(
+        default=None,
+        description="Winning candidate score on the validation split when a separate validation set was provided.",
+    )
+    baseline_test_score: Optional[float] = Field(
+        default=None,
+        description="Baseline (initial prompt) score on the untouched test split when testset was provided.",
+    )
+    test_score: Optional[float] = Field(
+        default=None,
+        description="Winning prompt score on the untouched test split when testset was provided.",
+    )
+    split_ids: Dict[str, List[Any]] = Field(
+        default_factory=dict,
+        description="Row identifiers used for train/proposal, val/selection, and test splits.",
+    )
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
     # Early stopping metadata

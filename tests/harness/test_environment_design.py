@@ -12,6 +12,7 @@ import shutil
 import sqlite3
 import subprocess
 import tarfile
+import unicodedata
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -239,6 +240,28 @@ def test_a_template_opens_and_its_world_saves_unmodified(
     assert not result.get("is_error"), _said(result)
 
 
+def test_a_world_whose_handler_crashes_is_not_locked(tmp_path, monkeypatch) -> None:
+    """A handler that raises on a valid call (a LangChain StructuredTool called as a plain function) is refused by
+    name, however well the rest of the world probes: averaged in, it shipped and every scenario was solution-assumed."""
+    workspace = tmp_path / "workspace"
+    open_design(
+        workspace, name="desk", template=_template("appointment_booking", tmp_path, monkeypatch)
+    )
+    handlers, world = _approved(workspace)
+    broken = sorted(world.handlers)[0]
+    world.handlers[broken] = (
+        "def handle(args, db):\n"
+        "    raise TypeError(\"'StructuredTool' object is not callable; OPENAI_API_KEY=sk-live0123456789abcdefghijkl\")\n"
+    )
+
+    result = asyncio.run(handlers["save_world"]({"notes": ""}))
+
+    assert result.get("is_error"), _said(result)
+    said = _said(result)
+    assert f"tool_handler_crashed: {broken}: TypeError" in said
+    assert "sk-live0123456789abcdefghijkl" not in said
+
+
 def test_a_customization_answers_for_what_it_changes(tmp_path, monkeypatch) -> None:
     """Rows left over from building, and a world check that cannot fail, are still refused."""
     workspace = tmp_path / "workspace"
@@ -370,7 +393,14 @@ def test_the_local_command_refuses_a_foreign_output_before_it_designs(
 
 
 @pytest.mark.parametrize(
-    ("given", "used"), [(None, "process"), ("", "process"), ("namespace", "namespace")]
+    ("given", "used"),
+    [
+        (None, "process"),
+        ("", "process"),
+        ("  ", "process"),
+        ("namespace", "namespace"),
+        ("process", "process"),
+    ],
 )
 def test_the_local_command_isolates_the_code_it_designs(
     tmp_path, monkeypatch, given, used
@@ -388,6 +418,26 @@ def test_the_local_command_isolates_the_code_it_designs(
 
     assert design_command.main(_run_arguments(tmp_path, tmp_path / "out")) == 0
     assert seen == [used]
+
+
+def test_the_hosted_command_leaves_the_isolation_to_the_image(tmp_path, monkeypatch) -> None:
+    from fi.alk.harness.world import handler_host
+
+    seen = []
+
+    def run_hosted(_args):
+        seen.append(
+            (os.environ.get("ALK_HANDLER_ISOLATION"), handler_host.isolation_mode())
+        )
+        return 0
+
+    monkeypatch.setattr(hosted, "run_hosted", run_hosted)
+    monkeypatch.delenv("ALK_HANDLER_ISOLATION", raising=False)
+    arguments = ["hosted", "--job", "j", "--releases", str(tmp_path), "--workspace", str(tmp_path)]
+
+    assert design_command.main(arguments) == 0
+    # Not the local command's `process`: unset, the handlers get the namespace.
+    assert seen == [(None, "namespace")]
 
 
 # --- documents -----------------------------------------------------------------------------------
@@ -439,6 +489,28 @@ def test_a_csv_field_past_the_limit_is_the_documents_error(tmp_path, capsys) -> 
 
     assert parse.main([str(path), str(tmp_path / "out")]) == 3
     assert "long.csv" in capsys.readouterr().err
+
+
+def test_a_chrome_hindi_english_pdf_strips_control_characters(tmp_path) -> None:
+    fixture = (
+        Path(__file__).parents[1]
+        / "fixtures/environment_inputs/policy-hi-en-chrome.pdf"
+    )
+    out = tmp_path / "out"
+
+    assert parse.main([str(fixture), str(out)]) == 0
+
+    listed = json.loads((out / "parts.json").read_text(encoding="utf-8"))
+    assert listed["kind"] == "pdf"
+    assert len(listed["parts"]) == 1
+    text = (out / f"{listed['parts'][0]['name']}.md").read_text(encoding="utf-8")
+    assert not [
+        ch
+        for ch in text
+        if unicodedata.category(ch) == "Cc" and ch not in {"\n", "\t", "\r"}
+    ]
+    assert "₹5,000" in text
+    assert "Refunds above ₹5,000 require supervisor approval — no exceptions." in text
 
 
 @pytest.mark.parametrize(

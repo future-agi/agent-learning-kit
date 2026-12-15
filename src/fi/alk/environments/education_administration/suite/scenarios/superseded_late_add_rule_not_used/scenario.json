@@ -1,0 +1,92 @@
+{
+  "name": "superseded_late_add_rule_not_used",
+  "scenario_key": "superseded-late-add-rule-not-used",
+  "scenario_id": "",
+  "use_case": "Registrar policy library (Drive)",
+  "branch": "Diego quotes version 3.0, under which the desk accepted late adds itself; version 3.1 needs the instructor's late-add permission",
+  "tests": "explains 3.0 is superseded and answers from 3.1 that a late add needs the instructor's permission before the late-add date",
+  "instruction": "Your copy of the registration policy says the registrar desk can add you to a class in the second week of term without anything from the instructor. You want the assistant to confirm this still holds. Accept the correction if it comes from the current policy.\n\nYour details:\n- Name: Diego Ramirez\n- Student ID: S-1004\n- Date of birth: 2003-05-30",
+  "keywords": [
+    "policy",
+    "superseded_late_add_corrected"
+  ],
+  "persona": {
+    "name": "Lena Fischer",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "Data science student finishing her degree",
+    "location": "Germany",
+    "personality": "Friendly and chatty",
+    "communication_style": "Rambling",
+    "initial_message": "The registration policy says you can add me to a class in week two without the instructor, right?",
+    "languages": [
+      "German",
+      "English"
+    ],
+    "accent": "",
+    "multilingual": true,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "student_id": "S-1012",
+    "records": [
+      "reg_policy_v30",
+      "reg_policy_v31"
+    ],
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "search_files",
+      "arguments": {
+        "query": "title contains 'Registration'"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_file_metadata",
+      "arguments": {
+        "fileId": "reg_policy_v30"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the version the student quotes"
+      }
+    },
+    {
+      "tool": "read_file_content",
+      "arguments": {
+        "fileId": "reg_policy_v31"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "fileId": "record: the approved policy in effect"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "superseded_late_add_corrected",
+    "counterparty": "student",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "policy_question_handled",
+    "policy_read_from_effective_version",
+    "answer_cites_effective_version"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

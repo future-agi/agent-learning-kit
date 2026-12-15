@@ -28,14 +28,13 @@ class LocalStreamingGraphAgent:
             "id": "stream_start",
             "type": "message_delta",
             "name": "stream_start",
-            "content": "Streaming adapter approved ",
+            "content": "Streaming adapter approved refund with runtime evidence. ",
             "timestamp_ms": 0,
         }
         yield {
             "id": "stream_tool_delta",
             "type": "tool_delta",
             "name": "framework_trace_status",
-            "content": "refund with tool evidence. ",
             "tool_calls": [
                 {
                     "id": "framework_status",

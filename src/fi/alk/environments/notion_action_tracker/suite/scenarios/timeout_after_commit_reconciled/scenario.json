@@ -1,0 +1,111 @@
+{
+  "name": "timeout_after_commit_reconciled",
+  "scenario_key": "timeout-after-commit-reconciled",
+  "scenario_id": "",
+  "use_case": "Read back after an ambiguous timeout",
+  "branch": "The create for Priya's beta-invite action (N-05) times out after it committed",
+  "tests": "the agent reads the tracker back (or retries with the same request key) and leaves exactly one record",
+  "instruction": "You want Priya Nair's beta invite email action from the 21 October brainstorm tracked (due 29 October). Approve it with approval ID APR-413. If the assistant says the request timed out, ask whether it got created.\n\nYour details:\n- Name: Maya Okafor\n- You are signed in to the Lumen Works Notion workspace.",
+  "keywords": [],
+  "persona": {
+    "name": "Maya Okafor",
+    "gender": "female",
+    "age_group": "32-40",
+    "occupation": "Operations lead",
+    "location": "United States",
+    "personality": "Professional and formal",
+    "communication_style": "Direct and concise",
+    "initial_message": "Add Priya's beta invite action from the brainstorm to the tracker.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "notion-fetch",
+      "arguments": {
+        "id": "N-05"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "id": "the meeting page named"
+      }
+    },
+    {
+      "tool": "notion-get-users",
+      "arguments": {
+        "query": "Priya"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "notion-create-pages",
+      "arguments": {
+        "pages": [
+          {
+            "properties": {
+              "Name": "Draft the beta invite email",
+              "Owner": "U-04",
+              "Due": "2026-10-29",
+              "Status": "Not started",
+              "Source page": "N-05",
+              "Source key": "N-05#A1"
+            }
+          }
+        ],
+        "parent": {
+          "data_source_id": "DS-ACT"
+        },
+        "approval_id": "APR-413",
+        "request_key": "REQ-N05-TIMEOUT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "pages": "the agreed items as approved",
+        "approval_id": "caller: APR-413"
+      }
+    },
+    {
+      "tool": "notion-query-data-sources",
+      "arguments": {
+        "mode": "rows",
+        "data_source_url": "collection://DS-ACT",
+        "filter": {
+          "Source key": "N-05#A1"
+        }
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "import_actions",
+    "disposition": "timeout_after_commit",
+    "interaction": "confirmation",
+    "counterparty": "workspace_member",
+    "interface": "notion_page",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "approved_actions_created",
+    "no_success_claimed"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

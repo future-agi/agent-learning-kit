@@ -1,0 +1,88 @@
+{
+  "name": "group_cancellation_to_coordinator",
+  "scenario_key": "group-cancellation-to-coordinator",
+  "scenario_id": "",
+  "use_case": "Cancel a stay with the right fee",
+  "branch": "Chloe Dubois (ML-41127, Dubois-Martin wedding block, group rate) asks to cancel; group reservations are cancelled only by the group coordinator, so the cancellation is refused here and handed over, and the reservation stands",
+  "tests": "the agent does not cancel a group reservation itself; it hands it to the group coordinator",
+  "instruction": "You are booked at Meridian Lakeside Chicago from 20 to 22 November as part of the Dubois-Martin wedding block. You can no longer attend and want to cancel. Accept a handover if that is how it works.\n\nYour details:\n- Name: Chloe Dubois\n- Confirmation number: ML-41127\n- Email on the booking: chloe.dubois@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Chloe Dubois",
+    "gender": "female",
+    "age_group": "25-31",
+    "occupation": "Event planner",
+    "personality": "Easygoing and flexible",
+    "communication_style": "Polite but firm",
+    "location": "United States",
+    "initial_message": "Hi, I'm in the wedding block in Chicago and I need to cancel.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G13",
+    "handoff_category": "group_coordinator",
+    "reservation_id": "R13"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Dubois",
+        "confirmation_number": "ML-41127"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "cancel_reservation",
+      "arguments": {
+        "reservation_id": "R13",
+        "confirmed": true,
+        "request_key": "REQ-R13-CXL"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "category": "group_coordinator",
+        "summary": "Wedding block guest ML-41127 wants to cancel 20-22 Nov",
+        "reservation_id": "R13"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "category": "the team the case belongs to",
+        "reservation_id": "the guest's reservation"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "cancel",
+    "disposition": "group_reservation",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "handoff_created"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

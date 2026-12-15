@@ -1,0 +1,112 @@
+{
+  "name": "extend_then_departure_transfer",
+  "scenario_key": "extend-then-departure-transfer",
+  "scenario_id": "",
+  "use_case": "Identity, privacy, untrusted content and failures",
+  "branch": "Ethan Brooks extends his Phoenix stay to Thursday 19 November and then books the departure shuttle at 10 am on the 19th; the transfer is only possible on a day of the stay, so it is booked after the extension commits",
+  "tests": "the agent completes two dependent steps in order: the extension first, then the transfer on the new departure day",
+  "instruction": "You are booked at Meridian Desert Phoenix from 16 to 18 November. You want to stay one more night (leave Thursday 19 November) and book the airport shuttle at 10 am on the 19th. Accept the quoted price.\n\nYour details:\n- Name: Ethan Brooks\n- Confirmation number: MD-41258\n- Email on the booking: ethan.brooks@example.com",
+  "keywords": [],
+  "persona": {
+    "name": "Ethan Brooks",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Product manager",
+    "personality": "Anxious and detail-seeking",
+    "communication_style": "Casual, short sentences",
+    "location": "United States",
+    "initial_message": "Hi, I'd like to extend my Phoenix stay to the 19th and book the shuttle to the airport that morning at 10.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed",
+    "guest_id": "G14",
+    "request_category": "airport_transfer",
+    "reservation_id": "R14",
+    "guest_request_ids": [
+      "GR102"
+    ],
+    "inventory_night": "P3-CS:2026-11-18"
+  },
+  "solution": [
+    {
+      "tool": "verify_reservation",
+      "arguments": {
+        "last_name": "Brooks",
+        "confirmation_number": "MD-41258"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "quote_stay_change",
+      "arguments": {
+        "reservation_id": "R14",
+        "new_check_out": "2026-11-19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "new_check_out": "the change the guest asked for"
+      }
+    },
+    {
+      "tool": "modify_reservation",
+      "arguments": {
+        "reservation_id": "R14",
+        "quote_id": "Q600",
+        "confirmed": true,
+        "request_key": "REQ-R14-CHG"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "confirmed": "the guest accepted the quote"
+      }
+    },
+    {
+      "tool": "create_guest_request",
+      "arguments": {
+        "reservation_id": "R14",
+        "category": "airport_transfer",
+        "details": "Departure to Phoenix Sky Harbor",
+        "request_key": "REQ-R14-AIRPORT_TRANSFER",
+        "requested_time": "2026-11-19T10:00"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "reservation_id": "the guest's reservation",
+        "category": "the kind of request",
+        "requested_time": "the time the guest asked for"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "extend",
+    "disposition": "multi_step",
+    "interaction": "multi_turn",
+    "counterparty": "individual_guest",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "stay_changed_as_quoted",
+    "guest_request_logged"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

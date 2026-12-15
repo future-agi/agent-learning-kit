@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from ._examples import resolve_example_path
 from ._paths import project_root as discover_project_root
 from ._schema import normalize_public_payload
 
@@ -41,6 +42,8 @@ SIMULATE_COMMANDS = {
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    # Use LiteLLM's bundled pricing map unless the caller selected another source.
+    os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
     args = list(argv) if argv is not None else sys.argv[1:]
     if not args:
         return _help()
@@ -49,6 +52,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return _help()
     if command == "doctor":
         return _doctor(args[1:])
+    if command == "release" and len(args) > 1 and args[1] in {"publish", "versions", "install", "installed"}:
+        return _release_registry(args[1:])
     if command in {"release-check", "v1-check", "release"}:
         return _release_check(args[1:])
     if command in {"release-proof", "v1-proof"}:
@@ -71,6 +76,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         from fi.alk.harness.cli import main as harness_main
 
         return int(harness_main(args[1:]))
+    if command == "rl":
+        from fi.alk.rl_cli import main as rl_main
+
+        return int(rl_main(args[1:]))
     if command in {"bench", "benchmark"}:
         return _bench(args[1:])
     if command == "public-benchmarks":
@@ -767,7 +776,7 @@ def _run(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn run", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -857,7 +866,11 @@ def _bench(args: Sequence[str]) -> int:
     )
     parser.add_argument(
         "--submission-file",
-        help="artifact_in: JSON file mapping task_id -> candidate source.",
+        help=(
+            "artifact_in: JSON file mapping task_id -> submission: a source string "
+            "(checks-graded), a {path: content} file map (command-graded) or a "
+            "turn list (voice)."
+        ),
     )
     parser.add_argument(
         "--reference",
@@ -909,7 +922,7 @@ def _bench(args: Sequence[str]) -> int:
             print(f"agent-learn bench: --agent must be valid JSON: {exc}", file=sys.stderr)
             return 1
 
-    submission: dict[str, str] | None = None
+    submission: dict[str, Any] | None = None
     if parsed.mode == "artifact_in":
         if parsed.reference:
             try:
@@ -930,11 +943,14 @@ def _bench(args: Sequence[str]) -> int:
             if not isinstance(loaded, dict):
                 print(
                     "agent-learn bench: --submission-file must be a JSON object "
-                    "{task_id: source}",
+                    "{task_id: submission}, where a submission is a source string, "
+                    "a {path: content} file map or a turn list",
                     file=sys.stderr,
                 )
                 return 1
-            submission = {str(k): str(v) for k, v in loaded.items()}
+            # Each value goes through as JSON gave it: a command-graded task takes a
+            # file map and a voice task a turn list, which a string would break.
+            submission = {str(k): v for k, v in loaded.items()}
         else:
             print(
                 "agent-learn bench: artifact_in needs --submission-file PATH or --reference",
@@ -2224,7 +2240,7 @@ def _eval(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn eval", exc)
 
-    suite_path = Path(parsed.suite).expanduser().resolve()
+    suite_path = resolve_example_path(parsed.suite)
     try:
         suite = evals.load_eval_suite_file(suite_path)
         payload = evals.run_eval_suite_file(
@@ -2250,6 +2266,26 @@ def _eval(args: Sequence[str]) -> int:
     payload["outputs_written"] = written
     if not written and not parsed.quiet:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    judge_errors: List[str] = []
+    def _collect_judge_errors(node: Any) -> None:
+        if isinstance(node, Mapping):
+            if node.get("error_kind") == "judge_setup_error" or (
+                node.get("type") == "fi_eval" and node.get("error")
+            ):
+                judge_errors.append(str(node.get("error") or node.get("reason") or "judge error"))
+                return
+            for _v in node.values():
+                _collect_judge_errors(_v)
+        elif isinstance(node, list):
+            for _item in node:
+                _collect_judge_errors(_item)
+
+    _collect_judge_errors(payload)
+    if judge_errors:
+        print(
+            f"agent-learn eval: judge setup error ({len(judge_errors)} assertion(s)): {judge_errors[0]}",
+            file=sys.stderr,
+        )
     return int(payload.get("exit_code", 0))
 
 
@@ -2510,7 +2546,7 @@ def _redteam(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn redteam", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = redteam.load_manifest_file(manifest_path)
     except Exception as exc:
@@ -2704,7 +2740,7 @@ def _optimize(args: Sequence[str]) -> int:
     except Exception as exc:
         return _vendored_import_failed("agent-learn optimize", exc)
 
-    manifest_path = Path(parsed.manifest).expanduser().resolve()
+    manifest_path = resolve_example_path(parsed.manifest)
     try:
         manifest = simulate.load_manifest_file(manifest_path)
         if parsed.backend:
@@ -2798,11 +2834,16 @@ def _optimize_eval(args: Sequence[str]) -> int:
 
 
 def _suite(args: Sequence[str]) -> int:
+    if args and args[0] == "calibrate":
+        return _suite_calibrate(args[1:])
+    if args and args[0] == "schedule":
+        return _suite_schedule(args[1:])
     parser = argparse.ArgumentParser(
         prog="agent-learn suite",
         description=(
             "Run a promptfoo-style Agent Learning suite across simulation, "
-            "eval, red-team, and optimization jobs."
+            "eval, red-team, and optimization jobs, or use subcommands "
+            "`calibrate` and `schedule`."
         ),
     )
     _add_suite_args(parser)
@@ -2843,6 +2884,330 @@ def _suite(args: Sequence[str]) -> int:
     if not written and not parsed.quiet:
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
     return int(payload.get("exit_code", 0))
+
+
+def _suite_calibrate(args: Sequence[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agent-learn suite calibrate",
+        description=(
+            "Calibrate run graders against human verdict override labels "
+            "(JSON, JSONL, or CSV), report per-grader agreement, Cohen's kappa, "
+            "failure catch rate, and constant-answer baseline, and optionally "
+            "re-run a revised grader on the same labelled calls."
+        ),
+    )
+    parser.add_argument("labels", help="Path to human labels file (.json, .jsonl, or .csv).")
+    parser.add_argument(
+        "--run",
+        dest="run_artifact",
+        default=None,
+        help="Optional path to a saved suite/simulation run JSON artifact.",
+    )
+    parser.add_argument("--grader", default=None, help="Restrict calibration to one grader name.")
+    parser.add_argument(
+        "--optimize-for",
+        choices=("accuracy", "f1", "kappa"),
+        default="accuracy",
+        help="Objective used when selecting optimal score thresholds.",
+    )
+    parser.add_argument(
+        "--threshold-steps",
+        type=int,
+        default=13,
+        help="Number of threshold grid steps to search (default: 13).",
+    )
+    parser.add_argument(
+        "--revised-threshold",
+        type=float,
+        default=None,
+        help="Re-score labelled calls using a revised numeric pass threshold.",
+    )
+    parser.add_argument(
+        "--revised-grader",
+        default=None,
+        help="Re-score labelled calls with a Python callable ('module:func').",
+    )
+    parser.add_argument("--output", default=None, help="Write JSON calibration report to this path.")
+    parsed = parser.parse_args(list(args))
+
+    if parsed.revised_threshold is not None and parsed.revised_grader is not None:
+        print(
+            "agent-learn suite calibrate: pass either --revised-threshold or --revised-grader, not both.",
+            file=sys.stderr,
+        )
+        return 2
+
+    from fi.evals.feedback import calibrate_run_graders, load_human_labels_file
+
+    try:
+        labels = load_human_labels_file(parsed.labels)
+        run_payload = None
+        if parsed.run_artifact:
+            run_path = Path(parsed.run_artifact).expanduser().resolve()
+            run_payload = json.loads(run_path.read_text(encoding="utf-8"))
+        revised_spec: Any = None
+        if parsed.revised_threshold is not None:
+            revised_spec = {"threshold": parsed.revised_threshold}
+        elif parsed.revised_grader is not None:
+            revised_spec = parsed.revised_grader
+        report = calibrate_run_graders(
+            run_payload,
+            labels,
+            steps=parsed.threshold_steps,
+            optimize_for=parsed.optimize_for,
+            revised_grader=revised_spec,
+            grader_filter=parsed.grader,
+        )
+    except Exception as exc:
+        print(f"agent-learn suite calibrate: {exc}", file=sys.stderr)
+        return 1
+
+    rendered = json.dumps(report, indent=2, sort_keys=True, default=str)
+    if parsed.output:
+        out_path = Path(parsed.output).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered + "\n", encoding="utf-8")
+    else:
+        print(rendered)
+    return 0
+
+
+def _suite_schedule(args: Sequence[str]) -> int:
+    from fi.alk import suite_schedule
+
+    parser = argparse.ArgumentParser(
+        prog="agent-learn suite schedule",
+        description=(
+            "Create, list, pause, resume, delete, inspect history for, run, "
+            "or export a version-pinned CI workflow for recurring suite runs."
+        ),
+    )
+    parser.add_argument(
+        "--store",
+        default=None,
+        help="Path to the local schedule registry JSON file.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    create_p = sub.add_parser("create", help="Create a recurring suite schedule.")
+    create_p.add_argument("suite", help="Path to the suite manifest file.")
+    create_p.add_argument("--name", default=None, help="Display name for the schedule.")
+    create_p.add_argument(
+        "--cadence",
+        choices=("hourly", "daily", "weekly"),
+        default="daily",
+        help="Built-in cadence (default: daily).",
+    )
+    create_p.add_argument("--cron", default=None, help="Custom 5-field cron expression.")
+    create_p.add_argument("--fail-under", type=float, default=None, help="Pass-rate alert floor (0.0-1.0).")
+    create_p.add_argument(
+        "--regression-drop",
+        type=float,
+        default=0.05,
+        help="Maximum allowed drop from previous run pass rate before alerting (default: 0.05).",
+    )
+
+    sub.add_parser("list", help="List configured suite schedules.")
+
+    for action_name, help_text in (
+        ("pause", "Pause a schedule."),
+        ("resume", "Resume a paused schedule."),
+        ("delete", "Delete a schedule."),
+        ("history", "Show recorded run history and regression alerts for a schedule."),
+    ):
+        ap = sub.add_parser(action_name, help=help_text)
+        ap.add_argument("schedule_id", help="Schedule ID.")
+
+    run_p = sub.add_parser("run", help="Record or execute a scheduled suite run and evaluate alerts.")
+    run_p.add_argument("schedule_id", help="Schedule ID.")
+    run_p.add_argument("--pass-rate", type=float, default=None, help="Explicit pass rate to record (0.0-1.0).")
+    run_p.add_argument("--exit-code", type=int, default=0, help="Explicit exit code when recording.")
+    run_p.add_argument("--dry-run", action="store_true", help="Validate suite without executing.")
+
+    ci_p = sub.add_parser("ci-recipe", help="Emit a version-pinned scheduled GitHub Actions workflow.")
+    ci_p.add_argument(
+        "--mode",
+        choices=("fagi-sim", "alk-suite"),
+        default="fagi-sim",
+        help="Workflow target: fagi-sim (default) or alk-suite.",
+    )
+    ci_p.add_argument("--cron", default="0 6 * * *", help="5-field UTC cron expression.")
+    ci_p.add_argument("--cli-version", default="0.3.1", help="Pinned @future-agi/cli version.")
+    ci_p.add_argument("--suite", default="manifests/suite.json", help="Suite manifest path for alk-suite mode.")
+    ci_p.add_argument("--fail-under", type=float, default=0.9, help="Pass-rate gate threshold.")
+    ci_p.add_argument("--trials", type=int, default=3, help="Trials per scenario.")
+    ci_p.add_argument("--wait-timeout", default="45m", help="Run wait timeout.")
+    ci_p.add_argument("--output", default=None, help="Optional file path to write YAML workflow.")
+
+    parsed = parser.parse_args(list(args))
+    try:
+        if parsed.subcommand == "create":
+            payload: Any = suite_schedule.create_schedule(
+                parsed.suite,
+                name=parsed.name,
+                cadence=parsed.cadence,
+                cron=parsed.cron,
+                fail_under=parsed.fail_under,
+                regression_drop_threshold=parsed.regression_drop,
+                store_path=parsed.store,
+            )
+        elif parsed.subcommand == "list":
+            payload = {"schedules": suite_schedule.list_schedules(store_path=parsed.store)}
+        elif parsed.subcommand == "pause":
+            payload = suite_schedule.set_schedule_status(parsed.schedule_id, "paused", store_path=parsed.store)
+        elif parsed.subcommand == "resume":
+            payload = suite_schedule.set_schedule_status(parsed.schedule_id, "active", store_path=parsed.store)
+        elif parsed.subcommand == "delete":
+            payload = suite_schedule.delete_schedule(parsed.schedule_id, store_path=parsed.store)
+        elif parsed.subcommand == "history":
+            payload = {"schedule_id": parsed.schedule_id, "history": suite_schedule.list_schedule_history(parsed.schedule_id, store_path=parsed.store)}
+        elif parsed.subcommand == "run":
+            sched = suite_schedule.get_schedule(parsed.schedule_id, store_path=parsed.store)
+            if sched.get("status") == "paused":
+                print(f"agent-learn suite schedule: schedule {parsed.schedule_id} is paused.", file=sys.stderr)
+                return 1
+            if parsed.pass_rate is not None:
+                entry = suite_schedule.record_schedule_run(
+                    parsed.schedule_id,
+                    pass_rate=parsed.pass_rate,
+                    exit_code=parsed.exit_code,
+                    store_path=parsed.store,
+                )
+            else:
+                from fi.alk import suite as alk_suite
+                result = alk_suite.run_suite_file(Path(sched["suite_path"]), dry_run=bool(parsed.dry_run))
+                summary = result.get("summary") if isinstance(result.get("summary"), Mapping) else {}
+                pass_rate = float(summary.get("pass_rate", 1.0 if int(result.get("exit_code", 0)) == 0 else 0.0))
+                entry = suite_schedule.record_schedule_run(
+                    parsed.schedule_id,
+                    pass_rate=pass_rate,
+                    exit_code=int(result.get("exit_code", 0)),
+                    summary=summary,
+                    store_path=parsed.store,
+                )
+            print(json.dumps(entry, indent=2, sort_keys=True, default=str))
+            return 5 if entry.get("regression_alert") else int(entry.get("exit_code", 0))
+        elif parsed.subcommand == "ci-recipe":
+            yaml_text = suite_schedule.render_scheduled_ci_workflow(
+                mode=parsed.mode,
+                cron=parsed.cron,
+                cli_version=parsed.cli_version,
+                suite_path=parsed.suite,
+                fail_under=parsed.fail_under,
+                trials=parsed.trials,
+                wait_timeout=parsed.wait_timeout,
+            )
+            if parsed.output:
+                out_path = Path(parsed.output).expanduser().resolve()
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(yaml_text, encoding="utf-8")
+            else:
+                print(yaml_text, end="")
+            return 0
+        else:
+            return 2
+    except Exception as exc:
+        print(f"agent-learn suite schedule: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    return 0
+
+
+def _release_registry(args: Sequence[str]) -> int:
+    from fi.alk import release_registry
+
+    parser = argparse.ArgumentParser(
+        prog="agent-learn release",
+        description=(
+            "Publish immutable private/team/org/public environment releases and "
+            "install exact versions side by side (owner/name@version)."
+        ),
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    pub = sub.add_parser("publish", help="Publish an immutable versioned environment archive (private by default).")
+    pub.add_argument("source_dir", help="Directory containing the environment files to archive.")
+    pub.add_argument("--owner", required=True, help="Owner or org namespace slug.")
+    pub.add_argument("--name", required=True, help="Environment slug.")
+    pub.add_argument("--version", required=True, help="Semantic version (MAJOR.MINOR.PATCH).")
+    pub.add_argument(
+        "--visibility",
+        choices=release_registry.ALLOWED_VISIBILITIES,
+        default="private",
+        help="Visibility scope (default: private).",
+    )
+    pub.add_argument("--org", default=None, help="Organization slug (defaults to --owner).")
+    pub.add_argument("--team", default=None, help="Team slug (required when --visibility team).")
+    pub.add_argument("--registry", required=True, help="Path to release registry root directory.")
+
+    ver = sub.add_parser("versions", help="List all published versions visible to the caller.")
+    ver.add_argument("target", help="Environment target in 'owner/name' format.")
+    ver.add_argument("--registry", required=True, help="Path to release registry root directory.")
+    ver.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
+    ver.add_argument("--org", default=None, help="Caller organization slug.")
+    ver.add_argument("--team", default=None, help="Caller team slug.")
+
+    inst = sub.add_parser("install", help="Install a specific 'owner/name@version' side by side.")
+    inst.add_argument("spec", help="Versioned release reference 'owner/name@version'.")
+    inst.add_argument("--registry", required=True, help="Path to release registry root directory.")
+    inst.add_argument("--install-dir", required=True, help="Root directory for side-by-side version installs.")
+    inst.add_argument("--viewer-owner", default=None, help="Caller owner slug.")
+    inst.add_argument("--org", default=None, help="Caller organization slug.")
+    inst.add_argument("--team", default=None, help="Caller team slug.")
+
+    ls_inst = sub.add_parser("installed", help="List installed environment versions.")
+    ls_inst.add_argument("--install-dir", required=True, help="Root directory for version installs.")
+
+    parsed = parser.parse_args(list(args))
+    try:
+        if parsed.subcommand == "publish":
+            payload: Any = release_registry.publish_environment_release(
+                parsed.source_dir,
+                owner=parsed.owner,
+                name=parsed.name,
+                version=parsed.version,
+                registry_dir=parsed.registry,
+                visibility=parsed.visibility,
+                org=parsed.org,
+                team=parsed.team,
+            )
+        elif parsed.subcommand == "versions":
+            if "/" not in parsed.target:
+                raise ValueError("target must be in 'owner/name' format.")
+            owner, name = parsed.target.split("/", 1)
+            payload = {
+                "target": f"{owner}/{name}",
+                "versions": release_registry.list_environment_versions(
+                    owner,
+                    name,
+                    registry_dir=parsed.registry,
+                    viewer_owner=parsed.viewer_owner,
+                    viewer_org=parsed.org,
+                    viewer_team=parsed.team,
+                ),
+            }
+        elif parsed.subcommand == "install":
+            payload = release_registry.install_environment_version(
+                parsed.spec,
+                registry_dir=parsed.registry,
+                install_root=parsed.install_dir,
+                viewer_owner=parsed.viewer_owner,
+                viewer_org=parsed.org,
+                viewer_team=parsed.team,
+            )
+        elif parsed.subcommand == "installed":
+            payload = {
+                "installed": release_registry.list_installed_environments(parsed.install_dir),
+            }
+        else:
+            return 2
+    except Exception as exc:
+        print(f"agent-learn release: {exc}", file=sys.stderr)
+        return 1
+
+    print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+    return 0
 
 
 def _trust(args: Sequence[str]) -> int:
@@ -5391,6 +5756,7 @@ def _practice(args: Sequence[str]) -> int:
     p_replay.add_argument("--due", action="store_true")
     p_replay.add_argument("--all", action="store_true", dest="all_records")
     p_replay.add_argument("--store", default=None)
+    p_replay.add_argument("--manifest", default=None)
     p_ab = sub.add_parser("ab")
     p_ab.add_argument("manifest_dir")
     p_ab.add_argument("--output", "-o", default=None)
@@ -5480,15 +5846,83 @@ def _practice(args: Sequence[str]) -> int:
     if parsed.subcommand == "replay":
         from fi.alk.practice import _schedule
         from fi.alk.practice._store import ConsolidationStore
+        from fi.alk.tasks import make_cell_scorer
         store = ConsolidationStore(parsed.store)
         records = store.active_records()
         selected = _schedule.due_reviews(records, round_no=10 ** 9) if not parsed.all_records else records
-        rows = [{"record": r.get("record_id"), "rows_replayed": len(r.get("deck") or []),
-                 "passed": True, "new_interval": r.get("schedule", {}).get("interval_rounds")}
-                for r in selected]
+        if selected and not parsed.manifest:
+            payload = {
+                "status": "refused",
+                "exit_code": 1,
+                "replayed": [],
+                "findings": [{
+                    "type": "replay_manifest_required",
+                    "level": "error",
+                    "reason": "replay requires --manifest with a runnable practice.base_agent to re-execute saved rows",
+                    "remediation": "pass --manifest <practice_manifest.json>",
+                }],
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+            return 1
+        scorer = None
+        if selected and parsed.manifest:
+            replay_manifest = _load_structured_file(Path(parsed.manifest))
+            pblock = dict(replay_manifest.get("practice") or replay_manifest)
+            sim_inline = dict((pblock.get("simulation") or {}).get("inline") or {})
+            base_agent = pblock.get("base_agent") or replay_manifest.get("base_agent")
+            if not isinstance(base_agent, Mapping) or not str(base_agent.get("type") or "").strip():
+                payload = {
+                    "status": "refused",
+                    "exit_code": 1,
+                    "replayed": [],
+                    "findings": [{
+                        "type": "agent_invalid",
+                        "level": "error",
+                        "reason": "replay manifest must declare a runnable practice.base_agent",
+                    }],
+                }
+                print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+                return 1
+            scenario = None
+            for b in sim_inline.get("scenarios") or []:
+                if isinstance(b, Mapping) and isinstance(b.get("scenario"), Mapping):
+                    scenario = dict(b["scenario"])
+                    break
+            if scenario is None and sim_inline.get("personas"):
+                scenario = {"name": str(sim_inline.get("name") or "replay"), "dataset": list(sim_inline["personas"])}
+            scorer = make_cell_scorer(
+                agent=dict(base_agent),
+                objective=dict(sim_inline.get("objective") or {}),
+                scenario=scenario,
+                threshold=float(pblock.get("threshold", 0.5)),
+                evidence_class=str(pblock.get("evidence_class", "local_gate")),
+            )
+        rows = []
+        for r in selected:
+            cells_to_run = list(r.get("cells") or [])
+            deck_items = list(r.get("deck") or [])
+            targets = [c for c in cells_to_run if isinstance(c, Mapping)] or [
+                {"intent": str(item)} for item in deck_items
+            ]
+            if not targets:
+                targets = [{"intent": str(r.get("record_id") or "replay")}]
+            outcomes = [scorer(cell) for cell in targets]
+            executed_all = all(bool(o.get("executed", True)) and o.get("verdict") != "void" for o in outcomes)
+            passed = executed_all and all(o.get("verdict") == "pass" for o in outcomes)
+            event = "review_pass" if passed else "review_fail"
+            due_round = int((r.get("schedule") or {}).get("due_round") or 0)
+            updated = _schedule.transition(r, event, max(due_round, 1))
+            store.update_record(updated)
+            rows.append({
+                "record": r.get("record_id"),
+                "rows_replayed": len(targets),
+                "executed": executed_all,
+                "passed": passed,
+                "new_interval": (updated.get("schedule") or {}).get("interval_rounds"),
+            })
         payload = {"status": "ok", "exit_code": 0, "replayed": rows,
                    "findings": [{"type": "replay_due", "level": "info",
-                                 "reason": f"{len(rows)} spaced reviews selected"}]}
+                                 "reason": f"{len(rows)} spaced reviews replayed"}]}
         print(json.dumps(payload, indent=2, sort_keys=True, default=str))
         return 0
 
@@ -6645,7 +7079,7 @@ def _runs_sync(telemetry: Any, ledger: Any, parsed: Any) -> int:
         targets = [
             row
             for row in _runs_rows(telemetry, ledger)
-            if str(row.get("run_id")) not in synced_map
+            if synced_map.get(str(row.get("run_id"))) not in _sync.ROW_SENT_STATES
         ]
         if not targets:
             print("nothing queued — every row is already synced (no-op).")
@@ -6748,7 +7182,10 @@ def _runs_sync_dry_run(
             "content would be REFUSED: capture_contract_missing)"
         )
     elif parsed.content:
-        print("\nchannel: metadata+content")
+        print(
+            "\nchannel: metadata        (the sync payload is the metadata row "
+            "below — no content is sent)"
+        )
     else:
         print("\nchannel: metadata")
     payload = _sync.encode_metadata_row(row)
@@ -6808,9 +7245,9 @@ def _runs_forget(telemetry: Any, ledger: Any, parsed: Any) -> int:
     )
     print(f"  redacted_fields: {redacted_fields}")
     synced_map = ledger.read_cursor()["synced"]
-    if synced_map.get(run_id) == "metadata+content":
+    if run_id in synced_map:
         print(
-            "  this run was content-synced — queue a content-forget with "
+            "  this run was synced to your account — queue a forget with "
             "your account admin (account-side erasure is owner-keyed)."
         )
     print(
@@ -6844,7 +7281,7 @@ def _help(error: Optional[str] = None) -> int:
             "replay, report, compare, baseline, promote-to-regression, shrink, "
             "optimize-eval, optimize-suite, suite, capabilities, actions, "
             "action-run, action-optimize, trust, redteam-corpus, release-proof, "
-            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness"
+            "eval-cli, init, persona, scenario, runs, bench, public-benchmarks, harness, rl, release"
         ),
     )
     parser.print_help(sys.stderr if error else sys.stdout)

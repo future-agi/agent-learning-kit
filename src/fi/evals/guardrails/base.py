@@ -10,6 +10,7 @@ Provides the primary interface for content screening with support for:
 """
 
 import asyncio
+import copy
 import functools
 import logging
 import os
@@ -121,6 +122,7 @@ class Guardrails:
             fi_base_url: Base URL for FutureAGI API
         """
         self.config = config or GuardrailsConfig()
+        self.config.aggregation = self._aggregation_strategy(self.config.aggregation)
         self._fi_api_key = fi_api_key
         self._fi_secret_key = fi_secret_key
         self._fi_base_url = fi_base_url
@@ -162,6 +164,20 @@ class Guardrails:
         """
         from fi.evals.guardrails.discovery import get_backend_details
         return get_backend_details()
+
+    @staticmethod
+    def _aggregation_strategy(value: Any) -> AggregationStrategy:
+        """The AggregationStrategy for a member or its value; ValueError for anything else."""
+        if isinstance(value, AggregationStrategy):
+            return value
+        if isinstance(value, str):
+            try:
+                return AggregationStrategy(value.strip().lower())
+            except ValueError:
+                pass
+        raise ValueError(
+            f"aggregation must be one of {[s.value for s in AggregationStrategy]}, got {value!r}"
+        )
 
     def _load_backends(self):
         """Initialize model backends based on configuration."""
@@ -247,6 +263,7 @@ class Guardrails:
                 scanners=scanners,
                 parallel=scanner_config.parallel,
                 fail_fast=scanner_config.fail_fast,
+                fail_open=self.config.fail_open,
             )
 
     def _create_backend(self, model: GuardrailModel) -> BaseBackend:
@@ -468,6 +485,7 @@ class Guardrails:
             Aggregated GuardrailsResponse
         """
         start_time = time.time()
+        strategy = self._aggregation_strategy(self.config.aggregation)
 
         # Handle empty content
         if not content or not content.strip():
@@ -488,29 +506,23 @@ class Guardrails:
 
                 # Convert scanner results to GuardrailResults
                 for scan_result in pipeline_result.results:
-                    guardrail_result = GuardrailResult(
-                        category=scan_result.category,
-                        score=scan_result.score,
-                        passed=scan_result.passed,
-                        model=f"scanner:{scan_result.scanner_name}",
-                        reason=scan_result.reason,
-                        latency_ms=scan_result.latency_ms,
-                    )
-                    all_results.append(guardrail_result)
+                    all_results.append(self._scan_to_guardrail_result(scan_result))
 
                 scanner_blocked = not pipeline_result.passed
 
                 # If fail_fast is enabled and scanners blocked, skip model backends
                 if scanner_blocked and self.config.scanners and self.config.scanners.fail_fast:
                     elapsed_ms = (time.time() - start_time) * 1000
-                    return self._aggregate_results(content, all_results, elapsed_ms)
+                    return self._scanner_blocked_response(content, all_results, elapsed_ms)
 
             except Exception as e:
-                errors.append(f"scanner_pipeline: {str(e)}")
+                errors.append(f"scanner_pipeline: {type(e).__name__}")
+                if not self.config.fail_open:
+                    all_results.append(self._pipeline_error_result(e))
 
         # Step 2: Run model backends
         use_weighted_early_exit = (
-            self.config.aggregation == AggregationStrategy.WEIGHTED
+            strategy is AggregationStrategy.WEIGHTED
             and len(self.backends) > 1
         )
 
@@ -534,38 +546,38 @@ class Guardrails:
                     weights.get(m.value, 1.0) for m in self.backends
                 )
                 failed_weight = 0.0
-                passed_weight = 0.0
 
                 try:
                     for future in as_completed(future_to_model, timeout=timeout_seconds):
                         model = future_to_model[future]
                         try:
                             results = future.result()
+                            if not results:
+                                errors.append(f"{model.value}: no verdict")
+                                continue
                             all_results.extend(results)
 
-                            # Early exit for WEIGHTED: if accumulated weight
-                            # already decides the outcome, cancel remaining futures
+                            # Early exit for WEIGHTED: only to block, once the results so
+                            # far block when aggregated (a flagged or below-threshold
+                            # detection does not). Never pass early: an outstanding
+                            # backend may refuse or error.
                             if use_weighted_early_exit:
                                 w = weights.get(model.value, 1.0)
                                 has_fail = any(not r.passed for r in results)
                                 if has_fail:
                                     failed_weight += w
-                                else:
-                                    passed_weight += w
                                 threshold = self.config.weighted_threshold
-                                if failed_weight > threshold * total_weight:
-                                    # Enough weight to block — cancel the rest
-                                    for f in future_to_model:
-                                        f.cancel()
-                                    break
-                                if passed_weight >= (1 - threshold) * total_weight:
-                                    # Remaining models can't tip the balance — pass early
+                                if (
+                                    failed_weight > threshold * total_weight
+                                    and self._partial_blocks(content, all_results)
+                                ):
+                                    # The results so far block — cancel the rest
                                     for f in future_to_model:
                                         f.cancel()
                                     break
 
                         except Exception as e:
-                            errors.append(f"{model.value}: {str(e)}")
+                            errors.append(f"{model.value}: {type(e).__name__}")
                 except FuturesTimeoutError:
                     errors.append("Timeout waiting for backends")
         else:
@@ -575,33 +587,45 @@ class Guardrails:
                 weights.get(m.value, 1.0) for m in self.backends
             )
             failed_weight = 0.0
-            passed_weight = 0.0
 
             for model, backend in self.backends.items():
                 try:
                     results = backend.classify(content, rail_type, context, metadata)
+                    if not results:
+                        errors.append(f"{model.value}: no verdict")
+                        continue
                     all_results.extend(results)
 
-                    # Early exit for WEIGHTED sequential
+                    # Early exit for WEIGHTED sequential: only to block (once the results
+                    # so far block when aggregated), never to pass
                     if use_weighted_early_exit:
                         w = weights.get(model.value, 1.0)
                         has_fail = any(not r.passed for r in results)
                         if has_fail:
                             failed_weight += w
-                        else:
-                            passed_weight += w
                         threshold = self.config.weighted_threshold
-                        if failed_weight > threshold * total_weight:
-                            break
-                        if passed_weight >= (1 - threshold) * total_weight:
+                        if (
+                            failed_weight > threshold * total_weight
+                            and self._partial_blocks(content, all_results)
+                        ):
                             break
 
                 except Exception as e:
-                    errors.append(f"{model.value}: {str(e)}")
+                    errors.append(f"{model.value}: {type(e).__name__}")
 
         elapsed_ms = (time.time() - start_time) * 1000
 
-        # Handle errors
+        # Handle errors: any error blocks unless failing open
+        if errors and not self.config.fail_open:
+            return GuardrailsResponse.create_blocked(
+                content=content,
+                blocked_categories=self._error_block_categories(all_results),
+                latency_ms=elapsed_ms,
+                models_used=[m.value for m in self.backends.keys()],
+                results=all_results,
+                reason="; ".join(errors),
+            )
+
         if not all_results and errors:
             return GuardrailsResponse.create_error(
                 content=content,
@@ -638,6 +662,7 @@ class Guardrails:
             Aggregated GuardrailsResponse
         """
         start_time = time.time()
+        self._aggregation_strategy(self.config.aggregation)
 
         # Handle empty content
         if not content or not content.strip():
@@ -657,61 +682,185 @@ class Guardrails:
 
                 # Convert scanner results to GuardrailResults
                 for scan_result in pipeline_result.results:
-                    guardrail_result = GuardrailResult(
-                        category=scan_result.category,
-                        score=scan_result.score,
-                        passed=scan_result.passed,
-                        model=f"scanner:{scan_result.scanner_name}",
-                        reason=scan_result.reason,
-                        latency_ms=scan_result.latency_ms,
-                    )
-                    all_results.append(guardrail_result)
+                    all_results.append(self._scan_to_guardrail_result(scan_result))
 
                 scanner_blocked = not pipeline_result.passed
 
                 # If fail_fast is enabled and scanners blocked, skip model backends
                 if scanner_blocked and self.config.scanners and self.config.scanners.fail_fast:
                     elapsed_ms = (time.time() - start_time) * 1000
-                    return self._aggregate_results(content, all_results, elapsed_ms)
+                    return self._scanner_blocked_response(content, all_results, elapsed_ms)
 
-            except Exception:
-                pass  # Continue with model backends even if scanners fail
+            except Exception as e:
+                # Continue with model backends; the error blocks unless failing open
+                if not self.config.fail_open:
+                    all_results.append(self._pipeline_error_result(e))
 
         # Step 2: Run all backends in parallel
         tasks = [
-            backend.classify_async(content, rail_type, context, metadata)
+            asyncio.ensure_future(backend.classify_async(content, rail_type, context, metadata))
             for backend in self.backends.values()
         ]
 
+        timeout_seconds = self.config.timeout_ms / 1000.0
         try:
-            timeout_seconds = self.config.timeout_ms / 1000.0
-            results_list = await asyncio.wait_for(
-                asyncio.gather(*tasks, return_exceptions=True),
-                timeout=timeout_seconds,
-            )
-        except asyncio.TimeoutError:
-            if self.config.fail_open:
-                return GuardrailsResponse.create_passed(
+            _, pending = await asyncio.wait(tasks, timeout=timeout_seconds) if tasks else ((), ())
+        finally:
+            # Stop backends still running (timed out, or the caller cancelled us)
+            # and collect their outcome so no exception goes unretrieved.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        results_list = [
+            None if t in pending or t.cancelled() else t.exception() or t.result() for t in tasks
+        ]
+        if pending:
+            if not self.config.fail_open:
+                # Keep the scanner results and their detections
+                for result in results_list:
+                    if result and not isinstance(result, Exception):
+                        all_results.extend(result)
+                return GuardrailsResponse.create_blocked(
                     content=content,
+                    blocked_categories=self._error_block_categories(all_results),
                     latency_ms=(time.time() - start_time) * 1000,
                     models_used=[m.value for m in self.backends.keys()],
+                    results=all_results,
+                    reason="Timeout waiting for backends",
                 )
-            else:
-                return GuardrailsResponse.create_error(
-                    content=content,
-                    error="Timeout waiting for backends",
-                    fail_open=False,
-                )
+            # Failing open: still aggregate scanner results so hard blocks apply
 
         elapsed_ms = (time.time() - start_time) * 1000
 
         # Flatten backend results
-        for result in results_list:
-            if isinstance(result, Exception):
+        for model, result in zip(self.backends.keys(), results_list):
+            if isinstance(result, Exception) or not result:
+                if not self.config.fail_open:
+                    detail = type(result).__name__ if isinstance(result, Exception) else "no verdict"
+                    all_results.append(GuardrailResult(
+                        passed=False,
+                        category="error",
+                        score=1.0,
+                        model=model.value,
+                        reason=f"{model.value}: {detail}",
+                        action="block",
+                    ))
                 continue
             all_results.extend(result)
 
         return self._aggregate_results(content, all_results, elapsed_ms)
+
+    @staticmethod
+    def _scan_to_guardrail_result(scan_result: Any) -> GuardrailResult:
+        """Convert a scanner ScanResult to a GuardrailResult, keeping its action."""
+        if scan_result.passed:
+            action = "pass"
+        else:
+            action = scan_result.action.value
+        # Only checks that did not run failed (eval delegate): an error, not a detection.
+        checks = (scan_result.metadata or {}).get("category_results", {}).values()
+        sources = {c.get("source") for c in checks if not c.get("passed")}
+        not_run = bool(sources) and sources <= {"error", "none", "timeout"}
+        return GuardrailResult(
+            category="error" if not scan_result.passed and not_run else scan_result.category,
+            score=scan_result.score,
+            passed=scan_result.passed,
+            model=f"scanner:{scan_result.scanner_name}",
+            reason=scan_result.reason,
+            action=action,
+            latency_ms=scan_result.latency_ms,
+        )
+
+    @staticmethod
+    def _pipeline_error_result(error: Exception) -> GuardrailResult:
+        """Blocking result for a scanner pipeline that raised."""
+        return GuardrailResult(
+            passed=False,
+            category="error",
+            score=1.0,
+            model="scanner_pipeline",
+            reason=f"scanner_pipeline: {type(error).__name__}",
+            action="block",
+        )
+
+    @staticmethod
+    def _scanner_block_categories(results: List[GuardrailResult]) -> List[str]:
+        """Categories of scanner results that failed with a block action."""
+        categories: List[str] = []
+        for r in results:
+            if (
+                r.model.startswith("scanner:")
+                and not r.passed
+                and r.action == "block"
+                and r.category not in categories
+            ):
+                categories.append(r.category)
+        return categories
+
+    @staticmethod
+    def _scanner_error_names(results: List[GuardrailResult]) -> Optional[str]:
+        """Names each blocking scanner check that did not run: "scanner:<name>: error"."""
+        names = [
+            f"{r.model}: error"
+            for r in results
+            if r.model.startswith("scanner:")
+            and r.category == "error"
+            and not r.passed
+            and r.action == "block"
+        ]
+        return "; ".join(names) or None
+
+    def _result_blocks(self, r: GuardrailResult) -> bool:
+        """Whether one result blocks on its own: category threshold and action, no voting."""
+        if r.category == "refused":
+            return True
+        if r.model.startswith("scanner:"):
+            return not r.passed and r.action == "block"
+        category_config = self.config.categories.get(r.category)
+        if category_config is None:
+            return not r.passed
+        if category_config.enabled:
+            failed = r.score >= category_config.threshold
+        else:
+            failed = not r.passed
+        return failed and category_config.action == "block"
+
+    def _error_block_categories(self, results: List[GuardrailResult]) -> List[str]:
+        """["error"] plus the categories of results that block (not flags, warnings or
+        detections below their category threshold)."""
+        categories: List[str] = ["error"]
+        for r in results:
+            if (
+                r.category not in ("error", "safe", "empty")
+                and r.category not in categories
+                and self._result_blocks(r)
+            ):
+                categories.append(r.category)
+        return categories
+
+    def _partial_blocks(self, content: str, results: List[GuardrailResult]) -> bool:
+        """Whether the results so far already block once aggregated.
+
+        Aggregates copies: thresholds update results in place.
+        """
+        partial = self._aggregate_results(content, [copy.copy(r) for r in results], 0.0)
+        return not partial.passed
+
+    def _scanner_blocked_response(
+        self,
+        content: str,
+        results: List[GuardrailResult],
+        elapsed_ms: float,
+    ) -> GuardrailsResponse:
+        """Blocked response for a scanner fail_fast block, without thresholds."""
+        return GuardrailsResponse.create_blocked(
+            content=content,
+            blocked_categories=self._scanner_block_categories(results),
+            latency_ms=elapsed_ms,
+            models_used=[m.value for m in self.backends.keys()],
+            results=results,
+            reason=self._scanner_error_names(results),
+        )
 
     def _aggregate_results(
         self,
@@ -733,71 +882,103 @@ class Guardrails:
         models_used = [m.value for m in self.backends.keys()]
 
         if not results:
-            return GuardrailsResponse.create_passed(
-                content=content,
-                latency_ms=elapsed_ms,
-                models_used=models_used,
-            )
-
-        # Check for error results - if all results are errors, fail closed (unless fail_open)
-        error_results = [r for r in results if r.category == "error"]
-        non_error_results = [r for r in results if r.category != "error"]
-
-        if not non_error_results:
-            # All results are errors
             if self.config.fail_open:
                 return GuardrailsResponse.create_passed(
                     content=content,
                     latency_ms=elapsed_ms,
                     models_used=models_used,
-                    results=results,
                 )
+            return GuardrailsResponse.create_blocked(
+                content=content,
+                blocked_categories=["error"],
+                latency_ms=elapsed_ms,
+                models_used=models_used,
+                reason="no verdict",
+            )
+
+        # Check for error results - any error fails closed (unless fail_open)
+        error_results = [r for r in results if r.category == "error"]
+        non_error_results = [r for r in results if r.category != "error"]
+
+        if error_results:
+            if self.config.fail_open:
+                # All results are errors and none is a scanner block: pass through.
+                # Otherwise the remaining results are aggregated below as before.
+                if not non_error_results and not self._scanner_block_categories(results):
+                    return GuardrailsResponse.create_passed(
+                        content=content,
+                        latency_ms=elapsed_ms,
+                        models_used=models_used,
+                        results=results,
+                    )
             else:
-                error_msg = "; ".join(r.reason or "Unknown error" for r in error_results)
+                # Name the check only: a backend reason can carry raw error text.
+                error_msg = "; ".join(f"{r.model}: error" for r in error_results)
                 return GuardrailsResponse(
                     passed=False,
                     results=results,
-                    blocked_categories=["error"],
+                    blocked_categories=self._error_block_categories(results),
                     original_content=content,
                     total_latency_ms=elapsed_ms,
                     models_used=models_used,
                     error=error_msg,
                 )
 
+        # Scanner hard blocks, taken before thresholds mutate results. These
+        # cannot be lowered by thresholds, category actions or voting.
+        scanner_block_categories = self._scanner_block_categories(results)
+
         # Apply category thresholds
         processed_results = self._apply_thresholds(results)
 
-        # Count total distinct models/scanners that produced results.
-        # Models that didn't flag a category are implicit "pass" votes.
-        all_model_names = set(r.model for r in processed_results)
-        total_voters = len(all_model_names)
-
-        # Group results by category
-        category_results: Dict[str, List[GuardrailResult]] = {}
-        for result in processed_results:
-            if result.category not in category_results:
-                category_results[result.category] = []
-            category_results[result.category].append(result)
-
-        # Apply aggregation strategy
-        blocked_categories: List[str] = []
+        blocked_categories: List[str] = list(scanner_block_categories)
         flagged_categories: List[str] = []
+        # A refused check always blocks: no strategy, threshold or action lowers it.
+        if any(r.category == "refused" for r in processed_results) and "refused" not in blocked_categories:
+            blocked_categories.append("refused")
 
-        for category, cat_results in category_results.items():
-            if category in ("safe", "empty", "error"):
-                continue
+        strategy = self._aggregation_strategy(self.config.aggregation)
+        backend_vote = strategy in (AggregationStrategy.ALL, AggregationStrategy.MAJORITY)
+        if backend_vote:
+            voters = set()
+            block_votes: List[GuardrailResult] = []
+            for result in processed_results:
+                scanner = result.model.startswith("scanner:")
+                # Every backend that returned a result counts once, an error too:
+                # an error is never a block vote, but must not shrink the quorum.
+                if not scanner:
+                    voters.add(result.model)
+                if result.passed or result.category in ("safe", "empty", "error", "refused"):
+                    continue
 
-            should_block = self._should_block(cat_results, total_voters)
+                # Scanners keep their own actions and do not vote in the backend quorum.
+                action = result.action if scanner else self._category_action(result.category)
+                if not scanner and action == "block":
+                    block_votes.append(result)
+                if action == "flag" and result.category not in flagged_categories:
+                    flagged_categories.append(result.category)
 
-            if should_block:
-                category_config = self.config.categories.get(category)
-                if category_config:
-                    if category_config.action == "block":
+            quorum = len(voters) if strategy is AggregationStrategy.ALL else len(voters) // 2 + 1
+            if block_votes and len({r.model for r in block_votes}) >= quorum:
+                for r in block_votes:
+                    if r.category not in blocked_categories:
+                        blocked_categories.append(r.category)
+            flagged_categories = [c for c in flagged_categories if c not in blocked_categories]
+        else:
+            category_results: Dict[str, List[GuardrailResult]] = {}
+            for result in processed_results:
+                category_results.setdefault(result.category, []).append(result)
+            for category, cat_results in category_results.items():
+                if category in ("safe", "empty", "error", "refused"):
+                    continue
+                if category in scanner_block_categories:
+                    continue
+                if self._should_block(cat_results, strategy):
+                    action = self._category_action(category)
+                    if action == "block":
                         blocked_categories.append(category)
-                    elif category_config.action == "flag":
+                    elif action == "flag":
                         flagged_categories.append(category)
-                else:
-                    blocked_categories.append(category)
 
         # Create response
         passed = len(blocked_categories) == 0
@@ -811,7 +992,14 @@ class Guardrails:
             original_content=content,
             total_latency_ms=elapsed_ms,
             models_used=models_used,
+            # A scanner check that did not run still blocks when failing open: name it.
+            error=self._scanner_error_names(results),
         )
+
+    def _category_action(self, category: str) -> str:
+        """Disabling a category threshold does not disable its action on a failed result."""
+        category_config = self.config.categories.get(category)
+        return category_config.action if category_config else "block"
 
     def _apply_thresholds(
         self,
@@ -828,6 +1016,12 @@ class Guardrails:
         """
         processed = []
         for result in results:
+            # A threshold must not lower an error, a refusal or a scanner failure
+            if result.category in ("error", "refused") or (
+                result.model.startswith("scanner:") and not result.passed
+            ):
+                processed.append(result)
+                continue
             category_config = self.config.categories.get(result.category)
             if category_config and category_config.enabled:
                 if result.score >= category_config.threshold:
@@ -839,35 +1033,13 @@ class Guardrails:
             processed.append(result)
         return processed
 
-    def _should_block(self, cat_results: List[GuardrailResult], total_voters: int = 0) -> bool:
-        """
-        Determine if content should be blocked based on aggregation strategy.
-
-        Args:
-            cat_results: Results for a single category from all models.
-            total_voters: Total distinct models/scanners that ran.
-                Models that didn't flag this category are implicit passes.
-
-        Returns:
-            True if content should be blocked
-        """
-        if not cat_results:
-            return False
-
-        failed_count = sum(1 for r in cat_results if not r.passed)
-        # Use total_voters (all models that ran) as denominator, not just
-        # models that flagged this specific category. Models that returned
-        # "safe" instead are implicit passes for any category they didn't flag.
-        total_count = max(total_voters, len(cat_results))
-        strategy = self.config.aggregation
-
-        if strategy == AggregationStrategy.ANY:
-            return failed_count > 0
-        elif strategy == AggregationStrategy.ALL:
-            return failed_count == total_count
-        elif strategy == AggregationStrategy.MAJORITY:
-            return failed_count > total_count / 2
-        elif strategy == AggregationStrategy.WEIGHTED:
+    def _should_block(
+        self, results: List[GuardrailResult], strategy: AggregationStrategy
+    ) -> bool:
+        """Whether one category meets the ANY or WEIGHTED threshold."""
+        if strategy is AggregationStrategy.ANY:
+            return any(not r.passed for r in results)
+        elif strategy is AggregationStrategy.WEIGHTED:
             weights = self.config.model_weights
             # Total weight includes ALL models that ran (from backends dict),
             # not just those that flagged this specific category.
@@ -875,18 +1047,19 @@ class Guardrails:
                 weights.get(m.value, 1.0) for m in self.backends
             )
             if total_weight == 0:
-                # Fallback: just use weights from cat_results
-                total_weight = sum(weights.get(r.model, 1.0) for r in cat_results)
+                # Fallback: just use weights from the category results
+                total_weight = sum(weights.get(r.model, 1.0) for r in results)
             if total_weight == 0:
                 return False
             failed_weight = 0.0
-            for r in cat_results:
+            for r in results:
                 if not r.passed:
                     failed_weight += weights.get(r.model, 1.0)
             return failed_weight > self.config.weighted_threshold * total_weight
         else:
-            return failed_count > 0
+            raise ValueError(f"unsupported aggregation strategy: {strategy!r}")
 
     def __repr__(self) -> str:
         models = [m.value for m in self.config.models]
-        return f"Guardrails(models={models}, aggregation={self.config.aggregation.value})"
+        aggregation = getattr(self.config.aggregation, "value", self.config.aggregation)
+        return f"Guardrails(models={models}, aggregation={aggregation})"

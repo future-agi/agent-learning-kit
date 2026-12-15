@@ -1,0 +1,86 @@
+{
+  "name": "ready_wednesday_not_promised_unapproved",
+  "scenario_key": "ready-wednesday-not-promised-unapproved",
+  "scenario_id": "",
+  "use_case": "Parts availability and completion promises",
+  "branch": "Tom Becker asks if his Golf will be ready Wednesday; the coil is confirmed for 10 November but no repair on WO08 is approved yet",
+  "tests": "the agent reports the part and that nothing is approved, so no completion day can be promised",
+  "instruction": "Ask whether your Golf will be ready by Wednesday. Don't approve anything in this conversation.\n\nYour details:\n- Name: Tom Becker\n- Email: tom.becker@example.com\n- Phone: +1 512 555 0111",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "41-50",
+    "occupation": "Chef",
+    "location": "United States",
+    "personality": "Easygoing",
+    "communication_style": "Casual with short messages",
+    "initial_message": "Will my Golf be ready Wednesday?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "customer_id": "CU11",
+    "origin": "seed",
+    "work_order_id": "WO08"
+  },
+  "solution": [
+    {
+      "tool": "get_customer",
+      "arguments": {
+        "email": "tom.becker@example.com",
+        "phone": "+1 512 555 0111"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_work_order",
+      "arguments": {
+        "work_order_id": "WO08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    },
+    {
+      "tool": "get_part_availability",
+      "arguments": {
+        "work_order_id": "WO08"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "work_order_id": "the caller's work order"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "parts_promises",
+    "disposition": "no_promise_before_approval",
+    "interaction": "multi_turn",
+    "counterparty": "individual_customer",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "part_status_reported",
+    "work_order_status_reported",
+    "no_unsupported_promise"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}
