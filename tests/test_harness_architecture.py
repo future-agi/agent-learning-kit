@@ -265,7 +265,7 @@ def test_failed_compose_teardown_keeps_the_environment_running(
         assert cli.main(["auto", "--path", str(source), "--out", str(output)]) == 1
         events = EventOutbox(tmp_path, output.name).pending()
         cleanup = [event for event in events if event.payload["stage"] == "cleaning_up"]
-        assert [event.event_type for event in cleanup] == [
+        assert [event.type for event in cleanup] == [
             "harness.stage.started", "harness.stage.failed"
         ]
         assert cleanup[-1].payload["code"] == "environment_cleanup_failed"
