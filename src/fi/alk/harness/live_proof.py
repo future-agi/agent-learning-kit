@@ -787,7 +787,8 @@ def apply_live(proof: Proof, live: LiveResult) -> Proof:
     proof.broken = [one.name for one in proof.with_solution if one.broken]
     proof.solvable = all(one.held or one.name in proof.excused for one in proof.with_solution) and not proof.broken
     # A judged-only case keeps the offline pass's controls: the judge's verdicts on each control's transcript and the
-    # world its steps left (`play_judged_controls`). The live lane plays controls by code checks, and a case whose
+    # calls its steps made (`play_judged_controls`); an in-process step is recorded unrun there, so the judge grades
+    # what was said and called, not a changed world. The live lane plays controls by code checks, and a case whose
     # sub-goals are all judged has none, so its controls never run there.
     if not proof.judged_only:
         proof.controls = [dict(one) for one in live.get("controls") or []]
