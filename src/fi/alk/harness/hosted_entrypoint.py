@@ -3580,6 +3580,13 @@ async def run_job(
                 complete=True,
                 scheduler_result=(scheduler, result),
             )
+        if (all_errored := _all_errored_failure(result)) is not None:
+            return await _finish(
+                HarnessStage.FAILED,
+                failure=all_errored,
+                complete=True,
+                scheduler_result=(scheduler, result),
+            )
         # `complete: true` only on a genuine, nothing-cut-short COMPLETED terminal.
         return await _finish(
             HarnessStage.COMPLETED, complete=True, scheduler_result=(scheduler, result)
@@ -3604,6 +3611,30 @@ async def run_job(
                         "call runner close failed in the run_job finally backstop"
                     )
         restore_sigterm()
+
+
+def _all_errored_failure(result: RunResult) -> dict[str, Any] | None:
+    """Return a FAILED terminal payload when every receipt in ``result`` errored."""
+    if not result.receipts or not all(
+        receipt.status == "errored" for receipt in result.receipts
+    ):
+        return None
+    first_failure = next(
+        (receipt.failure for receipt in result.receipts if receipt.failure is not None),
+        None,
+    )
+    return {
+        "domain": first_failure.domain
+        if first_failure is not None
+        else FailureDomain.INFRASTRUCTURE.value,
+        "stage": HarnessStage.RUNNING.value,
+        "code": first_failure.code
+        if first_failure is not None
+        else "all_trials_errored",
+        "message": first_failure.message
+        if first_failure is not None
+        else "every scenario ended with an errored receipt",
+    }
 
 
 # =================================================================================================
