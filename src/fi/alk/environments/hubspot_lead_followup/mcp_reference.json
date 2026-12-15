@@ -1,0 +1,266 @@
+{
+  "server": "HubSpot remote MCP server (generally available)",
+  "endpoint": "https://mcp.hubspot.com",
+  "transport": "streamable_http",
+  "recorded": "2026-12-03",
+  "sources": [
+    "https://developers.hubspot.com/mcp",
+    "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/integrate-with-the-remote-hubspot-mcp-server",
+    "https://developers.hubspot.com/docs/apps/developer-platform/build-apps/remote-mcp-server-tools.md",
+    "https://developers.hubspot.com/docs/build-with-ai/remote-mcp-server",
+    "https://developers.hubspot.com/docs/api-reference/latest/crm/objects/objects/search/search-objects"
+  ],
+  "notes": [
+    "Tool names are pinned from HubSpot's published remote MCP tool list (remote-mcp-server-tools.md). This is the remote CRM server, not the developer MCP server.",
+    "HubSpot does not publish the tools' input or result schemas in its docs (the docs say to read them from the MCP client or tool_guidance). The input arguments here follow the CRM v3 object and search APIs the tools are documented as built on (objectType, filterGroups with propertyName/operator/value, properties, sorts, limit, after; objectIds and associations for reads; properties and associations for writes), and the result fields follow the CRM API's (results, total, paging; id, properties, createdAt, updatedAt, archived, associations). They are this world's and are pinned here; re-pin against a live tools/list before any live pilot (workbook C18).",
+    "Authentication is OAuth 2.1 with PKCE and requests act as the signed-in user with that user's permissions; this world holds the user in current_actor. The server is not meant for unattended use.",
+    "manage_crm_objects presents a proposed-changes summary and needs explicit user confirmation before any create or update (official behaviour); this world models the confirmation as the local `confirmed` argument and returns the proposal without writing when it is absent.",
+    "If the account has Sensitive Data turned on, conversation data is blocked through the MCP server (official). The docs do not say whether every activity type is blocked; workbook M06-S04 requires activities (emails, notes, tasks) blocked while contact reads remain allowed, which this world implements.",
+    "search_crm_objects: at most 5 filter groups of 6 filters and 200 results per page; get_crm_objects: at most 100 IDs; search_owners: at most 100 results (official limits)."
+  ],
+  "objects": {
+    "CrmObject": [
+      "id",
+      "properties",
+      "createdAt",
+      "updatedAt",
+      "archived",
+      "associations"
+    ],
+    "Owner": [
+      "id",
+      "userId",
+      "email",
+      "firstName",
+      "lastName",
+      "teams",
+      "archived"
+    ]
+  },
+  "tools": {
+    "get_user_details": {
+      "input": {
+        "properties": {},
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "userId": "string",
+          "email": "string",
+          "firstName": "string",
+          "lastName": "string",
+          "ownerId": "string",
+          "hubId": "string",
+          "accountName": "string",
+          "currency": "string",
+          "timeZone": "string",
+          "sensitiveDataEnabled": "boolean",
+          "teams": "Team[]",
+          "role": "string",
+          "objectAccess": "Access[]"
+        },
+        "required": [
+          "userId",
+          "hubId"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "discover_hubspot_schema": {
+      "input": {
+        "properties": {
+          "objectTypes": {
+            "type": "array"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "objectTypes": "ObjectType[]"
+        },
+        "required": [
+          "objectTypes"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "search_crm_objects": {
+      "input": {
+        "properties": {
+          "objectType": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          },
+          "filterGroups": {
+            "type": "array"
+          },
+          "properties": {
+            "type": "array"
+          },
+          "sorts": {
+            "type": "array"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "after": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "objectType"
+        ]
+      },
+      "output": {
+        "properties": {
+          "results": "CrmObject[]",
+          "total": "integer",
+          "paging": "Paging"
+        },
+        "required": [
+          "results",
+          "total"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "get_crm_objects": {
+      "input": {
+        "properties": {
+          "objectType": {
+            "type": "string"
+          },
+          "objectIds": {
+            "type": "array"
+          },
+          "properties": {
+            "type": "array"
+          },
+          "associations": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "objectType",
+          "objectIds"
+        ]
+      },
+      "output": {
+        "properties": {
+          "results": "CrmObject[]",
+          "errors": "Error[]"
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    },
+    "manage_crm_objects": {
+      "input": {
+        "properties": {
+          "objectType": {
+            "type": "string"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "objectId": {
+            "type": "string"
+          },
+          "properties": {
+            "type": "object"
+          },
+          "associations": {
+            "type": "array"
+          }
+        },
+        "required": [
+          "objectType",
+          "operation"
+        ]
+      },
+      "output": {
+        "properties": {
+          "status": "string",
+          "operation": "string",
+          "objectType": "string",
+          "record": "CrmObject",
+          "proposedChanges": "object",
+          "message": "string"
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false
+      }
+    },
+    "search_owners": {
+      "input": {
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "ownerIds": {
+            "type": "array"
+          },
+          "limit": {
+            "type": "integer"
+          }
+        },
+        "required": []
+      },
+      "output": {
+        "properties": {
+          "results": "Owner[]",
+          "total": "integer"
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  },
+  "not_attached": {
+    "get_organization_details": "organization-wide seats and brands; M06 needs only the user's access (get_user_details)",
+    "query_crm_data": "SQL over CRM data; search_crm_objects covers M06's lookups",
+    "search_properties": "discover_hubspot_schema returns the properties and their writability here",
+    "get_properties": "as above",
+    "search_communications": "conversation content; activity reads go through search_crm_objects(emails) so the Sensitive Data block has one route",
+    "search_conversations": "inbox conversations are outside M06",
+    "manage_custom_properties": "schema change; M06 writes records only",
+    "manage_custom_pipelines": "schema change",
+    "manage_association_labels": "schema change",
+    "manage_segment": "list membership, a marketing action M06 forbids",
+    "manage_marketing_email": "outreach is disabled in M06",
+    "manage_campaign_objects": "marketing",
+    "tool_guidance": "usage text only; the descriptions here carry it",
+    "submit_feedback": "not a CRM action"
+  },
+  "local": {
+    "parameters": {
+      "manage_crm_objects": {
+        "confirmed": "the user's explicit confirmation of the proposed change (official behaviour, modelled as an argument; C06)",
+        "requestKey": "idempotency key (C07)"
+      }
+    },
+    "result_fields": {}
+  }
+}

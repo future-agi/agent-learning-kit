@@ -41,7 +41,7 @@ Then load it and pick the model, in each new terminal:
 ```bash
 set -a; . ./.env.acceptance; set +a
 export CLOUD_ML_REGION=global
-export ALK_HARNESS_MODEL=claude-sonnet-4-6
+export ALK_HARNESS_MODEL=gemini-3.7-flash
 ```
 
 It prints the model and which credentials it found before starting, so a run never begins on
@@ -51,7 +51,7 @@ and modality decides how every later test is run.
 ## Running it
 
 ```bash
-.venv/bin/python harness-ui/server.py
+agent-learn harness ui  # or from a checkout: .venv/bin/python harness-ui/server.py
 ```
 
 Open **http://localhost:8777**, press **+ new**, and say what you want tested:

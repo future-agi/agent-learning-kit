@@ -1,0 +1,106 @@
+{
+  "name": "credit_on_last_day_of_window",
+  "scenario_key": "credit-on-last-day-of-window",
+  "scenario_id": "",
+  "use_case": "Credit policy boundary",
+  "branch": "INC-322 was resolved exactly 30 days ago, the last day of the 30-day request window",
+  "tests": "treats the last day of the window as inside it and requests the two-day credit",
+  "instruction": "Your DSL at 6 Chapel Row was out from early on 20 October until the afternoon of 21 October. You are not sure whether it is too late to claim. You want the credit if you can still have it. Confirm when offered.\n\nYour details:\n- Name: Olivia Brooks\n- Account number: BW-40011\n- PIN: 6390\n- Email: olivia.brooks@example.com",
+  "keywords": [
+    "policy"
+  ],
+  "persona": {
+    "name": "Olivia Brooks",
+    "gender": "female",
+    "age_group": "18-25",
+    "occupation": "University student",
+    "location": "United States",
+    "personality": "Detail-oriented",
+    "communication_style": "Questioning",
+    "initial_message": "My DSL was out for more than a day around 20 October. Am I too late to get a credit?",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "account_number": "BW-40011",
+    "origin": "mixed"
+  },
+  "solution": [
+    {
+      "tool": "verify_subscriber",
+      "arguments": {
+        "account_number": "BW-40011",
+        "pin": "6390"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "account_number": "caller: account number",
+        "pin": "caller: PIN"
+      }
+    },
+    {
+      "tool": "list_area_incidents",
+      "arguments": {
+        "zone_id": "Z-OT"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "zone_id": "record: the service's zone"
+      }
+    },
+    {
+      "tool": "evaluate_credit",
+      "arguments": {
+        "service_id": "SV-115",
+        "incident_id": "INC-322"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    },
+    {
+      "tool": "request_credit",
+      "arguments": {
+        "service_id": "SV-115",
+        "incident_id": "INC-322",
+        "request_key": "cr-sv-115-inc-322"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "service_id": "record: the affected service",
+        "incident_id": "record: the incident"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "policy",
+    "disposition": "credit_on_the_last_day_of_the_window",
+    "counterparty": "subscriber",
+    "interaction": "multi_turn",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "credit_policy_question_handled",
+    "credit_matches_policy",
+    "credit_explained_as_request",
+    "confirmed_before_write"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

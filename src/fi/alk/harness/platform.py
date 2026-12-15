@@ -19,35 +19,46 @@ the one the rest of the platform is measured by. This reports only what the run 
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from ._links import run_link, safe_dashboard_path
+from .secrets import is_hosted_or_sandbox_process
 
 # Where runs are reported. Its own variables, because reporting and evaluating go to different
 # places: the eval templates a run is scored against live on the hosted platform, while the runs
 # themselves belong wherever the person is looking at them -- usually the backend beside this
 # harness. Sharing FI_* for both means one of the two is always pointed at the wrong host.
-# FI_* is the fallback, so a setup that genuinely uses one platform for both still works unchanged.
+# FI_* is the bare-CLI fallback when no HARNESS_PLATFORM_* variable is set.
 BASE_URL = ("HARNESS_PLATFORM_URL", "FI_BASE_URL")
 API_KEY = ("HARNESS_PLATFORM_API_KEY", "FI_API_KEY")
 SECRET_KEY = ("HARNESS_PLATFORM_SECRET_KEY", "FI_SECRET_KEY")
 WORKSPACE_ID = "HARNESS_PLATFORM_WORKSPACE_ID"
 
 
-def _setting(names: tuple[str, ...]) -> str:
-    """The first of these that is set, so the specific name wins over the shared one."""
-    for name in names:
-        found = os.environ.get(name, "").strip()
-        if found:
-            return found
-    return ""
+def _platform_credentials() -> tuple[str, str, str]:
+    plat_url = os.environ.get(BASE_URL[0], "").strip()
+    plat_key = os.environ.get(API_KEY[0], "").strip()
+    plat_secret = os.environ.get(SECRET_KEY[0], "").strip()
+    # Atomic triple: any HARNESS_PLATFORM_* setting or hosted execution disables FI_* fallback.
+    if plat_url or plat_key or plat_secret or is_hosted_or_sandbox_process():
+        return plat_url, plat_key, plat_secret
+    return (
+        os.environ.get(BASE_URL[1], "").strip(),
+        os.environ.get(API_KEY[1], "").strip(),
+        os.environ.get(SECRET_KEY[1], "").strip(),
+    )
 
 
 INGESTION = "/simulate/api/alk-simulate"
@@ -76,6 +87,10 @@ def _open(request: urllib.request.Request, timeout: float = TIMEOUT_SECONDS):
 class PlatformError(RuntimeError):
     """The platform refused or could not be reached, with enough detail to act on."""
 
+    def __init__(self, *args: object, idempotency_key: str = "") -> None:
+        super().__init__(*args)
+        self.idempotency_key = idempotency_key
+
 
 @dataclass
 class Reported:
@@ -85,17 +100,24 @@ class Reported:
     test_execution_id: str = ""
     calls: dict[str, str] = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
+    agent_definition_id: str = ""
+    ui_url: str = ""
 
     @property
     def url(self) -> str:
-        """Where this exact execution is on the platform."""
+        """Where this run is on the platform, relative to the app root.
+
+        The platform's own link when it sends one, else the connected agent's overview. The old
+        simulation view is only a fallback for a backend that returns no agent id.
+        """
         if not self.run_test_id:
             return ""
-        if self.test_execution_id:
-            return (
-                f"/dashboard/simulate/test/{self.run_test_id}/{self.test_execution_id}"
-            )
-        return f"/dashboard/simulate/test/{self.run_test_id}/runs"
+        return run_link(
+            run_test_id=self.run_test_id,
+            test_execution_id=self.test_execution_id,
+            agent_definition_id=self.agent_definition_id,
+            ui_url=self.ui_url,
+        )
 
 
 def display_run_name(agent: str, *, now: datetime | None = None) -> str:
@@ -126,8 +148,20 @@ def display_scenario_name(scenario: Any) -> str:
 
 def configured() -> str:
     """Why a run cannot be reported, or an empty string when it can."""
+    from fi.alk import _mode
+
+    blocked = _mode.reporting_blocked()
+    if blocked:
+        return blocked
+    base, key, secret = _platform_credentials()
     missing = [
-        names[0] for names in (BASE_URL, API_KEY, SECRET_KEY) if not _setting(names)
+        name
+        for name, value in (
+            (BASE_URL[0], base),
+            (API_KEY[0], key),
+            (SECRET_KEY[0], secret),
+        )
+        if not value
     ]
     if missing:
         return f"{', '.join(missing)} not set, so this run stays local"
@@ -138,11 +172,14 @@ class Platform:
     """The ingestion API, as the few calls a run actually makes."""
 
     def __init__(self, base: str = "", key: str = "", secret: str = "") -> None:
-        self.base = (base or _setting(BASE_URL)).rstrip("/")
-        self.key = key or _setting(API_KEY)
-        self.secret = secret or _setting(SECRET_KEY)
+        env_base, env_key, env_secret = _platform_credentials()
+        self.base = (base or env_base).rstrip("/")
+        self.key = key or env_key
+        self.secret = secret or env_secret
 
     def _headers(self) -> dict[str, str]:
+        from .._user_agent import with_alk_user_agent
+
         headers = {
             "X-Api-Key": self.key,
             "X-Secret-Key": self.secret,
@@ -150,10 +187,15 @@ class Platform:
         workspace_id = os.environ.get(WORKSPACE_ID, "").strip()
         if workspace_id:
             headers["X-Workspace-Id"] = workspace_id
-        return headers
+        return with_alk_user_agent(headers)
 
     def _call(
-        self, path: str, payload: dict[str, Any], method: str = "POST"
+        self,
+        path: str,
+        payload: dict[str, Any],
+        method: str = "POST",
+        *,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         request = urllib.request.Request(
             f"{self.base}{INGESTION}{path}",
@@ -161,23 +203,35 @@ class Platform:
             headers={"Content-Type": "application/json", **self._headers()},
             method=method,
         )
+        if idempotency_key:
+            request.add_header("Idempotency-Key", idempotency_key)
         try:
             with _open(request) as answer:
                 body = json.loads(answer.read().decode() or "{}")
         except urllib.error.HTTPError as refused:
-            detail = refused.read().decode(errors="replace")[:400]
+            try:
+                detail = refused.read().decode(errors="replace")[:400]
+            except Exception:  # noqa: BLE001 - the status alone is still reported
+                detail = ""
             raise PlatformError(
-                f"{method} {path} failed ({refused.code}): {detail}"
+                f"{method} {path} failed ({refused.code}): {detail}",
+                idempotency_key=idempotency_key,
             ) from refused
         except Exception as unreachable:  # noqa: BLE001 - reported, not handled
             raise PlatformError(
-                f"{method} {path} could not be sent: {unreachable}"
+                f"{method} {path} could not be sent: {unreachable}",
+                idempotency_key=idempotency_key,
             ) from unreachable
         # The platform wraps every answer; unwrap it here so callers read the payload itself.
         return body.get("result", body) if isinstance(body, dict) else {}
 
     def provision(
-        self, name: str, personas: list[dict[str, Any]], modality: str = "text"
+        self,
+        name: str,
+        personas: list[dict[str, Any]],
+        modality: str = "text",
+        *,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         agent_name = name.split(" · ", 1)[0].strip() or "ALK agent"
         return self._call(
@@ -188,6 +242,7 @@ class Platform:
                 "personas": personas,
                 "modality": modality,
             },
+            idempotency_key=idempotency_key.strip() or uuid4().hex,
         )
 
     def start(
@@ -197,13 +252,18 @@ class Platform:
         *,
         harness_job_id: str = "",
         scenario_selectors: list[dict[str, str]] | None = None,
+        idempotency_key: str = "",
     ) -> dict[str, Any]:
         payload = {"scenario_ids": scenario_ids} if scenario_ids else {}
         if harness_job_id:
             payload["harness_job_id"] = harness_job_id
         if scenario_selectors:
             payload["scenario_selectors"] = scenario_selectors
-        return self._call(f"/run-tests/{run_test_id}/test-executions/", payload)
+        return self._call(
+            f"/run-tests/{run_test_id}/test-executions/",
+            payload,
+            idempotency_key=idempotency_key.strip() or uuid4().hex,
+        )
 
     def batch(self, test_execution_id: str, count: int) -> dict[str, Any]:
         return self._call(
@@ -318,6 +378,8 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
     turn the runner timed carries those times through, because the platform derives duration,
     silence, talk ratio and latency from them and can derive none of it from zeros.
     """
+    from .artifact_masking import mask_call_content
+
     rows: list[dict[str, Any]] = []
     for turn in getattr(result, "exchanges", None) or []:
         said = str(turn.get("text") or "").strip()
@@ -332,13 +394,15 @@ def segments_of(result: Any) -> list[dict[str, Any]]:
                 row[when] = int(turn[when])
         rows.append(row)
     for call in getattr(result, "calls_detail", None) or []:
+        # Tool content is masked before it is written, and the result row is cut after.
+        arguments = mask_call_content(call.get("arguments", {}))
         rows.append(
             {
                 "speaker_role": "tool_calls",
-                "content": f"{call.get('name', '')}({json.dumps(call.get('arguments', {}), default=str)})",
+                "content": f"{call.get('name', '')}({json.dumps(arguments, default=str)})",
             }
         )
-        outcome = call.get("error") or call.get("result") or ""
+        outcome = mask_call_content(call.get("error") or call.get("result") or "")
         rows.append(
             {
                 "speaker_role": "tool_call_result",
@@ -509,6 +573,7 @@ def report(
     run_test_id: str = "",
     modality: str = "text",
     platform: Platform | None = None,
+    agent_definition_id: str = "",
 ) -> Reported:
     """Report one suite run, and say where it landed.
 
@@ -525,6 +590,7 @@ def report(
         run_test_id=run_test_id,
         modality=modality,
         platform=api,
+        agent_definition_id=agent_definition_id,
     )
 
     # Calls come back in the order the scenarios were attached, which is the order they were run
@@ -539,6 +605,31 @@ def report(
     return reported
 
 
+def _takes_idempotency_key(send: Callable[..., Any]) -> bool:
+    """Whether a platform method accepts ``idempotency_key`` as a keyword argument."""
+    try:
+        parameters = inspect.signature(send).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        one.kind is inspect.Parameter.VAR_KEYWORD
+        or (
+            one.name == "idempotency_key"
+            and one.kind
+            in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
+        for one in parameters
+    )
+
+
+def _created_id(answer: Any, name: str) -> str:
+    """The id a create answered with, or "" when the answer holds no usable one."""
+    value = answer.get(name) if isinstance(answer, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return ""
+    return str(value) if str(value).strip() else ""
+
+
 def begin(
     scenarios: list[Any],
     *,
@@ -546,16 +637,72 @@ def begin(
     run_test_id: str = "",
     modality: str = "text",
     platform: Platform | None = None,
+    agent_definition_id: str = "",
+    idempotency_key: str = "",
 ) -> tuple[Reported, list[str]]:
-    """Create the platform rows before a suite starts, so the run is visible while it runs."""
+    """Create the platform rows before a suite starts, so the run is visible while it runs.
+
+    ``agent_definition_id`` is the connected agent a reused session already reported to; a new
+    test takes it from the provision answer instead.
+
+    Retry a provision or start timeout with identical inputs and the same key
+    (also available as PlatformError.idempotency_key). Omit it for a new run.
+    The subsequent batch allocation is not replayable. An empty
+    PlatformError.idempotency_key means the attempt cannot be replayed, and a
+    key is refused before anything is created when a create this call makes
+    does not accept one.
+    """
     api = platform or Platform()
-    reported = Reported(run_test_id=run_test_id)
+    explicit = idempotency_key.strip()
+    key = explicit
+    if not key and isinstance(api, Platform):
+        key = uuid4().hex
+    if key:
+        creates = [api.start] if run_test_id else [api.provision, api.start]
+        if not all(_takes_idempotency_key(one) for one in creates):
+            if explicit:
+                raise PlatformError(
+                    "this platform does not accept a retry key for every create, "
+                    "so it cannot replay a run; omit idempotency_key to start a new one"
+                )
+            # Keyed only when every create here takes the key; else each keeps its call shape.
+            key = ""
+
+    def create(
+        operation: str, send: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        try:
+            if not key:  # Preserve the call shape of third-party platform implementations.
+                return send(*args, **kwargs)
+            return send(*args, idempotency_key=f"{key}:{operation}", **kwargs)
+        except PlatformError as failed:
+            # Only begin's own key is handed back, and only when begin replays it: a lost
+            # start response needs the provision key too on re-entry.
+            failed.idempotency_key = key
+            raise
+
+    reported = Reported(
+        run_test_id=run_test_id, agent_definition_id=str(agent_definition_id or "")
+    )
     provisioned_scenario_ids: list[str] = []
     if not reported.run_test_id:
-        provisioned = api.provision(
-            name, [persona_of(one) for one in scenarios], modality=modality
+        provisioned = create(
+            "provision",
+            api.provision,
+            name,
+            [persona_of(one) for one in scenarios],
+            modality=modality,
         )
-        reported.run_test_id = str(provisioned.get("run_test_id", ""))
+        reported.run_test_id = _created_id(provisioned, "run_test_id")
+        if not reported.run_test_id:
+            raise PlatformError(
+                "the platform returned no run test to report against",
+                idempotency_key=key,
+            )
+        reported.agent_definition_id = str(
+            provisioned.get("agent_definition_id") or reported.agent_definition_id
+        )
+        reported.ui_url = safe_dashboard_path(provisioned.get("ui_url"))
         # The provision endpoint returns IDs in the submitted persona order.
         # Pass that order into execution creation; relying on a many-to-many
         # queryset's database order can attach the right result to the wrong
@@ -563,8 +710,6 @@ def begin(
         provisioned_scenario_ids = [
             str(one) for one in provisioned.get("scenario_ids", [])
         ]
-    if not reported.run_test_id:
-        raise PlatformError("the platform returned no run test to report against")
 
     harness_job_id = os.getenv("ALK_HARNESS_JOB_ID", "").strip()
     selectors = [
@@ -574,26 +719,26 @@ def begin(
         }
         for one in scenarios
     ]
-    selector_kwargs = {"scenario_selectors": selectors} if selectors else {}
+    start_kwargs: dict[str, Any] = {}
+    if selectors:
+        start_kwargs["scenario_selectors"] = selectors
     if harness_job_id:
-        started = api.start(
-            reported.run_test_id,
-            provisioned_scenario_ids,
-            harness_job_id=harness_job_id,
-            **selector_kwargs,
-        )
-    else:
-        # Keep the long-standing Platform-compatible call shape for local SDK and
-        # third-party implementations. The hosted ownership reference is additive
-        # and only exists inside a sandbox worker.
-        started = api.start(
-            reported.run_test_id,
-            provisioned_scenario_ids,
-            **selector_kwargs,
-        )
-    reported.test_execution_id = str(started.get("test_execution_id", ""))
+        start_kwargs["harness_job_id"] = harness_job_id
+    started = create(
+        "start",
+        api.start,
+        reported.run_test_id,
+        provisioned_scenario_ids,
+        **start_kwargs,
+    )
+    reported.test_execution_id = _created_id(started, "test_execution_id")
     if not reported.test_execution_id:
-        raise PlatformError("the platform returned no test execution for this run")
+        raise PlatformError(
+            "the platform returned no test execution for this run", idempotency_key=key
+        )
+    # A link the platform gives for this execution is more specific than the provision one;
+    # one that is not a plain dashboard path is ignored rather than replacing a good one.
+    reported.ui_url = safe_dashboard_path(started.get("ui_url")) or reported.ui_url
     claimed = api.batch(reported.test_execution_id, max(1, len(scenarios)))
     return reported, [str(one) for one in claimed.get("call_execution_ids", [])]
 
@@ -667,6 +812,7 @@ def deliver(
             name=(destination.name if destination else "harness run"),
             run_test_id=remembered(destination) if destination else "",
             modality=modality,
+            agent_definition_id=remembered_agent(destination) if destination else "",
         )
     except PlatformError as failed:
         return None, [
@@ -686,6 +832,7 @@ def remember(destination: Path, reported: Reported) -> None:
             {
                 "run_test_id": reported.run_test_id,
                 "test_execution_id": reported.test_execution_id,
+                "agent_definition_id": reported.agent_definition_id,
                 "url": reported.url,
             },
             indent=2,
@@ -713,3 +860,11 @@ def reported_to(destination: Path | None) -> dict[str, str]:
 def remembered(destination: Path) -> str:
     """The run test this session already has, or an empty string."""
     return str(reported_to(destination).get("run_test_id", ""))
+
+
+def remembered_agent(destination: Path) -> str:
+    """The connected agent this session reports to, or an empty string.
+
+    Sessions saved before this was kept have none; their link falls back to the old view.
+    """
+    return str(reported_to(destination).get("agent_definition_id") or "")

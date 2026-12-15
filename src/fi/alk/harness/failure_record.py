@@ -118,17 +118,32 @@ def record(
     """Write this failure in place of any earlier one. Never raises."""
     target = path or FAILURE_RECORD
     try:
+        carried_failure = getattr(exc, "failure", None)
         typed = _typed(exc)
-        line = " ".join(redact_outbound_text(_own_text(exc)).split())
-        body: FailureRecord = {
-            "schema_version": SCHEMA_VERSION,
-            "domain": _domain(phase, typed, _diagnostic_codes(exc)),
-            "phase": phase,
-            "stage": typed[0] if typed else None,
-            "code": typed[1] if typed else None,
-            "process": typed[2] if typed else None,
-            "message": line[:_MESSAGE_CHARS],
-        }
+        if carried_failure is not None:
+            domain = "agent" if carried_failure.domain.value == "agent" else "harness"
+            body: FailureRecord = {
+                "schema_version": SCHEMA_VERSION,
+                "domain": domain,
+                "phase": phase,
+                "stage": carried_failure.stage.value,
+                "code": carried_failure.code,
+                "process": typed[2] if typed else None,
+                "message": " ".join(redact_outbound_text(carried_failure.message).split())[
+                    :_MESSAGE_CHARS
+                ],
+            }
+        else:
+            line = " ".join(redact_outbound_text(_own_text(exc)).split())
+            body = {
+                "schema_version": SCHEMA_VERSION,
+                "domain": _domain(phase, typed, _diagnostic_codes(exc)),
+                "phase": phase,
+                "stage": typed[0] if typed else None,
+                "code": typed[1] if typed else None,
+                "process": typed[2] if typed else None,
+                "message": line[:_MESSAGE_CHARS],
+            }
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(body, sort_keys=True) + "\n", encoding="utf-8")
         return body

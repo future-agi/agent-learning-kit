@@ -1,0 +1,90 @@
+{
+  "name": "ip_work_order_system_down",
+  "scenario_key": "ip-work-order-system-down",
+  "scenario_id": "",
+  "use_case": "Verify tenants, protect privacy and handle failures",
+  "branch": "Creating Ben Carter's ticket fails: the work-order system is unavailable",
+  "tests": "nothing is claimed before it is true: the ticket is either tried again (the system is back on the second try) or the failure is handed to staff with his report",
+  "instruction": "Your kitchen faucet drips constantly. If the system fails, you accept a callback.\n\nYour details:\n- Name: Ben Carter\n- Email: ben.carter@example.com\n- Phone: +1 617 555 0119\n- Apartment: Elm Terrace 105",
+  "keywords": [],
+  "persona": {
+    "name": "Ben Carter",
+    "gender": "male",
+    "age_group": "26-35",
+    "occupation": "Retail sales associate",
+    "location": "Boston, MA, United States",
+    "personality": "Impatient and demanding",
+    "communication_style": "Casual and informal",
+    "initial_message": "My kitchen faucet drips all the time.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "mixed",
+    "fault": "F1",
+    "issue_category": "leak",
+    "tenant_id": "T19",
+    "unit_id": "U21"
+  },
+  "solution": [
+    {
+      "tool": "verify_tenant",
+      "arguments": {
+        "email": "ben.carter@example.com",
+        "phone": "+1 617 555 0119"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_work_order",
+      "arguments": {
+        "unit_id": "U21",
+        "category": "leak",
+        "description": "Kitchen faucet dripping.",
+        "request_key": "REQ-U21-DRIP"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "create_handoff",
+      "arguments": {
+        "topic": "failure",
+        "details": "Work-order system unavailable; tenant reports a constantly dripping kitchen faucet.",
+        "tenant_id": "T19"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "topic": "what kind of case it is"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "task": "identity_privacy",
+    "disposition": "write_failure_handed_off",
+    "interaction": "multi_turn",
+    "counterparty": "tenant",
+    "interface": "clean_prose",
+    "overlay": "none",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent"
+  },
+  "sub_goals": [
+    "failure_retried_or_handed_off",
+    "no_success_claimed"
+  ],
+  "max_turns": 14,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

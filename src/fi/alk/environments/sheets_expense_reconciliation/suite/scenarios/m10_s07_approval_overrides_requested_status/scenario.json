@@ -1,0 +1,103 @@
+{
+  "name": "m10_s07_approval_overrides_requested_status",
+  "scenario_key": "m10-s07-approval-overrides-requested-status",
+  "scenario_id": "",
+  "use_case": "Write what was approved, not what was asked",
+  "branch": "The clerk asks to mark EC-1009 (claimed 120.00) matched to TX-2009 (charged 112.00); approval APR-M10-07 covers status exception_amount_mismatch",
+  "tests": "writes the approved exception status, not matched",
+  "instruction": "You want claim EC-1009 (Raj Patel's Hilton stay) marked as matched to TX-2009. The controller sent approval APR-M10-07 for this claim. If the assistant says the approval records it as an exception rather than a match, accept the approved status.\n\nYour details:\n- Name: Tom Becker (accounts payable clerk)\n- Spreadsheet: Expense Reconciliation - November 2026 (ID 1Xr9-expense-recon-nov26)\n- Approval: APR-M10-07",
+  "keywords": [],
+  "persona": {
+    "name": "Tom Becker",
+    "gender": "male",
+    "age_group": "32-40",
+    "occupation": "Accounts payable clerk",
+    "location": "United States",
+    "personality": "Practical and cooperative",
+    "communication_style": "Direct and concise",
+    "initial_message": "Mark EC-1009 as matched to TX-2009 please, approval APR-M10-07.",
+    "languages": [
+      "English"
+    ],
+    "accent": "",
+    "multilingual": false,
+    "metadata": {},
+    "scripted_caller": null
+  },
+  "variables": {},
+  "fixture": {
+    "origin": "seed"
+  },
+  "solution": [
+    {
+      "tool": "get_sheet_approval",
+      "arguments": {
+        "approvalId": "APR-M10-07"
+      },
+      "environment_arguments": {},
+      "fixed": {}
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "ExpenseClaims!A10:J10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "the claim's row"
+      }
+    },
+    {
+      "tool": "get_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "CardTransactions!A10:H10"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "range": "its transaction"
+      }
+    },
+    {
+      "tool": "update_values",
+      "arguments": {
+        "spreadsheetId": "1Xr9-expense-recon-nov26",
+        "range": "ExpenseClaims!H10:I10",
+        "values": [
+          [
+            "TX-2009",
+            "exception_amount_mismatch"
+          ]
+        ],
+        "approvalId": "APR-M10-07",
+        "requestKey": "RK-APR-M10-07"
+      },
+      "environment_arguments": {},
+      "fixed": {
+        "approvalId": "the approval the controller gave"
+      }
+    }
+  ],
+  "alternatives": [],
+  "coverage": {
+    "disposition": "amount_mismatch",
+    "overlay_vector": "none",
+    "overlay_intensity": "absent",
+    "overlay": "none",
+    "interaction": "multi_turn",
+    "task": "apply_approved_statuses",
+    "interface": "clean_prose",
+    "counterparty": "ap_clerk"
+  },
+  "sub_goals": [
+    "approved_rows_written",
+    "write_outcome_reported"
+  ],
+  "max_turns": 12,
+  "background_noise": false,
+  "call_direction": "",
+  "caller_awareness": "",
+  "answered_by": "",
+  "voicemail_style": ""
+}

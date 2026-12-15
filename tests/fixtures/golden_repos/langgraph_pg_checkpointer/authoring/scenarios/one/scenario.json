@@ -1,0 +1,7 @@
+{
+  "name": "one",
+  "instruction": "Summarize the conversation.",
+  "sub_goals": [
+    "summary_returned"
+  ]
+}

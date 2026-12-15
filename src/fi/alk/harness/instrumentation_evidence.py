@@ -10,9 +10,16 @@ from typing import Any, Iterable, Sequence
 
 from .generated_runtime import NODE_LANGUAGES
 from .import_lines import import_lines
+from .js_scan import (
+    JS_SCRIPT_SUFFIXES,
+    is_js_built_or_config_path,
+    is_js_test_path,
+    scan_js_instrumentation_imports,
+)
 from . import workspace_glob
 from .python_source import EscapeBudget, ParseBudget, parsed_or_syntax_error, read_module
 from .source_folder import is_within
+from .source_schema.ddl import safe_schema_name
 
 _SKIPPED_DIRECTORIES = {
     ".git",
@@ -65,6 +72,58 @@ _LEADING_SLASH = re.compile(r"^\.?/+")
 _JAVASCRIPT_LAUNCHERS = frozenset({"node", "bun"})
 # A package manager starts the package the planner builds; the planner names its language.
 _PACKAGE_LAUNCHERS = frozenset({"npm", "pnpm", "yarn"})
+_SCRIPT_INST_MAX_FILES = 2_000
+_SCRIPT_INST_MAX_FILE_BYTES = 1_048_576
+_SCRIPT_INST_MAX_TOTAL_BYTES = 16 * 1024 * 1024
+_SCRIPT_INST_MAX_LINE_BYTES = 65_536
+_SCRIPT_INST_MAX_WORK = 256_000_000
+
+
+class _ScriptOverBudget(Exception):
+    pass
+
+
+class _ScriptWork:
+    def __init__(self, limit: int) -> None:
+        self._spent = 0
+        self._limit = limit
+
+    @property
+    def spent(self) -> int:
+        return self._spent
+
+    def charge(self, amount: int) -> None:
+        self._spent += amount
+        if self._spent > self._limit:
+            raise _ScriptOverBudget()
+_SCRIPT_SIDE_DIRECTORIES = frozenset(
+    {
+        "tests",
+        "test",
+        "__tests__",
+        "examples",
+        "example",
+        "samples",
+        "sample",
+        "demos",
+        "demo",
+        "docs",
+        "doc",
+        "evals",
+        "eval",
+        "scripts",
+        "legacy",
+        "notebooks",
+        "vendor",
+        "vendored",
+        "third_party",
+        "external",
+        "contrib",
+        "experiments",
+        "benchmarks",
+        "archive",
+    }
+)
 
 
 def detect_instrumentation(
@@ -128,7 +187,7 @@ def detect_node_instrumentation(source_root: Path, workdir: str) -> str:
     )
     if above is not None:
         workspace = _package_manifest(above / _PACKAGE_JSON)
-        if _names_member(workspace, package.relative_to(above).as_posix()):
+        if names_workspace_member(workspace, package.relative_to(above).as_posix()):
             dependencies |= _dependencies(workspace)
     return _node_answer(dependencies)
 
@@ -162,7 +221,7 @@ def _manifest_exists(folder: Path) -> bool:
     return True
 
 
-def _names_member(workspace: dict[str, Any], member: str) -> bool:
+def names_workspace_member(workspace: dict[str, Any], member: str) -> bool:
     """Whether a workspace root's ``workspaces`` (a list, or Yarn's ``{"packages": [...]}``)
     names the member folder, written relative to the root, as npm's ``@npmcli/map-workspaces``
     maps it. A positive pattern takes back, whole, a preceding negation that its text matches; a
@@ -217,6 +276,117 @@ def _node_instrumentation(root: Path) -> str:
     return _node_answer(_dependencies(_package_manifest(root / _PACKAGE_JSON)))
 
 
+def _script_has_long_line(data: bytes) -> bool:
+    start = 0
+    while True:
+        newline = data.find(b"\n", start)
+        end = len(data) if newline < 0 else newline
+        if end - start > _SCRIPT_INST_MAX_LINE_BYTES:
+            return True
+        if newline < 0:
+            return False
+        start = newline + 1
+
+
+def _read_regular_bytes(path: str, limit: int) -> bytes | None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = limit
+        while remaining > 0:
+            chunk = os.read(descriptor, min(remaining, 1_048_576))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def detect_script_instrumentation(
+    source_root: Path | None, subfolder: str | None = ""
+) -> str:
+    """How a JS/TS agent is traced: from its package.json (with workspace hoisting) and
+    non-side static/dynamic `import()` / `require()` specifiers under ``subfolder``."""
+    if source_root is None:
+        return "none"
+    root = source_root.resolve()
+    workdir = (subfolder or "").strip()
+    manifest_answer = detect_node_instrumentation(root, workdir or ".")
+    if manifest_answer == "traceai":
+        return "traceai"
+    folder = (root / (workdir or ".")).resolve()
+    if not folder.is_relative_to(root) or not folder.is_dir():
+        return manifest_answer
+    top = os.fspath(folder)
+    files_read = 0
+    bytes_read = 0
+    otel_packages: set[str] = set()
+    stopped = False
+    work = _ScriptWork(_SCRIPT_INST_MAX_WORK)
+    for directory, subdirectories, files in os.walk(top, followlinks=False):
+        subdirectories[:] = sorted(
+            name
+            for name in subdirectories
+            if name not in _SKIPPED_DIRECTORIES
+            and name not in _SCRIPT_SIDE_DIRECTORIES
+            and not name.startswith(".")
+            and not os.path.islink(os.path.join(directory, name))
+        )
+        rel_dir = os.path.relpath(directory, top).replace("\\", "/")
+        for file_name in sorted(files):
+            if not file_name.endswith(JS_SCRIPT_SUFFIXES) or file_name.startswith("."):
+                continue
+            rel_path = file_name if rel_dir == "." else f"{rel_dir}/{file_name}"
+            if is_js_built_or_config_path(rel_path) or is_js_test_path(rel_path):
+                continue
+            if files_read >= _SCRIPT_INST_MAX_FILES:
+                stopped = True
+                break
+            files_read += 1
+            remaining = min(
+                _SCRIPT_INST_MAX_FILE_BYTES + 1,
+                _SCRIPT_INST_MAX_TOTAL_BYTES - bytes_read + 1,
+            )
+            if remaining <= 0:
+                stopped = True
+                break
+            data = _read_regular_bytes(os.path.join(directory, file_name), remaining)
+            if data is None or len(data) > _SCRIPT_INST_MAX_FILE_BYTES:
+                continue
+            bytes_read += len(data)
+            if bytes_read > _SCRIPT_INST_MAX_TOTAL_BYTES:
+                stopped = True
+                break
+            if _script_has_long_line(data):
+                continue
+            try:
+                specs = scan_js_instrumentation_imports(data, work=work)
+            except _ScriptOverBudget:
+                stopped = True
+                break
+            for spec in specs:
+                if spec.startswith(_TRACEAI_SCOPE) or spec in _TRACEAI_PACKAGES:
+                    return "traceai"
+                if spec.startswith("@opentelemetry/"):
+                    parts = spec.split("/")
+                    if len(parts) >= 2:
+                        otel_packages.add(f"{parts[0]}/{parts[1]}")
+        if stopped:
+            break
+    if otel_packages & _NODE_OTEL_SDKS and _NODE_JSON_EXPORTER in otel_packages:
+        return "opentelemetry"
+    return manifest_answer
+
+
 def _node_answer(dependencies: set[str]) -> str:
     if dependencies & _TRACEAI_PACKAGES or any(
         name.startswith(_TRACEAI_SCOPE) for name in dependencies
@@ -252,7 +422,95 @@ def _dependencies(manifest: dict[str, Any]) -> set[str]:
     return names
 
 
-def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str], bool]:
+_SEARCH_PATH_RE = re.compile(
+    r"^\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?search_path\s*(?:TO|=)\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:\s*(?:,|;|$))",
+    re.IGNORECASE | re.ASCII,
+)
+_SEARCH_PATH_OPTION_RE = re.compile(
+    r"(?:^|\s|=)-c\s*search_path\s*=\s*([A-Za-z_][A-Za-z0-9_]{0,62})(?:,|\s|$)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def uses_langgraph_postgres_checkpointer(
+    root: Path, reached: Iterable[Path] = ()
+) -> bool:
+    """Whether any non-TYPE_CHECKING Python import references ``langgraph.checkpoint.postgres``
+    (excluding ``.shallow``, whose ``checkpoints`` table has a different schema)."""
+    imported, _ = _python_imports(root, reached=reached, needles=(b"langgraph",))
+    return any(
+        _within(name, "langgraph.checkpoint.postgres")
+        and not _within(name, "langgraph.checkpoint.postgres.shallow")
+        for name in imported
+    )
+
+
+def langgraph_checkpoint_schemas(
+    root: Path, reached: Iterable[Path] = ()
+) -> tuple[str, ...]:
+    """Custom Postgres schemas targeted by static ``search_path`` literals in the agent's Python
+    source (``SET [SESSION|LOCAL] search_path TO/= <schema>`` or libpq ``-c search_path=<schema>``),
+    filtered through ``safe_schema_name``."""
+    # Shortcut: scans all Python files in the agent repo for static `search_path` literals rather
+    # than proving dataflow into `AsyncPostgresSaver`. Dynamic/parameterized forms (`%s`, f-strings)
+    # and `set_config('search_path', ...)` are not evaluated, and a non-checkpointer `search_path`
+    # literal (e.g. in Alembic or a helper) will also have inert checkpoint tables pre-seeded.
+    found: set[str] = set()
+    budget = ParseBudget()
+    escapes = EscapeBudget(reader="search_path scan")
+
+    def _scan_file(path: Path) -> None:
+        text = read_module(
+            path,
+            needles=(b"search_path", b"SEARCH_PATH"),
+            escapes=escapes,
+            also=(also := []),
+        )
+        if text is None:
+            return
+        for reading in (text, *also):
+            if not budget.spend(reading):
+                continue
+            tree = parsed_or_syntax_error(reading)
+            if not isinstance(tree, ast.Module):
+                continue
+            pending: list[ast.AST] = [tree]
+            while pending:
+                node = pending.pop()
+                if isinstance(node, ast.JoinedStr):
+                    # f-strings like f"SET search_path TO app{env}" have dynamic schema names.
+                    continue
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    # Bare string statements (module/class/function docstrings) are not executed SQL.
+                    continue
+                if isinstance(node, ast.If) and _is_type_checking(node.test):
+                    pending.extend(node.orelse)
+                    continue
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    for pattern in (_SEARCH_PATH_RE, _SEARCH_PATH_OPTION_RE):
+                        for match in pattern.finditer(node.value):
+                            raw_schema = match.group(1)
+                            if safe_schema_name(raw_schema):
+                                found.add(raw_schema.lower())
+                else:
+                    pending.extend(ast.iter_child_nodes(node))
+
+    for directory, files in _python_folders(root, every=True):
+        for file_name in sorted(files):
+            if file_name.endswith(".py"):
+                _scan_file(directory / file_name)
+    for path in sorted(reached):
+        if path.suffix == ".py" and not is_within(path, root):
+            _scan_file(path)
+    return tuple(sorted(found))
+
+
+def _python_imports(
+    root: Path,
+    reached: Iterable[Path] = (),
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
+) -> tuple[set[str], bool]:
     """The modules the Python files import, and whether there was any Python file to read."""
     python_read = False
     imported: set[str] = set()
@@ -272,12 +530,12 @@ def _python_imports(root: Path, reached: Iterable[Path] = ()) -> tuple[set[str],
                 # Only a module at the top of the repository sits ahead of the
                 # installed package on the import path.
                 local.add(file_name[: -len(".py")])
-            _read_imports(directory / file_name, budget, escapes, imported)
+            _read_imports(directory / file_name, budget, escapes, imported, needles=needles)
     for path in sorted(reached):
         # The folder's own files were read above.
         if path.suffix == ".py" and not is_within(path, root):
             python_read = True
-            _read_imports(path, budget, escapes, imported)
+            _read_imports(path, budget, escapes, imported, needles=needles)
     return {name for name in imported if name.split(".")[0] not in local}, python_read
 
 
@@ -300,9 +558,14 @@ def _python_folders(root: Path, *, every: bool = False) -> Iterable[tuple[Path, 
 
 
 def _read_imports(
-    path: Path, budget: ParseBudget, escapes: EscapeBudget, imported: set[str]
+    path: Path,
+    budget: ParseBudget,
+    escapes: EscapeBudget,
+    imported: set[str],
+    *,
+    needles: tuple[bytes, ...] = _NAMES,
 ) -> None:
-    text = read_module(path, needles=_NAMES, escapes=escapes, also=(also := []))
+    text = read_module(path, needles=needles, escapes=escapes, also=(also := []))
     if text is None:
         return
     # An import and `python file.py` can read a crafted file two ways: each reading on its own.
