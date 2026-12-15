@@ -52,6 +52,7 @@ _SOURCE_MODEL = Path("generic-harness") / "source-model.json"
 _COMPARED = ("source", "subfolder", "evals_sha256", "generic_harness_v1")
 # The kit build is the commit the sandbox template was built from; nothing else is accepted.
 _BUILD_ID = re.compile(r"[0-9a-fA-F]{7,40}")
+_BUILD_ID_PATH = Path("/opt/alk/build-id")
 
 
 class Problem(NamedTuple):
@@ -184,6 +185,11 @@ def _kit_version() -> str:
 
 def _build_id() -> str:
     value = os.environ.get("ALK_BUILD_ID", "")
+    if not value:
+        try:
+            value = _BUILD_ID_PATH.read_text(encoding="utf-8").strip()
+        except OSError:
+            value = ""
     # fullmatch: `$` would let a trailing newline through.
     return value.lower() if _BUILD_ID.fullmatch(value) else ""
 

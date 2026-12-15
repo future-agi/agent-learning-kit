@@ -196,6 +196,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && UV_LINK_MODE=copy uv pip install --python /opt/alk-venv/bin/python --no-deps . \
     && find /opt/alk-venv -cnewer /tmp/alk-install-start -exec chmod a-w {} + \
     && install -m 0444 /dev/null /opt/alk/process-isolation \
+    && printf '%s\n' "${ALK_HOSTED_SOURCE_REVISION}" > /opt/alk/build-id \
+    && chmod 0444 /opt/alk/build-id \
     && chmod -R a-w /opt/alk \
     && rm /tmp/alk-install-start
 

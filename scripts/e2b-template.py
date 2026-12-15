@@ -440,6 +440,16 @@ def _base_checks(catalog: dict[str, Any], *, compose_profile: bool = False) -> l
             ),
         ),
         (
+            # Image-baked build id read by seed_contract._build_id() when command sessions do not
+            # inherit the image's Dockerfile ENV.
+            "build-id-file",
+            (
+                "test -f /opt/alk/build-id && "
+                "test ! -L /opt/alk/build-id && "
+                "test \"$(stat -c '%a:%U' /opt/alk/build-id)\" = 444:root"
+            ),
+        ),
+        (
             "service-users",
             (
                 'test "$(id -u svc-control)" = 2000 && '
