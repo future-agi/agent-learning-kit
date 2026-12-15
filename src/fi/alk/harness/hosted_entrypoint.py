@@ -955,7 +955,7 @@ def _default_build_call_runner(
     the contract itself calls it "a follow-up, not shipped with this text")."""
     connector = context.job.agent.connector.lower()
     modality = _bundle_contract_modality(context.bundle_dir)
-    if connector == "retell_chat":
+    if connector in {"retell_chat", "http", "chat_endpoint"}:
         from .chat_worker import IsolatedChatCallRunner
 
         return IsolatedChatCallRunner(adapter, context)
