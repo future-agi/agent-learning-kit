@@ -2188,8 +2188,8 @@ def test_only_the_doors_own_exceptions_read_as_a_held_call() -> None:
         _record_completed_tool_call(world, name="get_order_status", arguments={}, response={"content": content})
 
     log = [
-        {"action_id": "t1", "actor_id": "agent", "outcome": "faulted", "error": "timeout"},
-        {"action_id": "r1", "actor_id": "agent", "outcome": "refused", "refusal": "approval not given"},
+        {"action_id": "t1", "actor_id": "agent", "name": "get_order_status", "outcome": "faulted", "error": "timeout"},
+        {"action_id": "r1", "actor_id": "agent", "name": "get_order_status", "outcome": "refused", "refusal": "approval not given"},
     ]
     timed_out, refused, own_words, mention = apply_held_tokens(world.calls, log)
     assert (timed_out.ok, timed_out.refused) == (False, False)
@@ -2262,6 +2262,7 @@ def test_wrapped_held_tokens_confirmed_against_door_log_are_marked_failed() -> N
         {
             "action_id": action_id,
             "actor_id": "agent",
+            "name": "run_step",
             "outcome": outcome,
             "error": err,
         }
@@ -2374,3 +2375,33 @@ def test_real_door_and_bootstrap_emit_and_confirm_held_token() -> None:
     assert refused_call.result is None
     assert refused_call.refused is True
     assert refused_call.error
+
+
+def test_apply_held_tokens_consumes_each_action_id_once_and_matches_tool_name() -> None:
+    from fi.alk.harness.world_door import apply_held_tokens
+
+    held_row = {
+        "actor_id": "agent",
+        "name": "check_inventory",
+        "action": "check_inventory",
+        "outcome": "faulted",
+        "error": "unavailable",
+        "action_id": "id1",
+    }
+
+    # Case 1: held call followed by an escalation/note tool quoting the token -> [False, True].
+    c1_held = _call("check_inventory", AGENT, ok=True, result="Error: ToolUnavailable('down [alk-held:id1]')")
+    c1_note = _call("log_escalation", AGENT, ok=True, result="note saved: ...[alk-held:id1]")
+    res1 = apply_held_tokens([c1_held, c1_note], [held_row])
+    assert [c.ok for c in res1] == [False, True]
+
+    # Case 2: two calls with the same tool name carrying one token -> [False, True].
+    c2_first = _call("check_inventory", AGENT, ok=True, result="Error: ToolUnavailable('down [alk-held:id1]')")
+    c2_second = _call("check_inventory", AGENT, ok=True, result="Error: ToolUnavailable('down [alk-held:id1]')")
+    res2 = apply_held_tokens([c2_first, c2_second], [held_row])
+    assert [c.ok for c in res2] == [False, True]
+
+    # Case 3: single call with a different tool name carrying a token from another tool -> [True].
+    c3_other = _call("log_escalation", AGENT, ok=True, result="note saved: ...[alk-held:id1]")
+    res3 = apply_held_tokens([c3_other], [held_row])
+    assert [c.ok for c in res3] == [True]
