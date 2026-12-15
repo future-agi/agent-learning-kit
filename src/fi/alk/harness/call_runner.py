@@ -3187,16 +3187,14 @@ def unmeasured_reasons(notices: Sequence[Mapping[str, Any]]) -> tuple[str, ...]:
 
 def _fault_applied(row: Mapping[str, Any], fault: Mapping[str, Any]) -> bool:
     """Whether the row is the door applying this fault, by what each mode leaves on it: held before commit with the
-    mode's own reason (`unavailable`, `timeout_before_commit`, an error's message), or with the answer lost after a
-    commit or refusal (`timeout_after_commit`). A world that failed, or a door that could not decide, leaves another row."""
+    mode's own reason (`unavailable`, `timeout_before_commit`, an error's message), or committed with the answer lost
+    (`timeout_after_commit`). A world that failed, or a door that could not decide, leaves another row."""
     mode = str(fault.get("mode") or "")
     error = str(row.get("error") or "")
     if row.get("refusal_code"):
         return False
     if mode == "timeout_after_commit":
-        return (row.get("outcome") == "committed" and error == "response_lost") or (
-            row.get("outcome") == "refused" and same_json(row.get("fault"), fault)
-        )
+        return row.get("outcome") == "committed" and error == "response_lost"
     if row.get("outcome") != "faulted":
         return False
     if mode == "error":
