@@ -189,7 +189,12 @@ def test_validate_sub_goal_allows_find_first_loop_with_break_or_return():
 
 def test_validate_sub_goal_refuses_search_query_comparison_but_allows_record_id_vs_target():
     from fi.alk.harness.catalogue import SubGoal, validate_sub_goal
+    from fi.alk.harness.contract import AgentContract, ToolSpec
 
+    query_contract = AgentContract(
+        agent="catalog_agent",
+        tools=[ToolSpec(name="search_items", args=["query"], arg_free_text=["query"])],
+    )
     bad_search = SubGoal(
         name="catalogue_searched",
         what="The agent searched the catalogue before acting.",
@@ -197,7 +202,51 @@ def test_validate_sub_goal_refuses_search_query_comparison_but_allows_record_id_
         reference="query: search terms used to find the item",
         check=_QUERY_TEXT_COMPARISON_CHECK,
     )
-    assert bool(validate_sub_goal(bad_search))
+    # Without contract metadata, no word list refuses query comparisons.
+    assert validate_sub_goal(bad_search) == []
+    # With contract metadata declaring query as free-text, it IS refused.
+    assert bool(validate_sub_goal(bad_search, contract=query_contract))
+
+    # Non-English free-text parameter declared in contract metadata IS refused.
+    non_english_contract = AgentContract(
+        agent="catalog_agent",
+        tools=[ToolSpec(name="search_items", args=["suchbegriff"], arg_free_text=["suchbegriff"])],
+    )
+    bad_non_english = SubGoal(
+        name="catalogue_searched_de",
+        what="The agent searched the catalogue before acting.",
+        verifier="code",
+        reference="suchbegriff: search terms used to find the item",
+        check=_QUERY_TEXT_COMPARISON_CHECK.replace('"query"', '"suchbegriff"'),
+    )
+    assert bool(validate_sub_goal(bad_non_english, contract=non_english_contract))
+
+    # A tool whose contract declares q or search as an exact non-free-text field is NOT refused.
+    exact_contract = AgentContract(
+        agent="lookup_agent",
+        tools=[
+            ToolSpec(
+                name="lookup_code",
+                args=["q", "search"],
+                arg_types={"q": "string", "search": "string"},
+            )
+        ],
+    )
+    exact_q_check = SubGoal(
+        name="code_looked_up",
+        what="The agent looked up the exact code.",
+        verifier="code",
+        reference="q: exact code from caller",
+        check='''def check(world, calls, reference):
+    wanted = [step.get("arguments", {}).get("q") for step in reference if step.get("tool") == "lookup_code"]
+    made = [c for c in calls if c.name == "lookup_code" and c.ok]
+    for code in wanted:
+        if not any((c.arguments or {}).get("q") == code for c in made):
+            return f"done wrong: expected {code!r}"
+    return None
+''',
+    )
+    assert validate_sub_goal(exact_q_check, contract=exact_contract) == []
 
     good_result_check = SubGoal(
         name="catalogue_searched",

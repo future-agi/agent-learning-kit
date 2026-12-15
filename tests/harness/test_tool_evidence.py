@@ -2320,3 +2320,146 @@ def test_apply_door_held_rows_pairs_in_order_including_failed_calls():
         (False, None),
     ]
     assert bool(reconciled_second[1].error)
+
+
+def test_apply_door_held_rows_pairs_by_per_call_id_before_order():
+    """Per-call ids pair door rows directly to their call:
+    - Case F: pre-door agent failure (no door row) + door-held retry -> [False, False].
+    - Case A: door-failed first call + ok retry -> [False, True].
+    - Explicit unmatched call_id row never falls back to order to corrupt another call.
+    """
+    # Case F: c1 failed before the door (no door row), c2 was held by the door.
+    pre_door_failed = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=False,
+        error="local validation failure",
+        runtime_ids={"call_id": "c1"},
+    )
+    door_held_retry = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=True,
+        result={"status": "ok"},
+        runtime_ids={"call_id": "c2"},
+    )
+    reconciled_f = call_runner.apply_door_held_rows(
+        [pre_door_failed, door_held_retry],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-1"},
+                "call_id": "c2",
+                "outcome": "faulted",
+                "error": "timeout",
+            }
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_f] == [
+        (False, None),
+        (False, None),
+    ]
+    assert bool(reconciled_f[1].error)
+
+    # Case A: c1 was held by the door, c2 succeeded.
+    door_failed = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=False,
+        error="timeout",
+        runtime_ids={"call_id": "c1"},
+    )
+    retry_ok = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-1"},
+        ok=True,
+        result={"status": "ok"},
+        runtime_ids={"call_id": "c2"},
+    )
+    reconciled_a = call_runner.apply_door_held_rows(
+        [door_failed, retry_ok],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-1"},
+                "call_id": "c1",
+                "outcome": "faulted",
+                "error": "timeout",
+            }
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_a] == [
+        (False, None),
+        (True, {"status": "ok"}),
+    ]
+
+    # Action id correlation works the same way as call_id.
+    pre_a = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-2"},
+        ok=False,
+        error="local failure",
+        runtime_ids={"action_id": "a1"},
+    )
+    held_a = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-2"},
+        ok=True,
+        result={"status": "ok"},
+        runtime_ids={"action_id": "a2"},
+    )
+    reconciled_action = call_runner.apply_door_held_rows(
+        [pre_a, held_a],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-2"},
+                "action_id": "a2",
+                "outcome": "faulted",
+                "error": "unavailable",
+            }
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_action] == [
+        (False, None),
+        (False, None),
+    ]
+
+    # Unmatched explicit call_id row must not fall back to order.
+    unrelated = _call(
+        "update_record",
+        AGENT,
+        arguments={"id": "R-3"},
+        ok=True,
+        result={"status": "ok"},
+        runtime_ids={"call_id": "c1"},
+    )
+    reconciled_unmatched = call_runner.apply_door_held_rows(
+        [unrelated],
+        [
+            {
+                "actor_id": "agent",
+                "name": "update_record",
+                "action": "update_record",
+                "arguments": {"id": "R-3"},
+                "call_id": "c99",
+                "outcome": "faulted",
+                "error": "timeout",
+            }
+        ],
+    )
+    assert [(c.ok, c.result) for c in reconciled_unmatched] == [
+        (True, {"status": "ok"}),
+    ]

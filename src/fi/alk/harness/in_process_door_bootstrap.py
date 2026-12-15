@@ -155,13 +155,21 @@ def _held(decision: dict[str, Any]) -> BaseException:
     detail = str(decision.get("detail") or "")
     # The scenario's timeout is what the agent sees, even for a call the world refused behind it.
     if mode.startswith("timeout"):
-        return ToolTimedOut("the request timed out")
-    if decision.get("outcome") == "refused":
-        return ToolRefused(f"refused ({decision.get('status')}): {detail}")
-    if mode == "unavailable":
-        return ToolUnavailable("the service is unavailable (503)")
-    # An error fault, or a call held for a reason the door could not settle (an approval it could not read).
-    return ToolFailed(f"error {decision.get('status')}: {detail}")
+        exc: BaseException = ToolTimedOut("the request timed out")
+    elif decision.get("outcome") == "refused":
+        exc = ToolRefused(f"refused ({decision.get('status')}): {detail}")
+    elif mode == "unavailable":
+        exc = ToolUnavailable("the service is unavailable (503)")
+    else:
+        # An error fault, or a call held for a reason the door could not settle (an approval it could not read).
+        exc = ToolFailed(f"error {decision.get('status')}: {detail}")
+    door_call_id = str(decision.get("id") or "")
+    door_action_id = str(decision.get("action_id") or "")
+    if door_call_id:
+        setattr(exc, "door_call_id", door_call_id)
+    if door_action_id:
+        setattr(exc, "door_action_id", door_action_id)
+    return exc
 
 
 def _delay(answer: dict[str, Any]) -> float:

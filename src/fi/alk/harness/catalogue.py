@@ -379,7 +379,7 @@ def settled_by(sub_goal: SubGoal) -> str:
     return ""
 
 
-def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
+def validate_sub_goal(sub_goal: SubGoal, *, contract: Any | None = None) -> list[str]:
     """Problems that make a sub-goal unusable.
 
     A sub-goal that settles nothing is the expensive kind of wrong: every scenario referencing it
@@ -422,7 +422,7 @@ def validate_sub_goal(sub_goal: SubGoal) -> list[str]:
         )
     problems.extend(_presence_only_problems(sub_goal))
     problems.extend(_reference_overwrite_problems(sub_goal))
-    problems.extend(_query_text_comparison_problems(sub_goal))
+    problems.extend(_query_text_comparison_problems(sub_goal, contract=contract))
     problems.extend(_judged_problems(sub_goal))
     problems.extend(_text_leak_problems(sub_goal))
     return problems
@@ -463,6 +463,7 @@ def authored_sub_goal(
     worker_ids: set[str],
     actor_ids: set[str],
     tool_names: set[str] | frozenset[str] | None = None,
+    contract: Any | None = None,
 ) -> tuple[SubGoal, list[str]]:
     """The sub-goal an `add_sub_goal` call writes, and what makes it unusable. Every stage that writes one goes
     through here. A repair (`previous`) keeps whose result it checks and the actor it depends on when the call leaves
@@ -501,7 +502,7 @@ def authored_sub_goal(
     )
     # Labelled by what runs: a check makes it code, criteria a judge, both makes it both.
     sub_goal.verifier = settled_by(sub_goal)
-    problems = validate_sub_goal(sub_goal)
+    problems = validate_sub_goal(sub_goal, contract=contract)
     if sub_goal.worker and sub_goal.worker not in worker_ids:
         problems.append(
             f"subject_unknown_worker: {sub_goal.worker} is not one of the contract's workers"
@@ -691,9 +692,28 @@ def _reads_outcome(source: str) -> bool:
     return False
 
 
-_SEARCH_QUERY_KEYS = frozenset(
-    {"query", "search", "q", "search_query", "search_term", "keyword", "keywords", "search_text"}
+_FREE_TEXT_METADATA_VALUES = frozenset(
+    {"free_text", "free-text", "freetext", "search_query", "search-query"}
 )
+
+
+def _contract_free_text_args(contract: Any | None) -> frozenset[str]:
+    if contract is None:
+        return frozenset()
+    keys: set[str] = set()
+    for tool in getattr(contract, "tools", None) or ():
+        for name in getattr(tool, "arg_free_text", None) or ():
+            cleaned = str(name or "").strip().lower()
+            if cleaned:
+                keys.add(cleaned)
+        for mapping in (getattr(tool, "arg_units", None), getattr(tool, "arg_types", None)):
+            if isinstance(mapping, dict):
+                for arg_name, meta in mapping.items():
+                    if str(meta or "").strip().lower() in _FREE_TEXT_METADATA_VALUES:
+                        cleaned = str(arg_name or "").strip().lower()
+                        if cleaned:
+                            keys.add(cleaned)
+    return frozenset(keys)
 
 
 def _uses_name(node: ast.AST, name: str) -> bool:
@@ -870,6 +890,7 @@ def _reads_call_query_expr(
     call_vars: set[str],
     call_args_vars: set[str],
     call_query_vars: set[str],
+    free_text_keys: frozenset[str],
 ) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Name) and sub.id in call_query_vars:
@@ -882,21 +903,25 @@ def _reads_call_query_expr(
             and _is_call_arguments_expr(sub.func.value, call_vars, call_args_vars)
         ):
             key = _const_str(sub.args[0])
-            if key and key.lower() in _SEARCH_QUERY_KEYS:
+            if key and key.lower() in free_text_keys:
                 return True
         if isinstance(sub, ast.Subscript) and _is_call_arguments_expr(sub.value, call_vars, call_args_vars):
             key = _const_str(sub.slice)
-            if key and key.lower() in _SEARCH_QUERY_KEYS:
+            if key and key.lower() in free_text_keys:
                 return True
     return False
 
 
-def _query_text_comparison_problems(sub_goal: SubGoal) -> list[str]:
-    """Refuse a check that compares a search query argument against `reference` as text.
+def _query_text_comparison_problems(sub_goal: SubGoal, *, contract: Any | None = None) -> list[str]:
+    """Refuse a check that compares a contract-declared free-text query argument against `reference`.
 
-    A search's wording is the agent's own choice (different search fields or values the caller gave);
-    compare `call.result` or the record acted on in `world.state()`, never the query string.
+    A free-text search's wording is the agent's own choice; compare `call.result` or the record
+    acted on in `world.state()`, never the query string. When `contract` is None or declares no
+    free-text arguments, nothing is refused.
     """
+    free_text_keys = _contract_free_text_args(contract)
+    if not free_text_keys:
+        return []
     body = sub_goal.check
     if not body.strip():
         return []
@@ -939,7 +964,7 @@ def _query_text_comparison_problems(sub_goal: SubGoal) -> list[str]:
                 uses_call = any(
                     _uses_name(val, n) for n in (call_collections | call_vars | call_args_vars | call_query_vars)
                 )
-                if _reads_call_query_expr(val, call_vars, call_args_vars, call_query_vars):
+                if _reads_call_query_expr(val, call_vars, call_args_vars, call_query_vars, free_text_keys):
                     for tgt in node.targets:
                         call_query_vars.update(_target_names(tgt))
                 elif _is_call_arguments_expr(val, call_vars, call_args_vars):
@@ -975,7 +1000,7 @@ def _query_text_comparison_problems(sub_goal: SubGoal) -> list[str]:
         return any(_uses_name(expr, r) for r in ref_derived)
 
     def _is_call_query(expr: ast.AST) -> bool:
-        return _reads_call_query_expr(expr, call_vars, call_args_vars, call_query_vars)
+        return _reads_call_query_expr(expr, call_vars, call_args_vars, call_query_vars, free_text_keys)
 
     compares_query = False
     for sub in ast.walk(check_fn):
@@ -984,7 +1009,7 @@ def _query_text_comparison_problems(sub_goal: SubGoal) -> list[str]:
             for lhs, op, rhs in zip(operands, sub.ops, operands[1:]):
                 if not isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn)):
                     continue
-                if _const_str(lhs) in _SEARCH_QUERY_KEYS:
+                if (_const_str(lhs) or "").lower() in free_text_keys:
                     continue
                 if (_is_call_query(lhs) and _is_ref_expr(rhs)) or (_is_call_query(rhs) and _is_ref_expr(lhs)):
                     compares_query = True

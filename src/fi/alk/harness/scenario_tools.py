@@ -4171,6 +4171,11 @@ def accept_scenario(
         if contract and contract.runtime and contract.runtime.interface
         else None
     )
+    named_key = str(payload.get("scenario_key") or "").strip()
+    existing_scenario = next(
+        (one for one in kept if named_key and one.scenario_key == named_key), None
+    )
+    is_new_scenario = existing_scenario is None and not restoring_as_saved
     proof = None
     single_call: list[str] = []
     if not renaming:
@@ -4186,6 +4191,7 @@ def accept_scenario(
                 spoken=spoken,
                 require_task_sub_goal=not restoring_as_saved,
                 required_request_variables=required_request_vars,
+                is_new=is_new_scenario,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -4224,6 +4230,7 @@ def accept_scenario(
                     spoken=spoken,
                     require_task_sub_goal=not restoring_as_saved,
                     required_request_variables=required_request_vars,
+                    is_new=is_new_scenario,
                 )
                 problems.extend(
                     contract_sequence_problems(scenario, hard_constraints or [])
@@ -5398,6 +5405,7 @@ def scenario_tools(
                 worker_ids={one.id for one in contract.workers},
                 actor_ids=set(load_actors(world_root).by_id()),
                 tool_names={one.name for one in contract.tools},
+                contract=contract,
             )
         except ValueError as invalid:
             return _err(f"Not added: {invalid}")

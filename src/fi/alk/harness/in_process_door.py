@@ -210,7 +210,7 @@ class InProcessDoor:
             self._unrecorded(call, "the world's door failed")
             return {"run": True, "id": "", "door": "failed"}
         # Held on purpose: a scenario's fault, a refusal (an approval not given) or an approval that could not be read.
-        return {"run": False, **_held(waiting.outcome)}
+        return {"run": False, "id": call_id, **_held(waiting.outcome)}
 
     def _unrecorded(self, call: ToolCall, why: str) -> None:
         """Marks a call of the agent's that ran without the door recording what it did."""
@@ -277,6 +277,7 @@ def _held(outcome: Outcome) -> dict[str, Any]:
         "detail": detail,
         "delay_seconds": outcome.delay_seconds,
         "outcome": outcome.outcome,
+        **({"action_id": outcome.action_id} if outcome.action_id else {}),
     }
 
 

@@ -120,3 +120,83 @@ def test_chat_persona_requires_age_group_and_occupation_without_accent(tmp_path:
     req = set(submit.input_schema["properties"]["persona"]["required"])
     assert {"age_group", "occupation"} <= req, f"Expected age_group & occupation required, got: {req}"
     assert "accent" not in req
+
+
+def test_edit_existing_scenario_with_blank_age_group_and_occupation_is_allowed(tmp_path: Path):
+    from fi.alk.harness.catalogue import SubGoal
+    from fi.alk.harness.scenario_tools import accept_scenario
+
+    _single_party_env(tmp_path, with_tools=True)
+    catalogue = Catalogue(
+        sub_goals=[
+            SubGoal(
+                name="item_searched",
+                what="The agent searched for the requested item.",
+                verifier="llm",
+                judged="Pass when the agent looks up the item; fail otherwise.",
+            )
+        ]
+    )
+    save_catalogue(catalogue, tmp_path)
+
+    base_persona = dict(
+        name="Elena Vance",
+        location="Canada",
+        personality="Reserved",
+        communication_style="Collaborative",
+        initial_message="Hi, do you have item A in stock?",
+        languages=["English"],
+        accent="",
+        age_group="",
+        occupation="",
+    )
+    existing = Scenario(
+        scenario_key="existing_blank_demo",
+        name="existing_blank_demo",
+        branch="quote item",
+        tests="Check item lookup for an existing scenario.",
+        instruction="Ask whether item A is in stock.",
+        persona=Persona(**base_persona),
+        sub_goals=["item_searched"],
+        keywords=["quote"],
+        fixture={"origin": "seed"},
+    )
+
+    # New scenario with blank age_group/occupation -> refused by validate_scenario and accept_scenario.
+    new_problems = validate_scenario(
+        existing, catalogue, {}, spoken=False, allow_empty_solution=True, is_new=True
+    )
+    assert any("age_group" in p for p in new_problems)
+    assert any("occupation" in p for p in new_problems)
+
+    new_res = accept_scenario(
+        existing.model_dump(),
+        world_root=tmp_path,
+        catalogue=catalogue,
+        kept=[],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+    )
+    assert new_res.get("is_error") is True
+
+    # Editing an existing scenario that already had blank age_group/occupation -> NOT refused.
+    edit_problems = validate_scenario(
+        existing, catalogue, {}, spoken=False, allow_empty_solution=True, is_new=False
+    )
+    assert not any("age_group" in p or "occupation" in p for p in edit_problems), edit_problems
+
+    edited_payload = {
+        **existing.model_dump(),
+        "instruction": "Ask whether item A is in stock and request the price.",
+    }
+    edit_res = accept_scenario(
+        edited_payload,
+        world_root=tmp_path,
+        catalogue=catalogue,
+        kept=[existing],
+        spoken=False,
+        allow_empty_solution=True,
+        persist=False,
+    )
+    assert not edit_res.get("is_error"), edit_res

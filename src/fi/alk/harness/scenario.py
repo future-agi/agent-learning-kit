@@ -196,16 +196,23 @@ class Persona(BaseModel):
             or self.metadata
         )
 
-    def missing_profile_fields(self, *, spoken: bool = True) -> list[str]:
+    def missing_profile_fields(
+        self, *, spoken: bool = True, require_demographics: bool = True
+    ) -> list[str]:
         """The minimum needed for a scenario to exercise caller variation intentionally."""
         wanted = [
             ("name", self.name),
             ("personality", self.personality),
             ("communication_style", self.communication_style),
             ("initial_message", self.initial_message),
-            ("age_group", self.age_group),
-            ("occupation", self.occupation),
         ]
+        if require_demographics:
+            wanted.extend(
+                (
+                    ("age_group", self.age_group),
+                    ("occupation", self.occupation),
+                )
+            )
         if spoken:
             wanted.extend(
                 (
@@ -1145,6 +1152,7 @@ def validate_scenario(
     spoken: bool = True,
     require_task_sub_goal: bool = True,
     required_request_variables: dict[str, str] | None = None,
+    is_new: bool = True,
 ) -> list[str]:
     """Problems that make a scenario unusable, found without running anything.
 
@@ -1204,7 +1212,9 @@ def validate_scenario(
     if scenario.persona is not None and not scenario.persona.described():
         problems.append("persona has no details")
     elif scenario.persona is not None and (
-        missing := scenario.persona.missing_profile_fields(spoken=spoken)
+        missing := scenario.persona.missing_profile_fields(
+            spoken=spoken, require_demographics=is_new
+        )
     ):
         problems.append("persona is incomplete: " + ", ".join(missing))
     elif scenario.persona is not None:

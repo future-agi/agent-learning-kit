@@ -219,7 +219,7 @@ def test_judged_criteria_accepts_proper_nouns_and_payment_phrases_and_checks_str
     assert bool(validate_sub_goal(missing_verdict))
 
 
-def test_manner_and_style_criteria_return_advisory_not_refusal(tmp_path, monkeypatch):
+def test_manner_and_style_criteria_are_accepted_without_advisory(tmp_path, monkeypatch):
     from fi.alk.harness.catalogue import authored_sub_goal, judged_wording_advisory, validate_sub_goal
     from test_scenario_quality_gates import _server
 
