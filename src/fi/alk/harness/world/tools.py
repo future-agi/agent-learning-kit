@@ -1355,6 +1355,14 @@ def world_actor_tools(
             )
         except ValueError as exc:
             return _err(f"Not noted: {exc}")
+        from ..call_actor import fields_holding_a_credential
+
+        if leaked := fields_holding_a_credential(point):
+            return _err(
+                "Not noted: "
+                + "; ".join(f"{field} holds a credential" for field in leaked)
+                + ". The actor list is replayed as saved, so leave the value out"
+            )
         save_actors(
             destination,
             ActorList(
