@@ -3665,6 +3665,32 @@ def test_a_phone_or_livekit_agent_is_read_from_its_config(
     assert record["source"]["profile_sha256"] == _sha(profile)
 
 
+@pytest.mark.parametrize(
+    ("runtime_language", "expected_framework"),
+    [("node", "langgraph"), ("python", "crewai")],
+    ids=["node_in_mixed_repo", "python_in_mixed_repo"],
+)
+def test_reading_picks_framework_matching_contract_runtime_language_in_mixed_repo(
+    tmp_path, model, runtime_language: str, expected_framework: str
+):
+    source = _repo(tmp_path)
+    (source / "crew.py").write_text("from crewai import Crew\nCrew()\n", encoding="utf-8")
+    (source / "src").mkdir()
+    (source / "src" / "graph.ts").write_text(
+        "import { StateGraph } from '@langchain/langgraph';\n"
+        "export const g = new StateGraph<any>(s);\n",
+        encoding="utf-8",
+    )
+    model(_writes({**CHAT, "runtime": {"language": runtime_language}}))
+
+    assert _run(tmp_path) == 0
+
+    agent = json.loads(
+        (tmp_path / "reading" / "agent.json").read_text(encoding="utf-8")
+    )
+    assert agent["agent"]["extension"]["framework"]["name"] == expected_framework
+
+
 def test_a_reading_of_a_js_factory_folder_flags_tools_in_agent_json(tmp_path, model):
     source = _repo(tmp_path)
     (source / "src").mkdir(parents=True, exist_ok=True)

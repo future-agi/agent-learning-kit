@@ -9599,6 +9599,84 @@ def test_spawn_managed_process_rabbitmq_conf_overwrites_a_datadir_copy_style_pre
     assert "stale content" not in conf_text
 
 
+def test_spawn_managed_process_rabbitmq_refuses_symlinked_enabled_plugins(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    (data_dir / "enabled_plugins").symlink_to(target)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert (data_dir / "enabled_plugins").is_symlink()
+
+
+def test_spawn_managed_process_rabbitmq_refuses_symlinked_rabbitmq_conf(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    (data_dir / "rabbitmq.conf").symlink_to(target)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+    assert (data_dir / "rabbitmq.conf").is_symlink()
+
+
+@pytest.mark.parametrize("filename", ["enabled_plugins", "rabbitmq.conf"])
+def test_spawn_managed_process_rabbitmq_refuses_hardlinked_config_files(
+    tmp_path: Path, filename: str
+) -> None:
+    data_dir = tmp_path / "queue"
+    data_dir.mkdir(parents=True)
+    target = tmp_path / "outside.txt"
+    target.write_text("untouched", encoding="utf-8")
+    os.link(target, data_dir / filename)
+    creds = pr.EngineCredentials(username="harness", password="pw")
+
+    with pytest.raises(pr.ProcessRuntimeError) as excinfo:
+        pr.spawn_managed_process(
+            _rabbitmq_process(),
+            port=15003,
+            data_dir=data_dir,
+            credentials=creds,
+            runner=lambda *a, **k: FakeHandle(),
+            sync_run=_fake_sync_run,
+        )
+
+    assert excinfo.value.stage == "spawn"
+    assert excinfo.value.code == "spawn_failed"
+    assert target.read_text(encoding="utf-8") == "untouched"
+
+
 # --- Q2, p6-review-r3 (MAJOR): rabbitmq's mnesia data path must not depend on the node name -------
 
 

@@ -31,6 +31,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..providers.agent import redact_strings
+from ..providers.secret_shapes import credential_in
 from .catalogue import Catalogue, SubGoal
 from .json_file import write_json_atomic
 from .python_source import KIT_PYTHON
@@ -141,6 +143,181 @@ def document_for(scenario: Scenario) -> dict:
     return body
 
 
+# Kept exactly as written: the world replays these and the caller reads them as facts, so a masked
+# value fails a correct agent. A credential in one is refused at submission instead
+# (`scenario.validate_scenario`). Every string field not listed here is prose and is cleaned.
+KEPT_SCENARIO_FIELDS = (
+    "solution",
+    "alternatives",
+    "fixed",
+    "variables",
+    "fixture",
+    "surface_task",
+)
+KEPT_PERSONA_FIELDS = ("metadata", "scripted_caller")
+
+
+def _clean_except(document: dict[str, Any], kept: tuple[str, ...]) -> dict[str, Any]:
+    prose = redact_strings(
+        {key: value for key, value in document.items() if key not in kept}
+    )
+    return {key: document[key] if key in kept else prose[key] for key in document}
+
+
+# Structured fields inside the scenario's lists are kept exactly too, for the same reason: the world
+# replays an actor's scheduled arguments and a pre-run thread's arguments as written, and a fault
+# holds a call until its arguments include `approved_when`.
+def _clean_entries(entries: Any, kept: tuple[str, ...]) -> Any:
+    if not isinstance(entries, list):
+        return redact_strings(entries)
+    return [
+        _clean_except(entry, kept) if isinstance(entry, dict) else redact_strings(entry)
+        for entry in entries
+    ]
+
+
+def _clean_trigger(trigger: Any) -> Any:
+    # `where` is matched against the world's records and `args_match` against a tool's arguments,
+    # so both are kept exactly (and refused when they hold a credential, in
+    # scenario._credentials_in_kept_fields).
+    if not isinstance(trigger, dict):
+        return redact_strings(trigger)
+    return _clean_except(trigger, ("where", "args_match"))
+
+
+def _clean_scheduled(entry: Any) -> Any:
+    if not isinstance(entry, dict):
+        return redact_strings(entry)
+    cleaned = _clean_except(entry, ("arguments", "trigger"))
+    if "trigger" in entry:
+        cleaned["trigger"] = _clean_trigger(entry["trigger"])
+    return cleaned
+
+
+def _clean_actor(entry: Any) -> Any:
+    if not isinstance(entry, dict):
+        return redact_strings(entry)
+    cleaned = _clean_except(entry, ("actions", "trigger"))
+    if "trigger" in entry:
+        cleaned["trigger"] = _clean_trigger(entry["trigger"])
+    if "actions" in entry:
+        actions = entry["actions"]
+        cleaned["actions"] = (
+            [_clean_scheduled(one) for one in actions]
+            if isinstance(actions, list)
+            else redact_strings(actions)
+        )
+    return cleaned
+
+
+def _clean_pre_run(entry: Any) -> Any:
+    if not isinstance(entry, dict):
+        return redact_strings(entry)
+    cleaned = _clean_except(entry, ("thread", "where"))
+    if "thread" in entry:
+        cleaned["thread"] = _clean_entries(entry["thread"], ("arguments",))
+    return cleaned
+
+
+def _clean_control(entry: Any) -> Any:
+    # A wrong trajectory is played like the solution, so its steps are kept exactly.
+    if not isinstance(entry, dict):
+        return redact_strings(entry)
+    return _clean_except(entry, ("steps",))
+
+
+def _replayed(document: dict[str, Any]):
+    """(field, holder, key) of each text the run replays from the saved copy."""
+    yield "instruction", document, "instruction"
+    persona = document.get("persona")
+    if isinstance(persona, dict):
+        for key in persona:
+            if key not in {*KEPT_PERSONA_FIELDS, "multilingual"}:
+                yield f"persona.{key}", persona, key
+    starts_with = document.get("starts_with")
+    if isinstance(starts_with, dict):
+        yield "starts_with.text", starts_with, "text"
+    for name, keys in (
+        ("faults", ("message",)),
+        ("actors", ("instruction", "knowledge")),
+    ):
+        entries = document.get(name)
+        for index, entry in enumerate(entries if isinstance(entries, list) else []):
+            if isinstance(entry, dict):
+                for key in keys:
+                    yield f"{name}[{index}].{key}", entry, key
+
+
+class ScenarioCredentialRefused(ValueError):
+    """A replayed text holds a key or a credential URL, so the scenario is not written."""
+
+
+def refuse_rewriting_replayed_text(document: dict[str, Any], scenario: str) -> None:
+    """Stop before a save that would have to mask what the run replays, and name the fields.
+
+    Masking it would change the case the checks were proved against. The value is never echoed."""
+    fields = [
+        field
+        for field, holder, key in _replayed(document)
+        if key in holder and credential_in(holder[key], named=False)
+    ]
+    if fields:
+        raise ScenarioCredentialRefused(
+            f"scenario {redact_strings(scenario)!r}: {', '.join(fields)} holds a key or a "
+            "credential URL. The run replays it as saved, so it is not masked; take the value "
+            "out and save again"
+        )
+
+
+def clean_scenario_document(document: dict[str, Any]) -> dict[str, Any]:
+    """A scenario document with its prose cleaned and its kept-exactly fields untouched.
+
+    Works on a whole document or on part of one, and cleaning twice changes nothing more."""
+    nested = {"actors", "pre_run", "faults", "negative_controls"}
+    cleaned = _clean_except(
+        {
+            k: v
+            for k, v in document.items()
+            if (k != "persona" or not isinstance(v, dict)) and k not in nested
+        },
+        KEPT_SCENARIO_FIELDS,
+    )
+    if "actors" in document:
+        actors = document["actors"]
+        cleaned["actors"] = (
+            [_clean_actor(one) for one in actors]
+            if isinstance(actors, list)
+            else redact_strings(actors)
+        )
+    if "pre_run" in document:
+        sessions = document["pre_run"]
+        cleaned["pre_run"] = (
+            [_clean_pre_run(one) for one in sessions]
+            if isinstance(sessions, list)
+            else redact_strings(sessions)
+        )
+    if "faults" in document:
+        cleaned["faults"] = _clean_entries(document["faults"], ("approved_when",))
+    if "negative_controls" in document:
+        controls = document["negative_controls"]
+        cleaned["negative_controls"] = (
+            [_clean_control(one) for one in controls]
+            if isinstance(controls, list)
+            else redact_strings(controls)
+        )
+    persona = document.get("persona")
+    if isinstance(persona, dict):
+        cleaned["persona"] = _clean_except(persona, KEPT_PERSONA_FIELDS)
+    # What the run replays stays as written unless it holds a key or a credential URL; a copy
+    # sent out is masked then, and a save to disk is refused (refuse_rewriting_replayed_text).
+    for (_, source, key), (_, target, _key) in zip(
+        _replayed(document), _replayed(cleaned)
+    ):
+        if key in source and not credential_in(source[key], named=False):
+            target[key] = source[key]
+    return {key: cleaned[key] for key in document}
+
+
 def has_setup(scenario: Scenario) -> bool:
     """Whether a case changes the world before it runs: setup code that is neither blank nor the no-op this writer puts
     in its place (`EMPTY_SETUP`), whatever newlines it was written with."""
@@ -154,18 +331,20 @@ def saved_document(scenario: Scenario) -> dict:
     A case with setup (`has_setup`), whose unchanged starting rows a proof binds to this very document, is saved as
     reading its folder back reads it (`read_folder`): whatever reading settles (a persona's accent for a language the
     offered accents do not describe) is already settled, and saving a case that was read back writes the same document
-    again. A case without setup has no such rows, so it is saved exactly as it is held (`document_for`). A case that
-    would not read back is also saved as it is."""
+    again. A case without setup has no such rows, so it is saved as it is held (`document_for`). A case that
+    would not read back is also saved as held. Either way its prose is cleaned (`clean_scenario_document`)."""
     body = document_for(scenario)
     if not has_setup(scenario):
-        return body
+        return clean_scenario_document(body)
     try:
         payload = json.loads(json.dumps(body, ensure_ascii=False))
         payload["setup_code"] = setup_document(scenario)
         payload["ready_code"] = ready_document(scenario)
-        return document_for(Scenario.model_validate(payload))
+        body = document_for(Scenario.model_validate(payload))
     except (TypeError, ValueError):
-        return body
+        pass
+    # Cleaned here, so what a proof binds is what the folder and the index hold.
+    return clean_scenario_document(body)
 
 
 def setup_document(scenario: Scenario) -> str:
@@ -187,6 +366,7 @@ def write_folder(scenario: Scenario, catalogue: Catalogue, destination: Path) ->
         one for one in (scenario.name, *scenario.sub_goals) if not plain_name(one)
     ]:
         raise ValueError(f"not a plain file name: {', '.join(map(repr, unplain))}")
+    refuse_rewriting_replayed_text(document_for(scenario), scenario.name)
     root = folder_for(destination, scenario.name)
     (root / "checks").mkdir(parents=True, exist_ok=True)
 

@@ -87,7 +87,13 @@ _AGENT_KEYS = (
     "env_names",
     "estimates",
 )
-_OPTIONAL_AGENT_KEYS = ("required_env_names", "required_env_choices", "entry_options")
+_OPTIONAL_AGENT_KEYS = (
+    "required_env_names",
+    "required_env_choices",
+    "entry_options",
+    "instrumentation",
+)
+_INSTRUMENTATIONS = ("traceai", "opentelemetry", "none")
 _ENTRY_OPTION_KEYS = ("path", "reason")
 MODEL_PROVIDER_KEYS = frozenset(
     {
@@ -97,6 +103,7 @@ MODEL_PROVIDER_KEYS = frozenset(
         "CO_API_KEY",
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
+        "GOOGLE_GENERATIVE_AI_API_KEY",
         "GROQ_API_KEY",
         "MISTRAL_API_KEY",
         "OPENAI_API_KEY",
@@ -171,6 +178,7 @@ class Row:
     found_by_ai: bool
     required_env_names: tuple[str, ...] = ()
     entry_options: tuple[tuple[str, str], ...] = ()
+    instrumentation: str = "none"
 
 
 class ScanResultInvalid(Exception):
@@ -414,6 +422,11 @@ def _wire_row(row: Row, *, name: str, shares: bool) -> dict[str, Any]:
         "env_names": merged_env,
         "required_env_names": list(required),
         **({"required_env_choices": choices} if choices else {}),
+        **(
+            {"instrumentation": row.instrumentation}
+            if row.instrumentation in ("traceai", "opentelemetry")
+            else {}
+        ),
         "estimates": {"tools": candidate.tools, "prompt_files": candidate.prompt_files},
         "entry_options": _entry_options(row),
     }
@@ -700,6 +713,10 @@ def _agent_problems(agent: Any, where: str) -> list[str]:
             problems.append(f"{where}.required_env_names.not_in_env_names")
     if "required_env_choices" in agent:
         problems += _choices_problems(agent, where)
+    if "instrumentation" in agent:
+        problems += _choice_problems(
+            agent["instrumentation"], f"{where}.instrumentation", _INSTRUMENTATIONS
+        )
     if "entry_options" in agent:
         problems += _entry_options_problems(agent, where)
     if "estimates" in agent:

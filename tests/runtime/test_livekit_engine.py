@@ -4417,6 +4417,214 @@ def test_provider_end_call_evidence_recovers_short_call_for_eval() -> None:
     assert outcome.failure is None
     assert outcome.metadata["provider_end_call_recovered"] is True
 
+_INBOUND_CALLER = "+14155550100"
+_INBOUND_DIALED = "+16505550111"
+
+
+def _provider_call_row(
+    provider: str, call_id: str, *, caller: str, dialed: str, later: bool
+) -> dict:
+    """One ended call, numbered the way each provider reports an inbound call."""
+    if provider == "vapi":
+        # Our LiveKit number is the Vapi "customer"; the caller is its phoneNumber.
+        return {
+            "id": call_id,
+            "status": "ended",
+            "customer": {"number": dialed},
+            "phoneNumber": {"number": caller},
+            "createdAt": "2026-07-30T10:00:20Z" if later else "2026-07-30T10:00:05Z",
+            "startedAt": "2026-07-30T10:00:20Z" if later else "2026-07-30T10:00:05Z",
+            "endedReason": "assistant-ended-call" if later else "customer-ended-call",
+            "cost": 0.91 if later else 0.12,
+        }
+    return {
+        "call_id": call_id,
+        "call_status": "ended",
+        "from_number": caller,
+        "to_number": dialed,
+        "start_timestamp": 1_785_405_620_000 if later else 1_785_405_605_000,
+        "end_timestamp": 1_785_405_680_000 if later else 1_785_405_640_000,
+        "disconnection_reason": "agent_hangup" if later else "user_hangup",
+        "call_cost": {"combined_cost": 91 if later else 12},
+    }
+
+
+def _run_inbound_polling(
+    monkeypatch,
+    tmp_path,
+    provider: str,
+    rows: list[dict],
+    attributes: dict[str, str],
+) -> tuple[livekit.EvidenceSourceSummary | None, list, list]:
+    import httpx
+    from datetime import datetime, timezone
+
+    from fi.simulate.agent.definition import ProviderEvidenceConfig
+
+    requests: list[httpx.Request] = []
+    by_id = {str(row.get("id") or row.get("call_id")): row for row in rows}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        path = request.url.path
+        if provider == "vapi" and path == "/call":
+            return httpx.Response(200, json=rows)
+        if provider == "vapi" and path.startswith("/call/"):
+            return httpx.Response(200, json=by_id[path.removeprefix("/call/")])
+        if provider == "retell" and path == "/v3/list-calls":
+            return httpx.Response(200, json=rows)
+        if provider == "retell" and path.startswith("/v2/get-call/"):
+            return httpx.Response(200, json=by_id[path.removeprefix("/v2/get-call/")])
+        raise AssertionError(f"unexpected provider request {path}")
+
+    name = "VapiEvidenceSource" if provider == "vapi" else "RetellEvidenceSource"
+    real_source = getattr(livekit, name)
+
+    def build(config, *, api_key=None, api_base_url=None):
+        client = httpx.AsyncClient(
+            base_url="https://provider.test", transport=httpx.MockTransport(handler)
+        )
+        return real_source(config, api_key=api_key, client=client)
+
+    monkeypatch.setattr(livekit, name, build)
+    summary, artifacts = asyncio.run(
+        livekit._collect_provider_evidence(
+            config=ProviderEvidenceConfig(
+                provider=provider,
+                call_id_source="polling_window",
+                polling_window_seconds=60,
+                poll_interval_seconds=0.01,
+                poll_deadline_seconds=0.05,
+            ),
+            transport=TelephonyTransport(kind="sip_inbound"),
+            run_id="run-inbound",
+            test_case_id="case-inbound",
+            case_directory=tmp_path,
+            started_at=datetime(2026, 7, 30, 10, 0, tzinfo=timezone.utc),
+            target=livekit._TargetParticipant(
+                identity="sip_caller",
+                sid="PA_caller",
+                audio_track_sid="TR_caller",
+                attributes=attributes,
+            ),
+            provider_api_key="test-key",
+        )
+    )
+    return summary, artifacts, requests
+
+
+_INBOUND_SIP_ATTRIBUTES = {
+    "sip.phoneNumber": _INBOUND_CALLER,
+    "sip.trunkPhoneNumber": _INBOUND_DIALED,
+}
+
+
+@pytest.mark.parametrize("own_first", [True, False])
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_matches_only_the_participant_call(
+    monkeypatch, tmp_path, provider: str, own_first: bool
+) -> None:
+    own = _provider_call_row(
+        provider, "call-A", caller=_INBOUND_CALLER, dialed=_INBOUND_DIALED, later=False
+    )
+    foreign = _provider_call_row(
+        provider, "call-B", caller="+12125550199", dialed="+13125550177", later=True
+    )
+    rows = [own, foreign] if own_first else [foreign, own]
+
+    summary, _artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, dict(_INBOUND_SIP_ATTRIBUTES)
+    )
+
+    assert summary is not None and summary.available is True
+    assert summary.metadata["call_id"] == "call-A"
+    if provider == "vapi":
+        assert summary.metadata["cost"] == {"total": 0.12, "breakdown": None}
+        assert summary.metadata["caller_phone"] == "***0100"
+    else:
+        assert summary.metadata["cost"] == {"combined_cost": 12}
+        filters = json.loads(requests[0].content)["filter_criteria"]
+        assert filters["from_number"]["value"] == _INBOUND_CALLER
+        assert filters["to_number"]["value"] == _INBOUND_DIALED
+    assert not [r for r in requests if "call-B" in r.url.path]
+
+    # B's agent hangup must not turn this short failed case into a completed one.
+    outcome = livekit._failure_outcome(
+        CaseStatus.FAILED,
+        livekit.FailureStage.RUNNING,
+        "insufficient_conversation",
+        "Conversation ended before the required alternating turns completed",
+        messages=[
+            {"role": "assistant", "content": "What should I save?"},
+            {"role": "user", "content": "Dark mode."},
+        ],
+    )
+    livekit._recover_successful_provider_end_call(outcome, summary)
+    assert outcome.status == CaseStatus.FAILED
+    assert outcome.failure is not None
+    assert outcome.failure.code == "insufficient_conversation"
+
+
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_without_numbers_attaches_no_call(
+    monkeypatch, tmp_path, provider: str
+) -> None:
+    rows = [
+        _provider_call_row(
+            provider, "call-B", caller="+12125550199", dialed="+13125550177", later=True
+        )
+    ]
+
+    summary, artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, {}
+    )
+
+    assert summary is not None and summary.available is False
+    assert "call_id" not in summary.metadata
+    assert "cost" not in summary.metadata
+    assert summary.metadata["reason"] == (
+        "vapi_call_id_missing" if provider == "vapi" else "retell_call_not_matched"
+    )
+    assert artifacts == []
+    assert not [r for r in requests if "call-B" in r.url.path]
+
+
+@pytest.mark.parametrize("provider", ["vapi", "retell"])
+def test_sip_inbound_polling_with_two_matching_calls_attaches_no_call(
+    monkeypatch, tmp_path, provider: str
+) -> None:
+    rows = [
+        _provider_call_row(
+            provider,
+            "call-A",
+            caller=_INBOUND_CALLER,
+            dialed=_INBOUND_DIALED,
+            later=False,
+        ),
+        _provider_call_row(
+            provider,
+            "call-B",
+            caller=_INBOUND_CALLER,
+            dialed=_INBOUND_DIALED,
+            later=True,
+        ),
+    ]
+
+    summary, artifacts, requests = _run_inbound_polling(
+        monkeypatch, tmp_path, provider, rows, dict(_INBOUND_SIP_ATTRIBUTES)
+    )
+
+    assert summary is not None and summary.available is False
+    assert "call_id" not in summary.metadata
+    assert summary.metadata["reason"] == (
+        "vapi_call_id_missing" if provider == "vapi" else "retell_call_not_matched"
+    )
+    assert artifacts == []
+    fetched = [
+        r for r in requests if "/call/" in r.url.path or "get-call" in r.url.path
+    ]
+    assert fetched == []
+
 
 def test_provider_end_call_does_not_hide_a_no_conversation_failure() -> None:
     outcome = livekit._failure_outcome(

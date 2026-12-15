@@ -8181,3 +8181,40 @@ def test_recording_survives_judging_then_removed(
     assert not wav_acked.exists()
     assert not wav_refused.exists()
     assert wav_queued.is_file()
+
+
+def _skills_run(**scheduler_kwargs: Any) -> hs.ResultReceipt:
+    async def scenario() -> hs.ResultReceipt:
+        outbound = FakeOutbound()
+        pool, _ = _pool(1, outbound=outbound)
+        await pool.start()
+        scheduler = hs.HostedScheduler(
+            pool=pool,
+            world_factory=FakeWorldFactory(),
+            call_runner=FakeCallRunner({"s1": _call_outcome(calls=(hs.Call(name="x", arguments={}),))}),
+            outbound=outbound,
+            job_seed=1,
+            **scheduler_kwargs,
+        )
+        goals = [FakeSubGoal("goal", lambda w, c: None)]
+        result = await scheduler.run([FakeScenario("s1", "id-1", sub_goals=goals)])
+        await pool.close()
+        (receipt,) = result.receipts
+        return receipt
+
+    return asyncio.run(scenario())
+
+
+def test_a_job_with_skills_records_skill_usage_on_the_receipt() -> None:
+    from fi.alk.harness.job import JobSkill
+
+    skill = JobSkill(name="refunds", version_number=1, path="skills/refunds/SKILL.md", kind="skill")
+    receipt = _skills_run(skills=(skill,), instrumentation="traceai")
+    assert receipt.status == "passed"
+    assert receipt.call.skill_usage == {"instrumented": True, "observed": None, "source": "otel_spans"}
+
+
+def test_a_job_without_skills_sends_no_skill_usage() -> None:
+    receipt = _skills_run(instrumentation="traceai")
+    assert receipt.status == "passed"
+    assert receipt.call.skill_usage is None

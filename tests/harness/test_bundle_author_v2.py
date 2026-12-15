@@ -7919,6 +7919,90 @@ def test_reseal_without_a_sealed_bundle_changes_nothing(tmp_path: Path) -> None:
     assert reseal_scenarios(_authoring(tmp_path)) is None
 
 
+def test_source_transport_reseal_names_the_scenario_and_field_it_stops_on(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_genuine_agent_source_scenarios import _reviewed_order_knowledge
+
+    from fi.alk.harness import folder, source_grounding
+    from fi.alk.harness.catalogue import Catalogue
+    from fi.alk.harness.hosted_conversation import _workspace_archive
+    from fi.alk.harness.scenario import Scenario
+    from fi.alk.studio import serialize_environment_snapshot
+
+    monkeypatch.setattr(
+        source_grounding, "_harness_source_judge", lambda *_: (True, True, "")
+    )
+    reviewed = _reviewed_order_knowledge("Tuesday", infer_schema=True)
+    snapshot = json.loads(serialize_environment_snapshot(reviewed))
+    generated = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "generate_scenarios",
+                "snapshot": snapshot,
+                "requested_count": 1,
+                "environment_requirements": {"task": "Track an order"},
+            }
+        ).encode()
+    )["result"]
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "agent.py").write_text("print('ready')\n", encoding="utf-8")
+    authoring = _authoring(tmp_path)
+    (authoring / "scenarios" / "one" / "scenario.json").write_text(
+        json.dumps(
+            {
+                "name": "one",
+                "instruction": "Open http://127.0.0.1:8080/reset?token=RT4821X",
+                "sub_goals": ["works"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # An older kit sealed replayed text as written.
+    with monkeypatch.context() as older_kit:
+        older_kit.setattr(folder, "refuse_rewriting_replayed_text", lambda *_: None)
+        older_kit.setattr(folder, "clean_scenario_document", lambda document: document)
+        folder.write_folder(
+            folder.read_folder(authoring, "one"), Catalogue(), authoring
+        )
+        author_bundle_v2(
+            source=source,
+            job=_job(connector="auto"),
+            authoring=authoring,
+            output=authoring / "environment-bundle",
+        )
+    natives = [
+        Scenario.model_validate(item["native"]) for item in generated["scenarios"]
+    ]
+    for native in natives:
+        folder.write_folder(native, Catalogue(), authoring)
+        (authoring / "scenarios" / native.name / "setup.py").unlink()
+        (authoring / "scenarios" / native.name / "ready.py").unlink()
+
+    response = source_transport.execute_request(
+        json.dumps(
+            {
+                "version": source_transport.REQUEST_VERSION,
+                "operation": "reseal_scenarios",
+                "snapshot": snapshot,
+                "authoring_archive_base64": base64.b64encode(
+                    _workspace_archive(authoring)
+                ).decode(),
+                "mode": "existing_environment",
+                "generated_scenario_keys": [item.scenario_key for item in natives],
+            }
+        ).encode()
+    )
+
+    assert response["error"]["code"] == "source_bundle_invalid", response
+    message = response["error"]["message"]
+    assert "'one'" in message and "instruction" in message, message
+    assert "RT4821X" not in json.dumps(response)
+
+
 @pytest.mark.parametrize("authored", [False, True])
 def test_source_transport_reseals_generated_scenarios_in_current_archive(
     tmp_path: Path, authored: bool, monkeypatch: pytest.MonkeyPatch,

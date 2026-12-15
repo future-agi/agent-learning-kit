@@ -38,7 +38,7 @@ from .scenario_tools import (
     world_summary,
 )
 from .source_folder import contract_folder
-from .scenarios import writer_worker
+from .scenarios import contract_flags, writer_worker
 from .session import Stage
 from .tools import TOOL_ENTRY_SCHEMA, module_problems, schema
 from .proofs import load_shown_proofs, proof_key, record_proof, status_lines, utc_stamp
@@ -121,6 +121,7 @@ def knowledge_server(contract: AgentContract | None, destination: Path) -> ToolS
                 modality=contract.modality,
                 voicemail="on" if voicemail_enabled() else "off",
                 conversational="yes" if contract.conversational else "no",
+                **contract_flags(contract),
             )
         return _ok(text)
 
@@ -468,7 +469,13 @@ def suite_server(
 
         from .amend import _persist
         from .backends.files import secret_text
-        from .contract import AmendmentRecord, ToolEntry, ToolSpec, validate_contract
+        from .contract import (
+            AmendmentRecord,
+            ToolEntry,
+            ToolSpec,
+            validate_contract,
+            saved_contract,
+        )
         from .runtime_selection import PathLookupsSpent, path_lookup_budget
         from .source_folder import agent_scope, in_agent_scope
         from .tool_certification import unseamed_tool_problems
@@ -568,20 +575,34 @@ def suite_server(
         old_entries = contract.tool_entrypoints
         contract.tools.append(spec)
         contract.tool_entrypoints = entries
-        contract.amendments.append(f"{name} added from {args['evidence_file']}: {args['why']}")
-        problems = validate_contract(contract)
+        contract.amendments.append(
+            f"{name} added from {args['evidence_file']}: {args['why']}"
+        )
+        problems = validate_contract(contract, saved=saved_contract(out))
         if problems:
             contract.tools.pop()
             contract.tool_entrypoints = old_entries
             contract.amendments.pop()
             return _err("the contract would not be valid: " + "; ".join(problems))
-        contract.amendment_records.append(AmendmentRecord(kind="tool", key=name, action="added"))
+        contract.amendment_records.append(
+            AmendmentRecord(kind="tool", key=name, action="added")
+        )
         _persist(contract, out)
-        return _ok(f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes.")
+        return _ok(
+            f"{name} added to the contract. Re-prove the scenarios that use it, then save_changes."
+        )
 
     return tool_server(
         name="suite",
-        tools=[drop_scenarios, prove_scenarios, scenario_status, check_health, impact_of, change_world, declare_tool],
+        tools=[
+            drop_scenarios,
+            prove_scenarios,
+            scenario_status,
+            check_health,
+            impact_of,
+            change_world,
+            declare_tool,
+        ],
     )
 
 

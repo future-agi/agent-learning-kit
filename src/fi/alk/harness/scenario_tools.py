@@ -94,13 +94,16 @@ from .json_file import write_json_atomic
 from .folder import (
     INDEX,
     SCENARIOS,
+    ScenarioCredentialRefused,
     apply_setup,
-    document_for,
-    plain_name,
     check_problems,
-    unasserted_behaviour,
+    document_for,
+    folder_for,
+    plain_name,
     read_all,
     refresh_check,
+    refuse_rewriting_replayed_text,
+    unasserted_behaviour,
     unchecked_sub_goals,
     write_folder,
     write_index,
@@ -177,6 +180,8 @@ from .scenario import (
     tidy_keywords,
     uncovered_cells,
     vocabulary_from,
+    _fields_the_cleaner_would_change,
+    _made_up_values,
     validate_scenario,
     voicemail_enabled,
 )
@@ -1019,6 +1024,23 @@ _EMPTIED = (
 )
 
 
+def scenarios_left_as_saved(
+    scenarios: list[Scenario], destination: Path
+) -> dict[str, str]:
+    """Why, by name, for each saved scenario that cannot be written again without masking what
+    the run replays. Its folder stays as it is, so it never blocks the rest of the suite. One
+    with no folder yet raises `ScenarioCredentialRefused`."""
+    left: dict[str, str] = {}
+    for one in scenarios:
+        try:
+            refuse_rewriting_replayed_text(document_for(one), one.name)
+        except ScenarioCredentialRefused as refused:
+            if not (folder_for(destination, one.name) / "scenario.json").is_file():
+                raise
+            left[one.name] = str(refused)
+    return left
+
+
 def write_scenarios(
     scenarios: list[Scenario], destination: Path, catalogue: Catalogue | None = None
 ) -> Path:
@@ -1034,8 +1056,13 @@ def write_scenarios(
             len(load_scenarios(destination)),
         )
         return Path(destination) / INDEX
+    # Checked for the whole suite first, so a refusal leaves no folder half written.
+    left = scenarios_left_as_saved(scenarios, destination)
+    for why in left.values():
+        logger.warning("%s", why)
     for one in scenarios:
-        write_folder(one, catalogue, destination)
+        if one.name not in left:
+            write_folder(one, catalogue, destination)
     _forget_dropped(scenarios, destination)
     return write_index(scenarios, destination)
 
@@ -3991,6 +4018,11 @@ def accept_scenario(
     proof = None
     single_call: list[str] = []
     if not renaming:
+        # The copy this one replaces: what has not changed since it was saved is not re-judged.
+        key = str(payload.get("scenario_key") or "").strip()
+        saved = next(
+            (one for one in kept if key and one.scenario_key == key), None
+        ) or next((one for one in kept if one.name == scenario.name), None)
         workspace = workspace_fixture(scenario, catalogue)
         native = native_runtime(world_root) or workspace
         if native:
@@ -4003,6 +4035,7 @@ def accept_scenario(
                 spoken=spoken,
                 require_task_sub_goal=not restoring_as_saved,
                 required_request_variables=required_request_vars,
+                saved=saved,
             )
             # A native or workspace agent has no world to prepare here, so the checks that read
             # one (credentials, invented identifiers, fixed sources) run only in the branch below.
@@ -4041,6 +4074,7 @@ def accept_scenario(
                     spoken=spoken,
                     require_task_sub_goal=not restoring_as_saved,
                     required_request_variables=required_request_vars,
+                    saved=saved,
                 )
                 problems.extend(
                     contract_sequence_problems(scenario, hard_constraints or [])
@@ -4165,6 +4199,22 @@ def accept_scenario(
         )
         replaced = False
         spot = None
+
+    # Asked before the held suite or a proof changes.
+    if renaming and (
+        problems := _fields_the_cleaner_would_change(
+            scenario, _made_up_values(scenario), previous
+        )
+    ):
+        # A rename skips the proof, but not the check that the saved name and its folder match
+        # what was submitted.
+        return _err(
+            "Not kept. Fix these and submit again:\n  - " + "\n  - ".join(problems)
+        )
+    try:
+        refuse_rewriting_replayed_text(document_for(scenario), scenario.name)
+    except ScenarioCredentialRefused as refused:
+        return _err(f"Not kept. {refused}")
 
     # Setup evidence binds the saved key (and the name of a case without one). Commit neither until the proof succeeds.
     while True:
@@ -7181,6 +7231,7 @@ def scenario_tools(
         ]
         settled, invented = tidy_keywords(written, vocabulary_from(design), among=kept)
         path = write_scenarios(kept, destination, catalogue)
+        noted.extend(scenarios_left_as_saved(kept, destination).values())
         # Reported, never removed: a save can come partway through a build, and the catalogue is
         # shared with the other tools of the session, so a later scenario may still name these.
         unnamed = unused_sub_goals(catalogue, kept)

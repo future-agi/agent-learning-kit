@@ -7,6 +7,7 @@ evaluation pipelines from natural language descriptions or templates.
 import inspect
 import logging
 import time
+from types import SimpleNamespace
 from typing import Dict, Any, List, Optional, Type, Union
 
 from .types import AutoEvalResult, AppAnalysis
@@ -323,6 +324,13 @@ class AutoEvalPipeline:
                 results.append(result)
             except Exception as e:
                 logger.warning(f"Core metric '{eval_config.name}' failed: {e}")
+                results.append(
+                    SimpleNamespace(
+                        eval_name=eval_config.name,
+                        score=None,
+                        error=str(e),
+                    )
+                )
         return results
 
     def _build_evaluator(self) -> None:
@@ -337,14 +345,19 @@ class AutoEvalPipeline:
         for eval_config in self._get_class_configs():
             eval_class = _get_eval_class(eval_config.name)
             if eval_class is None:
-                logger.warning(f"Evaluation class not found: {eval_config.name}")
-                continue
+                valid_names = sorted(_EVAL_CLASS_REGISTRY)
+                raise ValueError(
+                    f"unknown evaluation {eval_config.name!r}; "
+                    f"valid: {', '.join(valid_names)}"
+                )
 
             try:
                 instance = eval_class(**eval_config.params)
                 self._eval_instances.append(instance)
             except Exception as e:
-                logger.warning(f"Failed to instantiate {eval_config.name}: {e}")
+                raise ValueError(
+                    f"Evaluation {eval_config.name} could not be built: {type(e).__name__}"
+                ) from e
 
         if self._eval_instances:
             mode = (
@@ -385,6 +398,12 @@ class AutoEvalPipeline:
 
                 if not isinstance(instance, BaseScanner):
                     raise TypeError(f"{scanner_config.name} did not return a scanner")
+                from fi.evals.guardrails.scanners.regex import RegexScanner
+
+                if isinstance(instance, RegexScanner) and not instance.patterns:
+                    raise ValueError(
+                        "RegexScanner requires at least one configured pattern"
+                    )
                 # Set threshold and action if the scanner supports them
                 if hasattr(instance, "threshold"):
                     instance.threshold = scanner_config.threshold
@@ -479,7 +498,7 @@ class AutoEvalPipeline:
                 config = metric_configs.get(getattr(r, "eval_name", ""))
                 threshold = config.threshold if config else 0.5
                 score = getattr(r, "score", None)
-                if score is not None and score < threshold:
+                if score is None or score < threshold:
                     failed_count += 1
             if total_count > 0:
                 success_rate = (total_count - failed_count) / total_count
